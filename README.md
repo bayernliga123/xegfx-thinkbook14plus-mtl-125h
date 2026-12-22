@@ -1,6 +1,6 @@
 # XeGfx 0.0.58 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
 
-Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`) running on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, SIP enabled, and AMFI enabled.
+Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`) running on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`, Kext Signing / FS / NVRAM / Authenticated Root disabled).
 
 Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42).
 
@@ -15,7 +15,7 @@ Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/is
 | iGPU | PCI `8086:7D55` rev `08`, subsystem `17aa:384c`, `GMD_ID` graphics `12.71` step 4, display `14.00` step 8 |
 | Internal panel | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), 2560x1600 @ 90.001 Hz eDP, 312x195 mm |
 | External display | External HDMI output works on Pipe B (`XeGfxIntelFB` + async flip in `XeGfxAccel`, up to 300 MHz pixel clock). USB-C DP is untested. |
-| OS / security | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, SIP and AMFI on (`NMTrust 1.0.2`) |
+| OS / security | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI on (`NMTrust 1.0.2`), SIP custom `0x0a43` (`430a0000`, Kext Signing / FS / NVRAM / Authenticated Root off, Debugging / DTrace on) |
 
 ## BIOS and SREP settings (`NJCN67WW`)
 
