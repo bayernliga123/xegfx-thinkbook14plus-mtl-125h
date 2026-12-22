@@ -1,0 +1,3392 @@
+diff --git a/libdrm_macros.h b/libdrm_macros.h
+index 81af270..28b6f72 100644
+--- a/libdrm_macros.h
++++ b/libdrm_macros.h
+@@ -47,6 +47,20 @@ static inline void *drm_mmap(void *addr, size_t length, int prot, int flags,
+               munmap(addr, length)
+ 
+ 
++#elif defined(__APPLE__)
++/*
++ * macOS: a kext cannot implement mmap(2) on a device node, so the NullMoth DRM nodes map GPU memory through an
++ * ioctl, and xf86drm.c remembers which node each mapping came from so it can be released. Other nodes (drm-shim)
++ * fall back to mmap(2).
++ */
++#include <sys/types.h>
++extern void *drmNmxMmap(size_t length, int prot, int flags, int fd, off_t offset);
++extern int drmNmxMunmap(void *addr, size_t length);
++#  define drm_mmap(addr, length, prot, flags, fd, offset) \
++              drmNmxMmap((length), (prot), (flags), (fd), (offset))
++#  define drm_munmap(addr, length) \
++              drmNmxMunmap((addr), (length))
++
+ #else
+ 
+ /* assume large file support exists */
+diff --git a/meson.build b/meson.build
+index ec3a0d5..700cf4f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -34,7 +34,8 @@ project(
+ 
+ patch_ver = meson.project_version().split('.')[2]
+ 
+-if ['windows', 'darwin'].contains(host_machine.system())
++# macOS: the NullMoth kexts provide the DRM device nodes (/dev/dri/*), as drm-kmod does on FreeBSD
++if ['windows'].contains(host_machine.system())
+   error('unsupported OS: @0@'.format(host_machine.system()))
+ endif
+ 
+@@ -243,7 +244,7 @@ inc_root = include_directories('.')
+ inc_drm = include_directories('include/drm')
+ 
+ libdrm_files = [files(
+-   'xf86drm.c', 'xf86drmHash.c', 'xf86drmRandom.c', 'xf86drmSL.c',
++   'xf86drm.c', 'xf86drm_xegfx.c', 'xf86drmHash.c', 'xf86drmRandom.c', 'xf86drmSL.c',
+    'xf86drmMode.c'
+   ),
+   config_file, format_mod_static_table
+@@ -256,11 +257,14 @@ else
+   libdrm_kw = { 'version' : '2.@0@.0'.format(patch_ver) }
+ endif
+ 
++# XeGfx: ioctls of read-only nodes go through an IOKit user client (xf86drm_xegfx.c)
++dep_iokit = host_machine.system() == 'darwin' ? dependency('appleframeworks', modules : ['IOKit']) : []
++
+ libdrm = library(
+   'drm',
+   libdrm_files,
+   c_args : libdrm_c_args,
+-  dependencies : [dep_valgrind, dep_rt],
++  dependencies : [dep_valgrind, dep_rt, dep_iokit],
+   include_directories : inc_drm,
+   install : true,
+   kwargs : libdrm_kw,
+diff --git a/xf86drm.c b/xf86drm.c
+index 07dec49..70101d4 100644
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -57,6 +57,15 @@
+ #endif
+ 
+ #include "xf86drm.h"
++#include "xf86drm_xegfx.h"
++#ifdef __APPLE__
++#include <pthread.h>
++#define xg_open drmXeGfxOpen
++#define xg_close drmXeGfxClose
++#else
++#define xg_open open
++#define xg_close close
++#endif
+ #include "libdrm_macros.h"
+ #include "drm_fourcc.h"
+ 
+@@ -82,7 +91,8 @@
+ #define DRM_MAJOR 226 /* Linux */
+ #endif
+ 
+-#if defined(__OpenBSD__) || defined(__DragonFly__)
++
++#if defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
+ struct drm_pciinfo {
+ 	uint16_t	domain;
+ 	uint8_t		bus;
+@@ -105,6 +115,135 @@ struct drm_pciinfo {
+ static drmServerInfoPtr drm_server_info;
+ 
+ static bool drmNodeIsDRM(int maj, int min);
++#ifdef __APPLE__
++/* Darwin assigns character majors at run time and its devname_r searches only the top level of /dev. XeGfx's devfs
++ * minor is its node slot, and an open descriptor's minor adds instance bits above a 10-bit slot, so neither is the
++ * DRM minor: the number in card%d/renderD%d comes from the /dev/dri entry with the same major and slot. */
++#define DRM_DARWIN_RAW_MINOR(d)	((int)((uint32_t)(d) & 0xffffff))
++#define DRM_DARWIN_INST_FLAG	0x800000
++#define DRM_DARWIN_SLOT_MASK	0x3ff
++/* stat on a /dev/dri entry already goes through the clone, so both sides carry instance bits (N-232) */
++#define DRM_DARWIN_SLOT(m)	(((m) & DRM_DARWIN_INST_FLAG) ? ((m) & DRM_DARWIN_SLOT_MASK) : (m))
++
++static int drm_darwin_name_minor(const char *name)
++{
++    int id;
++
++    if (sscanf(name, "card%d", &id) == 1 || sscanf(name, "renderD%d", &id) == 1)
++        return id;
++    return -1;
++}
++
++/* one scan of /dev/dri per process: every stat of a clone node holds a kernel instance until devfs reclaims it,
++ * and libdrm asks for minors many times per enumeration (N-236 hung with dozens of processes enumerating) */
++static struct { int maj, slot, id; char name[16]; } drm_darwin_nodes[16];
++static int drm_darwin_nnodes = -1;
++static int drm_darwin_dri_dir_denied;
++static pthread_mutex_t drm_darwin_lock = PTHREAD_MUTEX_INITIALIZER;
++
++extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
++#define DRM_SB_PATH_NO_REPORT (1 | 0x40000000)
++
++static bool drm_darwin_dri_dir_blocked(void)
++{
++    if (__atomic_load_n(&drm_darwin_dri_dir_denied, __ATOMIC_RELAXED) != 0)
++        return true;
++    if (sandbox_check(getpid(), "file-read-data", DRM_SB_PATH_NO_REPORT, DRM_DIR_NAME) != 0) {
++        __atomic_store_n(&drm_darwin_dri_dir_denied, 1, __ATOMIC_RELAXED);
++        return true;
++    }
++    return false;
++}
++
++/* caller must hold drm_darwin_lock */
++static void drm_darwin_scan_locked(void)
++{
++    DIR *dir;
++    struct dirent *ent;
++    int n = 0;
++
++    if (drm_darwin_dri_dir_blocked()) {
++        drm_darwin_nnodes = 0;
++        return;
++    }
++    dir = opendir(DRM_DIR_NAME);
++
++    if (dir) {
++        while (n < 16 && (ent = readdir(dir)) != NULL) {
++            char path[PATH_MAX];
++            struct stat sbuf;
++            int id = drm_darwin_name_minor(ent->d_name);
++
++            if (ent->d_name[0] == '.' || id < 0)
++                continue;
++            snprintf(path, sizeof(path), "%s/%s", DRM_DIR_NAME, ent->d_name);
++            if (stat(path, &sbuf) != 0 || !S_ISCHR(sbuf.st_mode))
++                continue;
++            drm_darwin_nodes[n].maj = major(sbuf.st_rdev);
++            drm_darwin_nodes[n].slot = DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(sbuf.st_rdev));
++            drm_darwin_nodes[n].id = id;
++            snprintf(drm_darwin_nodes[n].name, sizeof(drm_darwin_nodes[n].name), "%s", ent->d_name);
++            n++;
++        }
++        closedir(dir);
++    } else if (errno == EPERM || errno == EACCES) {
++        __atomic_store_n(&drm_darwin_dri_dir_denied, 1, __ATOMIC_RELAXED);
++    }
++    drm_darwin_nnodes = n;
++}
++
++/* the DRM minor of a device number from stat or fstat, or -1 when no /dev/dri entry carries it */
++static int drm_darwin_minor(dev_t rdev)
++{
++    int slot = DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(rdev));
++    int maj = (int)major(rdev);
++    int res = -1;
++
++    pthread_mutex_lock(&drm_darwin_lock);
++    for (int pass = 0; pass < 2 && res < 0; pass++) {
++        if (pass == 1 || drm_darwin_nnodes < 0)
++            drm_darwin_scan_locked();
++        for (int i = 0; i < drm_darwin_nnodes; i++)
++            if (drm_darwin_nodes[i].maj == maj && drm_darwin_nodes[i].slot == slot) {
++                res = drm_darwin_nodes[i].id;
++                break;
++            }
++    }
++    pthread_mutex_unlock(&drm_darwin_lock);
++    return res;
++}
++
++/* every minor(st_rdev) below then yields the DRM minor, which is what the node names and drmOpenMinor use */
++#undef minor
++#define minor(d) drm_darwin_minor(d)
++
++/* every open of a node has its own clone minor, so two device numbers name the same node when the slots match */
++#define DRM_SAME_RDEV(a, b) (major(a) == major(b) && \
++    DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(a)) == DRM_DARWIN_SLOT(DRM_DARWIN_RAW_MINOR(b)))
++
++static bool drm_darwin_node_exists(int maj, int min)
++{
++    bool found = false;
++
++    if (min < 0)
++        return false;
++    pthread_mutex_lock(&drm_darwin_lock);
++    for (int pass = 0; pass < 2 && !found; pass++) {
++        if (pass == 1 || drm_darwin_nnodes < 0)
++            drm_darwin_scan_locked();
++        for (int i = 0; i < drm_darwin_nnodes; i++)
++            if (drm_darwin_nodes[i].maj == maj && drm_darwin_nodes[i].id == min) {
++                found = true;
++                break;
++            }
++    }
++    pthread_mutex_unlock(&drm_darwin_lock);
++    return found;
++}
++#endif
++#ifndef DRM_SAME_RDEV
++#define DRM_SAME_RDEV(a, b) ((a) == (b))
++#endif
+ static char *drmGetMinorNameForFD(int fd, int type);
+ 
+ #define DRM_MODIFIER(v, f, f_name) \
+@@ -671,12 +810,17 @@ drm_public void drmFree(void *pt)
+ drm_public int
+ drmIoctl(int fd, unsigned long request, void *arg)
+ {
++#ifdef __APPLE__
++    /* descriptors a kext cannot create (dma-buf, sync_file) are made here */
++    return drmXeGfxDispatchIoctl(fd, request, arg);
++#else
+     int ret;
+ 
+     do {
+         ret = ioctl(fd, request, arg);
+     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+     return ret;
++#endif
+ }
+ 
+ static unsigned long drmGetKeyFromFd(int fd)
+@@ -894,7 +1038,7 @@ wait_for_udev:
+     }
+ #endif
+ 
+-    fd = open(buf, O_RDWR | O_CLOEXEC);
++    fd = xg_open(buf, O_RDWR | O_CLOEXEC);
+     drmMsg("drmOpenDevice: open result is %d, (%s)\n",
+            fd, fd < 0 ? strerror(errno) : "OK");
+     if (fd >= 0)
+@@ -914,7 +1058,7 @@ wait_for_udev:
+             chmod(buf, devmode);
+         }
+     }
+-    fd = open(buf, O_RDWR | O_CLOEXEC);
++    fd = xg_open(buf, O_RDWR | O_CLOEXEC);
+     drmMsg("drmOpenDevice: open result is %d, (%s)\n",
+            fd, fd < 0 ? strerror(errno) : "OK");
+     if (fd >= 0)
+@@ -952,7 +1096,7 @@ static int drmOpenMinor(int minor, int create, int type)
+         return -EINVAL;
+ 
+     sprintf(buf, dev_name, DRM_DIR_NAME, minor);
+-    if ((fd = open(buf, O_RDWR | O_CLOEXEC)) >= 0)
++    if ((fd = xg_open(buf, O_RDWR | O_CLOEXEC)) >= 0)
+         return fd;
+     return -errno;
+ }
+@@ -992,7 +1136,7 @@ drm_public int drmAvailable(void)
+         retval = 1;
+         drmFreeVersion(version);
+     }
+-    close(fd);
++    xg_close(fd);
+ 
+     return retval;
+ }
+@@ -1113,7 +1257,7 @@ static int drmOpenByBusid(const char *busid, int type)
+             }
+             if (buf)
+                 drmFreeBusid(buf);
+-            close(fd);
++            xg_close(fd);
+         }
+     }
+     return -1;
+@@ -1168,7 +1312,7 @@ static int drmOpenByName(const char *name, int type)
+                     drmFreeVersion(version);
+                 }
+             }
+-            close(fd);
++            xg_close(fd);
+         }
+     }
+ 
+@@ -1743,7 +1887,7 @@ drm_public int drmClose(int fd)
+     drmHashDelete(drmHashTable, key);
+     drmFree(entry);
+ 
+-    return close(fd);
++    return xg_close(fd);
+ }
+ 
+ 
+@@ -3292,7 +3436,7 @@ drm_public char *drmGetDeviceNameFromFd(int fd)
+ 
+     for (i = 0; i < DRM_MAX_MINOR; i++) {
+         snprintf(name, sizeof name, DRM_DEV_NAME, DRM_DIR_NAME, i);
+-        if (stat(name, &sbuf) == 0 && sbuf.st_rdev == d)
++        if (stat(name, &sbuf) == 0 && DRM_SAME_RDEV(sbuf.st_rdev, d))
+             break;
+     }
+     if (i == DRM_MAX_MINOR)
+@@ -3311,6 +3455,8 @@ static bool drmNodeIsDRM(int maj, int min)
+     snprintf(path, sizeof(path), "/sys/dev/char/%d:%d/device/drm",
+              maj, min);
+     return stat(path, &sbuf) == 0;
++#elif defined(__APPLE__)
++    return drm_darwin_node_exists(maj, min);
+ #elif defined(__FreeBSD__)
+     char name[SPECNAMELEN];
+ 
+@@ -3620,7 +3766,7 @@ static int drmParseSubsystemType(int maj, int min)
+             return DRM_BUS_VIRTIO;
+      }
+     return subsystem_type;
+-#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__FreeBSD__)
++#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__APPLE__)
+     return DRM_BUS_PCI;
+ #else
+ #warning "Missing implementation of drmParseSubsystemType"
+@@ -3728,7 +3874,7 @@ static int drmParsePciBusInfo(int maj, int min, drmPciBusInfoPtr info)
+     info->func = func;
+ 
+     return 0;
+-#elif defined(__OpenBSD__) || defined(__DragonFly__)
++#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
+     struct drm_pciinfo pinfo;
+     int fd, type;
+ 
+@@ -3741,10 +3887,11 @@ static int drmParsePciBusInfo(int maj, int min, drmPciBusInfoPtr info)
+         return -errno;
+ 
+     if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo)) {
+-        close(fd);
+-        return -errno;
++        int err = errno;
++        xg_close(fd);
++        return -err;
+     }
+-    close(fd);
++    xg_close(fd);
+ 
+     info->domain = pinfo.domain;
+     info->bus = pinfo.bus;
+@@ -3899,7 +4046,7 @@ static int drmParsePciDeviceInfo(int maj, int min,
+         return parse_config_sysfs_file(maj, min, device);
+ 
+     return 0;
+-#elif defined(__OpenBSD__) || defined(__DragonFly__)
++#elif defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
+     struct drm_pciinfo pinfo;
+     int fd, type;
+ 
+@@ -3912,10 +4059,11 @@ static int drmParsePciDeviceInfo(int maj, int min,
+         return -errno;
+ 
+     if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo)) {
+-        close(fd);
+-        return -errno;
++        int err = errno;
++        xg_close(fd);
++        return -err;
+     }
+-    close(fd);
++    xg_close(fd);
+ 
+     device->vendor_id = pinfo.vendor_id;
+     device->device_id = pinfo.device_id;
+@@ -4599,7 +4747,7 @@ drm_device_has_rdev(drmDevicePtr device, dev_t find_rdev)
+     for (int i = 0; i < DRM_NODE_MAX; i++) {
+         if (device->available_nodes & 1 << i) {
+             if (stat(device->nodes[i], &sbuf) == 0 &&
+-                sbuf.st_rdev == find_rdev)
++                DRM_SAME_RDEV(sbuf.st_rdev, find_rdev))
+                 return true;
+         }
+     }
+@@ -4775,6 +4923,56 @@ drm_public int drmGetNodeTypeFromDevId(dev_t devid)
+  * \note Unlike drmGetDevice it does not retrieve the pci device revision field
+  * unless the DRM_DEVICE_GET_PCI_REVISION \p flag is set.
+  */
++#ifdef __APPLE__
++static int drm_darwin_remote_device(bool fetch_deviceinfo, bool prefer_remote, drmDevicePtr *out)
++{
++    struct drm_pciinfo pinfo;
++    drmDevicePtr dev;
++    char *addr = NULL;
++    char node[64];
++    int fd = -1;
++
++    if (prefer_remote)
++        fd = drmXeGfxOpenRemoteNode(128);
++    if (fd < 0)
++        fd = drmXeGfxOpen("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++    if (fd < 0)
++        return -ENODEV;
++    memset(&pinfo, 0, sizeof(pinfo));
++    if (drmIoctl(fd, DRM_IOCTL_GET_PCIINFO, &pinfo) != 0) {
++        int err = errno ? errno : ENODEV;
++        drmXeGfxClose(fd);
++        return -err;
++    }
++    drmXeGfxClose(fd);
++
++    memset(node, 0, sizeof(node));
++    strlcpy(node, "/dev/dri/renderD128", sizeof(node));
++    dev = drmDeviceAlloc(DRM_NODE_RENDER, node,
++                         sizeof(drmPciBusInfo), sizeof(drmPciDeviceInfo), &addr);
++    if (!dev)
++        return -ENOMEM;
++    dev->available_nodes |= (1 << DRM_NODE_PRIMARY);
++    strcpy(dev->nodes[DRM_NODE_PRIMARY], "/dev/dri/card0");
++    dev->bustype = DRM_BUS_PCI;
++    dev->businfo.pci = (drmPciBusInfoPtr)addr;
++    dev->businfo.pci->domain = pinfo.domain;
++    dev->businfo.pci->bus = pinfo.bus;
++    dev->businfo.pci->dev = pinfo.dev;
++    dev->businfo.pci->func = pinfo.func;
++    if (fetch_deviceinfo) {
++        dev->deviceinfo.pci = (drmPciDeviceInfoPtr)(addr + sizeof(drmPciBusInfo));
++        dev->deviceinfo.pci->vendor_id = pinfo.vendor_id;
++        dev->deviceinfo.pci->device_id = pinfo.device_id;
++        dev->deviceinfo.pci->revision_id = pinfo.revision_id;
++        dev->deviceinfo.pci->subvendor_id = pinfo.subvendor_id;
++        dev->deviceinfo.pci->subdevice_id = pinfo.subdevice_id;
++    }
++    *out = dev;
++    return 0;
++}
++#endif
++
+ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+     struct stat sbuf;
+@@ -4782,6 +4980,14 @@ drm_public int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+     if (fd == -1)
+         return -EINVAL;
+ 
++#ifdef __APPLE__
++    if (drmXeGfxRemoteNodeId(fd) >= 0) {
++        if (drm_device_validate_flags(flags) || device == NULL)
++            return -EINVAL;
++        return drm_darwin_remote_device(true, true, device);
++    }
++#endif
++
+     if (fstat(fd, &sbuf))
+         return -errno;
+ 
+@@ -4833,9 +5039,39 @@ drm_public int drmGetDevices2(uint32_t flags, drmDevicePtr devices[],
+     if (drm_device_validate_flags(flags))
+         return -EINVAL;
+ 
++#ifdef __APPLE__
++    if (drm_darwin_dri_dir_blocked()) {
++        drmDevicePtr rdev = NULL;
++        int r = drm_darwin_remote_device(devices != NULL, true, &rdev);
++        if (r == 0 && rdev != NULL) {
++            if (devices != NULL && max_devices >= 1)
++                devices[0] = rdev;
++            else
++                drmFreeDevice(&rdev);
++            return (devices != NULL && max_devices < 1) ? 0 : 1;
++        }
++        return -EPERM;
++    }
++#endif
++
+     sysdir = opendir(DRM_DIR_NAME);
+-    if (!sysdir)
++    if (!sysdir) {
++#ifdef __APPLE__
++        if (errno == EPERM || errno == EACCES) {
++            drmDevicePtr rdev = NULL;
++            int r = drm_darwin_remote_device(devices != NULL, true, &rdev);
++            if (r == 0 && rdev != NULL) {
++                __atomic_store_n(&drm_darwin_dri_dir_denied, 1, __ATOMIC_RELAXED);
++                if (devices != NULL && max_devices >= 1)
++                    devices[0] = rdev;
++                else
++                    drmFreeDevice(&rdev);
++                return (devices != NULL && max_devices < 1) ? 0 : 1;
++            }
++        }
++#endif
+         return -errno;
++    }
+ 
+     i = 0;
+     while ((dent = readdir(sysdir))) {
+@@ -5295,3 +5531,476 @@ drmGetFormatName(uint32_t format)
+ 
+     return str;
+ }
++
++#ifdef __APPLE__
++#include <pthread.h>
++#include <sys/ioctl.h>
++#include "xf86drm_nmx_maps.h"
++
++/* the NullMoth DRM node ioctls (the kext's nmx_drm_uapi.h; the two must stay identical) */
++struct nmx_drm_mmap {
++    uint64_t offset;
++    uint64_t size;
++    uint32_t prot;
++    uint32_t flags;
++    uint64_t addr;
++};
++struct nmx_drm_munmap {
++    uint64_t addr;
++    uint64_t size;
++};
++#define NMX_DRM_IOCTL_MMAP _IOWR('N', 0x40, struct nmx_drm_mmap)
++#define NMX_DRM_IOCTL_MUNMAP _IOW('N', 0x41, struct nmx_drm_munmap)
++
++/* mappings made through a node, so drm_munmap (which has no fd) can release them through the right one */
++static struct nmx_map_table nmx_maps;
++static pthread_mutex_t nmx_maps_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t nmx_maps_cv = PTHREAD_COND_INITIALIZER;
++
++static int nmx_fstat_retry(int fd, struct stat *st)
++{
++    int rc;
++
++    do {
++        rc = fstat(fd, st);
++    } while (rc != 0 && errno == EINTR);
++    return rc;
++}
++
++static int nmx_fcntl_getfl_retry(int fd)
++{
++    int fl;
++
++    do {
++        fl = fcntl(fd, F_GETFL);
++    } while (fl == -1 && errno == EINTR);
++    return fl;
++}
++
++static off_t nmx_lseek_retry(int fd, off_t off, int whence)
++{
++    off_t cur;
++
++    do {
++        cur = lseek(fd, off, whence);
++    } while (cur == (off_t)-1 && errno == EINTR);
++    return cur;
++}
++
++static int nmx_capture_pinned_fd_id(int raw_fd, int pfd, struct nmx_map_id *out)
++{
++    struct stat st;
++    uint32_t rminor = 0;
++    int fl;
++
++    memset(out, 0, sizeof(*out));
++    out->accmode = -1;
++    if (pfd < 0) {
++        errno = EBADF;
++        return 0;
++    }
++    if (nmx_fstat_retry(pfd, &st) != 0)
++        return 0;
++    fl = nmx_fcntl_getfl_retry(pfd);
++    out->dev = st.st_dev;
++    out->ino = st.st_ino;
++    out->rdev = st.st_rdev;
++    out->mode_type = st.st_mode & S_IFMT;
++    out->accmode = (fl == -1) ? -1 : (fl & O_ACCMODE);
++    if (out->mode_type == S_IFREG) {
++        off_t cur = nmx_lseek_retry(pfd, 0, SEEK_CUR);
++        if (cur > 0)
++            out->seek_tag = cur;
++        else if (cur == (off_t)-1 && errno == ESPIPE)
++            out->seek_tag = (off_t)-1;
++    }
++    if (drmXeGfxLookupRemoteMinorPinned(raw_fd, pfd, &rminor))
++        out->remote_minor = rminor;
++    else if (S_ISCHR(out->mode_type) && out->accmode == O_RDONLY &&
++             ((uint32_t)out->rdev & 0x800000u) != 0u)
++        out->remote_minor = (uint32_t)out->rdev & 0xffffffu;
++    out->valid = 1;
++    return 1;
++}
++
++static inline int nmx_id_is_rdonly_devfs_clone(const struct nmx_map_id *id)
++{
++    return id->valid && S_ISCHR(id->mode_type) && id->accmode == O_RDONLY &&
++           ((uint32_t)id->rdev & 0x800000u) != 0u &&
++           id->remote_minor == ((uint32_t)id->rdev & 0xffffffu);
++}
++
++enum nmx_fd_match {
++    NMX_FD_MATCH = 1,
++    NMX_FD_GONE = 0,       /* confirmed closed (EBADF) or recycled (identity mismatch) */
++    NMX_FD_PROBE_ERR = -1, /* transient/probe error; identity not disproved */
++};
++
++static enum nmx_fd_match nmx_check_fd_id(int fd, const struct nmx_map_id *id, int *err_out)
++{
++    struct stat st;
++    int fl;
++
++    if (err_out)
++        *err_out = 0;
++    if (fd < 0) {
++        if (err_out)
++            *err_out = EBADF;
++        return NMX_FD_GONE;
++    }
++    if (!id->valid) {
++        if (err_out)
++            *err_out = EINVAL;
++        return NMX_FD_PROBE_ERR;
++    }
++    if (nmx_fstat_retry(fd, &st) != 0) {
++        int e = errno;
++        if (err_out)
++            *err_out = e;
++        return (e == EBADF) ? NMX_FD_GONE : NMX_FD_PROBE_ERR;
++    }
++    if ((st.st_mode & S_IFMT) != id->mode_type ||
++        st.st_dev != id->dev || st.st_ino != id->ino)
++        return NMX_FD_GONE;
++    if (id->mode_type == S_IFCHR && st.st_rdev != id->rdev)
++        return NMX_FD_GONE;
++    if (id->accmode != -1) {
++        fl = nmx_fcntl_getfl_retry(fd);
++        if (fl == -1) {
++            int e = errno;
++            if (err_out)
++                *err_out = e;
++            return (e == EBADF) ? NMX_FD_GONE : NMX_FD_PROBE_ERR;
++        }
++        if ((fl & O_ACCMODE) != id->accmode)
++            return NMX_FD_GONE;
++    }
++    if (id->seek_tag != 0) {
++        off_t cur = nmx_lseek_retry(fd, 0, SEEK_CUR);
++        if (cur == (off_t)-1) {
++            int e = errno;
++            if (e == ESPIPE && id->seek_tag == (off_t)-1) {
++                /* Non-seekable fd matches captured ESPIPE sentinel. */
++            } else {
++                if (err_out)
++                    *err_out = e;
++                return (e == EBADF) ? NMX_FD_GONE : NMX_FD_PROBE_ERR;
++            }
++        } else if (cur != id->seek_tag) {
++            return NMX_FD_GONE;
++        }
++    }
++    return NMX_FD_MATCH;
++}
++
++static void nmx_unmap_remove(void *addr, uint64_t gen)
++{
++    pthread_mutex_lock(&nmx_maps_lock);
++    (void)nmx_map_table_remove_if_gen_locked(&nmx_maps, addr, gen);
++    pthread_cond_broadcast(&nmx_maps_cv);
++    pthread_mutex_unlock(&nmx_maps_lock);
++}
++
++static void nmx_unmap_release(void *addr, uint64_t gen)
++{
++    pthread_mutex_lock(&nmx_maps_lock);
++    (void)nmx_map_table_release_unmap_locked(&nmx_maps, addr, gen);
++    pthread_cond_broadcast(&nmx_maps_cv);
++    pthread_mutex_unlock(&nmx_maps_lock);
++}
++
++static int nmx_unmap_fallback_munmap(void *addr, size_t length, uint64_t gen)
++{
++    int mrc = munmap(addr, length);
++    int saved = errno;
++
++    nmx_unmap_remove(addr, gen);
++    errno = saved;
++    return mrc;
++}
++
++static void nmx_maps_unlock_cleanup(void *arg)
++{
++    pthread_mutex_unlock((pthread_mutex_t *)arg);
++}
++
++static int nmx_maps_insert_wait(void *addr, size_t length, int fd, const struct nmx_map_id *id)
++{
++    int rc;
++
++    pthread_mutex_lock(&nmx_maps_lock);
++    pthread_cleanup_push(nmx_maps_unlock_cleanup, &nmx_maps_lock);
++    while (addr != NULL && nmx_map_table_is_unmapping_locked(&nmx_maps, addr))
++        pthread_cond_wait(&nmx_maps_cv, &nmx_maps_lock);
++    rc = nmx_map_table_insert_id_locked(&nmx_maps, addr, length, fd, id);
++    pthread_cleanup_pop(1);
++    return rc;
++}
++
++static void *drmNmxMmap_impl(size_t length, int prot, int flags, int fd, off_t offset)
++{
++    struct nmx_drm_mmap req = { (uint64_t)offset, (uint64_t)length, (uint32_t)prot, 0, 0 };
++    struct nmx_map_id id;
++    void *addr;
++    int pfd, rc;
++
++    if (fd < 0) {
++        errno = EBADF;
++        return MAP_FAILED;
++    }
++
++    /* Pin fd FIRST so identity capture and NMX_DRM_IOCTL_MMAP
++     * operate on the exact same open file description (immune to concurrent close/reuse). */
++    pfd = drmXeGfxDupCloexec(fd);
++    if (pfd < 0) {
++        int dup_err = errno;
++
++        if ((dup_err == EMFILE || dup_err == ENFILE) &&
++            drmXeGfxLookupRemoteId(fd, &id) && id.remote_minor != 0) {
++            if (drmXeGfxIoctlRemoteMinor(id.remote_minor, NMX_DRM_IOCTL_MMAP, &req) != 0) {
++                /* Never call unpinned mmap(..., fd, ...) when pfd could not be acquired. */
++                if (errno == ENOTTY)
++                    errno = dup_err;
++                return MAP_FAILED;
++            }
++            addr = (void *)(uintptr_t)req.addr;
++            rc = nmx_maps_insert_wait(addr, length, fd, &id);
++            if (__builtin_expect(rc != 0, 0)) {
++                struct nmx_drm_munmap un = { req.addr, (uint64_t)length };
++                (void)drmXeGfxIoctlRemoteMinor(id.remote_minor, NMX_DRM_IOCTL_MUNMAP, &un);
++                errno = (addr == NULL) ? EINVAL : ENOMEM;
++                return MAP_FAILED;
++            }
++            return addr;
++        }
++        errno = dup_err;
++        return MAP_FAILED;
++    }
++
++    if (!nmx_capture_pinned_fd_id(fd, pfd, &id)) {
++        int saved = errno;
++        close(pfd);
++        errno = (saved != 0) ? saved : EBADF;
++        return MAP_FAILED;
++    }
++
++    if (id.remote_minor != 0)
++        rc = drmXeGfxIoctlRemoteMinor(id.remote_minor, NMX_DRM_IOCTL_MMAP, &req);
++    else
++        rc = drmXeGfxIoctlDirectPinned(pfd, NMX_DRM_IOCTL_MMAP, &req);
++
++    if (rc != 0) {
++        int saved = errno;
++        /* ENOTTY: not a NullMoth node (drm-shim interposes mmap(2) itself).
++         * Call mmap(2) on the pinned pfd so concurrent close/reuse of raw fd
++         * cannot map an unrelated file, then close(pfd) preserving errno. */
++        if (saved == ENOTTY) {
++            void *m = mmap(NULL, length, prot, flags, pfd, offset);
++            int mmap_err = errno;
++            close(pfd);
++            if (m == MAP_FAILED)
++                errno = mmap_err;
++            return m;
++        }
++        close(pfd);
++        errno = saved;
++        return MAP_FAILED;
++    }
++
++    addr = (void *)(uintptr_t)req.addr;
++    rc = nmx_maps_insert_wait(addr, length, fd, &id);
++    if (__builtin_expect(rc != 0, 0)) {
++        struct nmx_drm_munmap un = { req.addr, (uint64_t)length };
++        if (id.remote_minor != 0)
++            (void)drmXeGfxIoctlRemoteMinor(id.remote_minor, NMX_DRM_IOCTL_MUNMAP, &un);
++        else
++            (void)drmXeGfxIoctlDirectPinned(pfd, NMX_DRM_IOCTL_MUNMAP, &un);
++        close(pfd);
++        errno = (addr == NULL) ? EINVAL : ENOMEM;
++        return MAP_FAILED;
++    }
++    close(pfd);
++    return addr;
++}
++
++drm_public void *drmNmxMmap(size_t length, int prot, int flags, int fd, off_t offset)
++{
++    int old_cancel = PTHREAD_CANCEL_ENABLE;
++    int saved_errno;
++    void *res;
++
++    /* Defer thread cancellation across the entire mapping transaction so
++     * pthread_cond_wait/fcntl/close can never strand nmx_maps_lock or leak pfd/VAs. */
++    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
++    res = drmNmxMmap_impl(length, prot, flags, fd, offset);
++    saved_errno = errno;
++    (void)pthread_setcancelstate(old_cancel, NULL);
++    errno = saved_errno;
++    return res;
++}
++
++static int drmNmxMunmap_impl(void *addr, size_t length)
++{
++    struct nmx_drm_munmap un;
++    struct nmx_map_slot entry;
++    int claim = NMX_MAP_CLAIM_ABSENT;
++    int rc;
++
++    if (__builtin_expect(addr != NULL && nmx_map_table_count_relaxed(&nmx_maps) != 0, 1)) {
++        pthread_mutex_lock(&nmx_maps_lock);
++        claim = nmx_map_table_claim_unmap_locked(&nmx_maps, addr, &entry);
++        pthread_mutex_unlock(&nmx_maps_lock);
++    }
++    if (claim == NMX_MAP_CLAIM_BUSY) {
++        errno = EINVAL;
++        return -1;
++    }
++    if (claim == NMX_MAP_CLAIM_ABSENT)
++        return munmap(addr, length);        /* made by mmap(2) */
++
++    un.addr = (uint64_t)(uintptr_t)addr;
++    un.size = (uint64_t)entry.length;
++
++    if (entry.id.remote_minor != 0) {
++        /* App Sandbox XG_REMOTE_DRM stand-in fd: verify stand-in fd still maps to
++         * the exact same remote session minor, then issue MUNMAP by immutable minor. */
++        int ufd = drmXeGfxDupCloexec(entry.fd);
++        if (ufd >= 0) {
++            int probe_err = 0;
++            enum nmx_fd_match m = nmx_check_fd_id(ufd, &entry.id, &probe_err);
++            int r;
++
++            if (m == NMX_FD_GONE) {
++                close(ufd);
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            }
++            if (m == NMX_FD_PROBE_ERR) {
++                close(ufd);
++                nmx_unmap_release(addr, entry.gen);
++                errno = probe_err;
++                return -1;
++            }
++            r = nmx_id_is_rdonly_devfs_clone(&entry.id)
++                ? 1
++                : drmXeGfxCheckRemoteMinorPinned(entry.fd, ufd, entry.id.remote_minor, &probe_err);
++            if (r == 0) {
++                close(ufd);
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            }
++            if (r < 0) {
++                close(ufd);
++                nmx_unmap_release(addr, entry.gen);
++                errno = probe_err;
++                return -1;
++            }
++            rc = drmXeGfxIoctlRemoteMinor(entry.id.remote_minor, NMX_DRM_IOCTL_MUNMAP, &un);
++            {
++                int saved = errno;
++                close(ufd);
++                errno = saved;
++            }
++        } else {
++            int dup_err = errno;
++            int probe_err = 0;
++            enum nmx_fd_match m;
++            int r;
++
++            if (dup_err == EBADF)
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            m = nmx_check_fd_id(entry.fd, &entry.id, &probe_err);
++            if (m == NMX_FD_GONE)
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            if (m == NMX_FD_PROBE_ERR) {
++                nmx_unmap_release(addr, entry.gen);
++                errno = (probe_err != 0) ? probe_err : dup_err;
++                return -1;
++            }
++            r = nmx_id_is_rdonly_devfs_clone(&entry.id)
++                ? 1
++                : drmXeGfxCheckRemoteMinorPinned(entry.fd, entry.fd, entry.id.remote_minor, &probe_err);
++            if (r == 0)
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            if (r < 0) {
++                nmx_unmap_release(addr, entry.gen);
++                errno = (probe_err != 0) ? probe_err : dup_err;
++                return -1;
++            }
++            if (dup_err == EMFILE || dup_err == ENFILE) {
++                rc = drmXeGfxIoctlRemoteMinor(entry.id.remote_minor, NMX_DRM_IOCTL_MUNMAP, &un);
++            } else {
++                nmx_unmap_release(addr, entry.gen);
++                errno = dup_err;
++                return -1;
++            }
++        }
++    } else {
++        /* Direct or WindowServer devfs fd: pin the open file description via
++         * duplication and verify fstat identity on the dup'd fd BEFORE issuing
++         * NMX_DRM_IOCTL_MUNMAP so concurrent close/reuse cannot misroute cleanup. */
++        int ufd = drmXeGfxDupCloexec(entry.fd);
++        if (ufd < 0) {
++            int dup_err = errno;
++            int probe_err = 0;
++
++            if (dup_err == EBADF)
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            if (nmx_check_fd_id(entry.fd, &entry.id, &probe_err) == NMX_FD_GONE)
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            /* Transient dup/probe error where identity could not be disproved:
++             * keep the nmx_maps record intact for retry. */
++            nmx_unmap_release(addr, entry.gen);
++            errno = dup_err;
++            return -1;
++        }
++        {
++            int probe_err = 0;
++            enum nmx_fd_match m = nmx_check_fd_id(ufd, &entry.id, &probe_err);
++            if (m == NMX_FD_GONE) {
++                close(ufd);
++                return nmx_unmap_fallback_munmap(addr, length, entry.gen);
++            }
++            if (m == NMX_FD_PROBE_ERR) {
++                close(ufd);
++                nmx_unmap_release(addr, entry.gen);
++                errno = probe_err;
++                return -1;
++            }
++        }
++        rc = drmXeGfxIoctlDirectPinned(ufd, NMX_DRM_IOCTL_MUNMAP, &un);
++        {
++            int saved = errno;
++            close(ufd);
++            errno = saved;
++        }
++    }
++
++    if (rc == 0) {
++        nmx_unmap_remove(addr, entry.gen);
++        return 0;
++    }
++
++    /* Keep mapping record intact on ioctl failure so retries still use NMX_DRM_IOCTL_MUNMAP. */
++    {
++        int saved = errno;
++        nmx_unmap_release(addr, entry.gen);
++        errno = saved;
++    }
++    return rc;
++}
++
++drm_public int drmNmxMunmap(void *addr, size_t length)
++{
++    int old_cancel = PTHREAD_CANCEL_ENABLE;
++    int saved_errno;
++    int res;
++
++    /* Defer thread cancellation across the unmap transaction so an in-flight
++     * unmapping claim or pinned ufd can never be stranded. */
++    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
++    res = drmNmxMunmap_impl(addr, length);
++    saved_errno = errno;
++    (void)pthread_setcancelstate(old_cancel, NULL);
++    errno = saved_errno;
++    return res;
++}
++#endif
+diff --git a/xf86drm_xegfx.c b/xf86drm_xegfx.c
+new file mode 100644
+index 0000000..fd33224
+--- /dev/null
++++ b/xf86drm_xegfx.c
+@@ -0,0 +1,1629 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * XeGfx (Darwin): dma-buf and sync_file file descriptors in userspace. A kext cannot create file descriptors, so
++ * PRIME export, sync_file export and syncobj sync_file export cannot happen in the kernel. drmIoctl() answers them
++ * here instead, with stand-in descriptors: each is the read end of a pipe whose write end is closed, remembered
++ * with its inode so a recycled number is noticed. A dma-buf stands for (DRM file, GEM handle); a sync_file stands
++ * for a syncobj on that DRM file, filled and drained by the XeGfx ioctls 'N' 0x42/0x43 and SYNCOBJ_TRANSFER.
++ *
++ * Limits: a stand-in only works on the DRM file it came from; poll() on a sync_file stand-in always reports
++ * ready; opaque syncobj fds are snapshots, not shared syncobjs; SYNC_IOC_MERGE is not supported.
++ * <wtl> project: xegfx | author: watchthelight </wtl>
++ */
++#ifdef __APPLE__
++#ifndef _DARWIN_C_SOURCE
++#define _DARWIN_C_SOURCE
++#endif
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <IOKit/IOKitLib.h>
++
++#include "libdrm_macros.h"
++#include "xf86drm.h"
++#include "xf86drm_xegfx.h"
++#include "xf86drm_xegfx_cache.h"
++#include "xf86drm_nmx_maps.h"
++
++/* include/uapi/linux/dma-buf.h */
++struct xg_dma_buf_sync_file {
++    uint32_t flags;
++    int32_t fd;
++};
++#define XG_DMA_BUF_SYNC_RW      3
++#define XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE _IOWR('b', 2, struct xg_dma_buf_sync_file)
++#define XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE _IOW('b', 3, struct xg_dma_buf_sync_file)
++
++/* the kext's gpu/xkpi/src/i915/xg_drm_sync.h */
++struct xg_drm_bo_fence {
++    uint32_t handle;
++    uint32_t flags;
++    uint32_t syncobj;
++    uint32_t pad;
++};
++#define XG_DRM_IOCTL_BO_EXPORT_FENCE _IOW('N', 0x42, struct xg_drm_bo_fence)
++#define XG_DRM_IOCTL_BO_IMPORT_FENCE _IOW('N', 0x43, struct xg_drm_bo_fence)
++
++enum { XG_DMABUF = 1, XG_SYNCFILE, XG_SYNCOBJ, XG_REMOTE_DRM };
++
++struct xg_efd {
++    int fd;
++    dev_t dev;
++    ino_t ino;
++    dev_t rdev;
++    mode_t mode_type;
++    int accmode;
++    off_t seek_tag;     /* non-zero for S_IFREG stand-ins (per-open-file-description uniqueness) */
++    int kind;
++    int drm_fd;
++    uint32_t drm_minor; /* non-zero for XG_REMOTE_DRM or XeGfx devfs clone parent */
++    uint32_t handle;    /* GEM handle for a dma-buf, minor for XG_REMOTE_DRM, syncobj otherwise */
++    int pinned_drm_fd;  /* >=0: dup'd parent devfs fd validated under xg_lock; -2: EMFILE; -1: none */
++    uint8_t parent_remote; /* 1 if parent drm_fd routes via 'XGDR' remote_ioctl, 0 if direct devfs fd */
++    uint8_t pin_attempted; /* 1 if parent pinning ran under xg_lock before eviction */
++};
++
++static struct xg_efd *xg_tab;
++static int xg_n, xg_cap;
++static int xg_sweep_hwm = 64;
++static pthread_mutex_t xg_lock = PTHREAD_MUTEX_INITIALIZER;
++struct xg_closing_parent {
++    int fd;
++    uint32_t minor;
++};
++#define XG_CLOSING_INLINE_CAP 64
++static struct xg_closing_parent xg_closing_inline[XG_CLOSING_INLINE_CAP];
++static struct xg_closing_parent *xg_closing = xg_closing_inline;
++static int xg_closing_n;
++static int xg_closing_cap = XG_CLOSING_INLINE_CAP;
++static int xg_closing_overflow;
++static struct xg_fd_cache xg_fd_cache;
++static char xg_self_path[PATH_MAX];
++static pthread_once_t xg_self_path_once = PTHREAD_ONCE_INIT;
++static uint64_t xg_seek_seq;
++
++static void init_self_path(void)
++{
++    Dl_info dli;
++
++    if (dladdr((const void *)&xg_lock, &dli) != 0 &&
++        dli.dli_fname != NULL && dli.dli_fname[0] != '\0') {
++        size_t len = strlen(dli.dli_fname);
++        if (len < sizeof(xg_self_path))
++            memcpy(xg_self_path, dli.dli_fname, len + 1);
++    }
++}
++
++/* Seatbelt profiles are irreversible within a process: latch EPERM/EACCES on
++ * pipe(2) and /dev/dri/{card0,renderD128} so sandboxed processes (e.g.
++ * com.apple.WebKit.GPU) do not trigger repeated kernel violation logs. */
++static int xg_pipe_denied;
++static unsigned xg_dri_remote_mask;
++#define XG_DRI_REMOTE_CARD0_RDWR       (1u << 0)
++#define XG_DRI_REMOTE_CARD0_RDONLY     (1u << 1)
++#define XG_DRI_REMOTE_RENDER128_RDWR   (1u << 2)
++#define XG_DRI_REMOTE_RENDER128_RDONLY (1u << 3)
++#define XG_DRI_RDONLY_CARD0            (1u << 4)
++#define XG_DRI_RDONLY_RENDER128        (1u << 5)
++#define XG_DRI_REMOTE_ALL \
++    (XG_DRI_REMOTE_CARD0_RDWR | XG_DRI_REMOTE_CARD0_RDONLY | \
++     XG_DRI_REMOTE_RENDER128_RDWR | XG_DRI_REMOTE_RENDER128_RDONLY)
++
++/*
++ * WindowServer's sandbox allows a read-only open of /dev/dri nodes but no ioctl(2) on any device node. Such a
++ * descriptor's ioctls go to XeGfxAccel's 'XGDR' user client instead, named by the descriptor's instance minor;
++ * XeGfx only accepts them from the process that opened that instance.
++ */
++#define XG_FD_INST_FLAG 0x800000
++static io_connect_t xg_conn;
++static pthread_once_t xg_conn_once = PTHREAD_ONCE_INIT;
++
++static void conn_open(void)
++{
++    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
++
++    if (svc) {
++        if (IOServiceOpen(svc, mach_task_self(), 0x58474452u, &xg_conn) != KERN_SUCCESS)
++            xg_conn = 0;
++        IOObjectRelease(svc);
++    }
++}
++
++drm_private int drmXeGfxDupCloexec(int fd)
++{
++    int pfd;
++
++    do {
++        pfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++    } while (pfd < 0 && errno == EINTR);
++    if (pfd >= 0 || (errno != EPERM && errno != EACCES))
++        return pfd;
++
++    /* WebKit's GPU sandbox can deny F_DUPFD_CLOEXEC and F_SETFD. */
++    do {
++        pfd = dup(fd);
++    } while (pfd < 0 && errno == EINTR);
++    if (pfd < 0)
++        return -1;
++
++    while (fcntl(pfd, F_SETFD, FD_CLOEXEC) < 0) {
++        int err = errno;
++        if (err == EINTR)
++            continue;
++        if (err == EPERM || err == EACCES)
++            break;
++        close(pfd);
++        errno = err;
++        return -1;
++    }
++    return pfd;
++}
++
++static int xg_fstat_retry(int fd, struct stat *st)
++{
++    int rc;
++
++    do {
++        rc = fstat(fd, st);
++    } while (rc != 0 && errno == EINTR);
++    return rc;
++}
++
++static int xg_fcntl_getfl_retry(int fd)
++{
++    int fl;
++
++    do {
++        fl = fcntl(fd, F_GETFL);
++    } while (fl == -1 && errno == EINTR);
++    return fl;
++}
++
++static off_t xg_lseek_retry(int fd, off_t off, int whence)
++{
++    off_t cur;
++
++    do {
++        cur = lseek(fd, off, whence);
++    } while (cur == (off_t)-1 && errno == EINTR);
++    return cur;
++}
++
++/* Caller holds xg_lock. Returns 1 if stored in xg_closing[], -1 if recorded in overflow counter. */
++static int xg_closing_push_locked(int fd, uint32_t minor)
++{
++    if (xg_closing_n == xg_closing_cap) {
++        int ncap = xg_closing_cap * 2;
++        struct xg_closing_parent *np = (xg_closing == xg_closing_inline)
++            ? malloc((size_t)ncap * sizeof(*np))
++            : realloc(xg_closing, (size_t)ncap * sizeof(*np));
++        if (np == NULL) {
++            xg_closing_overflow++;
++            return -1;
++        }
++        if (xg_closing == xg_closing_inline)
++            memcpy(np, xg_closing_inline, (size_t)xg_closing_n * sizeof(*np));
++        xg_closing = np;
++        xg_closing_cap = ncap;
++    }
++    xg_closing[xg_closing_n].fd = fd;
++    xg_closing[xg_closing_n].minor = minor;
++    xg_closing_n++;
++    return 1;
++}
++
++/* Caller holds xg_lock. Removes the matching entry pushed by xg_closing_push_locked(). */
++static void xg_closing_pop_locked(int fd, uint32_t minor, int in_array)
++{
++    int i;
++
++    if (!in_array) {
++        if (xg_closing_overflow > 0)
++            xg_closing_overflow--;
++        return;
++    }
++    for (i = xg_closing_n - 1; i >= 0; i--) {
++        if (xg_closing[i].fd == fd && xg_closing[i].minor == minor) {
++            xg_closing[i] = xg_closing[--xg_closing_n];
++            return;
++        }
++    }
++}
++
++/* Caller holds xg_lock. Returns 1 if parent (drm_fd, drm_minor) is actively being closed. */
++static int xg_is_parent_closing_locked(int drm_fd, uint32_t drm_minor)
++{
++    int i;
++
++    if (xg_closing_overflow > 0)
++        return 1;
++    for (i = 0; i < xg_closing_n; i++) {
++        const struct xg_closing_parent *c = &xg_closing[i];
++        if ((c->minor != 0 && c->minor == drm_minor) ||
++            (c->fd == drm_fd && (c->minor == 0 || drm_minor == 0)))
++            return 1;
++    }
++    return 0;
++}
++
++static int devfs_inst_minor(int fd)
++{
++    struct stat st;
++
++    if (xg_fstat_retry(fd, &st) != 0 || !S_ISCHR(st.st_mode))
++        return -1;
++    if ((st.st_rdev & XG_FD_INST_FLAG) == 0)
++        return -1;
++    return (int)(st.st_rdev & 0xffffff);
++}
++
++static int remote_minor(int fd)
++{
++    int fl = xg_fcntl_getfl_retry(fd);
++
++    if (fl == -1 || (fl & O_ACCMODE) != O_RDONLY)
++        return -1;
++    return devfs_inst_minor(fd);
++}
++
++static int remote_ioctl(int minor, unsigned long request, void *arg)
++{
++    uint64_t in[3] = { (uint64_t)minor, (uint64_t)request, (uint64_t)(uintptr_t)arg }, out = 0;
++    uint32_t n = 1;
++
++    pthread_once(&xg_conn_once, conn_open);
++    if (!xg_conn) {
++        errno = ENOTTY;
++        return -1;
++    }
++    do {
++        kern_return_t kr;
++        n = 1;
++        out = 0;
++        kr = IOConnectCallScalarMethod(xg_conn, 0, in, 3, &out, &n);
++        if (kr != KERN_SUCCESS) {
++            errno = (kr == kIOReturnNotPrivileged || kr == kIOReturnNotPermitted) ? EPERM : EIO;
++            return -1;
++        }
++    } while (out == EINTR || out == EAGAIN);
++    if (out != 0) {
++        errno = (int)out;
++        return -1;
++    }
++    return 0;
++}
++
++static int lookup(int fd, struct xg_efd *out);
++static int new_efd(int kind, int drm_fd, uint32_t handle);
++static int still_ours_fd_checked(const struct xg_efd *e, int fd, int *err_out);
++
++static int remote_session_open(int which)
++{
++    uint64_t in[2] = { 1ull, (uint64_t)which }, out[2] = { 0, ENOTSUP };
++    uint32_t n = 2;
++    int fd;
++
++    pthread_once(&xg_conn_once, conn_open);
++    if (!xg_conn) {
++        errno = ENODEV;
++        return -1;
++    }
++    if (IOConnectCallScalarMethod(xg_conn, 3, in, 2, out, &n) != KERN_SUCCESS) {
++        errno = EIO;
++        return -1;
++    }
++    if (out[1] != 0) {
++        errno = (int)out[1];
++        return -1;
++    }
++    fd = new_efd(XG_REMOTE_DRM, which, (uint32_t)out[0]);
++    if (fd < 0) {
++        int saved = errno;
++        uint64_t cin[2] = { 2ull, out[0] }, cout[2] = { 0, 0 };
++        uint32_t cn = 2;
++        IOConnectCallScalarMethod(xg_conn, 3, cin, 2, cout, &cn);
++        errno = saved;
++    }
++    return fd;
++}
++
++static void remote_session_close(uint32_t minor)
++{
++    uint64_t in[2] = { 2ull, (uint64_t)minor }, out[2] = { 0, 0 };
++    uint32_t n = 2;
++
++    if (xg_conn)
++        IOConnectCallScalarMethod(xg_conn, 3, in, 2, out, &n);
++}
++
++static int xg_ops_lookup_remote(int fd, void *ctx)
++{
++    struct xg_efd e;
++
++    (void)ctx;
++    if (lookup(fd, &e) && e.kind == XG_REMOTE_DRM)
++        return (int)e.handle;
++    return -1;
++}
++
++static int xg_ops_probe_remote(int fd, void *ctx)
++{
++    (void)ctx;
++    return remote_minor(fd);
++}
++
++static int xg_ops_probe_fallback(int fd, void *ctx)
++{
++    (void)ctx;
++    return devfs_inst_minor(fd);
++}
++
++static int xg_ops_remote_ioctl(int minor, unsigned long request, void *arg, void *ctx)
++{
++    (void)ctx;
++    return remote_ioctl(minor, request, arg);
++}
++
++static int xg_ops_direct_ioctl(int fd, unsigned long request, void *arg, void *ctx)
++{
++    int ret;
++
++    (void)ctx;
++    do {
++        ret = ioctl(fd, request, arg);
++    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++    return ret;
++}
++
++static const struct xg_fd_ops xg_default_ops = {
++    .lookup_remote_minor = xg_ops_lookup_remote,
++    .probe_remote_minor = xg_ops_probe_remote,
++    .probe_fallback_minor = xg_ops_probe_fallback,
++    .call_remote_ioctl = xg_ops_remote_ioctl,
++    .call_direct_ioctl = xg_ops_direct_ioctl,
++};
++
++drm_public int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg)
++{
++    return xg_fd_raw_ioctl_cached(&xg_fd_cache, &xg_default_ops, NULL, fd, request, arg);
++}
++
++static int xegfx_remote_id_for_path(const char *path, int accmode,
++                                    unsigned *consume_bit_out,
++                                    unsigned *publish_bits_out,
++                                    unsigned *rdonly_bit_out)
++{
++    const char *base;
++
++    if (consume_bit_out)
++        *consume_bit_out = 0;
++    if (publish_bits_out)
++        *publish_bits_out = 0;
++    if (rdonly_bit_out)
++        *rdonly_bit_out = 0;
++    if (path == NULL)
++        return -1;
++    base = strrchr(path, '/');
++    base = base ? base + 1 : path;
++    if (strcmp(base, "renderD128") == 0) {
++        if (strcmp(path, "/dev/dri/renderD128") == 0) {
++            if (accmode == O_RDWR) {
++                if (consume_bit_out) *consume_bit_out = XG_DRI_REMOTE_RENDER128_RDWR;
++                if (publish_bits_out) *publish_bits_out = XG_DRI_REMOTE_RENDER128_RDWR | XG_DRI_REMOTE_RENDER128_RDONLY;
++                if (rdonly_bit_out) *rdonly_bit_out = XG_DRI_RDONLY_RENDER128;
++            } else if (accmode == O_RDONLY) {
++                if (consume_bit_out) *consume_bit_out = XG_DRI_REMOTE_RENDER128_RDONLY;
++                if (publish_bits_out) *publish_bits_out = XG_DRI_REMOTE_RENDER128_RDONLY;
++            }
++        }
++        return 128;
++    }
++    if (strcmp(base, "card0") == 0) {
++        if (strcmp(path, "/dev/dri/card0") == 0) {
++            if (accmode == O_RDWR) {
++                if (consume_bit_out) *consume_bit_out = XG_DRI_REMOTE_CARD0_RDWR;
++                if (publish_bits_out) *publish_bits_out = XG_DRI_REMOTE_CARD0_RDWR | XG_DRI_REMOTE_CARD0_RDONLY;
++                if (rdonly_bit_out) *rdonly_bit_out = XG_DRI_RDONLY_CARD0;
++            } else if (accmode == O_RDONLY) {
++                if (consume_bit_out) *consume_bit_out = XG_DRI_REMOTE_CARD0_RDONLY;
++                if (publish_bits_out) *publish_bits_out = XG_DRI_REMOTE_CARD0_RDONLY;
++            }
++        }
++        return 0;
++    }
++    return -1;
++}
++
++int drmXeGfxOpenRemoteNode(int remote_id)
++{
++    int fd = remote_session_open(remote_id);
++    if (fd >= 0)
++        __atomic_fetch_or(&xg_dri_remote_mask, XG_DRI_REMOTE_ALL, __ATOMIC_RELAXED);
++    return fd;
++}
++
++extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
++#define XG_SB_PATH_NO_REPORT (1 | 0x40000000)
++
++/* open(2), falling back to read-only (WindowServer) or 'XGDR' IOKit session (App Sandbox) */
++drm_public int drmXeGfxOpen(const char *path, int flags)
++{
++    int accmode = flags & O_ACCMODE;
++    unsigned consume_bit = 0, publish_bits = 0, rdonly_bit = 0;
++    unsigned mask = __atomic_load_n(&xg_dri_remote_mask, __ATOMIC_RELAXED);
++    int remote_id = xegfx_remote_id_for_path(path, accmode, &consume_bit, &publish_bits, &rdonly_bit);
++    int fd;
++
++    if (consume_bit != 0 && (mask & consume_bit) != 0)
++        return remote_session_open(remote_id);
++
++    if (remote_id >= 0 && path &&
++        sandbox_check(getpid(), "file-read-data", XG_SB_PATH_NO_REPORT, path) != 0) {
++        fd = remote_session_open(remote_id);
++        if (fd >= 0 && publish_bits != 0)
++            __atomic_fetch_or(&xg_dri_remote_mask, publish_bits, __ATOMIC_RELAXED);
++        return fd;
++    }
++
++    if (accmode == O_RDWR && rdonly_bit != 0 && (mask & rdonly_bit) == 0 && path &&
++        sandbox_check(getpid(), "file-write-data", XG_SB_PATH_NO_REPORT, path) != 0) {
++        mask |= rdonly_bit;
++        __atomic_fetch_or(&xg_dri_remote_mask, rdonly_bit, __ATOMIC_RELAXED);
++    }
++
++    if (rdonly_bit != 0 && (mask & rdonly_bit) != 0) {
++        fd = open(path, (flags & ~O_ACCMODE) | O_RDONLY);
++    } else {
++        fd = open(path, flags);
++        if (fd < 0 && (errno == EPERM || errno == EACCES) && accmode == O_RDWR) {
++            fd = open(path, (flags & ~O_ACCMODE) | O_RDONLY);
++            if (fd >= 0 && rdonly_bit != 0)
++                __atomic_fetch_or(&xg_dri_remote_mask, rdonly_bit, __ATOMIC_RELAXED);
++        }
++    }
++    if (fd < 0 && (errno == EPERM || errno == EACCES) && remote_id >= 0) {
++        fd = remote_session_open(remote_id);
++        if (fd >= 0 && publish_bits != 0)
++            __atomic_fetch_or(&xg_dri_remote_mask, publish_bits, __ATOMIC_RELAXED);
++        return fd;
++    }
++    if (fd >= 0)
++        xg_fd_cache_clear(&xg_fd_cache, fd);
++    return fd;
++}
++
++drm_public int drmXeGfxRemoteNodeId(int fd)
++{
++    struct xg_efd e;
++
++    if (lookup(fd, &e) && e.kind == XG_REMOTE_DRM)
++        return e.drm_fd;
++    return -1;
++}
++
++drm_private int drmXeGfxLookupRemoteMinor(int fd, uint32_t *minor_out)
++{
++    struct xg_efd e;
++
++    if (lookup(fd, &e) && e.kind == XG_REMOTE_DRM) {
++        if (minor_out)
++            *minor_out = e.handle;
++        return 1;
++    }
++    return 0;
++}
++
++drm_private int drmXeGfxLookupRemoteMinorPinned(int fd, int pfd, uint32_t *minor_out)
++{
++    int i, found = 0;
++
++    pthread_mutex_lock(&xg_lock);
++    for (i = 0; i < xg_n; i++) {
++        if (xg_tab[i].fd == fd && xg_tab[i].kind == XG_REMOTE_DRM) {
++            if (still_ours_fd_checked(&xg_tab[i], pfd, NULL) == 1) {
++                if (minor_out)
++                    *minor_out = xg_tab[i].handle;
++                found = 1;
++            }
++            break;
++        }
++    }
++    pthread_mutex_unlock(&xg_lock);
++    return found;
++}
++
++/* Returns: 1 = confirmed match for expected_minor on pfd, 0 = confirmed gone/mismatched,
++ * -1 = transient probe error (*err_out holds errno). */
++drm_private int drmXeGfxCheckRemoteMinorPinned(int fd, int pfd, uint32_t expected_minor, int *err_out)
++{
++    int i, res = 0;
++
++    if (err_out)
++        *err_out = 0;
++    pthread_mutex_lock(&xg_lock);
++    for (i = 0; i < xg_n; i++) {
++        if (xg_tab[i].fd == fd && xg_tab[i].kind == XG_REMOTE_DRM) {
++            if (xg_tab[i].handle != expected_minor) {
++                res = 0;
++            } else {
++                res = still_ours_fd_checked(&xg_tab[i], pfd, err_out);
++            }
++            break;
++        }
++    }
++    pthread_mutex_unlock(&xg_lock);
++    return res;
++}
++
++drm_private int drmXeGfxLookupRemoteId(int fd, struct nmx_map_id *id_out)
++{
++    struct xg_efd e;
++
++    if (lookup(fd, &e) && e.kind == XG_REMOTE_DRM) {
++        if (id_out) {
++            memset(id_out, 0, sizeof(*id_out));
++            id_out->dev = e.dev;
++            id_out->ino = e.ino;
++            id_out->rdev = e.rdev;
++            id_out->mode_type = e.mode_type;
++            id_out->seek_tag = e.seek_tag;
++            id_out->remote_minor = e.handle;
++            id_out->accmode = e.accmode;
++            id_out->valid = 1;
++        }
++        return 1;
++    }
++    return 0;
++}
++
++drm_private int drmXeGfxIoctlRemoteMinor(uint32_t minor, unsigned long request, void *arg)
++{
++    return remote_ioctl((int)minor, request, arg);
++}
++
++drm_private int drmXeGfxIoctlDirectPinned(int pinned_fd, unsigned long request, void *arg)
++{
++    int m = remote_minor(pinned_fd);
++    int ret;
++
++    if (m >= 0)
++        return remote_ioctl(m, request, arg);
++    ret = xg_ops_direct_ioctl(pinned_fd, request, arg, NULL);
++    if (ret == -1 && (errno == EPERM || errno == EACCES)) {
++        int saved = errno;
++        m = devfs_inst_minor(pinned_fd);
++        if (m >= 0) {
++            ret = remote_ioctl(m, request, arg);
++            if (ret == -1 && errno == ENOTTY)
++                errno = saved;
++            return ret;
++        }
++        errno = saved;
++    }
++    return ret;
++}
++
++#define raw_ioctl drmXeGfxRawIoctl
++
++static int drm_fd_minor_and_mode(int fd, int *is_remote_out)
++{
++    uint32_t cached = xg_fd_cache_load(&xg_fd_cache, fd);
++    struct xg_efd e;
++    int m;
++
++    if (is_remote_out)
++        *is_remote_out = 0;
++    if (xg_fd_cache_is_direct(cached)) {
++        m = devfs_inst_minor(fd);
++        if (m >= 0)
++            return m;
++    }
++    if (lookup(fd, &e)) {
++        if (e.kind == XG_REMOTE_DRM) {
++            if (is_remote_out)
++                *is_remote_out = 1;
++            return (int)e.handle;
++        }
++        return -1;
++    }
++    if (xg_fd_cache_is_remote(cached)) {
++        m = devfs_inst_minor(fd);
++        if (m >= 0) {
++            if (is_remote_out)
++                *is_remote_out = 1;
++            return m;
++        }
++    }
++    m = remote_minor(fd);
++    if (m >= 0) {
++        if (is_remote_out)
++            *is_remote_out = 1;
++        return m;
++    }
++    return devfs_inst_minor(fd);
++}
++
++static int drm_fd_minor(int fd)
++{
++    return drm_fd_minor_and_mode(fd, NULL);
++}
++
++/* Caller holds xg_lock. Pins a direct devfs parent fd and
++ * validates its devfs clone minor on the dup'd fd before xg_lock is released,
++ * eliminating TOCTOU with concurrent drmXeGfxClose(parent_fd) + fd reuse. */
++static void pin_dead_parent_locked(struct xg_efd *e)
++{
++    e->pinned_drm_fd = -1;
++    e->pin_attempted = 1;
++    if (e->kind == XG_REMOTE_DRM || e->kind == XG_DMABUF || e->parent_remote)
++        return;
++    if (e->drm_fd >= 0 && e->drm_minor != 0) {
++        int pfd = drmXeGfxDupCloexec(e->drm_fd);
++        if (pfd >= 0) {
++            if (devfs_inst_minor(pfd) == (int)e->drm_minor)
++                e->pinned_drm_fd = pfd;
++            else
++                close(pfd);
++        } else if (errno == EMFILE || errno == ENFILE) {
++            e->pinned_drm_fd = -2;
++        }
++    }
++}
++
++static void syncobj_destroy_pinned(int pinned_fd, int drm_fd, uint32_t drm_minor,
++                                   int parent_remote, int pin_attempted, uint32_t h)
++{
++    struct drm_syncobj_destroy d = { .handle = h };
++
++    if (!parent_remote) {
++        if (drm_minor == 0)
++            return;
++        if (pinned_fd >= 0) {
++            if (xg_ops_direct_ioctl(pinned_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d, NULL) != 0 &&
++                (errno == EPERM || errno == EACCES))
++                (void)remote_ioctl((int)drm_minor, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
++            return;
++        }
++        if (pinned_fd == -2) {
++            /* EMFILE/ENFILE while pinning: route by immutable minor via 'XGDR', never unpinned fd. */
++            (void)remote_ioctl((int)drm_minor, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
++            return;
++        }
++        if (pin_attempted)
++            return;
++        if (drm_fd >= 0) {
++            int pfd = drmXeGfxDupCloexec(drm_fd);
++            if (pfd >= 0) {
++                if (devfs_inst_minor(pfd) == (int)drm_minor) {
++                    if (xg_ops_direct_ioctl(pfd, DRM_IOCTL_SYNCOBJ_DESTROY, &d, NULL) != 0 &&
++                        (errno == EPERM || errno == EACCES))
++                        (void)remote_ioctl((int)drm_minor, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
++                }
++                close(pfd);
++            } else if (errno == EMFILE || errno == ENFILE) {
++                (void)remote_ioctl((int)drm_minor, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
++            }
++        }
++        return;
++    }
++    if (drm_minor != 0) {
++        if (remote_ioctl((int)drm_minor, DRM_IOCTL_SYNCOBJ_DESTROY, &d) == -1 &&
++            errno == ENOTTY && drm_fd >= 0) {
++            int pfd = drmXeGfxDupCloexec(drm_fd);
++            if (pfd >= 0) {
++                if (devfs_inst_minor(pfd) == (int)drm_minor)
++                    (void)xg_ops_direct_ioctl(pfd, DRM_IOCTL_SYNCOBJ_DESTROY, &d, NULL);
++                close(pfd);
++            }
++        }
++    }
++}
++
++static void evict_one(struct xg_efd *e)
++{
++    if (e->kind == XG_REMOTE_DRM)
++        remote_session_close(e->handle);
++    else if (e->kind != XG_DMABUF)
++        syncobj_destroy_pinned(e->pinned_drm_fd, e->drm_fd, e->drm_minor,
++                               e->parent_remote, e->pin_attempted, e->handle);
++    if (e->pinned_drm_fd >= 0) {
++        close(e->pinned_drm_fd);
++        e->pinned_drm_fd = -1;
++    }
++}
++
++static void evict_dead_list(struct xg_efd *dead, int ndead)
++{
++    int i;
++
++    for (i = 0; i < ndead; i++) {
++        if (dead[i].kind != XG_REMOTE_DRM)
++            evict_one(&dead[i]);
++    }
++    for (i = 0; i < ndead; i++) {
++        if (dead[i].kind == XG_REMOTE_DRM)
++            evict_one(&dead[i]);
++    }
++}
++
++/* Returns: 1 = matches, 0 = confirmed closed (EBADF) or recycled (mismatch),
++ * -1 = transient probe error (*err_out holds errno). */
++static int still_ours_fd_checked(const struct xg_efd *e, int fd, int *err_out)
++{
++    struct stat st;
++    int fl;
++
++    if (err_out)
++        *err_out = 0;
++    if (fd < 0) {
++        if (err_out)
++            *err_out = EBADF;
++        return 0;
++    }
++    if (xg_fstat_retry(fd, &st) != 0) {
++        int err = errno;
++        if (err_out)
++            *err_out = err;
++        return (err == EBADF) ? 0 : -1;
++    }
++    if ((st.st_mode & S_IFMT) != e->mode_type ||
++        st.st_dev != e->dev || st.st_ino != e->ino)
++        return 0;
++    if (e->mode_type == S_IFCHR && st.st_rdev != e->rdev)
++        return 0;
++    if (e->accmode != -1) {
++        fl = xg_fcntl_getfl_retry(fd);
++        if (fl == -1) {
++            int err = errno;
++            if (err_out)
++                *err_out = err;
++            return (err == EBADF) ? 0 : -1;
++        }
++        if ((fl & O_ACCMODE) != e->accmode)
++            return 0;
++    }
++    if (e->seek_tag != 0) {
++        off_t cur = xg_lseek_retry(fd, 0, SEEK_CUR);
++        if (cur == (off_t)-1) {
++            int err = errno;
++            if (err == ESPIPE && e->seek_tag == (off_t)-1) {
++                /* Non-seekable fd matches captured ESPIPE sentinel. */
++            } else {
++                if (err_out)
++                    *err_out = err;
++                return (err == EBADF) ? 0 : -1;
++            }
++        } else if (cur != e->seek_tag) {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++static int dead_list_push(struct xg_efd **dead, struct xg_efd *stack_dead,
++                          int *ndead, int *dead_cap, const struct xg_efd *item)
++{
++    if (*ndead == *dead_cap) {
++        int ncap = (*dead_cap) * 2;
++        struct xg_efd *nd = (*dead == stack_dead)
++            ? malloc((size_t)ncap * sizeof(*nd))
++            : realloc(*dead, (size_t)ncap * sizeof(*nd));
++        if (nd) {
++            if (*dead == stack_dead)
++                memcpy(nd, stack_dead, (size_t)(*dead_cap) * sizeof(*nd));
++            *dead = nd;
++            *dead_cap = ncap;
++        }
++    }
++    if (*ndead < *dead_cap) {
++        (*dead)[(*ndead)++] = *item;
++        return 1;
++    }
++    return 0;
++}
++
++static int drmXeGfxClose_impl(int fd)
++{
++    struct xg_efd dead;
++    struct xg_efd stack_children[32], *children = stack_children;
++    int nchildren = 0, child_cap = 32;
++    int i, has_dead = 0, dead_ours = 0, dev_minor = -1, rc, saved_errno;
++    int is_direct_parent = 0;
++    int parent_pfd = -1;
++    int closing_mode = 0;
++    uint32_t parent_minor = 0;
++    uint32_t stale_remote_minor = 0;
++
++    (void)xg_fd_cache_clear(&xg_fd_cache, fd);
++
++    pthread_mutex_lock(&xg_lock);
++    for (i = 0; i < xg_n; i++) {
++        if (xg_tab[i].fd == fd) {
++            dead = xg_tab[i];
++            xg_tab[i] = xg_tab[--xg_n];
++            has_dead = 1;
++            dead_ours = still_ours_fd_checked(&dead, fd, NULL);
++            pin_dead_parent_locked(&dead);
++            break;
++        }
++    }
++    /* Determine whether fd is a live parent DRM node (XG_REMOTE_DRM or direct devfs fd).
++     * A mismatch or transient identity-probe failure must not mask a recycled direct parent. */
++    if (has_dead && dead_ours == 1) {
++        if (dead.kind == XG_REMOTE_DRM)
++            parent_minor = dead.handle;
++    } else {
++        if (has_dead && dead.kind == XG_REMOTE_DRM)
++            stale_remote_minor = dead.handle;
++        if (fd >= 0) {
++            dev_minor = devfs_inst_minor(fd);
++            if (dev_minor > 0) {
++                is_direct_parent = 1;
++                parent_minor = (uint32_t)dev_minor;
++            }
++        }
++    }
++    /* Only a confirmed child can skip the guard. A failed minor probe still needs fd protection. */
++    if (!has_dead || dead.kind == XG_REMOTE_DRM || dead_ours <= 0) {
++        closing_mode = xg_closing_push_locked(fd, parent_minor);
++        for (i = xg_n - 1; i >= 0; i--) {
++            if (xg_tab[i].kind != XG_REMOTE_DRM &&
++                (xg_tab[i].drm_fd == fd ||
++                 (parent_minor != 0 && xg_tab[i].drm_minor == parent_minor) ||
++                 (stale_remote_minor != 0 && xg_tab[i].drm_minor == stale_remote_minor))) {
++                if (dead_list_push(&children, stack_children, &nchildren, &child_cap, &xg_tab[i])) {
++                    struct xg_efd *ce = &children[nchildren - 1];
++                    if (is_direct_parent && parent_minor != 0 && !ce->parent_remote &&
++                        ce->drm_minor == parent_minor && ce->kind != XG_DMABUF) {
++                        /* Pin the closing direct parent once under xg_lock for all matching children. */
++                        if (parent_pfd == -1) {
++                            int pfd = drmXeGfxDupCloexec(fd);
++                            if (pfd >= 0) {
++                                if (devfs_inst_minor(pfd) == (int)parent_minor)
++                                    parent_pfd = pfd;
++                                else
++                                    close(pfd);
++                            } else if (errno == EMFILE || errno == ENFILE) {
++                                parent_pfd = -2;
++                            }
++                        }
++                        ce->pinned_drm_fd = -1;
++                        ce->pin_attempted = 1;
++                    } else {
++                        pin_dead_parent_locked(ce);
++                    }
++                }
++                (void)xg_fd_cache_clear(&xg_fd_cache, xg_tab[i].fd);
++                xg_tab[i] = xg_tab[--xg_n];
++            }
++        }
++    }
++    (void)xg_fd_cache_clear(&xg_fd_cache, fd);
++    pthread_mutex_unlock(&xg_lock);
++
++    for (i = 0; i < nchildren; i++) {
++        if (is_direct_parent && parent_minor != 0 && !children[i].parent_remote &&
++            children[i].drm_minor == parent_minor && children[i].kind != XG_DMABUF) {
++            syncobj_destroy_pinned(parent_pfd, children[i].drm_fd, children[i].drm_minor,
++                                   children[i].parent_remote, 1, children[i].handle);
++        } else {
++            evict_one(&children[i]);
++        }
++    }
++    if (parent_pfd >= 0)
++        close(parent_pfd);
++    if (children != stack_children)
++        free(children);
++    if (has_dead)
++        evict_one(&dead);
++
++    rc = close(fd);
++    saved_errno = errno;
++
++    if (closing_mode != 0) {
++        pthread_mutex_lock(&xg_lock);
++        for (i = xg_n - 1; i >= 0; i--) {
++            if (xg_tab[i].kind != XG_REMOTE_DRM &&
++                (parent_minor ? xg_tab[i].drm_minor == parent_minor : xg_tab[i].drm_fd == fd)) {
++                (void)xg_fd_cache_clear(&xg_fd_cache, xg_tab[i].fd);
++                xg_tab[i] = xg_tab[--xg_n];
++            }
++        }
++        xg_closing_pop_locked(fd, parent_minor, closing_mode > 0);
++        pthread_mutex_unlock(&xg_lock);
++    }
++
++    /* Post-close epoch bump: guarantees any concurrent ioctl that captured the pre-close
++     * epoch and probed the old fd before close(fd) completed cannot publish stale state. */
++    (void)xg_fd_cache_clear(&xg_fd_cache, fd);
++    errno = saved_errno;
++    return rc;
++}
++
++drm_public int drmXeGfxClose(int fd)
++{
++    int old_cancel = PTHREAD_CANCEL_ENABLE;
++    int saved_errno;
++    int rc;
++
++    /* Defer cancellation across close so xg_closing entries and pinned fds are never stranded. */
++    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
++    rc = drmXeGfxClose_impl(fd);
++    saved_errno = errno;
++    (void)pthread_setcancelstate(old_cancel, NULL);
++    errno = saved_errno;
++    return rc;
++}
++
++static int open_standin_fd(void)
++{
++    int p[2], fd, saved_err, sfd;
++
++    saved_err = __atomic_load_n(&xg_pipe_denied, __ATOMIC_RELAXED);
++    if (saved_err == 0) {
++        if (pipe(p) == 0) {
++            close(p[1]);
++            fd = p[0];
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++            return fd;
++        }
++        if (errno != EPERM && errno != EACCES)
++            return -1;
++        saved_err = errno;
++        __atomic_store_n(&xg_pipe_denied, saved_err, __ATOMIC_RELAXED);
++    }
++
++    /* Seatbelt sandboxes (e.g. com.apple.WebKit.GPU) deny SYS_pipe (42) and
++     * /dev/null, while allowing read-only access to /Library/GPUBundles (where
++     * libdrm.2.dylib resides), /dev/random, and dup()+F_SETFD. Opening our own
++     * regular dylib image also gives poll() -> POLLIN (vs POLLNVAL on /dev/null). */
++    pthread_once(&xg_self_path_once, init_self_path);
++    if (xg_self_path[0] != '\0') {
++        fd = open(xg_self_path, O_RDONLY | O_CLOEXEC);
++        if (fd >= 0)
++            return fd;
++    }
++    fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
++    if (fd >= 0)
++        return fd;
++    fd = open("/dev/random", O_RDONLY | O_CLOEXEC);
++    if (fd >= 0)
++        return fd;
++    for (sfd = 0; sfd <= 2; sfd++) {
++        fd = drmXeGfxDupCloexec(sfd);
++        if (fd >= 0)
++            return fd;
++    }
++    errno = saved_err;
++    return -1;
++}
++
++struct xg_pinned_drm {
++    int pfd;          /* >= 0 for pinned devfs fd; -1 when routing via immutable rminor */
++    uint32_t rminor;  /* > 0 for XG_REMOTE_DRM or immutable remote minor fallback */
++};
++
++static int xg_pin_drm_fd(int fd, struct xg_pinned_drm *out)
++{
++    int pfd;
++    uint32_t rminor = 0;
++
++    out->pfd = -1;
++    out->rminor = 0;
++    if (fd < 0) {
++        errno = EBADF;
++        return -1;
++    }
++    pfd = drmXeGfxDupCloexec(fd);
++    if (pfd >= 0) {
++        if (drmXeGfxLookupRemoteMinorPinned(fd, pfd, &rminor)) {
++            out->rminor = rminor;
++            close(pfd);
++            return 0;
++        }
++        out->pfd = pfd;
++        return 0;
++    }
++    {
++        int dup_err = errno;
++        if (dup_err == EMFILE || dup_err == ENFILE || dup_err == EPERM || dup_err == EACCES) {
++            int dm;
++            if (drmXeGfxLookupRemoteMinor(fd, &rminor)) {
++                out->rminor = rminor;
++                return 0;
++            }
++            dm = devfs_inst_minor(fd);
++            if (dm > 0) {
++                out->rminor = (uint32_t)dm;
++                return 0;
++            }
++        }
++        errno = dup_err;
++        return -1;
++    }
++}
++
++static void xg_unpin_drm_fd(struct xg_pinned_drm *pin)
++{
++    if (pin->pfd >= 0) {
++        close(pin->pfd);
++        pin->pfd = -1;
++    }
++    pin->rminor = 0;
++}
++
++static int xg_pinned_ioctl(const struct xg_pinned_drm *pin, unsigned long request, void *arg)
++{
++    if (pin->rminor != 0)
++        return remote_ioctl((int)pin->rminor, request, arg);
++    return drmXeGfxIoctlDirectPinned(pin->pfd, request, arg);
++}
++
++static int new_efd_with_pin(int kind, int drm_fd, const struct xg_pinned_drm *pin, uint32_t handle)
++{
++    struct xg_efd e = {
++        .kind = kind,
++        .drm_fd = drm_fd,
++        .handle = handle,
++        .accmode = -1,
++        .pinned_drm_fd = -1,
++    };
++    struct xg_efd stack_dead[32], *dead = stack_dead;
++    int ndead = 0, dead_cap = 32;
++    struct stat st;
++    int fd, fl, i;
++
++    if (kind != XG_REMOTE_DRM) {
++        if (pin != NULL) {
++            if (pin->rminor != 0) {
++                e.drm_minor = pin->rminor;
++                e.parent_remote = 1;
++            } else {
++                int rm = remote_minor(pin->pfd);
++                if (rm > 0) {
++                    e.drm_minor = (uint32_t)rm;
++                    e.parent_remote = 1;
++                } else {
++                    int dm = devfs_inst_minor(pin->pfd);
++                    if (dm <= 0) {
++                        if (drm_fd >= 0)
++                            (void)xg_fd_cache_clear(&xg_fd_cache, drm_fd);
++                        errno = EBADF;
++                        return -1;
++                    }
++                    e.drm_minor = (uint32_t)dm;
++                    e.parent_remote = (uint8_t)(xg_fd_cache_is_remote(xg_fd_cache_load(&xg_fd_cache, drm_fd)) ? 1u : 0u);
++                }
++            }
++        } else {
++            int is_remote = 0;
++            int m = (drm_fd >= 0) ? drm_fd_minor_and_mode(drm_fd, &is_remote) : -1;
++            if (m <= 0) {
++                if (drm_fd >= 0)
++                    (void)xg_fd_cache_clear(&xg_fd_cache, drm_fd);
++                errno = EBADF;
++                return -1;
++            }
++            e.drm_minor = (uint32_t)m;
++            e.parent_remote = (uint8_t)(is_remote ? 1u : 0u);
++        }
++    }
++
++    fd = open_standin_fd();
++    if (fd < 0)
++        return -1;
++    (void)xg_fd_cache_clear(&xg_fd_cache, fd);
++    if (xg_fstat_retry(fd, &st) != 0) {
++        int saved = errno;
++        close(fd);
++        errno = saved;
++        return -1;
++    }
++    fl = xg_fcntl_getfl_retry(fd);
++    e.fd = fd;
++    e.dev = st.st_dev;
++    e.ino = st.st_ino;
++    e.rdev = st.st_rdev;
++    e.mode_type = st.st_mode & S_IFMT;
++    e.accmode = (fl == -1) ? -1 : (fl & O_ACCMODE);
++    if (e.mode_type == S_IFREG) {
++        uint64_t seq = __atomic_add_fetch(&xg_seek_seq, 1, __ATOMIC_RELAXED);
++        off_t tag = (off_t)(0x100000000ULL + (seq & 0x3fffffffffffffffULL));
++        if (xg_lseek_retry(fd, tag, SEEK_SET) == tag)
++            e.seek_tag = tag;
++        else if (errno == ESPIPE)
++            e.seek_tag = (off_t)-1;
++    }
++    pthread_mutex_lock(&xg_lock);
++    /* Single pass over xg_tab under xg_lock (never call ioctls while locked):
++     * always evict exact fd collisions immediately (OS just handed us fd), and
++     * only run a full still_ours() sweep when xg_n reaches the high-water mark
++     * or table capacity to bound stale entries without O(N) fstat/fcntl per open. */
++    {
++        int do_sweep = (xg_n >= xg_sweep_hwm) || (xg_cap > 0 && xg_n == xg_cap);
++        for (i = xg_n - 1; i >= 0; i--) {
++            if (xg_tab[i].fd == fd || (do_sweep && still_ours_fd_checked(&xg_tab[i], xg_tab[i].fd, NULL) == 0)) {
++                if (dead_list_push(&dead, stack_dead, &ndead, &dead_cap, &xg_tab[i]))
++                    pin_dead_parent_locked(&dead[ndead - 1]);
++                (void)xg_fd_cache_clear(&xg_fd_cache, xg_tab[i].fd);
++                xg_tab[i] = xg_tab[--xg_n];
++            }
++        }
++        if (do_sweep) {
++            int next_hwm = xg_n + (xg_n / 2) + 32;
++            if (next_hwm < 64)
++                next_hwm = 64;
++            xg_sweep_hwm = next_hwm;
++        }
++    }
++    /* Atomically re-verify parent liveness and non-closing state under xg_lock so a
++     * concurrent drmXeGfxClose(drm_fd) cannot evict children and close the parent while
++     * this export publishes a stale child into xg_tab. */
++    if (kind != XG_REMOTE_DRM && drm_fd >= 0 && e.drm_minor != 0) {
++        int parent_alive = 0;
++        if (!xg_is_parent_closing_locked(drm_fd, e.drm_minor)) {
++            if (!e.parent_remote) {
++                if (devfs_inst_minor(drm_fd) == (int)e.drm_minor)
++                    parent_alive = 1;
++            } else {
++                for (i = 0; i < xg_n; i++) {
++                    if (xg_tab[i].fd == drm_fd && xg_tab[i].kind == XG_REMOTE_DRM &&
++                        xg_tab[i].handle == e.drm_minor &&
++                        still_ours_fd_checked(&xg_tab[i], xg_tab[i].fd, NULL) == 1) {
++                        parent_alive = 1;
++                        break;
++                    }
++                }
++                if (!parent_alive && devfs_inst_minor(drm_fd) == (int)e.drm_minor)
++                    parent_alive = 1;
++            }
++        }
++        if (!parent_alive) {
++            pthread_mutex_unlock(&xg_lock);
++            evict_dead_list(dead, ndead);
++            if (dead != stack_dead) free(dead);
++            close(fd);
++            errno = EBADF;
++            return -1;
++        }
++    }
++    if (xg_n == xg_cap) {
++        int cap = xg_cap ? 2 * xg_cap : 64;
++        struct xg_efd *t = realloc(xg_tab, cap * sizeof(*t));
++
++        if (t == NULL) {
++            pthread_mutex_unlock(&xg_lock);
++            evict_dead_list(dead, ndead);
++            if (dead != stack_dead) free(dead);
++            close(fd);
++            errno = ENOMEM;
++            return -1;
++        }
++        xg_tab = t;
++        xg_cap = cap;
++    }
++    xg_tab[xg_n++] = e;
++    pthread_mutex_unlock(&xg_lock);
++
++    evict_dead_list(dead, ndead);
++    if (dead != stack_dead)
++        free(dead);
++    return e.fd;
++}
++
++static int new_efd(int kind, int drm_fd, uint32_t handle)
++{
++    return new_efd_with_pin(kind, drm_fd, NULL, handle);
++}
++
++/* a copy of fd's entry if fd is a live stand-in */
++static int lookup(int fd, struct xg_efd *out)
++{
++    struct xg_efd dead;
++    int i, found = 0, has_dead = 0;
++
++    pthread_mutex_lock(&xg_lock);
++    for (i = 0; i < xg_n; i++)
++        if (xg_tab[i].fd == fd) {
++            int chk = still_ours_fd_checked(&xg_tab[i], xg_tab[i].fd, NULL);
++            if (chk == 1) {
++                *out = xg_tab[i];
++                found = 1;
++            } else if (chk == 0) {
++                dead = xg_tab[i];
++                xg_fd_cache_clear(&xg_fd_cache, dead.fd);
++                xg_tab[i] = xg_tab[--xg_n];
++                has_dead = 1;
++                pin_dead_parent_locked(&dead);
++            }
++            break;
++        }
++    pthread_mutex_unlock(&xg_lock);
++    if (has_dead)
++        evict_one(&dead);
++    return found;
++}
++
++/* both descriptors are the same open of the same DRM node (each devfs clone open has its own minor) */
++static int same_file(int a, int b)
++{
++    struct stat sa, sb;
++    struct xg_efd ea, eb;
++    int ha, hb;
++
++    if (a == b)
++        return 1;
++    ha = lookup(a, &ea);
++    hb = lookup(b, &eb);
++    if (ha || hb)
++        return ha && hb && ea.kind == XG_REMOTE_DRM && eb.kind == XG_REMOTE_DRM && ea.handle == eb.handle;
++    return xg_fstat_retry(a, &sa) == 0 && xg_fstat_retry(b, &sb) == 0 &&
++           S_ISCHR(sa.st_mode) && S_ISCHR(sb.st_mode) && sa.st_rdev == sb.st_rdev;
++}
++
++static int same_drm_parent(const struct xg_efd *child, int drm_fd)
++{
++    if (child->drm_minor != 0) {
++        int m = drm_fd_minor(drm_fd);
++        return m > 0 && (uint32_t)m == child->drm_minor;
++    }
++    return same_file(child->drm_fd, drm_fd);
++}
++
++static int same_drm_parent_pinned(const struct xg_efd *child, int raw_fd, const struct xg_pinned_drm *pin)
++{
++    if (pin->rminor != 0)
++        return child->drm_minor != 0 && child->drm_minor == pin->rminor;
++    if (child->drm_minor != 0) {
++        int m = devfs_inst_minor(pin->pfd);
++        return m > 0 && (uint32_t)m == child->drm_minor;
++    }
++    return same_file(child->drm_fd, raw_fd);
++}
++
++static int same_child_parent(const struct xg_efd *a, const struct xg_efd *b)
++{
++    if (a->drm_minor != 0 || b->drm_minor != 0)
++        return a->drm_minor != 0 && a->drm_minor == b->drm_minor;
++    return same_file(a->drm_fd, b->drm_fd);
++}
++
++static int syncobj_new_pinned(const struct xg_pinned_drm *pin, uint32_t *h)
++{
++    struct drm_syncobj_create c = { 0 };
++
++    if (xg_pinned_ioctl(pin, DRM_IOCTL_SYNCOBJ_CREATE, &c) != 0)
++        return -1;
++    *h = c.handle;
++    return 0;
++}
++
++/* dst (binary) gets src's fence at src_point */
++static int syncobj_copy_pinned(const struct xg_pinned_drm *pin, uint32_t src, uint64_t src_point,
++                               uint32_t dst, uint64_t dst_point)
++{
++    struct drm_syncobj_transfer t = {
++        .src_handle = src, .dst_handle = dst, .src_point = src_point, .dst_point = dst_point,
++    };
++
++    return xg_pinned_ioctl(pin, DRM_IOCTL_SYNCOBJ_TRANSFER, &t);
++}
++
++static void syncobj_destroy_on_pin(const struct xg_pinned_drm *pin, uint32_t h)
++{
++    struct drm_syncobj_destroy d = { .handle = h };
++
++    (void)xg_pinned_ioctl(pin, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
++}
++
++static int fail(int err)
++{
++    errno = err;
++    return -1;
++}
++
++/* ioctls on a stand-in descriptor */
++static int efd_ioctl(const struct xg_efd *e, unsigned long request, void *arg)
++{
++    struct xg_dma_buf_sync_file *a = arg;
++    struct xg_drm_bo_fence f = { .handle = e->handle };
++    struct xg_efd s;
++    struct xg_pinned_drm pin;
++    uint32_t h;
++    int fd, rc, err;
++
++    if (e->kind != XG_DMABUF)
++        return fail(ENOTTY);
++    if (request != XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE &&
++        request != XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE)
++        return fail(ENOTTY);
++    if (a == NULL)
++        return fail(EFAULT);
++    if (xg_pin_drm_fd(e->drm_fd, &pin) != 0)
++        return fail(EBADF);
++    if (!same_drm_parent_pinned(e, e->drm_fd, &pin)) {
++        xg_unpin_drm_fd(&pin);
++        return fail(EBADF);
++    }
++    if ((a->flags & ~XG_DMA_BUF_SYNC_RW) != 0 || (a->flags & XG_DMA_BUF_SYNC_RW) == 0) {
++        xg_unpin_drm_fd(&pin);
++        return fail(EINVAL);
++    }
++    f.flags = a->flags;
++    if (request == XG_DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
++        if (syncobj_new_pinned(&pin, &h) != 0) {
++            err = errno;
++            xg_unpin_drm_fd(&pin);
++            return fail(err);
++        }
++        f.syncobj = h;
++        if (xg_pinned_ioctl(&pin, XG_DRM_IOCTL_BO_EXPORT_FENCE, &f) != 0 ||
++            (fd = new_efd_with_pin(XG_SYNCFILE, e->drm_fd, &pin, h)) < 0) {
++            err = errno;
++
++            syncobj_destroy_on_pin(&pin, h);
++            xg_unpin_drm_fd(&pin);
++            return fail(err);
++        }
++        xg_unpin_drm_fd(&pin);
++        a->fd = fd;
++        return 0;
++    }
++    if (request == XG_DMA_BUF_IOCTL_IMPORT_SYNC_FILE) {
++        if (!lookup(a->fd, &s) || s.kind == XG_DMABUF || !same_child_parent(&s, e)) {
++            xg_unpin_drm_fd(&pin);
++            return fail(EINVAL);
++        }
++        f.syncobj = s.handle;
++        rc = xg_pinned_ioctl(&pin, XG_DRM_IOCTL_BO_IMPORT_FENCE, &f);
++        err = errno;
++        xg_unpin_drm_fd(&pin);
++        return (rc == 0) ? 0 : fail(err);
++    }
++    xg_unpin_drm_fd(&pin);
++    return fail(ENOTTY);
++}
++
++/* ioctls on the DRM node that would make the kernel create a descriptor, or take one */
++static int drm_fd_ioctl(int fd, unsigned long request, void *arg, int *handled)
++{
++    struct xg_efd s;
++    uint32_t h;
++    int nfd;
++
++    *handled = 1;
++    if (request == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
++        struct drm_prime_handle *p = arg;
++
++        if ((nfd = new_efd(XG_DMABUF, fd, p->handle)) < 0)
++            return -1;
++        p->fd = nfd;
++        return 0;
++    }
++    if (request == DRM_IOCTL_PRIME_FD_TO_HANDLE) {
++        struct drm_prime_handle *p = arg;
++
++        if (!lookup(p->fd, &s))
++            return fail(EBADF);
++        if (s.kind != XG_DMABUF || !same_drm_parent(&s, fd))
++            return fail(EINVAL);
++        p->handle = s.handle;
++        return 0;
++    }
++    if (request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) {
++        struct drm_syncobj_handle *a = arg;
++        int sync_file = (a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE) != 0;
++        struct xg_pinned_drm pin;
++
++        if (xg_pin_drm_fd(fd, &pin) != 0)
++            return -1;
++        if (syncobj_new_pinned(&pin, &h) != 0) {
++            int err = errno;
++            xg_unpin_drm_fd(&pin);
++            return fail(err);
++        }
++        if (syncobj_copy_pinned(&pin, a->handle, a->point, h, 0) != 0 ||
++            (nfd = new_efd_with_pin(sync_file ? XG_SYNCFILE : XG_SYNCOBJ, fd, &pin, h)) < 0) {
++            int err = errno;
++
++            syncobj_destroy_on_pin(&pin, h);
++            xg_unpin_drm_fd(&pin);
++            return fail(err);
++        }
++        xg_unpin_drm_fd(&pin);
++        a->fd = nfd;
++        return 0;
++    }
++    if (request == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) {
++        struct drm_syncobj_handle *a = arg;
++        struct xg_pinned_drm pin;
++
++        if (!lookup(a->fd, &s))
++            return fail(EBADF);
++        if (xg_pin_drm_fd(fd, &pin) != 0)
++            return -1;
++        if (s.kind == XG_DMABUF || !same_drm_parent_pinned(&s, fd, &pin)) {
++            xg_unpin_drm_fd(&pin);
++            return fail(EINVAL);
++        }
++        if (a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) {
++            int rc = syncobj_copy_pinned(&pin, s.handle, 0, a->handle, a->point);
++            int err = errno;
++            xg_unpin_drm_fd(&pin);
++            return (rc == 0) ? 0 : fail(err);
++        }
++        if (syncobj_new_pinned(&pin, &h) != 0) {
++            int err = errno;
++            xg_unpin_drm_fd(&pin);
++            return fail(err);
++        }
++        if (syncobj_copy_pinned(&pin, s.handle, 0, h, 0) != 0) {
++            int err = errno;
++
++            syncobj_destroy_on_pin(&pin, h);
++            xg_unpin_drm_fd(&pin);
++            return fail(err);
++        }
++        xg_unpin_drm_fd(&pin);
++        a->handle = h;
++        return 0;
++    }
++    *handled = 0;
++    return 0;
++}
++
++/* an XeGfx node answers a fence export from GEM handle 0 with ENOENT; other nodes (drm-shim, NullMoth) with ENOTTY.
++ * Cache the positive verdict in xg_fd_cache (64-bit epoch+state CAS) so PRIME/SYNCOBJ fd ioctls
++ * do not issue a redundant XG_DRM_IOCTL_BO_EXPORT_FENCE probe on every call. */
++static int is_xegfx_cached(int fd, int *from_cache_out)
++{
++    uint64_t raw = xg_fd_cache_load_raw(&xg_fd_cache, fd);
++    uint32_t cached = xg_fd_cache_val(raw);
++    uint32_t epoch = xg_fd_cache_epoch(raw);
++    struct xg_drm_bo_fence f = { .flags = 1 };
++    int saved, ret, err, yes;
++
++    if (__builtin_expect(xg_fd_cache_is_xegfx(cached), 1)) {
++        if (from_cache_out)
++            *from_cache_out = 1;
++        return 1;
++    }
++    if (xg_fd_cache_is_non_xegfx(cached)) {
++        if (from_cache_out)
++            *from_cache_out = 1;
++        return 0;
++    }
++    if (from_cache_out)
++        *from_cache_out = 0;
++    saved = errno;
++    ret = raw_ioctl(fd, XG_DRM_IOCTL_BO_EXPORT_FENCE, &f);
++    err = (ret != 0) ? errno : 0;
++    yes = (ret != 0 && err == ENOENT);
++    if (yes)
++        (void)xg_fd_cache_mark_xegfx_epoch(&xg_fd_cache, fd, epoch, 1);
++    else if (ret == 0 || err == ENOTTY)
++        (void)xg_fd_cache_mark_xegfx_epoch(&xg_fd_cache, fd, epoch, 0);
++    errno = saved;
++    return yes;
++}
++
++static inline int is_xg_fd_ioctl(unsigned long request)
++{
++    return request == DRM_IOCTL_PRIME_HANDLE_TO_FD ||
++           request == DRM_IOCTL_PRIME_FD_TO_HANDLE ||
++           request == DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD ||
++           request == DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE;
++}
++
++int drmXeGfxIoctl(int fd, unsigned long request, void *arg, int *ret)
++{
++    struct xg_efd e;
++
++    if (xg_fd_cache_mode(xg_fd_cache_load(&xg_fd_cache, fd)) == XG_FD_CACHE_UNKNOWN &&
++        lookup(fd, &e) && e.kind != XG_REMOTE_DRM) {
++        *ret = efd_ioctl(&e, request, arg);
++        return 1;
++    }
++    if (is_xg_fd_ioctl(request)) {
++        int from_cache = 0;
++        if (is_xegfx_cached(fd, &from_cache)) {
++            int handled;
++
++            *ret = drm_fd_ioctl(fd, request, arg, &handled);
++            /* If fd was raw-closed or dup2'd to a non-XeGfx descriptor while XEGFX_BIT was
++             * cached, drm_fd_ioctl fails because drm_fd_minor(fd) <= 0 (or ENOTTY/EBADF).
++             * Clear cache and re-probe once so non-XeGfx nodes (e.g. drm-shim) still fall
++             * through identically to an uncached probe. */
++            if (from_cache && handled && *ret == -1 &&
++                (errno == EBADF || errno == ENOTTY || errno == EINVAL) &&
++                drm_fd_minor(fd) <= 0) {
++                (void)xg_fd_cache_clear(&xg_fd_cache, fd);
++                if (!is_xegfx_cached(fd, NULL))
++                    return 0;
++            }
++            return handled;
++        }
++    }
++    return 0;
++}
++
++int drmXeGfxDispatchIoctl(int fd, unsigned long request, void *arg)
++{
++    uint64_t raw = xg_fd_cache_load_raw(&xg_fd_cache, fd);
++    uint32_t epoch = xg_fd_cache_epoch(raw);
++    uint32_t cached = xg_fd_cache_val(raw);
++    int ret;
++    int direct_enotty = 0;
++
++    if (__builtin_expect(xg_fd_cache_mode(cached) != XG_FD_CACHE_UNKNOWN && !is_xg_fd_ioctl(request), 1)) {
++        if (xg_fd_cache_is_direct(cached)) {
++            ret = xg_ops_direct_ioctl(fd, request, arg, NULL);
++            if (ret != -1)
++                return ret;
++            if (errno == EPERM || errno == EACCES)
++                return xg_fd_try_fallback_remote(&xg_fd_cache, &xg_default_ops, NULL,
++                                                 fd, epoch, request, arg, errno);
++            if (errno == ENOTTY) {
++                if (xg_fd_still_direct(&xg_default_ops, NULL, fd)) {
++                    errno = ENOTTY;
++                    return -1;
++                }
++                direct_enotty = 1;
++            } else if (!xg_fd_cache_is_stale_err(errno)) {
++                return ret;
++            }
++        } else if (xg_fd_cache_is_remote(cached)) {
++            int cminor = xg_fd_cache_minor(cached);
++            ret = remote_ioctl(cminor, request, arg);
++            if (ret != -1)
++                return ret;
++            if (errno == ENOENT) {
++                int cur = xg_ops_lookup_remote(fd, NULL);
++                if (cur < 0)
++                    cur = xg_ops_probe_remote(fd, NULL);
++                if (cur < 0)
++                    cur = xg_ops_probe_fallback(fd, NULL);
++                if (cur == cminor) {
++                    errno = ENOENT;
++                    return -1;
++                }
++            } else if (!xg_fd_cache_is_stale_err(errno)) {
++                return ret;
++            }
++        }
++        epoch = xg_fd_cache_clear(&xg_fd_cache, fd);
++    }
++
++    if (drmXeGfxIoctl(fd, request, arg, &ret))
++        return ret;
++    if (direct_enotty) {
++        int minor = xg_ops_lookup_remote(fd, NULL);
++        if (minor >= 0) {
++            ret = remote_ioctl(minor, request, arg);
++            if (ret != -1 || !xg_fd_cache_is_stale_err(errno))
++                (void)xg_fd_cache_store_epoch(&xg_fd_cache, fd, epoch, xg_fd_cache_encode_remote(minor));
++            return ret;
++        }
++        minor = xg_ops_probe_remote(fd, NULL);
++        if (minor >= 0) {
++            ret = remote_ioctl(minor, request, arg);
++            if (ret != -1 || !xg_fd_cache_is_stale_err(errno))
++                (void)xg_fd_cache_store_epoch(&xg_fd_cache, fd, epoch, xg_fd_cache_encode_remote(minor));
++            return ret;
++        }
++        errno = ENOTTY;
++        return -1;
++    }
++    return drmXeGfxRawIoctl(fd, request, arg);
++}
++#endif
+diff --git a/xf86drm_xegfx.h b/xf86drm_xegfx.h
+new file mode 100644
+index 0000000..512ffcb
+--- /dev/null
++++ b/xf86drm_xegfx.h
+@@ -0,0 +1,28 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * XeGfx (Darwin): drmIoctl() hands every request here first; nonzero means it was answered and *ret holds the
++ * result. See xf86drm_xegfx.c.
++ * <wtl> project: xegfx | author: watchthelight </wtl>
++ */
++#ifndef XF86DRM_XEGFX_H
++#define XF86DRM_XEGFX_H
++#ifdef __APPLE__
++int drmXeGfxIoctl(int fd, unsigned long request, void *arg, int *ret);
++int drmXeGfxDispatchIoctl(int fd, unsigned long request, void *arg);
++/* ioctl(2), or the XeGfxAccel user client for a read-only node; open(2) with that read-only fallback */
++int drmXeGfxRawIoctl(int fd, unsigned long request, void *arg);
++int drmXeGfxOpen(const char *path, int flags);
++int drmXeGfxOpenRemoteNode(int remote_id);
++int drmXeGfxClose(int fd);
++int drmXeGfxRemoteNodeId(int fd);
++/* Internal helpers (hidden visibility) for pinned NMX mmap/unmap routing */
++struct nmx_map_id;
++int drmXeGfxDupCloexec(int fd);
++int drmXeGfxLookupRemoteMinor(int fd, uint32_t *minor_out);
++int drmXeGfxLookupRemoteMinorPinned(int fd, int pfd, uint32_t *minor_out);
++int drmXeGfxCheckRemoteMinorPinned(int fd, int pfd, uint32_t expected_minor, int *err_out);
++int drmXeGfxLookupRemoteId(int fd, struct nmx_map_id *id_out);
++int drmXeGfxIoctlRemoteMinor(uint32_t minor, unsigned long request, void *arg);
++int drmXeGfxIoctlDirectPinned(int pinned_fd, unsigned long request, void *arg);
++#endif
++#endif
+diff --git a/xf86drm_xegfx_cache.h b/xf86drm_xegfx_cache.h
+new file mode 100644
+index 0000000..8eb7709
+--- /dev/null
++++ b/xf86drm_xegfx_cache.h
+@@ -0,0 +1,320 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Lock-free fixed FD cache for XeGfx libdrm hot path (drmXeGfxIoctl / drmXeGfxRawIoctl).
++ * Shared by xf86drm_xegfx.c and host unit tests.
++ */
++#ifndef XF86DRM_XEGFX_CACHE_H
++#define XF86DRM_XEGFX_CACHE_H
++
++#include <errno.h>
++#include <stdint.h>
++
++#define XG_FD_CACHE_SIZE        4096
++#define XG_FD_CACHE_UNKNOWN     0u
++#define XG_FD_CACHE_DIRECT      1u
++#define XG_FD_CACHE_REMOTE_TAG  2u
++#define XG_FD_CACHE_MODE_MASK   0x3u
++#define XG_FD_CACHE_XEGFX_YES   0x4u
++#define XG_FD_CACHE_XEGFX_NO    0x8u
++#define XG_FD_CACHE_XEGFX_MASK  (XG_FD_CACHE_XEGFX_YES | XG_FD_CACHE_XEGFX_NO)
++#define XG_FD_CACHE_TAG_MASK    0xfu
++#define XG_FD_CACHE_MAX_MINOR   0x0fffffffu
++
++struct xg_fd_cache {
++    /* High 32 bits: monotonic per-fd epoch bumped on every clear (close/open/evict).
++     * Low 32 bits: XG_FD_CACHE_UNKNOWN / XG_FD_CACHE_DIRECT / REMOTE(minor). */
++    uint64_t entries[XG_FD_CACHE_SIZE];
++};
++
++static inline uint64_t xg_fd_cache_pack(uint32_t epoch, uint32_t val)
++{
++    return ((uint64_t)epoch << 32) | (uint64_t)val;
++}
++
++static inline uint32_t xg_fd_cache_epoch(uint64_t raw)
++{
++    return (uint32_t)(raw >> 32);
++}
++
++static inline uint32_t xg_fd_cache_val(uint64_t raw)
++{
++    return (uint32_t)(raw & 0xffffffffu);
++}
++
++static inline uint32_t xg_fd_cache_encode_remote(int minor)
++{
++    if (minor < 0 || (uint32_t)minor > XG_FD_CACHE_MAX_MINOR)
++        return XG_FD_CACHE_UNKNOWN;
++    return XG_FD_CACHE_REMOTE_TAG | ((uint32_t)minor << 4);
++}
++
++static inline uint32_t xg_fd_cache_mode(uint32_t entry)
++{
++    return entry & XG_FD_CACHE_MODE_MASK;
++}
++
++static inline int xg_fd_cache_is_direct(uint32_t entry)
++{
++    return xg_fd_cache_mode(entry) == XG_FD_CACHE_DIRECT;
++}
++
++static inline int xg_fd_cache_is_remote(uint32_t entry)
++{
++    return xg_fd_cache_mode(entry) == XG_FD_CACHE_REMOTE_TAG;
++}
++
++static inline int xg_fd_cache_is_xegfx(uint32_t entry)
++{
++    return (entry & XG_FD_CACHE_XEGFX_YES) != 0u;
++}
++
++static inline int xg_fd_cache_is_non_xegfx(uint32_t entry)
++{
++    return (entry & XG_FD_CACHE_XEGFX_NO) != 0u;
++}
++
++static inline int xg_fd_cache_minor(uint32_t entry)
++{
++    return (int)(entry >> 4);
++}
++
++static inline uint64_t xg_fd_cache_load_raw(const struct xg_fd_cache *cache, int fd)
++{
++    if (fd < 0 || fd >= XG_FD_CACHE_SIZE)
++        return 0ull;
++    return __atomic_load_n(&cache->entries[fd], __ATOMIC_ACQUIRE);
++}
++
++static inline uint32_t xg_fd_cache_load(const struct xg_fd_cache *cache, int fd)
++{
++    return xg_fd_cache_val(xg_fd_cache_load_raw(cache, fd));
++}
++
++static inline int xg_fd_cache_store_epoch(struct xg_fd_cache *cache,
++                                          int fd,
++                                          uint32_t expected_epoch,
++                                          uint32_t val)
++{
++    uint64_t cur;
++
++    if (fd < 0 || fd >= XG_FD_CACHE_SIZE)
++        return 0;
++    cur = __atomic_load_n(&cache->entries[fd], __ATOMIC_ACQUIRE);
++    for (;;) {
++        uint32_t cur_val;
++        uint64_t next;
++        if (xg_fd_cache_epoch(cur) != expected_epoch)
++            return 0;
++        cur_val = xg_fd_cache_val(cur);
++        if ((cur_val & ~XG_FD_CACHE_XEGFX_MASK) == (val & ~XG_FD_CACHE_XEGFX_MASK))
++            val |= (cur_val & XG_FD_CACHE_XEGFX_MASK);
++        next = xg_fd_cache_pack(expected_epoch, val);
++        if (cur == next)
++            return 1;
++        if (__atomic_compare_exchange_n(&cache->entries[fd], &cur, next, 0,
++                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
++            return 1;
++    }
++}
++
++static inline int xg_fd_cache_mark_xegfx_epoch(struct xg_fd_cache *cache,
++                                               int fd,
++                                               uint32_t expected_epoch,
++                                               int yes)
++{
++    uint32_t flag = yes ? XG_FD_CACHE_XEGFX_YES : XG_FD_CACHE_XEGFX_NO;
++    uint64_t cur;
++
++    if (fd < 0 || fd >= XG_FD_CACHE_SIZE)
++        return 0;
++    cur = __atomic_load_n(&cache->entries[fd], __ATOMIC_ACQUIRE);
++    for (;;) {
++        uint32_t val, next_val;
++        uint64_t next;
++        if (xg_fd_cache_epoch(cur) != expected_epoch)
++            return 0;
++        val = xg_fd_cache_val(cur);
++        if (xg_fd_cache_mode(val) == XG_FD_CACHE_UNKNOWN)
++            return 0;
++        next_val = (val & ~XG_FD_CACHE_XEGFX_MASK) | flag;
++        next = xg_fd_cache_pack(expected_epoch, next_val);
++        if (cur == next)
++            return 1;
++        if (__atomic_compare_exchange_n(&cache->entries[fd], &cur, next, 0,
++                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
++            return 1;
++    }
++}
++
++static inline void xg_fd_cache_store(struct xg_fd_cache *cache, int fd, uint32_t val)
++{
++    uint64_t raw;
++
++    if (fd < 0 || fd >= XG_FD_CACHE_SIZE)
++        return;
++    raw = __atomic_load_n(&cache->entries[fd], __ATOMIC_ACQUIRE);
++    (void)xg_fd_cache_store_epoch(cache, fd, xg_fd_cache_epoch(raw), val);
++}
++
++static inline uint32_t xg_fd_cache_clear(struct xg_fd_cache *cache, int fd)
++{
++    uint64_t cur;
++
++    if (fd < 0 || fd >= XG_FD_CACHE_SIZE)
++        return 0u;
++    cur = __atomic_load_n(&cache->entries[fd], __ATOMIC_ACQUIRE);
++    for (;;) {
++        uint32_t next_epoch = xg_fd_cache_epoch(cur) + 1u;
++        uint64_t next = xg_fd_cache_pack(next_epoch, XG_FD_CACHE_UNKNOWN);
++        if (__atomic_compare_exchange_n(&cache->entries[fd], &cur, next, 0,
++                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++            return next_epoch;
++    }
++}
++
++static inline int xg_fd_cache_is_stale_err(int err)
++{
++    return err == EBADF || err == ENOTTY;
++}
++
++struct xg_fd_ops {
++    int (*lookup_remote_minor)(int fd, void *ctx);
++    int (*probe_remote_minor)(int fd, void *ctx);
++    int (*probe_fallback_minor)(int fd, void *ctx);
++    int (*call_remote_ioctl)(int minor, unsigned long request, void *arg, void *ctx);
++    int (*call_direct_ioctl)(int fd, unsigned long request, void *arg, void *ctx);
++};
++
++static inline int xg_fd_try_fallback_remote(struct xg_fd_cache *cache,
++                                            const struct xg_fd_ops *ops,
++                                            void *ctx,
++                                            int fd,
++                                            uint32_t epoch,
++                                            unsigned long request,
++                                            void *arg,
++                                            int saved_err)
++{
++    int minor, ret;
++
++    if (!ops->probe_fallback_minor) {
++        errno = saved_err;
++        return -1;
++    }
++    minor = ops->probe_fallback_minor(fd, ctx);
++    if (minor < 0) {
++        errno = saved_err;
++        return -1;
++    }
++    ret = ops->call_remote_ioctl(minor, request, arg, ctx);
++    if (ret != -1) {
++        (void)xg_fd_cache_store_epoch(cache, fd, epoch, xg_fd_cache_encode_remote(minor));
++        return ret;
++    }
++    if (errno == ENOTTY) {
++        errno = saved_err;
++        return -1;
++    }
++    if (errno == EPERM || errno == EACCES)
++        return -1;
++    if (!xg_fd_cache_is_stale_err(errno))
++        (void)xg_fd_cache_store_epoch(cache, fd, epoch, xg_fd_cache_encode_remote(minor));
++    else
++        (void)xg_fd_cache_clear(cache, fd);
++    return -1;
++}
++
++static inline int xg_fd_still_direct(const struct xg_fd_ops *ops, void *ctx, int fd)
++{
++    if (!ops->probe_fallback_minor || ops->probe_fallback_minor(fd, ctx) < 0)
++        return 0;
++    if (ops->probe_remote_minor && ops->probe_remote_minor(fd, ctx) >= 0)
++        return 0;
++    return 1;
++}
++
++static inline int xg_fd_raw_ioctl_cached(struct xg_fd_cache *cache,
++                                         const struct xg_fd_ops *ops,
++                                         void *ctx,
++                                         int fd,
++                                         unsigned long request,
++                                         void *arg)
++{
++    uint64_t raw = xg_fd_cache_load_raw(cache, fd);
++    uint32_t epoch = xg_fd_cache_epoch(raw);
++    uint32_t cached = xg_fd_cache_val(raw);
++    int ret, minor;
++    int direct_enotty = 0;
++
++    if (xg_fd_cache_mode(cached) != XG_FD_CACHE_UNKNOWN) {
++        if (xg_fd_cache_is_direct(cached)) {
++            ret = ops->call_direct_ioctl(fd, request, arg, ctx);
++            if (ret != -1)
++                return ret;
++            if (errno == EPERM || errno == EACCES)
++                return xg_fd_try_fallback_remote(cache, ops, ctx, fd, epoch, request, arg, errno);
++            if (errno == ENOTTY) {
++                if (xg_fd_still_direct(ops, ctx, fd)) {
++                    errno = ENOTTY;
++                    return -1;
++                }
++                direct_enotty = 1;
++            } else if (!xg_fd_cache_is_stale_err(errno)) {
++                return ret;
++            }
++        } else if (xg_fd_cache_is_remote(cached)) {
++            int cminor = xg_fd_cache_minor(cached);
++            ret = ops->call_remote_ioctl(cminor, request, arg, ctx);
++            if (ret != -1)
++                return ret;
++            if (errno == ENOENT) {
++                int cur = ops->lookup_remote_minor(fd, ctx);
++                if (cur < 0)
++                    cur = ops->probe_remote_minor(fd, ctx);
++                if (cur < 0 && ops->probe_fallback_minor)
++                    cur = ops->probe_fallback_minor(fd, ctx);
++                if (cur == cminor) {
++                    errno = ENOENT;
++                    return -1;
++                }
++            } else if (!xg_fd_cache_is_stale_err(errno)) {
++                return ret;
++            }
++        }
++        epoch = xg_fd_cache_clear(cache, fd);
++    }
++
++    minor = ops->lookup_remote_minor(fd, ctx);
++    if (minor >= 0) {
++        ret = ops->call_remote_ioctl(minor, request, arg, ctx);
++        if (ret != -1 || !xg_fd_cache_is_stale_err(errno))
++            (void)xg_fd_cache_store_epoch(cache, fd, epoch, xg_fd_cache_encode_remote(minor));
++        return ret;
++    }
++
++    minor = ops->probe_remote_minor(fd, ctx);
++    if (minor >= 0) {
++        ret = ops->call_remote_ioctl(minor, request, arg, ctx);
++        if (ret != -1 || !xg_fd_cache_is_stale_err(errno))
++            (void)xg_fd_cache_store_epoch(cache, fd, epoch, xg_fd_cache_encode_remote(minor));
++        return ret;
++    }
++
++    if (direct_enotty) {
++        errno = ENOTTY;
++        return -1;
++    }
++
++    ret = ops->call_direct_ioctl(fd, request, arg, ctx);
++    if (ret == -1 && (errno == EPERM || errno == EACCES))
++        return xg_fd_try_fallback_remote(cache, ops, ctx, fd, epoch, request, arg, errno);
++    if (ret != -1 || !xg_fd_cache_is_stale_err(errno) ||
++        (errno == ENOTTY && xg_fd_still_direct(ops, ctx, fd))) {
++        int saved_err = errno;
++        (void)xg_fd_cache_store_epoch(cache, fd, epoch, XG_FD_CACHE_DIRECT);
++        errno = saved_err;
++    }
++    return ret;
++}
++
++#endif /* XF86DRM_XEGFX_CACHE_H */
+diff --git a/xf86drm_nmx_maps.h b/xf86drm_nmx_maps.h
+new file mode 100644
+index 0000000..483364c
+--- /dev/null
++++ b/xf86drm_nmx_maps.h
+@@ -0,0 +1,406 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * O(1) open-addressed power-of-2 hash table for Darwin NullMoth/XeGfx BO mappings
++ * (drmNmxMmap / drmNmxMunmap).
++ *
++ * Properties:
++ *  - SplitMix64 hash on page number ((uintptr_t)addr >> 12)
++ *  - Power-of-2 capacity starting at 1024 slots, load factor strictly <= 0.70
++ *  - Linear probing + Knuth Algorithm R backward-shift deletion (0 tombstones)
++ *  - 0 per-mmap/munmap malloc()/free() after table reaches steady-state capacity
++ *  - Atomic entry count for lock-free empty-table fast-skip in drmNmxMunmap()
++ *
++ * Shared by xf86drm.c and standalone ASan/UBSan/TSan unit tests.
++ */
++#ifndef XF86DRM_NMX_MAPS_H
++#define XF86DRM_NMX_MAPS_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++
++#define NMX_MAPS_INIT_CAP 1024u
++
++struct nmx_map_id {
++    dev_t dev;
++    ino_t ino;
++    dev_t rdev;
++    mode_t mode_type;
++    off_t seek_tag;
++    uint32_t remote_minor;
++    int accmode;
++    uint8_t valid;
++};
++
++struct nmx_map_slot {
++    void *addr;     /* NULL == empty slot */
++    size_t length;
++    uint64_t gen;
++    int fd;
++    uint8_t unmapping; /* 1 while a drmNmxMunmap() owns this exact generation */
++    struct nmx_map_id id;
++};
++
++enum nmx_map_claim_status {
++    NMX_MAP_CLAIM_ABSENT = 0,
++    NMX_MAP_CLAIM_OK = 1,
++    NMX_MAP_CLAIM_BUSY = -1,
++};
++
++struct nmx_map_table {
++    struct nmx_map_slot *slots;
++    size_t cap;         /* power of 2, or 0 when unallocated */
++    size_t max_load;    /* floor(cap * 0.70) */
++    size_t count;       /* accessed atomically so empty-check needs no lock */
++    uint64_t next_gen;  /* monotonic generation incremented per insert under lock */
++};
++
++static inline uint64_t nmx_splitmix64(uint64_t x)
++{
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++
++static inline uint64_t nmx_hash_addr(const void *addr)
++{
++    return nmx_splitmix64((uint64_t)((uintptr_t)addr >> 12));
++}
++
++static inline size_t nmx_map_max_load(size_t cap)
++{
++    return (cap / 10u) * 7u + ((cap % 10u) * 7u) / 10u;
++}
++
++static inline size_t nmx_map_table_count_relaxed(const struct nmx_map_table *t)
++{
++    return __atomic_load_n(&t->count, __ATOMIC_ACQUIRE);
++}
++
++/* Caller must hold the protecting mutex. Grows to new_cap (power of 2). Returns 0 on success, -1 on ENOMEM. */
++static inline int nmx_map_table_rehash_locked(struct nmx_map_table *t, size_t new_cap)
++{
++    struct nmx_map_slot *new_slots;
++    struct nmx_map_slot *old_slots;
++    size_t old_cap, mask, i;
++
++    if (new_cap == 0 || (new_cap & (new_cap - 1u)) != 0 ||
++        new_cap > (SIZE_MAX / sizeof(*new_slots)))
++        return -1;
++
++    new_slots = (struct nmx_map_slot *)calloc(new_cap, sizeof(*new_slots));
++    if (new_slots == NULL)
++        return -1;
++
++    old_slots = t->slots;
++    old_cap = t->cap;
++    mask = new_cap - 1u;
++
++    for (i = 0; i < old_cap; i++) {
++        if (old_slots[i].addr != NULL) {
++            size_t idx = (size_t)nmx_hash_addr(old_slots[i].addr) & mask;
++            while (new_slots[idx].addr != NULL)
++                idx = (idx + 1u) & mask;
++            new_slots[idx] = old_slots[i];
++        }
++    }
++
++    free(old_slots);
++    t->slots = new_slots;
++    t->cap = new_cap;
++    t->max_load = nmx_map_max_load(new_cap);
++    return 0;
++}
++
++/* Caller must hold the protecting mutex. Inserts or updates addr -> (length, fd, id).
++ * Refuses to overwrite a slot currently claimed for unmapping (unmapping != 0).
++ * Returns 0 on success, -1 on invalid NULL addr, busy unmapping slot, or allocation failure. */
++static inline int nmx_map_table_insert_id_locked(struct nmx_map_table *t,
++                                                 void *addr,
++                                                 size_t length,
++                                                 int fd,
++                                                 const struct nmx_map_id *id)
++{
++    size_t cur_count, mask, idx;
++    uint64_t gen;
++
++    if (__builtin_expect(addr == NULL, 0))
++        return -1;
++
++    cur_count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
++    if (__builtin_expect(cur_count >= t->max_load, 0)) {
++        size_t new_cap = (t->cap == 0) ? (size_t)NMX_MAPS_INIT_CAP : (t->cap << 1);
++        if (new_cap <= t->cap || nmx_map_table_rehash_locked(t, new_cap) != 0)
++            return -1;
++    }
++
++    mask = t->cap - 1u;
++    idx = (size_t)nmx_hash_addr(addr) & mask;
++    for (;;) {
++        if (t->slots[idx].addr == NULL) {
++            gen = ++t->next_gen;
++            if (__builtin_expect(gen == 0, 0))
++                gen = ++t->next_gen;
++            t->slots[idx].addr = addr;
++            t->slots[idx].length = length;
++            t->slots[idx].gen = gen;
++            t->slots[idx].fd = fd;
++            t->slots[idx].unmapping = 0;
++            if (id)
++                t->slots[idx].id = *id;
++            else
++                memset(&t->slots[idx].id, 0, sizeof(t->slots[idx].id));
++            __atomic_store_n(&t->count, cur_count + 1u, __ATOMIC_RELEASE);
++            return 0;
++        }
++        if (__builtin_expect(t->slots[idx].addr == addr, 0)) {
++            if (__builtin_expect(t->slots[idx].unmapping != 0, 0))
++                return -1;
++            gen = ++t->next_gen;
++            if (__builtin_expect(gen == 0, 0))
++                gen = ++t->next_gen;
++            t->slots[idx].length = length;
++            t->slots[idx].gen = gen;
++            t->slots[idx].fd = fd;
++            t->slots[idx].unmapping = 0;
++            if (id)
++                t->slots[idx].id = *id;
++            else
++                memset(&t->slots[idx].id, 0, sizeof(t->slots[idx].id));
++            return 0;
++        }
++        idx = (idx + 1u) & mask;
++    }
++}
++
++/* Caller must hold the protecting mutex. Returns 1 if addr is present and currently
++ * claimed for unmapping (slot->unmapping != 0), 0 otherwise. */
++static inline int nmx_map_table_is_unmapping_locked(const struct nmx_map_table *t,
++                                                    const void *addr)
++{
++    size_t cur_count, mask, idx;
++
++    if (addr == NULL || t->slots == NULL)
++        return 0;
++    cur_count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
++    if (cur_count == 0)
++        return 0;
++
++    mask = t->cap - 1u;
++    idx = (size_t)nmx_hash_addr(addr) & mask;
++    for (;;) {
++        void *slot_addr = t->slots[idx].addr;
++        if (slot_addr == NULL)
++            return 0;
++        if (slot_addr == addr)
++            return t->slots[idx].unmapping != 0;
++        idx = (idx + 1u) & mask;
++    }
++}
++
++/* Caller must hold the protecting mutex. Atomically claims addr for unmapping by
++ * transitioning slot->unmapping from 0 to 1.
++ * Returns NMX_MAP_CLAIM_OK (1) if claimed (populating *entry_out),
++ * NMX_MAP_CLAIM_BUSY (-1) if another thread already claimed this generation, or
++ * NMX_MAP_CLAIM_ABSENT (0) if addr is not present. */
++static inline int nmx_map_table_claim_unmap_locked(struct nmx_map_table *t,
++                                                   const void *addr,
++                                                   struct nmx_map_slot *entry_out)
++{
++    size_t cur_count, mask, idx;
++
++    if (addr == NULL || t->slots == NULL)
++        return NMX_MAP_CLAIM_ABSENT;
++    cur_count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
++    if (cur_count == 0)
++        return NMX_MAP_CLAIM_ABSENT;
++
++    mask = t->cap - 1u;
++    idx = (size_t)nmx_hash_addr(addr) & mask;
++    for (;;) {
++        void *slot_addr = t->slots[idx].addr;
++        if (slot_addr == NULL)
++            return NMX_MAP_CLAIM_ABSENT;
++        if (slot_addr == addr) {
++            if (t->slots[idx].unmapping != 0)
++                return NMX_MAP_CLAIM_BUSY;
++            t->slots[idx].unmapping = 1;
++            if (entry_out)
++                *entry_out = t->slots[idx];
++            return NMX_MAP_CLAIM_OK;
++        }
++        idx = (idx + 1u) & mask;
++    }
++}
++
++/* Caller must hold the protecting mutex. Clears slot->unmapping = 0 if addr is
++ * still present with matching expected_gen. Returns 1 if cleared, 0 otherwise. */
++static inline int nmx_map_table_release_unmap_locked(struct nmx_map_table *t,
++                                                     const void *addr,
++                                                     uint64_t expected_gen)
++{
++    size_t cur_count, mask, idx;
++
++    if (addr == NULL || t->slots == NULL)
++        return 0;
++    cur_count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
++    if (cur_count == 0)
++        return 0;
++
++    mask = t->cap - 1u;
++    idx = (size_t)nmx_hash_addr(addr) & mask;
++    for (;;) {
++        void *slot_addr = t->slots[idx].addr;
++        if (slot_addr == NULL)
++            return 0;
++        if (slot_addr == addr) {
++            if (t->slots[idx].gen != expected_gen)
++                return 0;
++            t->slots[idx].unmapping = 0;
++            return 1;
++        }
++        idx = (idx + 1u) & mask;
++    }
++}
++
++/* Caller must hold the protecting mutex. Convenience wrapper without fd identity. */
++static inline int nmx_map_table_insert_locked(struct nmx_map_table *t,
++                                              void *addr,
++                                              size_t length,
++                                              int fd)
++{
++    return nmx_map_table_insert_id_locked(t, addr, length, fd, NULL);
++}
++
++/* Caller must hold the protecting mutex. Non-destructive full-entry lookup.
++ * Returns 1 if found, 0 if absent. */
++static inline int nmx_map_table_lookup_entry_locked(const struct nmx_map_table *t,
++                                                    const void *addr,
++                                                    struct nmx_map_slot *entry_out)
++{
++    size_t cur_count, mask, idx;
++
++    if (addr == NULL || t->slots == NULL)
++        return 0;
++    cur_count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
++    if (cur_count == 0)
++        return 0;
++
++    mask = t->cap - 1u;
++    idx = (size_t)nmx_hash_addr(addr) & mask;
++    for (;;) {
++        void *slot_addr = t->slots[idx].addr;
++        if (slot_addr == NULL)
++            return 0;
++        if (slot_addr == addr) {
++            if (entry_out)
++                *entry_out = t->slots[idx];
++            return 1;
++        }
++        idx = (idx + 1u) & mask;
++    }
++}
++
++/* Caller must hold the protecting mutex. Non-destructive lookup (for verification/tests).
++ * Returns 1 if found, 0 if absent. */
++static inline int nmx_map_table_lookup_locked(const struct nmx_map_table *t,
++                                              const void *addr,
++                                              size_t *length_out,
++                                              int *fd_out)
++{
++    struct nmx_map_slot entry;
++
++    if (!nmx_map_table_lookup_entry_locked(t, addr, &entry))
++        return 0;
++    if (length_out)
++        *length_out = entry.length;
++    if (fd_out)
++        *fd_out = entry.fd;
++    return 1;
++}
++
++/* Caller must hold the protecting mutex. Removes addr via Knuth Algorithm R
++ * backward-shift deletion (0 tombstones). When check_gen != 0, removes only if
++ * the slot's generation matches expected_gen (preventing stale unmaps from
++ * deleting a newly remapped VA). Returns 1 if removed, 0 if absent/mismatched. */
++static inline int nmx_map_table_remove_impl_locked(struct nmx_map_table *t,
++                                                   const void *addr,
++                                                   int check_gen,
++                                                   uint64_t expected_gen,
++                                                   size_t *length_out,
++                                                   int *fd_out)
++{
++    struct nmx_map_slot *slots;
++    size_t cur_count, mask, i, j;
++
++    if (addr == NULL || t->slots == NULL)
++        return 0;
++    cur_count = __atomic_load_n(&t->count, __ATOMIC_RELAXED);
++    if (cur_count == 0)
++        return 0;
++
++    slots = t->slots;
++    mask = t->cap - 1u;
++    i = (size_t)nmx_hash_addr(addr) & mask;
++    for (;;) {
++        void *slot_addr = slots[i].addr;
++        if (slot_addr == NULL)
++            return 0;
++        if (slot_addr == addr)
++            break;
++        i = (i + 1u) & mask;
++    }
++
++    if (check_gen && slots[i].gen != expected_gen)
++        return 0;
++
++    if (length_out)
++        *length_out = slots[i].length;
++    if (fd_out)
++        *fd_out = slots[i].fd;
++
++    slots[i].addr = NULL;
++    slots[i].unmapping = 0;
++    for (j = (i + 1u) & mask; slots[j].addr != NULL; j = (j + 1u) & mask) {
++        size_t k = (size_t)nmx_hash_addr(slots[j].addr) & mask;
++        if (((j - i) & mask) <= ((j - k) & mask)) {
++            slots[i] = slots[j];
++            slots[j].addr = NULL;
++            slots[j].unmapping = 0;
++            i = j;
++        }
++    }
++
++    __atomic_store_n(&t->count, cur_count - 1u, __ATOMIC_RELEASE);
++    return 1;
++}
++
++static inline int nmx_map_table_remove_if_gen_locked(struct nmx_map_table *t,
++                                                     const void *addr,
++                                                     uint64_t expected_gen)
++{
++    return nmx_map_table_remove_impl_locked(t, addr, 1, expected_gen, NULL, NULL);
++}
++
++static inline int nmx_map_table_remove_locked(struct nmx_map_table *t,
++                                              const void *addr,
++                                              size_t *length_out,
++                                              int *fd_out)
++{
++    return nmx_map_table_remove_impl_locked(t, addr, 0, 0, length_out, fd_out);
++}
++
++static inline void nmx_map_table_destroy(struct nmx_map_table *t)
++{
++    free(t->slots);
++    t->slots = NULL;
++    t->cap = 0;
++    t->max_load = 0;
++    __atomic_store_n(&t->count, 0u, __ATOMIC_RELEASE);
++}
++
++#endif /* XF86DRM_NMX_MAPS_H */

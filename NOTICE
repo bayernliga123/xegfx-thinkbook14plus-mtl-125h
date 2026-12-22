@@ -1,0 +1,67 @@
+XeGfx (ThinkBook 14+ 2024 / 125H Fork)
+Upstream copyright (c) 2026, watchthelight
+Fork additions copyright (c) 2026, bayernliga123
+
+This repository is a source-only fork of watchthelight-labs/WTLIntelGfx
+(v0.0.47, commit a3fd73ed68ae82af7d3c6a80ec4336507e944ed7). It keeps the
+upstream BSD 2-Clause license in LICENSE for the project's own code, and
+each component keeps the license of the code it came from.
+
+External third-party sources are not bundled in this repository: FreeBSD's
+drm-kmod, FreeBSD's LinuxKPI, the Linux DRM and i915 drivers, FreeBSD kernel
+headers, Intel linux-firmware blobs, NVIDIA open-gpu-kernel-modules headers,
+Mesa, libdrm, Vulkan-Headers, and FFmpeg. Fetch them separately under their
+own licenses.
+
+shim/gen holds headers generated from FreeBSD interface (*_if.m) files with
+FreeBSD's makeobjops.awk. They carry FreeBSD's BSD license.
+
+Headers in shim/include that override FreeBSD or LinuxKPI headers are
+written for XNU and may follow the shape of the files they replace; where
+they copy FreeBSD code, that code keeps its BSD license and copyright.
+
+Licenses by folder
+------------------
+
+  shim/, harness/, tools/, kext/, docs/,     BSD 2-Clause (LICENSE)
+  build/, config/
+  kexts/XeGfxIntelFB/                        BSD 2-Clause (upstream watchthelight
+                                             + fork additions)
+  xkpi/                                      per file, see xkpi/NOTICE.md
+                                             (MIT, BSD-2, PolyForm Noncommercial
+                                             1.0.0 for NullMoth dma-buf files)
+  plugin/, kexts/XeGfxAccel/,                PolyForm Noncommercial 1.0.0
+  kexts/XeGfxAGDC/, kexts/NMIntelFB/,        (licenses/PolyForm-Noncommercial-1.0.0.md;
+  kexts/NMTrust/, kexts/NMTrustList/         no commercial use, keep notices)
+  kexts/XeGfxAccel/accel/xeflip_core.h,      BSD 2-Clause foundation from
+  kexts/XeGfxAccel/accel/xeflip_glue.inc     samwu07/xegfx-thinkbook14plus-mtl
+                                             (integrated with PolyForm accel code)
+  translator/                                LGPL-3.0 (translator/LICENSE;
+                                             GPL-3.0 text in translator/COPYING)
+  video/xevdec/, video/xevenc/               BSD 2-Clause (note: build links
+                                             plugin/nvmtl_gpu_accounting.c under
+                                             PolyForm Noncommercial 1.0.0; xevdec
+                                             links FFmpeg libavcodec/libavutil
+                                             under LGPL/GPL when built)
+  userland/ scripts, tools, docs             BSD 2-Clause
+  userland/patches/*-macos.patch             PolyForm Noncommercial 1.0.0
+                                             (NullMoth Darwin patches, bf2dee3)
+  userland/patches/*-xegfx.patch             MIT (Mesa and libdrm)
+  userland/patches-fork/                     MIT (Mesa/libdrm fork changes) and
+                                             PolyForm Noncommercial 1.0.0
+                                             (NullMoth Darwin base patches)
+
+Credits
+-------
+
+- watchthelight-labs/WTLIntelGfx (v0.0.47, commit a3fd73e) for the XeGfx
+  kernel shim, i915 bring-up, XeGfxIntelFB, XeGfxAGDC, and userland scripts.
+- NullMoth Systems (nullmoth/nvidia-macos-driver, commit f9e3dd0 and bf2dee3)
+  for NVMTLDriver, XeGfxAccel/XeGfxAGDC base, NMTrust, and the shader
+  translator (fork of steelbrain's metal2vulkan).
+- samwu07/xegfx-thinkbook14plus-mtl for the zero-copy GGTT flip foundation
+  (xeflip_core.h and xeflip_glue.inc) on Meteor Lake 8086:7D55.
+
+XeGfxAccel compiles against headers from NVIDIA's open-gpu-kernel-modules
+(MIT, licenses/NVIDIA-open-gpu-kernel-modules-COPYING.txt). Mesa's license
+is in licenses/Mesa-license.rst.

@@ -1,0 +1,13 @@
+_XeVDecAV1_CreateInstance
+_XeVDecAVC3_CreateInstance
+_XeVDecDMB1_CreateInstance
+_XeVDecDVH1_CreateInstance
+_XeVDecDVHE_CreateInstance
+_XeVDecH264_CreateInstance
+_XeVDecHEV1_CreateInstance
+_XeVDecHEVC_CreateInstance
+_XeVDecJPEG_CreateInstance
+_XeVDecMPEG2_CreateInstance
+_XeVDecVP9_CreateInstance
+_XeVDec_Prewarm
+_XeVDec_RegisterAll

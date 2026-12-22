@@ -1,0 +1,4 @@
+_XeVEncH264_CreateInstance
+_XeVEncHEVC_CreateInstance
+_XeVEncAV1_CreateInstance
+_XeVEnc_RegisterAll
