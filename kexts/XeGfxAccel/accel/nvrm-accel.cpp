@@ -172,7 +172,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.21", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.22", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -202,6 +202,7 @@ static int gNvScanout = 0;
 static int gNvAperture = 0;
 static volatile SInt32 gDisplayModeChanging = 0;
 static volatile uint32_t gDisplayModeEpoch = 0;
+static uint32_t gSurfEnableEpoch;
 static volatile uint64_t gDisplayModeChangeStartNs = 0ull;
 static void nvDisplayModeWillChangeHook(void);
 static void nvDisplayModeDidChangeHook(void);
@@ -1089,6 +1090,10 @@ public:
     const OSSymbol *fSymScanout = nullptr;
 #ifdef NMX_XEGFX
     const OSSymbol *fSymHdmiFlip = nullptr;
+    void free() APPLE_KEXT_OVERRIDE {
+        OSSafeReleaseNULL(fSymHdmiFlip);
+        IOGraphicsAccelerator2::free();
+    }
     bool ensureHdmiFlipSym() {
         if (!fSymHdmiFlip) {
             const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_HDMI_FLIP);
@@ -2174,6 +2179,10 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn)
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id, bool hdmi = false, unsigned hdmiWaitMs = 70u);
+#ifdef NMX_XEGFX
+static bool nvSurfSnapshotReadyGen(uint32_t id, uint64_t *outGen);
+static bool nvSurfVerifyReadyGen(uint32_t id, uint64_t readyGen);
+#endif
 static void nvAccelIopHome(IOService *fb, unsigned head);
 #ifdef NMX_XEGFX
 // <wtl>
@@ -2596,8 +2605,12 @@ static void hdmiPresent(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService
         __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0) { live->release(); return; }
     unsigned head = 0;
     IOService *fb = live->pipeFramebuffer(pipe, &head);
-    if (fb == expected && head == 3 && gNvIop && hdmiFbOnline(fb))
-        nvPresentFrame(pipe, live, fb, head, s, nullptr, nullptr);
+    if (fb == expected && head == 3 && gNvIop) {
+        if (hdmiFbOnline(fb))
+            nvPresentFrame(pipe, live, fb, head, s, nullptr, nullptr);
+        else
+            __atomic_store_n(&gXeHdmiOnline, 0u, __ATOMIC_RELEASE);
+    }
     live->release();
 }
 #endif
@@ -2634,9 +2647,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 #endif
 #ifdef NMX_XEGFX
     if (head == 3 && fb->metaCast("XeGfxHDMIFramebuffer")) {
+        const bool onlineNow = hdmiFbOnline(fb);
+        if (!onlineNow)
+            __atomic_store_n(&gXeHdmiOnline, 0u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 ||
             __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 ||
-            !hdmiFbOnline(fb)) {
+            !onlineNow) {
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
         }
@@ -2657,6 +2673,15 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
 {
     const unsigned int origSid = s ? s->getSurfaceID() : 0u;
 #ifdef NMX_XEGFX
+    const uint32_t copyEpoch = __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE);
+    const uint32_t enableEpoch = __atomic_load_n(&gSurfEnableEpoch, __ATOMIC_ACQUIRE);
+    // Resource-only transactions can reach hdmiSyncEnter, but expose no SID or completion fence.
+    // Keep the previous HDMI frame instead of sampling an unfenced vm->fKva.
+    if (head == 3 && fb->metaCast("XeGfxHDMIFramebuffer") &&
+        (!origSid || HDMI_MODE_CHANGING())) {
+        OSAddAtomic64(1, &gHdmiDropped);
+        return kIOReturnSuccess;
+    }
     IOSurface *scaledComp = nullptr;
     if (s && head == 4) {
         scaledComp = nvXeScaleLookup(origSid);
@@ -2770,6 +2795,11 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height || !q.width) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
 #ifdef NMX_XEGFX
     if (hdmiHead) {
+        // A direct front-buffer copy cannot be rolled back after a failed verification.
+        if (!hdmiDoubleBuf) {
+            OSAddAtomic64(1, &gHdmiDropped);
+            return kIOReturnSuccess;
+        }
         if (q.pitch < 4ull * q.width || (q.pitch & 3u) != 0u ||
             (unsigned long long)q.height * q.pitch > q.actualSize)
             NVIOP_FAIL(kIOReturnOverrun, "hdmi scanout %ux%u pitch %u invalid for actualSize %llu", q.width, q.height, q.pitch, (unsigned long long)q.actualSize);
@@ -2783,6 +2813,30 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
 #ifdef NMX_XEGFX
     uint64_t hdmiStart = 0;
+    const uint32_t hdmiCopySid = (hdmiHead && s) ? (uint32_t)(origSid ? origSid : s->getSurfaceID()) : 0u;
+    uint64_t hdmiReadyGen = ~0ull;
+    struct HdmiCopyHoldGuard {
+        uint32_t sid;
+        void release() {
+            if (!sid) return;
+            const uint32_t held = sid;
+            sid = 0u;
+            xfHdmiCopyHoldClear(held);
+        }
+        ~HdmiCopyHoldGuard() { release(); }
+    } hdmiCopyHold = { 0u };
+    if (hdmiCopySid != 0u) {
+        xfHdmiCopyHoldSet(hdmiCopySid);
+        hdmiCopyHold.sid = hdmiCopySid;
+        // Publish gHdmiCopySid BEFORE snapshotting write-gen + !pending under gSurfPendLock:
+        // guarantees any racing producer either blocks in xfScanoutHoldWait or fails post-copy verify.
+        if (!nvSurfSnapshotReadyGen(hdmiCopySid, &hdmiReadyGen)) {
+            hdmiCopyHold.release();
+            OSAddAtomic64(1, &gCntHdmiCopyRaced);
+            OSAddAtomic64(1, &gHdmiDropped);
+            return kIOReturnSuccess;
+        }
+    }
 #endif
     if (head == 4 && w == 1920 && h == 1080 && pitch == 7680) OSAddAtomic64(1, &gPanel1080);
     if (w != q.width || h != q.height) {
@@ -2839,7 +2893,23 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
 #ifdef NMX_XEGFX
     if (head == 3) __asm__ __volatile__("sfence" ::: "memory");
     if (hdmiStart) OSAddAtomic64((SInt64)nvXeUs(hdmiStart), &gHdmiCopyUs);
+    if (hdmiCopyHold.sid != 0u) {
+        const bool copyClean = nvSurfVerifyReadyGen(hdmiCopySid, hdmiReadyGen);
+        hdmiCopyHold.release();
+        if (!copyClean) {
+            OSAddAtomic64(1, &gCntHdmiCopyRaced);
+            OSAddAtomic64(1, &gHdmiDropped);
+            return kIOReturnSuccess;
+        }
+    }
     if (hdmiDoubleBuf) {
+        if (!nvSurfGpuIsOn() ||
+            __atomic_load_n(&gSurfEnableEpoch, __ATOMIC_ACQUIRE) != enableEpoch ||
+            !hdmiCopyCurrent(copyEpoch)) {
+            OSAddAtomic64(1, &gCntHdmiCopyRaced);
+            OSAddAtomic64(1, &gHdmiDropped);
+            return kIOReturnSuccess;
+        }
         if (hdmiGuard.commit() == kIOReturnSuccess) {
             OSAddAtomic64(1, &hdmiFlips);
         } else {
@@ -3061,6 +3131,9 @@ struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int firstSeq;
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static volatile uint32_t gSurfPendActive;
+#ifdef NMX_XEGFX
+static XfSurfWriteGenTable gSurfWriteGen;
+#endif
 struct NVSurfPurged { unsigned int id; unsigned int firstSeq; unsigned int maxSeq; };
 static NVSurfPurged gSurfPurged[32];
 static unsigned int gSurfPurgedNext;
@@ -3186,6 +3259,9 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
             if (gSurfPend[slot].ownerToken == 0ull)
                 gSurfPend[slot].ownerToken = ownerToken;
         }
+#ifdef NMX_XEGFX
+        (void)xfSurfWriteGenBump(&gSurfWriteGen, (uint32_t)id);
+#endif
         const unsigned int nextSeq = ++gSurfPendSeq;
         if (wasEmpty)
             gSurfPend[slot].firstSeq = nextSeq;
@@ -3224,6 +3300,38 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
     }
     return true;
 }
+#ifdef NMX_XEGFX
+static bool nvSurfSnapshotReadyGen(uint32_t id, uint64_t *outGen)
+{
+    if (!outGen || !id || !nvSurfGpuIsOn()) return false;
+    IOLock *l = nvSurfLock();
+    if (!l) return false;
+    IOLockLock(l);
+    for (unsigned i = 0; i < 32; i++) {
+        if (gSurfPend[i].id == id) {
+            IOLockUnlock(l);
+            return false;
+        }
+    }
+    *outGen = xfSurfWriteGenSnapshot(&gSurfWriteGen, id);
+    IOLockUnlock(l);
+    return true;
+}
+static bool nvSurfVerifyReadyGen(uint32_t id, uint64_t readyGen)
+{
+    if (readyGen == ~0ull || !id || !nvSurfGpuIsOn()) return false;
+    IOLock *l = gSurfPendLock;
+    if (!l) return false;
+    IOLockLock(l);
+    int pendingNow = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        if (gSurfPend[i].id == id) { pendingNow = 1; break; }
+    }
+    const int ok = xfSurfWriteGenVerify(&gSurfWriteGen, id, readyGen, pendingNow);
+    IOLockUnlock(l);
+    return ok != 0;
+}
+#endif
 static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
 {
     if (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0) return false;
@@ -3421,7 +3529,8 @@ static void nvDisplayModeWillChangeHook(void)
 #ifdef NMX_XEGFX
     nvXeForeignWakeWaiters();
     xfScanoutHoldClear();
-    (void)hdmiDrain(false);
+    xfHdmiCopyHoldWake();
+    if (!hdmiDrain(false)) ALOG("HDMI drain timed out, leaving SID release to copy guard");
     xfAsyncDrain(true);
     if (IOLock *l = gXfLock) {
         NVAccel *a = NVAccel::retainLive();
@@ -3482,7 +3591,8 @@ static void nvXeAccelWillSleep(void *accel, const char *why)
         IOLockUnlock(l);
     }
     nvXeForeignWakeWaiters();
-    (void)hdmiDrain(false);
+    xfHdmiCopyHoldWake();
+    if (!hdmiDrain(false)) ALOG("HDMI drain timed out, leaving SID release to copy guard");
     NVAccel *live = a ? nullptr : NVAccel::retainLive();
     nvXeFlipOnSleep(a ? a : live);
     if (live) live->release();
@@ -3506,9 +3616,11 @@ static void nvXeAccelDidWake(void *accel, const char *why, bool markRebind, bool
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfGpuOn, 0, "1 = WindowServer swaps wait for GPU completion here (same value as nvaccel_surface_gpu_on)");
 static int nvsurfgpu_on_sysctl SYSCTL_HANDLER_ARGS
 {
-    int v = gSurfGpuOn;
+    int v = nvSurfGpuIsOn();
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
+    // Invalidate copies spanning an off/on cycle even when verification sees marks enabled.
+    if (v && !nvSurfGpuIsOn()) __atomic_add_fetch(&gSurfEnableEpoch, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gSurfGpuOn, v ? 1 : 0, __ATOMIC_RELEASE);
     if (!v) {
         if (gSurfPendLock) {
@@ -3519,6 +3631,7 @@ static int nvsurfgpu_on_sysctl SYSCTL_HANDLER_ARGS
         }
 #ifdef NMX_XEGFX
         xfScanoutHoldClear();
+        xfHdmiCopyHoldWake();
 #endif
     }
     return 0;
@@ -3529,7 +3642,7 @@ SYSCTL_PROC(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLTYPE_INT | CTLFLAG_RW |
 // autoarm: marks off, matching the WSMARK=0 desktop this machine runs (desktop-on.sh step 4a as a sysctl write).
 static void nvApplyAutoMarks(void)
 {
-    if (gSurfGpuOn) { gSurfGpuOn = 0; ALOG("autoarm: WindowServer completion marks OFF (gSurfGpuOn=0, boot-arg nvaccel_autoarm=1)"); }
+    if (__atomic_exchange_n(&gSurfGpuOn, 0, __ATOMIC_ACQ_REL)) { ALOG("autoarm: WindowServer completion marks OFF (gSurfGpuOn=0, boot-arg nvaccel_autoarm=1)"); }
 }
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");

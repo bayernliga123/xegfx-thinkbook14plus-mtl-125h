@@ -3146,6 +3146,10 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             t->_surfSynced = YES;
             const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
             void *base = IOSurfaceGetBaseAddress(surf);
+            if (!base && IOSurfaceLock(surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+                base = IOSurfaceGetBaseAddress(surf);
+                IOSurfaceUnlock(surf, kIOSurfaceLockAvoidSync, NULL);
+            }
             if (base && row >= (size_t)w * 4u && (row & 3u) == 0 && sh >= h
                 && !nvmtl_vk_surface_host_import(base, IOSurfaceGetAllocSize(surf), &t->_hostBuf)) {
                 t->_hostState = 1;

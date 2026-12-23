@@ -206,7 +206,7 @@ static void test_vbl_sleep_s0ix_frmcount_reset_and_rebase(void)
 static void test_r58_source_contracts(void)
 {
     char *fb = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
-    assert(strstr(fb, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.42\"") != nullptr);
+    assert(strstr(fb, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.47\"") != nullptr);
     assert(strstr(fb, "#include \"DisplayWakeLogic.hpp\"") != nullptr);
     assert(strstr(fb, "attribute == kIOPowerStateAttribute || attribute == kIOPowerAttribute") != nullptr);
     assert(strstr(fb, "const bool wasPowerOff = fPipeAPowerOff;") != nullptr);
@@ -235,7 +235,7 @@ static void test_r58_source_contracts(void)
     free(hdmi);
 
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.42</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.47</string>") != nullptr);
     free(plist);
 
     printf("PASS: test_r58_source_contracts\n");
@@ -247,6 +247,6 @@ int main(void)
     test_backlight_lockout_and_pwm_recovery();
     test_vbl_sleep_s0ix_frmcount_reset_and_rebase();
     test_r58_source_contracts();
-    printf("ALL XeGfxIntelFB 0.9.42 WAKE TESTS PASSED\n");
+    printf("ALL XeGfxIntelFB 0.9.47 WAKE TESTS PASSED\n");
     return 0;
 }

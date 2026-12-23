@@ -51,13 +51,14 @@ struct DoubleSurface {
             }
             s.ownsMem = true;
             s.borrowedBase = false;
-            s.map = s.mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+            // Map WB (kIOMapDefaultCache) matching XNU physmap (zero PAT WC/WB alias) and drain via CLWB+SFENCE.
+            s.map = s.mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
             if (s.map) s.ownsMap = true;
             if (!s.map || s.map->getLength() < bytes || !s.map->getVirtualAddress()) return false;
         }
 
         bzero((void *)s.map->getVirtualAddress(), bytes);
-        __asm__ __volatile__("sfence" ::: "memory");
+        XifbCache::flushRange((void *)s.map->getVirtualAddress(), bytes);
 
         s.pages = pages;
         s.saved = (uint64_t *)IOMalloc(pages * sizeof(uint64_t));
@@ -182,6 +183,93 @@ struct HdmiManager {
     IOLock *hwLock = nullptr;
     IOLock *wakeLock = nullptr;
     int wakeEvent = 0;
+    bool wakePending = false;
+    IOLock *gmbusLock = nullptr;
+    IOLock *hdcpLock = nullptr;
+    IOService *resident = nullptr;
+    bool noHdcp = false;
+    uint64_t hdcpGen = 0;
+    HdmiHdcp::Machine hdcp;
+
+    static uint64_t nowMs(void *) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns / 1000000u;
+    }
+
+    static int gscCall(void *ctx, XgHdcpGscReq *req) {
+        auto *mgr = static_cast<HdmiManager *>(ctx);
+        if (!mgr->resident) {
+            OSDictionary *match = IOService::serviceMatching("XeGfxResident");
+            if (!match) return -1;
+            OSIterator *it = IOService::getMatchingServices(match);
+            match->release();
+            if (!it) return -1;
+            mgr->resident = OSDynamicCast(IOService, it->getNextObject());
+            if (mgr->resident) mgr->resident->retain();
+            it->release();
+            if (!mgr->resident) return -1;
+        }
+        IOReturn rc = mgr->resident->callPlatformFunction("XeGfxHdcpGsc", false, req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnOffline || rc == kIOReturnNotAttached || rc == kIOReturnUnsupported) {
+            OSSafeReleaseNULL(mgr->resident);
+            return -1;
+        }
+        return rc == kIOReturnSuccess ? req->status : -1;
+    }
+
+    void publishHdcp() {
+        fb->setProperty("XIFBHDCPState", (unsigned long long)hdcp.state, 32);
+        fb->setProperty("XIFBHDCPType", (unsigned long long)hdcp.type, 32);
+        fb->setProperty("XIFBHDCPFwStatus", (unsigned long long)hdcp.fwStatus, 32);
+    }
+
+    // Strict lock order: hwLock -> hdcpLock -> gmbusLock.
+    void stopHdcpLocked() {
+        const uint64_t nextGen = __atomic_add_fetch(&hdcpGen, 1u, __ATOMIC_RELEASE);
+        IOLockLock(hdcpLock);
+        hdcp.startGen = nextGen;
+        if (!noHdcp && hdcp.state != HdmiHdcp::Disabled) {
+            (void)hdcp.stop();
+        }
+        hdcp.state = HdmiHdcp::Disabled;
+        hdcp.type = 0;
+        hdcp.fwStatus = 0;
+        hdcp.failCount = 0;
+        hdcp.due = 0;
+        if (!noHdcp) publishHdcp();
+        IOLockUnlock(hdcpLock);
+    }
+
+    void abortHdcpDeadBusLocked() {
+        const uint64_t nextGen = __atomic_add_fetch(&hdcpGen, 1u, __ATOMIC_RELEASE);
+        IOLockLock(hdcpLock);
+        hdcp.session = false;
+        hdcp.signalling = false;
+        hdcp.encryption = false;
+        hdcp.chicken = false;
+        hdcp.startGen = nextGen;
+        hdcp.state = HdmiHdcp::Disabled;
+        hdcp.type = 0;
+        hdcp.fwStatus = 0;
+        hdcp.failCount = 0;
+        hdcp.due = 0;
+        if (!noHdcp) publishHdcp();
+        IOLockUnlock(hdcpLock);
+    }
+
+    uint64_t serviceHdcp() {
+        uintptr_t limit = 7;
+        fb->getAttribute(kIOFBLimitHDCPAttribute, &limit);
+        const auto prev = hdcp.state;
+        const auto fw = hdcp.fwStatus;
+        const auto type = hdcp.type;
+        hdcp.step(false, (unsigned)limit);
+        if (prev != hdcp.state || fw != hdcp.fwStatus || type != hdcp.type) publishHdcp();
+        return hdcp.state == HdmiHdcp::Disabled || hdcp.state == HdmiHdcp::Unsupported ?
+               ~uint64_t(0) : hdcp.due;
+    }
+
     volatile bool stopping = false;
     volatile bool threadRunning = false;
     bool quarantined = false;
@@ -201,6 +289,17 @@ struct HdmiManager {
     unsigned lastEdidLen = 0u;
     ModeTiming parsedModes[kMaxModes] = {};
     unsigned parsedModeCount = 0u;
+    SinkCaps sinkCaps = {};
+    bool scdcActive = false;
+
+    bool setScdcLocked(bool enable) {
+        if (!gmbusLock) return false;
+        IOLockLock(gmbusLock);
+        const bool ok = setSinkScrambling(enable);
+        IOLockUnlock(gmbusLock);
+        scdcActive = enable || !ok;
+        return ok;
+    }
 
     struct PendingPublish {
         bool valid = false;
@@ -225,6 +324,7 @@ struct HdmiManager {
         if (!wakeLock) return;
         IOLockLock(wakeLock);
         monitorSleeping = sleeping;
+        wakePending = true;
         IOLockWakeup(wakeLock, (event_t)&wakeEvent, true);
         IOLockUnlock(wakeLock);
     }
@@ -233,6 +333,7 @@ struct HdmiManager {
         if (!d3DeferredCleanup || mmioBusDead()) return;
         bool engOk = true;
         if (engine.hasActiveStages()) {
+            stopHdcpLocked();
             engOk = engine.tearDown(true);
             if (!engOk && !mmioBusDead()) {
                 const bool hwAlreadyOff =
@@ -240,7 +341,11 @@ struct HdmiManager {
                     (xr(0x711acu) & ~0xfffu) != kExternalSlot0 &&
                     (xr(0x711acu) & ~0xfffu) != kExternalSlot1;
                 if (hwAlreadyOff) {
+                    const auto audio = engine.savedAudio;
+                    const bool dirty = engine.stAudioDirty;
                     engine = LinkEngine{};
+                    engine.savedAudio = audio;
+                    engine.stAudioDirty = dirty;
                     engine.savedTimers[0] = 0x100u;
                     engine.savedTimers[1] = 0x100u;
                     engine.plane.curFrameMs = 17u;
@@ -263,19 +368,39 @@ struct HdmiManager {
     void wakeMonitor() {
         if (!wakeLock) return;
         IOLockLock(wakeLock);
+        wakePending = true;
         IOLockWakeup(wakeLock, (event_t)&wakeEvent, true);
         IOLockUnlock(wakeLock);
     }
 
     void publishDiagLocked(unsigned outcome) {
         if (!panel) return;
+        const bool alive = !mmioBusDead();
+        const uint32_t f = alive ? xr(fuse) : 0xffffffffu;
+        const bool pw2Up = alive && f != 0xffffffffu && ((f & (1u << 25)) != 0u);
+        const bool pwBUp = alive && f != 0xffffffffu && ((f & (1u << 20)) != 0u);
         unsigned trace[] = {
             outcome, engine.wells.initial, engine.wells.acquired, engine.wells.finalState,
             engine.failedStep, engine.failedReg, engine.failedGot, engine.plane.live,
-            engine.plane.restored, xr(power), xr(0x4438cu), engine.cleanupFlags,
-            engine.activePclkKhz, (unsigned)sm.state, quarantined ? 1u : 0u
+            engine.plane.restored, alive ? xr(power) : 0xffffffffu, alive ? xr(0x4438cu) : 0xffffffffu,
+            engine.cleanupFlags, engine.activePclkKhz, (unsigned)sm.state, quarantined ? 1u : 0u,
+            alive ? xr(0x44418u) : 0xffffffffu,        // GEN8_DE_PIPE_IIR(PIPE_B), bit 31 = FIFO underrun
+            pwBUp ? xr(0x7103cu) : (alive ? 0u : 0xffffffffu) // PIPE_MBUS_DBOX_CTL_B (PW_B gated)
         };
         panel->setProperty("XIFBHDMIBPlane", trace, sizeof(trace));
+        unsigned aud[] = {
+            engine.isAudioReady() ? 1u : 0u,
+            sinkCaps.hasBasicAudio ? 1u : 0u,
+            pw2Up ? xr(audTsCdclkM) : (alive ? 0u : 0xffffffffu),
+            pw2Up ? xr(audTsCdclkN) : (alive ? 0u : 0xffffffffu),
+            pw2Up ? xr(audFreqCntrl) : (alive ? 0u : 0xffffffffu),
+            alive ? xr(audPinBufCtl) : 0xffffffffu,
+            pw2Up ? xr(audPinEldCpVld) : (alive ? 0u : 0xffffffffu),
+            pw2Up ? xr(audCfgB) : (alive ? 0u : 0xffffffffu),
+            pw2Up ? xr(audMCtsEnableB) : (alive ? 0u : 0xffffffffu),
+            pw2Up ? xr(audDipEldCtrlB) : (alive ? 0u : 0xffffffffu)
+        };
+        panel->setProperty("XIFBHDMIBAudio", aud, sizeof(aud));
     }
 
     void releaseIdleBootWellsLocked() {
@@ -312,7 +437,7 @@ struct HdmiManager {
         if (hwLock) {
             IOLockLock(hwLock);
             if (!stopping && pub.seq == publishSeq && sm.state == LinkState::Connected && !quarantined) {
-                fb->markOnlineGate(pub.activeIdx);
+                fb->markOnlineGate(pub.activeIdx, engine.isAudioReady());
                 enabledOnline = true;
             }
             IOLockUnlock(hwLock);
@@ -328,9 +453,21 @@ struct HdmiManager {
 
         uint8_t sink[kMaxEdidBytes] = {};
         unsigned edidLen = 0u;
+        IOLockLock(gmbusLock);
         Result er = readEdid(sink, sizeof(sink), edidLen);
+        IOLockUnlock(gmbusLock);
+        if ((er == Busy || er == BusError) && connected()) {
+            IOSleep(50);
+            IOLockLock(gmbusLock);
+            er = readEdid(sink, sizeof(sink), edidLen);
+            IOLockUnlock(gmbusLock);
+        }
         if (panel) panel->setProperty("XIFBHDMIBStatus", (unsigned long long)er, 32);
         if (er != Ok || edidLen < 128u) {
+            if (panel) {
+                unsigned gmb[] = {xr(ctl), xr(cmd), xr(status), xr(ctl + 16u), xr(ctl + 32u), xr(gpio)};
+                panel->setProperty("XIFBHDMIBGmbus", gmb, sizeof(gmb));
+            }
             releaseIdleBootWellsLocked();
             publishDiagLocked(1u);
             return false;
@@ -339,7 +476,8 @@ struct HdmiManager {
 
         ModeTiming rawModes[kMaxModes] = {};
         unsigned rawDef = 0u;
-        const unsigned rawCount = parseEdidModes(sink, edidLen, rawModes, kMaxModes, &rawDef);
+        SinkCaps caps = {};
+        const unsigned rawCount = parseEdidModes(sink, edidLen, rawModes, kMaxModes, &rawDef, &caps);
 
         // Filter modes strictly against immutable contiguous aperture capacity so pixel geometry <= aperture.
         ModeTiming modes[kMaxModes] = {};
@@ -358,22 +496,54 @@ struct HdmiManager {
             return false;
         }
         if (defIdx >= mcount) defIdx = 0u;
+
+        if (!caps.scdc) scdcActive = false; // A replacement legacy sink cannot accept SCDC cleanup.
+        auto tryCandidate = [&](unsigned idx) -> unsigned {
+            const ModeTiming &cand = modes[idx];
+            const bool wantHighTmds = caps.hasHdmi && caps.scdc && cand.pclkKhz > 340000u;
+            if ((wantHighTmds || scdcActive) && !setScdcLocked(wantHighTmds)) return 4u;
+            if (!surface.prepareAndBind(cand, fb)) {
+                if (wantHighTmds && connected()) (void)setScdcLocked(false);
+                if (surface.pinned) quarantined = true;
+                else releaseIdleBootWellsLocked();
+                return 3u;
+            }
+            if (!engine.bringUp(cand, kExternalSlot0, caps.hasHdmi, wantHighTmds, &caps)) {
+                if (wantHighTmds && connected()) (void)setScdcLocked(false);
+                const bool keepPinned = engine.hasActiveStages() || (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u);
+                if (!surface.release(keepPinned) || keepPinned) quarantined = true;
+                else releaseIdleBootWellsLocked();
+                return 4u;
+            }
+            return 0u;
+        };
+
+        unsigned failCode = tryCandidate(defIdx);
+        if (failCode != 0u && modes[defIdx].pclkKhz > 340000u &&
+            !quarantined && !surface.pinned && !engine.hasActiveStages() && connected()) {
+            // Safe fallback to best <= 300 MHz mode if 4K60 SCDC/link bring-up fails.
+            unsigned fbIdx = mcount;
+            uint64_t bestPx50 = 0u, bestPxAny = 0u;
+            unsigned fbIdxAny = mcount;
+            for (unsigned i = 0; i < mcount; ++i) {
+                if (modes[i].pclkKhz > 300000u) continue;
+                const uint64_t px = (uint64_t)modes[i].hActive * (uint64_t)modes[i].vActive;
+                if (modes[i].refreshMilliHz >= 50000u && px > bestPx50) { bestPx50 = px; fbIdx = i; }
+                if (px > bestPxAny) { bestPxAny = px; fbIdxAny = i; }
+            }
+            if (fbIdx == mcount) fbIdx = fbIdxAny;
+            if (fbIdx < mcount) {
+                defIdx = fbIdx;
+                failCode = tryCandidate(defIdx);
+            }
+        }
+        if (failCode != 0u) {
+            publishDiagLocked(failCode);
+            return false;
+        }
         for (unsigned i = 0; i < mcount; ++i) modes[i].preferred = (i == defIdx) ? 1u : 0u;
         const ModeTiming &chosen = modes[defIdx];
-
-        if (!surface.prepareAndBind(chosen, fb)) {
-            if (surface.pinned) quarantined = true;
-            else releaseIdleBootWellsLocked();
-            publishDiagLocked(3u);
-            return false;
-        }
-        if (!engine.bringUp(chosen, kExternalSlot0)) {
-            const bool keepPinned = engine.hasActiveStages() || (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u);
-            if (!surface.release(keepPinned) || keepPinned) quarantined = true;
-            else releaseIdleBootWellsLocked();
-            publishDiagLocked(4u);
-            return false;
-        }
+        sinkCaps = caps;
 
         bcopy(sink, lastEdid, edidLen);
         lastEdidLen = edidLen;
@@ -409,10 +579,15 @@ struct HdmiManager {
         pubOut = {};
         if (!fb) return;
 
+        const bool busDeadBefore = mmioBusDead();
+        if (busDeadBefore) abortHdcpDeadBusLocked();
+        else stopHdcpLocked();
+
         if (!fb->beginOfflineDrain()) {
             surface.pinned = true;
             quarantined = true;
             ++publishSeq;
+            sinkCaps = {};
             fb->finishOfflineSlots();
             publishDiagLocked(0x300u);
             pubOut.valid = true;
@@ -422,10 +597,12 @@ struct HdmiManager {
             return;
         }
 
-        const bool busDeadBefore = mmioBusDead();
         bool engOk = true;
         if (!busDeadBefore && engine.hasActiveStages()) {
             engOk = engine.tearDown(releaseBootWells);
+        }
+        if (!busDeadBefore && !mmioBusDead() && scdcActive && connected()) {
+            (void)setScdcLocked(false);
         }
         if (busDeadBefore || mmioBusDead()) {
             // GFX0 is in PCI D3/DC6 (BAR0 reads 0xffffffff): keep DMA pinned temporarily and finish
@@ -438,6 +615,7 @@ struct HdmiManager {
                 quarantined = false;
             }
             ++publishSeq;
+            sinkCaps = {};
             fb->finishOfflineSlots();
             publishDiagLocked(d3DeferredCleanup ? 0x200u : 0u);
             pubOut.valid = true;
@@ -455,6 +633,7 @@ struct HdmiManager {
         else { quarantined = false; d3DeferredCleanup = false; }
 
         ++publishSeq;
+        sinkCaps = {};
         fb->finishOfflineSlots();
         publishDiagLocked(quarantined ? 0x100u : 0u);
         pubOut.valid = true;
@@ -481,6 +660,8 @@ struct HdmiManager {
         const unsigned prevIdx = fb->currentModeIdx();
         const ModeTiming prevMode = prevIdx < parsedModeCount ? parsedModes[prevIdx] : target;
 
+        stopHdcpLocked();
+        wakeMonitor();
         sm.state = LinkState::ModeSwitching;
         if (!fb->beginModeSwitchDrain()) {
             surface.pinned = true;
@@ -495,6 +676,7 @@ struct HdmiManager {
         }
 
         const bool engDownOk = engine.tearDown(false);
+        if (scdcActive && connected()) (void)setScdcLocked(false);
         const bool keepPinned = !engDownOk || engine.hasActiveStages() ||
                                 (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u);
         if (keepPinned || !surface.release(false)) {
@@ -509,8 +691,12 @@ struct HdmiManager {
             return false;
         }
 
-        bool ok = surface.prepareAndBind(target, fb) && engine.bringUp(target, kExternalSlot0);
+        const bool wantHighTmds = sinkCaps.hasHdmi && sinkCaps.scdc && target.pclkKhz > 340000u;
+        bool ok = ((!wantHighTmds && !scdcActive) || setScdcLocked(wantHighTmds)) &&
+                  surface.prepareAndBind(target, fb) &&
+                  engine.bringUp(target, kExternalSlot0, sinkCaps.hasHdmi, wantHighTmds, &sinkCaps);
         if (!ok) {
+            if (scdcActive && connected()) (void)setScdcLocked(false);
             const bool failPin = engine.hasActiveStages() || (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u);
             if (!surface.release(failPin) || failPin) {
                 quarantined = true;
@@ -522,17 +708,22 @@ struct HdmiManager {
                 commitPublishUnlocked(pub);
                 return false;
             }
-            if (connected() && surface.prepareAndBind(prevMode, fb) && engine.bringUp(prevMode, kExternalSlot0)) {
+            const bool prevHighTmds = sinkCaps.hasHdmi && sinkCaps.scdc && prevMode.pclkKhz > 340000u;
+            if (connected() && ((!prevHighTmds && !scdcActive) || setScdcLocked(prevHighTmds)) &&
+                surface.prepareAndBind(prevMode, fb) &&
+                engine.bringUp(prevMode, kExternalSlot0, sinkCaps.hasHdmi, prevHighTmds, &sinkCaps)) {
                 fb->bindActiveSlots(
                     prevMode,
                     surface.slots[0].mem, surface.slots[0].map,
                     surface.slots[1].mem, surface.slots[1].map,
                     surface.frameBytes);
-                fb->markOnlineGate(prevIdx);
+                fb->markOnlineGate(prevIdx, engine.isAudioReady());
                 sm.onBringUpResult(true, xr(0x71040u));
+                publishDiagLocked(0u);
                 IOLockUnlock(hwLock);
                 return false;
             }
+            if (scdcActive && connected()) (void)setScdcLocked(false);
             const bool rbPin = engine.hasActiveStages() || (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u);
             if (!surface.release(rbPin) || rbPin) quarantined = true;
             else releaseIdleBootWellsLocked();
@@ -550,12 +741,13 @@ struct HdmiManager {
             surface.slots[0].mem, surface.slots[0].map,
             surface.slots[1].mem, surface.slots[1].map,
             surface.frameBytes);
-        fb->markOnlineGate(newModeIdx);
+        fb->markOnlineGate(newModeIdx, engine.isAudioReady());
         sm.onBringUpResult(true, xr(0x71040u));
         if (panel) {
             unsigned state[] = {xr(power), xr(0x711acu), xr(pipeB), xr(portB), xr(0x71040u), target.hActive, target.vActive, target.pclkKhz};
             panel->setProperty("XIFBHDMIBDesktop", state, sizeof(state));
         }
+        publishDiagLocked(0u);
         switched = true;
         IOLockUnlock(hwLock);
         return switched;
@@ -575,6 +767,7 @@ struct HdmiManager {
                 if (act.doTearDown || engine.hasActiveStages()) {
                     tearDownLocked(true, act.notifyDisconnect, pub);
                 } else {
+                    stopHdcpLocked();
                     releaseIdleBootWellsLocked();
                 }
             } else {
@@ -592,6 +785,7 @@ struct HdmiManager {
                 if (act.doTearDown || engine.hasActiveStages()) {
                     tearDownLocked(true, act.notifyDisconnect, pub);
                 } else {
+                    stopHdcpLocked();
                     releaseIdleBootWellsLocked();
                 }
             } else {
@@ -614,11 +808,14 @@ struct HdmiManager {
 
     static void monitorThread(void *arg) {
         auto *mgr = static_cast<HdmiManager *>(arg);
+        uint64_t nextPoll = 0;
         while (!mgr->stopping) {
             PendingPublish pub;
             IOLockLock(mgr->hwLock);
             // Skip ALL MMIO reads while Sleeping or quarantined (preserves PC10=99%).
-            if (!mgr->stopping && gRegs && mgr->sm.state != LinkState::Sleeping) {
+            const bool awake = !mgr->stopping && gRegs && mgr->sm.state != LinkState::Sleeping;
+            // HDCP's 1 ms polls must not advance the HPD debounce or frame-stall counters.
+            if (awake && nowMs(nullptr) >= nextPoll) {
                 if (mgr->d3DeferredCleanup && !mgr->mmioBusDead()) {
                     mgr->finishD3DeferredCleanupLocked();
                 }
@@ -635,24 +832,36 @@ struct HdmiManager {
                     }
                 }
             }
+            const uint64_t now = nowMs(nullptr);
+            if (now >= nextPoll) {
+                const bool idle = mgr->sm.state == LinkState::Disconnected &&
+                    !mgr->sm.retryCooldown && !mgr->sm.hpdHighStreak;
+                nextPoll = now + (idle ? 1000u : 100u);
+            }
+            const bool run = awake && !mgr->noHdcp && !mgr->quarantined && !mgr->d3DeferredCleanup &&
+                mgr->sm.state == LinkState::Connected && mgr->engine.isUp() && connected();
+            if (run) IOLockLock(mgr->hdcpLock);
             IOLockUnlock(mgr->hwLock);
-
+            uint64_t next = nextPoll;
+            if (run) {
+                uint64_t due = mgr->serviceHdcp();
+                IOLockUnlock(mgr->hdcpLock);
+                if (due < next) next = due;
+            }
             mgr->commitPublishUnlocked(pub);
 
             IOLockLock(mgr->wakeLock);
-            if (!mgr->stopping) {
+            if (!mgr->stopping && !mgr->wakePending) {
                 if (mgr->monitorSleeping) {
                     IOLockSleep(mgr->wakeLock, (event_t)&mgr->wakeEvent, THREAD_UNINT);
                 } else {
-                    const uint32_t pollMs =
-                        (mgr->sm.state == LinkState::Disconnected &&
-                         mgr->sm.retryCooldown == 0u &&
-                         mgr->sm.hpdHighStreak == 0u) ? 1000u : 100u;
                     uint64_t dl = 0;
-                    clock_interval_to_deadline(pollMs, kMillisecondScale, &dl);
-                    IOLockSleepDeadline(mgr->wakeLock, (event_t)&mgr->wakeEvent, dl, THREAD_UNINT);
+                    nanoseconds_to_absolutetime(next * 1000000ull, &dl);
+                    if (dl > mach_absolute_time())
+                        IOLockSleepDeadline(mgr->wakeLock, (event_t)&mgr->wakeEvent, dl, THREAD_UNINT);
                 }
             }
+            mgr->wakePending = false;
             IOLockUnlock(mgr->wakeLock);
         }
         IOLockLock(mgr->wakeLock);
@@ -692,6 +901,7 @@ struct HdmiManager {
         }
         commitPublishUnlocked(pub);
 
+        OSSafeReleaseNULL(resident);
         if (quarantined || surface.pinned) return false;
 
         if (fb) {
@@ -703,25 +913,55 @@ struct HdmiManager {
             fb = nullptr;
         }
         if (wakeLock) { IOLockFree(wakeLock); wakeLock = nullptr; }
+        if (hdcpLock) { IOLockFree(hdcpLock); hdcpLock = nullptr; }
         if (hwLock)   { IOLockFree(hwLock);   hwLock = nullptr; }
         OSSafeReleaseNULL(panel);
         OSSafeReleaseNULL(gpu);
         return true;
     }
 
-    bool startManager(IOService *ownerPanel, IOService *providerGpu) {
+    bool startManager(IOService *ownerPanel, IOService *providerGpu, IOLock *busLock) {
         if (!ownerPanel || !providerGpu || !gRegs) return false;
         ownerPanel->retain();
         providerGpu->retain();
         panel = ownerPanel;
         gpu = providerGpu;
+        noHdcp = PE_parse_boot_argn("-xifbnohdcp", nullptr, 0);
+        hdcp.host = {
+            this,
+            [](void *ctx, uint8_t r, uint8_t *p, uint32_t n) {
+                auto *mgr = static_cast<HdmiManager *>(ctx);
+                if (mgr->stopping || !mgr->hdcp.current()) return false;
+                IOLockLock(mgr->gmbusLock);
+                bool ok = !mgr->stopping && mgr->hdcp.current() && hdcpRead(r, p, n);
+                IOLockUnlock(mgr->gmbusLock);
+                return ok;
+            },
+            [](void *ctx, uint8_t r, const uint8_t *p, uint32_t n) {
+                auto *mgr = static_cast<HdmiManager *>(ctx);
+                if (mgr->stopping || !mgr->hdcp.current()) return false;
+                IOLockLock(mgr->gmbusLock);
+                bool ok = !mgr->stopping && mgr->hdcp.current() && hdcpWrite(r, p, n);
+                IOLockUnlock(mgr->gmbusLock);
+                return ok;
+            },
+            gscCall,
+            [](void *, uint32_t r) { return gRegs ? xr(r) : 0xffffffffu; },
+            [](void *, uint32_t r, uint32_t v) { if (gRegs) xw(r, v); },
+            nowMs,
+            [](void *, uint32_t us) { IODelay(us); },
+            [](void *ctx) { return __atomic_load_n(&static_cast<HdmiManager *>(ctx)->hdcpGen, __ATOMIC_ACQUIRE); }
+        };
+        gmbusLock = busLock;
+        hdcpLock = IOLockAlloc();
         hwLock = IOLockAlloc();
         wakeLock = IOLockAlloc();
-        if (!hwLock || !wakeLock) { (void)shutdown(); return false; }
+        if (!hwLock || !wakeLock || !gmbusLock || !hdcpLock) { (void)shutdown(); return false; }
 
         fb = new XeGfxHDMIFramebuffer;
         if (!fb) { (void)shutdown(); return false; }
-        XeGfxHDMIHooks hooks = {this, modeSwitchHook, powerChangeHook};
+        XeGfxHDMIHooks hooks = {this, modeSwitchHook,
+            [](void *ctx) { static_cast<HdmiManager *>(ctx)->wakeMonitor(); }, powerChangeHook};
         fb->setHooks(hooks);
         if (!fb->init() || !fb->attach(gpu)) {
             fb->release(); fb = nullptr;
@@ -735,6 +975,7 @@ struct HdmiManager {
             return false;
         }
 
+        publishHdcp();
         // Immediate boot probe if cable is already connected at Stage 7.
         PendingPublish pub;
         IOLockLock(hwLock);

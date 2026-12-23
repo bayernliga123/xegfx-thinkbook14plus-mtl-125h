@@ -2,7 +2,7 @@
 // Persistent external HDMI framebuffer (Pipe B) for XeGfxIntelFB 0.9.35.
 // Supports P2 (double-buffer page-flip + phase-locked FRMCOUNT_B/PIPEDSL_B VBL),
 // P3 (single persistent instance across hotplug/replug/sleep-wake, boot-without-cable),
-// and P4 (dynamic multi-resolution EDID <= 300 MHz via setDisplayMode).
+// and P4 (dynamic multi-resolution EDID via setDisplayMode).
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -14,6 +14,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include "CacheFlush.hpp"
 #include "Edid.hpp"
 #include "HdmiStateMachine.hpp"
 #include "Plane.hpp"
@@ -31,6 +32,7 @@
 struct XeGfxHDMIHooks {
     void *ctx = nullptr;
     bool (*onModeSwitch)(void *ctx, unsigned modeIdx, const HdmiB::ModeTiming &expected) = nullptr;
+    void (*onHdcpLimitChange)(void *ctx) = nullptr;
     void (*onPowerChange)(void *ctx, bool powerOn, bool systemSleep) = nullptr;
 };
 
@@ -103,6 +105,7 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     volatile bool fVblNeedResync = true;
 
     XeGfxHDMIHooks fHooks;
+    uintptr_t fHdcpLimit = kIOFBHDCPLimit_NoHDCP20Type1;
     uint32_t fHooksInFlight = 0u;
 
     void fire(Irq &irq, bool trackPending = false, uint32_t expectedGen = 0u) {
@@ -471,6 +474,7 @@ public:
         }
         stopVblNow();
         setProperty("XIFBOnline", kOSBooleanFalse);
+        setProperty("XIFBHDMIAudioReady", kOSBooleanFalse);
 
         IOLockLock(fStateLock);
         for (unsigned i = 0; i < 2u; ++i) {
@@ -494,6 +498,7 @@ public:
         }
         const bool drained = (fGate.inFlight == 0u && fVblMmio == 0u);
         IOLockUnlock(fPresentLock);
+        setProperty("XIFBHDMIAudioReady", kOSBooleanFalse);
         wakeVblThread();
         return drained;
     }
@@ -520,7 +525,11 @@ public:
         IOLockUnlock(fStateLock);
     }
 
-    void markOnlineGate(unsigned curModeIdx) {
+    void setAudioReady(bool ready) {
+        setProperty("XIFBHDMIAudioReady", ready ? kOSBooleanTrue : kOSBooleanFalse);
+    }
+
+    void markOnlineGate(unsigned curModeIdx, bool audioReady = false) {
         IOLockLock(fStateLock);
         if (curModeIdx < fModeCount) fCurModeIdx = curModeIdx;
         IOLockUnlock(fStateLock);
@@ -534,6 +543,7 @@ public:
 
         fVblNeedResync = true;
         setProperty("XIFBOnline", kOSBooleanTrue);
+        setAudioReady(audioReady);
         ensureVblArmed();
     }
 
@@ -729,6 +739,17 @@ public:
     XifbWake::HdmiPowerState fPowerState = {};
 
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+        if (attribute == kIOFBLimitHDCPAttribute) {
+            if (value & ~0x7ull) return kIOReturnBadArgument;
+            if (!fStateLock || !fHooksLock) return kIOReturnNotReady;
+            IOLockLock(fStateLock);
+            fHdcpLimit = value;
+            IOLockUnlock(fStateLock);
+            IOLockLock(fHooksLock);
+            if (fHooks.onHdcpLimitChange) fHooks.onHdcpLimitChange(fHooks.ctx);
+            IOLockUnlock(fHooksLock);
+            return kIOReturnSuccess;
+        }
         if (attribute == kIOPowerAttribute) {
             const XifbWake::HdmiPowerPlan plan = XifbWake::planHdmiPowerChange(fPowerState, (uint32_t)value);
             if (plan.notifyWillSleep)
@@ -767,6 +788,14 @@ public:
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
 
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+        if (attribute == kIOFBLimitHDCPAttribute) {
+            if (!value) return kIOReturnBadArgument;
+            if (!fStateLock) return kIOReturnNotReady;
+            IOLockLock(fStateLock);
+            *value = fHdcpLimit;
+            IOLockUnlock(fStateLock);
+            return kIOReturnSuccess;
+        }
         // IOGraphics-600 IOFramebuffer::open() stores err = getAttribute(kIOHardwareCursorAttribute)
         // and does not reset err on its offline else-branch; returning kIOReturnUnsupported causes
         // newUserClient() to fail with kIOReturnNoResources (0xe00002be) when booted unplugged.
@@ -798,7 +827,8 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
             sz, 0x7ffffff000ull);
         if (!m) continue;
         if (m->prepare() != kIOReturnSuccess) { m->release(); continue; }
-        IOMemoryMap *mp = m->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        // Map WB (kIOMapDefaultCache) matching XNU physmap (zero PAT WC/WB alias) and drain via CLWB+SFENCE.
+        IOMemoryMap *mp = m->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
         IOByteCount segLen = 0;
         IOPhysicalAddress pa = m->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
         if (mp && mp->getLength() >= sz && mp->getVirtualAddress() && pa && segLen >= sz && !(pa & 4095u)) {
@@ -814,7 +844,7 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
     }
     if (!fBaseMem || !fBaseMap || !fBasePhys || fBaseCapacity < kMinBaseBytes) return false;
     bzero((void *)fBaseMap->getVirtualAddress(), fBaseCapacity);
-    __asm__ __volatile__("sfence" ::: "memory");
+    XifbCache::flushRange((void *)fBaseMap->getVirtualAddress(), fBaseCapacity);
 
     fModes[0] = HdmiB::default1080p60();
     fActiveMode = fModes[0];
@@ -826,6 +856,7 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
         !setProperty("IOFBDependentIndex", 1ull, 32) ||
         !setProperty("XIFBHDMIOutput", kOSBooleanTrue) ||
         !setProperty("XIFBOnline", kOSBooleanFalse) ||
+        !setProperty("XIFBHDMIAudioReady", kOSBooleanFalse) ||
         !IOFramebuffer::start(provider))
         return false;
 
@@ -862,6 +893,7 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
 void XeGfxHDMIFramebuffer::stop(IOService *provider) {
     fStopping = true;
     fAbortFlip = true;
+    setProperty("XIFBHDMIAudioReady", kOSBooleanFalse);
     if (fPresentLock) {
         IOLockLock(fPresentLock);
         fGate.stopping = true;
@@ -1068,18 +1100,35 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
         bool flipIssued = false;
         bool latched = false;
         if (canFlip && gRegs) {
+            void *flushKva = nullptr;
+            uint64_t flushBytes = 0u;
+            IOMemoryMap *smap = nullptr;
             IOLockLock(fStateLock);
             const uint64_t fns = HdmiB::modeFrameNs(fActiveMode);
+            IOMemoryMap *candMap = (targetSlot < 2u) ? fSlotMap[targetSlot] : nullptr;
+            const uint32_t pitch = HdmiB::modeStride(fActiveMode.hActive);
+            const uint64_t fbytes = (uint64_t)pitch * (uint64_t)fActiveMode.vActive;
+            if (candMap && candMap->getVirtualAddress() && fbytes && candMap->getLength() >= fbytes) {
+                candMap->retain();
+                smap = candMap;
+                flushKva = (void *)candMap->getVirtualAddress();
+                flushBytes = fbytes;
+            }
             IOLockUnlock(fStateLock);
             unsigned frameMs = (unsigned)((fns + 999999ull) / 1000000ull);
             if (frameMs < 8u) frameMs = 8u;
 
-            __asm__ __volatile__("sfence" ::: "memory");
-            const bool flipOk = HdmiB::Plane::flipTo(targetSlot, frameMs, !noWaitLatch, &fAbortFlip, &flipIssued);
-            // No-wait flips did NOT wait for SURFLIVE -> leave latched=false so pendingFlip reconciles on next acquire.
-            // Unissued flips (flipIssued==false before 0x7119c write) MUST NOT latch pendingFlip.
-            latched = flipIssued && (!noWaitLatch) && flipOk;
-            if (!flipOk) ret = fAbortFlip ? kIOReturnAborted : (flipIssued ? kIOReturnTimeout : kIOReturnNotReady);
+            if (!smap) {
+                ret = kIOReturnNotReady;
+            } else {
+                XifbCache::flushRange(flushKva, (size_t)flushBytes);
+                smap->release();
+                const bool flipOk = HdmiB::Plane::flipTo(targetSlot, frameMs, !noWaitLatch, &fAbortFlip, &flipIssued);
+                // No-wait flips did NOT wait for SURFLIVE -> leave latched=false so pendingFlip reconciles on next acquire.
+                // Unissued flips (flipIssued==false before 0x7119c write) MUST NOT latch pendingFlip.
+                latched = flipIssued && (!noWaitLatch) && flipOk;
+                if (!flipOk) ret = fAbortFlip ? kIOReturnAborted : (flipIssued ? kIOReturnTimeout : kIOReturnNotReady);
+            }
         } else if (!abortOnly) {
             ret = kIOReturnAborted;
         }

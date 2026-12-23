@@ -21,6 +21,17 @@ struct xg_i915_state {
 	int		render_minor;	/* -1 without a render node */
 };
 
+#define XG_GSC_ACTION_HUC_AUTH (1u << 2) /* after GSC_ACTION_SW_PROXY */
+
+struct xg_i915_gsc_state {
+	int gsc_fw_status, huc_fw_status;
+	unsigned int gsc_release[4], gsc_compat_major, gsc_compat_minor, gsc_svn;
+	int proxy_bound, proxy_ready;
+	unsigned int heci1_fwsts1, heci1_fwsts5, heci2_h_csr;
+	int huc_auth_status, pxp_status;
+};
+int xg_i915_gsc_state(struct xg_i915_gsc_state *gs, int wake_mmio);
+
 struct xg_i915_exec {
 	int		engines;
 	int		done;		/* requests that completed inside the timeout */
@@ -74,6 +85,8 @@ struct xg_i915_pm_resume_info {
 };
 
 /* System Sleep/Wake quiesce and GT/GuC health check (r57) */
+int xg_pxp_disabled(void);
+int xg_i915_pm_suspend_prepare(void);
 int xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info);
 int xg_i915_pm_resume(struct xg_i915_pm_resume_info *info);
 unsigned long long xg_i915_userptr_reclaimed_pages(void);

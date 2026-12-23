@@ -4,10 +4,10 @@
 
 namespace HdmiB {
 
-static constexpr uint32_t kMaxPclkKhz = 300000u;
+static constexpr uint32_t kMaxPclkKhz = 594000u;
 static constexpr uint32_t kMaxEdidBlocks = 4u;
 static constexpr uint32_t kMaxEdidBytes = kMaxEdidBlocks * 128u;
-static constexpr uint32_t kMaxModes = 16u;
+static constexpr uint32_t kMaxModes = 32u;
 static constexpr uint32_t kExternalSlot0 = 0x30000000u;
 static constexpr uint32_t kExternalSlot1 = 0x32000000u;
 static constexpr uint32_t kExternalSlotBytes = 0x02000000u; // 32 MiB per slot (fits 3840x2160x4 = 33,177,600 B)
@@ -15,7 +15,7 @@ static constexpr uint32_t kExternalTotalBytes = 0x04000000u; // 64 MiB total [0x
 static constexpr uint32_t kNvK5TimingTag = 0x4b350001u;
 
 struct ModeTiming {
-    uint32_t pclkKhz;        // exact table/mode pixel clock in kHz (<= 300000)
+    uint32_t pclkKhz;        // exact table/mode pixel clock in kHz
     uint16_t hActive;
     uint16_t hSyncStart;
     uint16_t hSyncEnd;
@@ -92,7 +92,7 @@ static inline void fillNvrmTiming(const ModeTiming &m, uint32_t out[13]) {
     out[12] = m.vSyncPos ? 1u : 0u;
 }
 
-// Verbatim Meteor Lake C10 HDMI TMDS PLL tables <= 300000 kHz from Linux i915 intel_cx0_phy.c (40 entries).
+// Verbatim Meteor Lake C10 HDMI TMDS PLL tables from Linux i915 intel_cx0_phy.c.
 static constexpr C10PllEntry kMtlC10HdmiTables[] = {
     {25200u,  {0x04,0x00,0xb2,0x00,0x00,0x00,0x00,0x00,0x20,0x01,0x00,0x00,0x00,0x00,0x00,0x0d,0x06,0x8f,0x84,0x23}, 0x01u, 0x10u},
     {27000u,  {0x34,0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x20,0x01,0x00,0x00,0x80,0x00,0x00,0x0d,0x06,0xcf,0x84,0x23}, 0x01u, 0x10u},
@@ -134,9 +134,29 @@ static constexpr C10PllEntry kMtlC10HdmiTables[] = {
     {268500u, {0xf4,0x00,0x6a,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0x00,0xec,0x00,0x00,0x09,0x09,0xcf,0x84,0x23}, 0x01u, 0x10u},
     {296703u, {0xf4,0x00,0x7a,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0x33,0x44,0x33,0x33,0x09,0x08,0x8f,0x84,0x23}, 0x01u, 0x10u},
     {297000u, {0xf4,0x00,0x7a,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0x00,0x58,0x00,0x00,0x09,0x08,0x8f,0x84,0x23}, 0x01u, 0x10u},
+    {319750u, {0xb4,0x00,0x86,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0xaa,0x44,0xa9,0xaa,0x09,0x08,0x8f,0x84,0x23}, 0x01u, 0x10u},
+    {497750u, {0x34,0x00,0xe2,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0x55,0x9f,0x55,0x55,0x09,0x08,0xcf,0x84,0x23}, 0x01u, 0x10u},
+    {592000u, {0xf4,0x00,0x7a,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0x55,0x15,0x55,0x55,0x08,0x08,0x8f,0x84,0x23}, 0x01u, 0x10u},
+    {593407u, {0xf4,0x00,0x7a,0x00,0x00,0x00,0x00,0x00,0x20,0xff,0xff,0x3b,0x44,0xba,0xbb,0x08,0x08,0x8f,0x84,0x23}, 0x01u, 0x10u},
+    {594000u, {0xf4,0x00,0x7a,0x00,0x00,0x00,0x00,0x00,0x20,0x01,0x00,0x00,0x58,0x00,0x00,0x08,0x06,0x0f,0x85,0x23}, 0x01u, 0x10u},
 };
 
-// Strict i915 C10 PLL lookup. Never exceeds 300 MHz (CDCLK 307.2 MHz stays untouched).
+struct SinkCaps {
+    bool hasHdmi = false;
+    bool scdc = false;
+    uint32_t maxTmdsKhz = 300000u;
+    bool hasBasicAudio = false;
+    uint8_t ceaRev = 0u;
+    uint8_t sadBytes[15] = {}; // up to 5 x 3-byte CTA-861 Short Audio Descriptors
+    uint8_t sadCount = 0u;
+    uint8_t speakerAlloc = 0u; // CTA-861 Speaker Allocation byte 0 (tag == 4)
+    uint8_t mfgId[2] = {};     // Base EDID bytes 8..9
+    uint8_t prodCode[2] = {};  // Base EDID bytes 10..11
+    char monitorName[16] = {}; // From base EDID 0xfc descriptor (up to 16 bytes)
+    uint8_t monitorNameLen = 0u;
+};
+
+// Strict i915 C10 PLL lookup.
 // allowDtdQuant: EDID DTD pixel clocks are quantized to 10 kHz, so accept |delta| <= 10 kHz only for DTDs.
 static inline const C10PllEntry *findC10Pll(uint32_t pclkKhz, bool allowDtdQuant = false) {
     if (!pclkKhz || pclkKhz > kMaxPclkKhz) return nullptr;
@@ -223,10 +243,10 @@ static inline bool modeValid(const ModeTiming &m, bool allowDtdQuant = false) {
 }
 
 static inline bool addModeUnique(ModeTiming *out, unsigned &count, unsigned maxModes,
-                                 ModeTiming m, bool allowDtdQuant) {
+                                 ModeTiming m, bool allowDtdQuant, uint32_t maxPclkKhz = kMaxPclkKhz) {
     if (count >= maxModes) return false;
     const C10PllEntry *pll = findC10Pll(m.pclkKhz, allowDtdQuant);
-    if (!pll) return false;
+    if (!pll || pll->clockKhz > maxPclkKhz) return false;
     m.pclkKhz = pll->clockKhz;
     if (!modeValid(m, false)) return false;
     m.refreshMilliHz = calcRefreshMilliHz(m.pclkKhz, m.hTotal, m.vTotal);
@@ -274,7 +294,7 @@ static inline bool parseDtd(const uint8_t *d, ModeTiming &m) {
     return true;
 }
 
-// Standard progressive CTA-861 VIC timings with exact MTL C10 HDMI PLL tables <= 300 MHz.
+// Standard progressive CTA-861 VIC timings with exact MTL C10 HDMI PLL tables.
 static inline bool ctaVicTiming(uint8_t vic, ModeTiming &m) {
     m = {};
     switch (vic) {
@@ -310,16 +330,140 @@ static inline bool ctaVicTiming(uint8_t vic, ModeTiming &m) {
         m = {297000u, 3840, 4896, 4984, 5280, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     case 95:  // 3840x2160@30
         m = {297000u, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
+    case 96:  // 3840x2160@50
+        m = {594000u, 3840, 4896, 4984, 5280, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
+    case 97:  // 3840x2160@60
+        m = {594000u, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     case 98:  // 4096x2160@24
         m = {297000u, 4096, 5116, 5204, 5500, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     case 100: // 4096x2160@30
         m = {297000u, 4096, 4184, 4272, 4400, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
+    case 101: // 4096x2160@50
+        m = {594000u, 4096, 5064, 5152, 5280, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
+    case 102: // 4096x2160@60
+        m = {594000u, 4096, 4184, 4272, 4400, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     default:
         return false;
     }
 }
 
-// Well-known VESA DMT/CVT-RB timings matching exact MTL C10 HDMI PLL tables <= 300 MHz.
+static inline uint8_t matchCtaVic(const ModeTiming &m) {
+    static constexpr uint8_t kVics[] = {
+        1, 3, 4, 16, 18, 19, 31, 32, 33, 34, 63, 64, 90, 93, 94, 95, 96, 97, 98, 100, 101, 102
+    };
+    for (uint8_t vic : kVics) {
+        ModeTiming ref;
+        if (ctaVicTiming(vic, ref) &&
+            ref.hActive == m.hActive && ref.hTotal == m.hTotal &&
+            ref.vActive == m.vActive && ref.vTotal == m.vTotal &&
+            ref.pclkKhz == m.pclkKhz)
+            return vic;
+    }
+    return 0u;
+}
+
+static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
+    SinkCaps caps = {};
+    uint32_t hfMaxKhz = 0u;
+    unsigned validBlocks = 0u;
+    if (!validEdid(e, len, &validBlocks)) return caps;
+    caps.mfgId[0] = e[8];
+    caps.mfgId[1] = e[9];
+    caps.prodCode[0] = e[10];
+    caps.prodCode[1] = e[11];
+
+    // Base EDID 0xfc Display Product Name descriptor (up to 13 ASCII bytes, LF-terminated).
+    for (unsigned slot = 0u; slot < 4u; ++slot) {
+        const uint8_t *d = e + 54u + slot * 18u;
+        if (d[0] == 0u && d[1] == 0u && d[2] == 0u && d[3] == 0xfcu && d[4] == 0u) {
+            caps.monitorNameLen = 0u;
+            for (unsigned k = 0u; k < 13u; ++k) {
+                const uint8_t ch = d[5u + k];
+                if (ch == 0x0au || ch == 0x00u) break;
+                caps.monitorName[k] = (char)ch;
+                caps.monitorNameLen = (uint8_t)(k + 1u);
+            }
+            break;
+        }
+    }
+
+    for (unsigned b = 1u; b < validBlocks; ++b) {
+        const uint8_t *ext = e + b * 128u;
+        if (ext[0] != 0x02u || ext[1] < 3u) continue;
+        if (!caps.ceaRev) caps.ceaRev = ext[1];
+        if (ext[3] & 0x40u) caps.hasBasicAudio = true; // CTA-861 Basic Audio flag
+        const unsigned dtdOff = ext[2];
+        if (dtdOff < 4u || dtdOff > 127u) continue;
+        for (unsigned i = 4u; i < dtdOff;) {
+            const unsigned tag = ext[i] >> 5;
+            const unsigned cnt = ext[i] & 31u;
+            ++i;
+            if (cnt > dtdOff - i) break;
+            if (tag == 1u) {
+                // CTA-861 Audio Data Block: 3-byte Short Audio Descriptors (up to 15B / 5 SADs).
+                for (unsigned j = 0u; j + 3u <= cnt; j += 3u) {
+                    const uint8_t *sad = ext + i + j;
+                    if (((sad[0] >> 3) & 0x0fu) == 1u) caps.hasBasicAudio = true; // Format 1 = LPCM
+                    if (caps.sadCount < 5u) {
+                        const unsigned dst = (unsigned)caps.sadCount * 3u;
+                        caps.sadBytes[dst]     = sad[0];
+                        caps.sadBytes[dst + 1] = sad[1];
+                        caps.sadBytes[dst + 2] = sad[2];
+                        ++caps.sadCount;
+                    }
+                }
+            } else if (tag == 4u) {
+                // CTA-861 Speaker Allocation Data Block.
+                if (cnt >= 1u) caps.speakerAlloc = (uint8_t)(ext[i] & 0x7fu);
+            } else if (tag == 3u) {
+                const uint8_t *pay = ext + i;
+                if (cnt >= 3u && pay[0] == 0x03u && pay[1] == 0x0cu && pay[2] == 0x00u) {
+                    caps.hasHdmi = true;
+                    if (cnt >= 7u && pay[6]) {
+                        caps.maxTmdsKhz = (uint32_t)pay[6] * 5000u;
+                    }
+                } else if (cnt >= 6u && pay[0] == 0xd8u && pay[1] == 0x5du && pay[2] == 0xc4u) {
+                    caps.hasHdmi = true;
+                    if (pay[5] & 0x80u) caps.scdc = true;
+                    if (pay[4]) {
+                        hfMaxKhz = (uint32_t)pay[4] * 5000u;
+                    }
+                }
+            }
+            i += cnt;
+        }
+    }
+    if (hfMaxKhz) caps.maxTmdsKhz = hfMaxKhz; // Forum limit supersedes legacy VSDB in either order.
+    return caps;
+}
+
+// Build compact CTA-861 ELD buffer (matching Linux drm_edid_to_eld / drm_eld.h).
+// Returns total ELD byte length (multiple of 4, in [20, 52], always fits in 64B and Intel 84B HW ELD buffer).
+static inline unsigned buildEld(const SinkCaps &caps, uint8_t out[64]) {
+    for (unsigned i = 0u; i < 64u; ++i) out[i] = 0u;
+    const uint8_t mnl = caps.monitorNameLen <= 16u ? caps.monitorNameLen : 16u;
+    const uint8_t sadCount = caps.sadCount <= 5u ? caps.sadCount : 5u;
+    const uint8_t ceaVer = (caps.ceaRev >= 3u) ? 3u : (uint8_t)(caps.ceaRev & 7u);
+    const unsigned baselineBytes = 16u + (unsigned)mnl + (unsigned)sadCount * 3u;
+    const unsigned baselineDwords = (baselineBytes + 3u) / 4u;
+
+    out[0]  = (uint8_t)(2u << 3);                       // DRM_ELD_VER_CEA861D
+    out[2]  = (uint8_t)baselineDwords;                  // DRM_ELD_BASELINE_ELD_LEN (dwords)
+    out[4]  = (uint8_t)((ceaVer << 5) | (mnl & 0x1fu)); // DRM_ELD_CEA_EDID_VER_MNL
+    out[5]  = (uint8_t)((sadCount << 4) | 0u);          // DRM_ELD_SAD_COUNT | CONN_TYPE_HDMI(0)
+    out[6]  = 0u;                                       // DRM_ELD_AUD_SYNCH_DELAY
+    out[7]  = (uint8_t)(caps.speakerAlloc & 0x7fu);     // DRM_ELD_SPEAKER
+    out[16] = caps.mfgId[0];
+    out[17] = caps.mfgId[1];
+    out[18] = caps.prodCode[0];
+    out[19] = caps.prodCode[1];
+    for (unsigned i = 0u; i < mnl; ++i) out[20u + i] = (uint8_t)caps.monitorName[i];
+    for (unsigned i = 0u; i < (unsigned)sadCount * 3u; ++i)
+        out[20u + mnl + i] = caps.sadBytes[i];
+    return 4u + baselineDwords * 4u;
+}
+
+// Well-known VESA DMT/CVT-RB timings matching exact MTL C10 HDMI PLL tables.
 static inline bool standardTimingLookup(uint16_t w, uint16_t h, uint8_t hz, ModeTiming &m) {
     m = {};
     if (w == 640 && h == 480 && hz == 60)   { m = {25200u, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0, 0, 0, 0}; return true; }
@@ -342,22 +486,32 @@ static inline bool standardTimingLookup(uint16_t w, uint16_t h, uint8_t hz, Mode
     return false;
 }
 
-// Parse all C10-supported progressive modes <= 300 MHz from a 128B..512B EDID.
+// Parse all C10-supported progressive modes from a 128B..512B EDID (up to 594 MHz when HF-VSDB + SCDC present).
 // Returns count (0 if invalid or no supported mode). Sets *defaultIdxOut to best >=50 Hz mode (or 0).
 static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
                                       ModeTiming *out, unsigned maxModes,
-                                      unsigned *defaultIdxOut = nullptr) {
+                                      unsigned *defaultIdxOut = nullptr,
+                                      SinkCaps *capsOut = nullptr) {
     if (defaultIdxOut) *defaultIdxOut = 0u;
+    if (capsOut) *capsOut = {};
     if (!out || !maxModes) return 0u;
     unsigned validBlocks = 0u;
     if (!validEdid(e, len, &validBlocks)) return 0u;
+
+    const SinkCaps caps = parseSinkCaps(e, len);
+    if (capsOut) *capsOut = caps;
+    uint32_t maxAllowedPclkKhz = 300000u;
+    if (caps.hasHdmi) {
+        const uint32_t limit = caps.scdc ? kMaxPclkKhz : 340000u;
+        maxAllowedPclkKhz = caps.maxTmdsKhz < limit ? caps.maxTmdsKhz : limit;
+    }
 
     unsigned count = 0u;
     // 1. Base EDID Detailed Timing Descriptors (bytes 54..125, 4 slots)
     for (unsigned slot = 0; slot < 4u; ++slot) {
         ModeTiming m;
         if (parseDtd(e + 54u + slot * 18u, m))
-            addModeUnique(out, count, maxModes, m, true);
+            addModeUnique(out, count, maxModes, m, true, maxAllowedPclkKhz);
     }
 
     // 2. CTA-861 Extension block(s): DTDs first, then SVD VICs
@@ -369,7 +523,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
         for (unsigned off = dtdOff; off + 18u <= 127u; off += 18u) {
             ModeTiming m;
             if (parseDtd(ext + off, m))
-                addModeUnique(out, count, maxModes, m, true);
+                addModeUnique(out, count, maxModes, m, true, maxAllowedPclkKhz);
         }
         for (unsigned i = 4u; i < dtdOff;) {
             const unsigned tag = ext[i] >> 5;
@@ -383,7 +537,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
                     const uint8_t vic = (svd >= 129u && svd <= 192u) ? (uint8_t)(svd & 0x7fu) : svd;
                     ModeTiming m;
                     if (ctaVicTiming(vic, m))
-                        addModeUnique(out, count, maxModes, m, false);
+                        addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
                 }
             }
             i += cnt;
@@ -406,17 +560,17 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
         const uint8_t hz = (uint8_t)((b1 & 0x3fu) + 60u);
         ModeTiming m;
         if (standardTimingLookup(w, h, hz, m))
-            addModeUnique(out, count, maxModes, m, false);
+            addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
     }
 
     // 4. Base EDID Established Timings (bytes 35..36)
     const uint8_t est1 = e[35], est2 = e[36];
     ModeTiming m;
-    if ((est2 & 0x01u) && standardTimingLookup(1280, 1024, 75, m)) addModeUnique(out, count, maxModes, m, false);
-    if ((est2 & 0x02u) && standardTimingLookup(1024, 768, 75, m))  addModeUnique(out, count, maxModes, m, false);
-    if ((est2 & 0x08u) && standardTimingLookup(1024, 768, 60, m))  addModeUnique(out, count, maxModes, m, false);
-    if ((est1 & 0x01u) && standardTimingLookup(800, 600, 60, m))   addModeUnique(out, count, maxModes, m, false);
-    if ((est1 & 0x20u) && standardTimingLookup(640, 480, 60, m))   addModeUnique(out, count, maxModes, m, false);
+    if ((est2 & 0x01u) && standardTimingLookup(1280, 1024, 75, m)) addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
+    if ((est2 & 0x02u) && standardTimingLookup(1024, 768, 75, m))  addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
+    if ((est2 & 0x08u) && standardTimingLookup(1024, 768, 60, m))  addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
+    if ((est1 & 0x01u) && standardTimingLookup(800, 600, 60, m))   addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
+    if ((est1 & 0x20u) && standardTimingLookup(640, 480, 60, m))   addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
 
     if (!count) return 0u;
 
@@ -436,7 +590,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
     return count;
 }
 
-// Backwards-compatible helper: true if EDID is valid and yields >= 1 supported C10 mode <= 300 MHz.
+// Backwards-compatible helper: true if EDID is valid and yields >= 1 supported C10 mode.
 static inline bool supportsAnyMode(const uint8_t *e, unsigned n) {
     ModeTiming tmp[kMaxModes];
     return parseEdidModes(e, n, tmp, kMaxModes) > 0u;

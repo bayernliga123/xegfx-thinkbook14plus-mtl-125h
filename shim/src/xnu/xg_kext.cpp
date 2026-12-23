@@ -25,6 +25,8 @@
 #include <sys/sysctl.h>
 #include <string.h>
 #include "xg_i915.h"
+#include "xg_mei.h"
+#include "xg_hdcp.h"
 #include "xg_fd.h"
 #include "xg_vmap.h"
 #include "xg_fbreloc.h"
@@ -41,7 +43,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.58", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.60", _start, _stop)
 char xg_env[512];
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
 extern unsigned int xg_pci_irqs;
@@ -56,7 +58,12 @@ static IOLock *gIrqoffLock;
 static volatile UInt32 gIrqoffArmed;
 static volatile SInt32 gIrqoffRunning;
 static volatile SInt32 gSystemSleeping;
+static volatile SInt32 gHdcpInFlight;
+static volatile SInt32 gResidentStopping;
+static bool gMeiStarted;
+static int gMeiInitError;
 static volatile UInt32 gPmSuspended;
+static constexpr UInt32 kPmDrainTimedOut = 2;
 static volatile SInt32 gPmMinDropped;
 static volatile SInt32 gWakeEpoch;
 static volatile UInt32 gLastReloadMask;
@@ -184,13 +191,41 @@ xg_pm_ensure_pci_awake(void)
 	return cmd;
 }
 
+/* xg_i915_exec.c also supplies this hook in the current overlay. */
+extern "C" __attribute__((weak)) int
+xg_pxp_disabled(void)
+{
+	return PE_parse_boot_argn("-xegfxnopxp", nullptr, 0) ? 1 : 0;
+}
+
+static bool
+xg_hdcp_enter(void)
+{
+	if (gStage < 4 || gRunning ||
+	    __atomic_load_n(&gResidentStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gPmSuspended, __ATOMIC_ACQUIRE))
+		return false;
+	OSIncrementAtomic(&gHdcpInFlight);
+	if (__atomic_load_n(&gResidentStopping, __ATOMIC_SEQ_CST) ||
+	    __atomic_load_n(&gSystemSleeping, __ATOMIC_SEQ_CST) ||
+	    __atomic_load_n(&gPmSuspended, __ATOMIC_SEQ_CST)) {
+		OSDecrementAtomic(&gHdcpInFlight);
+		return false;
+	}
+	return true;
+}
+
 static void
 xg_pm_resume_once(const char *tag)
 {
-	if (!OSCompareAndSwap(1, 0, &gPmSuspended))
+	if (!OSCompareAndSwap(1, 0, &gPmSuspended) &&
+	    !OSCompareAndSwap(kPmDrainTimedOut, 0, &gPmSuspended))
 		return;
 	__atomic_store_n(&gPmMinDropped, 0, __ATOMIC_RELEASE);
 	uint16_t pci_cmd = xg_pm_ensure_pci_awake();
+	if (gMeiStarted)
+		xg_mei_resume_early();
 	struct xg_i915_pm_resume_info res;
 	memset(&res, 0, sizeof(res));
 	if (gStage >= 4 && !gRunning)
@@ -200,6 +235,8 @@ xg_pm_resume_once(const char *tag)
 	IOLog("XeGfx: %s: epoch=%u pci_cmd=0x%x gts=%d wedged=0x%x guc0=0x%x guc1=0x%x reload=0x%x\n",
 	    tag, epoch, (unsigned)pci_cmd, res.gts, res.wedged_mask,
 	    res.guc_status[0], res.guc_status[1], res.reloaded_mask);
+	__atomic_store_n(&gSystemSleeping, 0, __ATOMIC_RELEASE);
+	xg_kext_refresh_gsc_mei();
 }
 
 static IOReturn
@@ -209,19 +246,36 @@ xg_sleep_wake_handler(void *, void *, UInt32 messageType, IOService *, void *, v
 	case kIOMessageCanSystemSleep:
 		return kIOReturnSuccess;
 	case kIOMessageSystemWillSleep:
+		__atomic_store_n(&gSystemSleeping, 1, __ATOMIC_SEQ_CST);
 		if (OSCompareAndSwap(0, 1, &gPmSuspended)) {
-			struct xg_i915_pm_suspend_info sus;
-			memset(&sus, 0, sizeof(sus));
-			if (gStage >= 4 && !gRunning) {
-				int serr = xg_i915_pm_suspend(&sus);
-				__atomic_store_n(&gPmMinDropped, (serr == 0 && sus.min_err == 0) ? 1 : 0,
-				    __ATOMIC_RELEASE);
+			for (int i = 0; i < 1500 && __atomic_load_n(&gHdcpInFlight, __ATOMIC_ACQUIRE); i++)
+				IOSleep(1);
+			if (__atomic_load_n(&gHdcpInFlight, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&gPmSuspended, kPmDrainTimedOut, __ATOMIC_RELEASE);
+				IOLog("XeGfx: HDCP drain timed out after 1500ms, skipping i915/MEI suspend\n");
+			} else {
+				bool stage_ready = false;
+				IOLockLock(gStageLock);
+				stage_ready = (gStage >= 4 && !gRunning);
+				IOLockUnlock(gStageLock);
+				struct xg_i915_pm_suspend_info sus;
+				memset(&sus, 0, sizeof(sus));
+				if (stage_ready)
+					(void)xg_i915_pm_suspend_prepare();
+				if (gMeiStarted)
+					xg_mei_prepare_sleep();
+				if (stage_ready) {
+					int serr = xg_i915_pm_suspend(&sus);
+					__atomic_store_n(&gPmMinDropped, (serr == 0 && sus.min_err == 0) ? 1 : 0,
+					    __ATOMIC_RELEASE);
+				}
+				if (gMeiStarted)
+					(void)xg_mei_suspend();
+				IOLog("XeGfx: WillSleep: gt_min %u->0 (err=%d) idle_err=%d shrunk=%lu userptr=%lld\n",
+				    sus.prev_min_mhz, sus.min_err, sus.idle_err, sus.shrunk_pages,
+				    xg_vm_x_userptr_pages());
 			}
-			IOLog("XeGfx: WillSleep: gt_min %u->0 (err=%d) idle_err=%d shrunk=%lu userptr=%lld\n",
-			    sus.prev_min_mhz, sus.min_err, sus.idle_err, sus.shrunk_pages,
-			    xg_vm_x_userptr_pages());
 		}
-		__atomic_store_n(&gSystemSleeping, 1, __ATOMIC_RELEASE);
 		if (gIrqoffLock) {
 			IOLockLock(gIrqoffLock);
 			if (gIrqoffCall)
@@ -240,12 +294,10 @@ xg_sleep_wake_handler(void *, void *, UInt32 messageType, IOService *, void *, v
 		 * so GT/SLPC controls are immediately live for wake handoffs.
 		 */
 		xg_pm_resume_once("WillPowerOn");
-		__atomic_store_n(&gSystemSleeping, 0, __ATOMIC_RELEASE);
 		return kIOReturnSuccess;
 	case kIOMessageSystemWillNotSleep:
 	case kIOMessageSystemHasPoweredOn:
 		xg_pm_resume_once(messageType == kIOMessageSystemWillNotSleep ? "WillNotSleep" : "HasPoweredOn");
-		__atomic_store_n(&gSystemSleeping, 0, __ATOMIC_RELEASE);
 		if (gIrqoffLock) {
 			IOLockLock(gIrqoffLock);
 			if (gIrqoffCall && gIrqoffEnabled && !gIrqoffStopping) {
@@ -271,6 +323,7 @@ XeGfxResident::start(IOService *provider)
 {
 	if (!IOService::start(provider))
 		return false;
+	__atomic_store_n(&gResidentStopping, 0, __ATOMIC_RELEASE);
 	gResident = this;
 	fSleepNotifier = registerSleepWakeInterest(xg_sleep_wake_handler, this, nullptr);
 	registerService();
@@ -280,6 +333,9 @@ XeGfxResident::start(IOService *provider)
 void
 XeGfxResident::stop(IOService *provider)
 {
+	__atomic_store_n(&gResidentStopping, 1, __ATOMIC_SEQ_CST);
+	for (int i = 0; i < 1500 && __atomic_load_n(&gHdcpInFlight, __ATOMIC_ACQUIRE); i++)
+		IOSleep(1);
 	if (fSleepNotifier) {
 		fSleepNotifier->remove();
 		fSleepNotifier = nullptr;
@@ -293,6 +349,29 @@ XeGfxResident::stop(IOService *provider)
 IOReturn
 XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
+	if (name && name->isEqualTo(XG_HDCP_FN_GSC)) {
+		auto *req = static_cast<struct xg_hdcp_gsc_req *>(p1);
+		if (!req || req->abi_version != XG_HDCP_ABI_VERSION) {
+			if (p2) *(int *)p2 = -EINVAL;
+			return kIOReturnBadArgument;
+		}
+		if (__atomic_load_n(&gResidentStopping, __ATOMIC_ACQUIRE)) {
+			req->fw_status = req->out_len = 0;
+			req->status = -ENODEV;
+			if (p2) *(int *)p2 = -ENODEV;
+			return kIOReturnOffline;
+		}
+		int err = -EAGAIN;
+		if (xg_hdcp_enter()) {
+			err = xg_hdcp_gsc_cmd(req);
+			OSDecrementAtomic(&gHdcpInFlight);
+		} else {
+			req->fw_status = req->out_len = 0;
+			req->status = err;
+		}
+		if (p2) *(int *)p2 = err;
+		return !err ? kIOReturnSuccess : err == -EAGAIN ? kIOReturnNotReady : kIOReturnError;
+	}
 	if (name && name->isEqualTo("xgDrmIoctl") && p4) {
 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
 		return kIOReturnSuccess;
@@ -552,8 +631,9 @@ xg_display_check(void)
 
 /* i915 probe succeeds even when GuC loading failed and the GT was wedged; fail stage 4 on that instead */
 static int
-xg_gt_check(void)
+xg_gt_check(bool probe)
 {
+	static int awake;
 	struct xg_i915_state st;
 	OSDictionary *d = OSDictionary::withCapacity(10);
 	int rc = xg_i915_state(&st) == 0 ? 1 : -19;
@@ -563,7 +643,8 @@ xg_gt_check(void)
 	else if (rc == 1 && (st.guc_status != 10 || !st.guc_submission))
 		rc = -62;	/* 10 is INTEL_UC_FIRMWARE_RUNNING */
 	/* xegfx.gtawake=1|2: zep245's whole-Mac freezes stopped only with forcewake held on all domains (I-116) */
-	int awake = rc != 1 ? 0 : xg_i915_gtawake(xg_env_has("xegfx.gtawake=2") ? 2 : xg_env_has("xegfx.gtawake=1") ? 1 : 0);
+	if (probe)
+		awake = rc != 1 ? 0 : xg_i915_gtawake(xg_env_has("xegfx.gtawake=2") ? 2 : xg_env_has("xegfx.gtawake=1") ? 1 : 0);
 	if (d) {
 		xg_put(d, "gts", st.gts, 8);
 		xg_put(d, "wedged", st.wedged, 8);
@@ -581,6 +662,114 @@ xg_gt_check(void)
 		d->release();
 	}
 	return rc;
+}
+
+/* Thread context only. Only an explicit diagnostic read should wake the GT. */
+static int
+xg_refresh_gsc_mei(char *line, size_t len)
+{
+	if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gPmSuspended, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gResidentStopping, __ATOMIC_ACQUIRE))
+		return EBUSY;
+
+	struct xg_mei_stats m = {};
+	struct xg_i915_gsc_state gs = {};
+	bool ready = gStage >= 4 && !gRunning;
+	bool hdcp_ready = false;
+	if (xg_hdcp_enter()) {
+		hdcp_ready = (line != nullptr ? xg_hdcp_gsc_is_ready() : xg_hdcp_gsc_is_ready_if_awake()) != 0;
+		OSDecrementAtomic(&gHdcpInFlight);
+	}
+	if (gMeiStarted)
+		xg_mei_get_stats(&m);
+	else if (gMeiInitError) {
+		m.state = XG_MEI_STATE_ERROR;
+		m.last_err = gMeiInitError;
+	}
+	gs.huc_auth_status = gs.pxp_status = -ENODEV;
+	if (ready) {
+		(void)xg_i915_gsc_state(&gs, line != nullptr);
+		(void)xg_gt_check(false);
+	}
+
+	OSDictionary *d = OSDictionary::withCapacity(40);
+	if (d) {
+		xg_put(d, "mei-device-id", m.pci_device, 16);
+		xg_put(d, "mei-revision", m.pci_rev, 8);
+		xg_put(d, "mei-state", (uint32_t)m.state);
+		xg_put(d, "mei-irq-mode", m.irq_mode, 8);
+		xg_put(d, "hbm-version", (uint32_t)m.hbm_major << 8 | m.hbm_minor, 16);
+		xg_put(d, "me-client-id", m.me_client_id, 8);
+		xg_put(d, "max-msg-len", m.max_msg_len);
+		xg_put(d, "h-csr", m.h_csr);
+		xg_put(d, "me-csr", m.me_csr_ha);
+		for (unsigned i = 0; i < 6; i++) {
+			char key[] = "hfs1";
+			key[3] += i;
+			xg_put(d, key, m.hfs[i]);
+		}
+		xg_put(d, "tx-msgs", m.tx_msgs, 64);
+		xg_put(d, "rx-msgs", m.rx_msgs, 64);
+		xg_put(d, "tx-bytes", m.tx_bytes, 64);
+		xg_put(d, "rx-bytes", m.rx_bytes, 64);
+		xg_put(d, "proxy-rounds", m.proxy_rounds, 64);
+		xg_put(d, "mei-irqs", m.irqs, 64);
+		xg_put(d, "resets", m.resets, 64);
+		xg_put(d, "timeouts", m.timeouts, 64);
+		xg_put(d, "wake-reconnects", m.wake_reconnects, 64);
+		xg_put(d, "last-err", (uint32_t)m.last_err);
+		xg_put(d, "gsc-fw-status", (uint32_t)gs.gsc_fw_status);
+		xg_put(d, "gsc-version", gs.gsc_release[0] << 16 | gs.gsc_release[1] << 8 | gs.gsc_release[2]);
+		xg_put(d, "gsc-build", gs.gsc_release[3]);
+		xg_put(d, "gsc-compat", gs.gsc_compat_major << 16 | gs.gsc_compat_minor);
+		xg_put(d, "gsc-svn", gs.gsc_svn);
+		xg_put(d, "gsc-proxy-bound", (uint32_t)gs.proxy_bound, 8);
+		xg_put(d, "gsc-proxy-ready", (uint32_t)gs.proxy_ready, 8);
+		xg_put(d, "heci1-fwsts1", gs.heci1_fwsts1);
+		xg_put(d, "heci1-fwsts5", gs.heci1_fwsts5);
+		xg_put(d, "heci2-h-csr", gs.heci2_h_csr);
+		xg_put(d, "huc-fw-status", (uint32_t)gs.huc_fw_status);
+		xg_put(d, "huc-auth-status", (uint32_t)gs.huc_auth_status);
+		xg_put(d, "hdcp-gsc-ready", hdcp_ready);
+		xg_put(d, "pxp-status", (uint32_t)gs.pxp_status);
+		if (gResident)
+			gResident->setProperty("XeGfxMei", d);
+		d->release();
+	}
+	if (line)
+		snprintf(line, len, "mei=%04x state=%d err=%d irq=%u hbm=%u.%u client=%u max=%u "
+		    "csr=%08x/%08x tx=%llu rx=%llu rounds=%llu irqs=%llu resets=%llu timeouts=%llu reconnects=%llu "
+		    "gsc=%d version=%u.%u.%u.%u compat=%u.%u svn=%u bound=%d ready=%d "
+		    "fwsts1=%08x fwsts5=%08x heci2=%08x huc=%d auth=%d pxp=%d hdcp_gsc=%d",
+		    m.pci_device, m.state, m.last_err, m.irq_mode, m.hbm_major, m.hbm_minor, m.me_client_id,
+		    m.max_msg_len, m.h_csr, m.me_csr_ha, (uint64_t)m.tx_msgs, (uint64_t)m.rx_msgs,
+		    (uint64_t)m.proxy_rounds, (uint64_t)m.irqs, (uint64_t)m.resets, (uint64_t)m.timeouts,
+		    (uint64_t)m.wake_reconnects, gs.gsc_fw_status, gs.gsc_release[0], gs.gsc_release[1],
+		    gs.gsc_release[2], gs.gsc_release[3], gs.gsc_compat_major, gs.gsc_compat_minor, gs.gsc_svn,
+		    gs.proxy_bound, gs.proxy_ready, gs.heci1_fwsts1, gs.heci1_fwsts5, gs.heci2_h_csr,
+		    gs.huc_fw_status, gs.huc_auth_status, gs.pxp_status, hdcp_ready);
+	return 0;
+}
+
+extern "C" int
+xg_kext_pm_is_suspended(void)
+{
+	return __atomic_load_n(&gPmSuspended, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+extern "C" void
+xg_kext_refresh_gsc_mei(void)
+{
+	(void)xg_refresh_gsc_mei(nullptr, 0);
+}
+
+static int
+xegfx_mei_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char line[768];
+	int err = xg_refresh_gsc_mei(line, sizeof(line));
+	return err ? err : SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
 /*
@@ -776,6 +965,15 @@ xg_run_stage(int s)
 	} else if (s == 4 && (rc = xg_fbmove_stage4()) < 0) {
 		/* the framebuffer is in the GuC area and was not moved: i915 does not start (see xg_fbmove_stage4) */
 	} else {
+		if (s == 4) {
+			if (!gMeiStarted && !PE_parse_boot_argn("-xegfxnomei", nullptr, 0)) {
+				gMeiInitError = xg_mei_init();
+				gMeiStarted = gMeiInitError == 0;
+				if (gMeiInitError)
+					IOLog("XeGfx: MEI init failed (%d), continuing i915 probe\n", gMeiInitError);
+			}
+			xg_kext_refresh_gsc_mei();
+		}
 		xg_start_stage(s);
 		if (s == 1 && xg_vm_vmap_selftest() != 0)
 			rc = -12;	/* the vmap path i915 needs from its first GGTT setup on (N-221) */
@@ -794,7 +992,7 @@ xg_run_stage(int s)
 				rc = -19;	/* the init routines ran but no drm driver bound the GPU */
 			if (rc == 1) {
 				xg_i915_map_init();
-				rc = xg_gt_check();
+				rc = xg_gt_check(true);
 			}
 			if (rc == 1 && gPipeLit && gBootSurf && xg_boot_fb_size) {
 				int err = xg_i915_reserve_bootfb(gBootSurf, xg_boot_fb_size);
@@ -842,6 +1040,8 @@ xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 		if (rc < 0)
 			break;
 		gStage = s;
+		if (s == 4)
+			xg_kext_refresh_gsc_mei();
 	}
 	IOLockUnlock(gStageLock);
 	return 0;
@@ -975,6 +1175,8 @@ xegfx_spin_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 		    xg_spin_crit_over5ms, xg_spin_panic, xg_pci_irqs, xg_pci_handled);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_mei, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_mei_sysctl, "A", "MEI, GSC proxy and HuC status");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_spin, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_spin_sysctl, "A",
     "the longest lock spin seen, spins over 10 ms, whether a spin past its limit panics");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_trace_sysctl,
@@ -1140,7 +1342,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
-	&sysctl__debug_xegfx_spin,
+	&sysctl__debug_xegfx_spin, &sysctl__debug_xegfx_mei,
 	&sysctl__debug_xegfx_gt_min,
 	&sysctl__debug_xegfx_gt_act,
 	&sysctl__debug_xegfx_gt_boost,
@@ -1403,6 +1605,8 @@ _stop(kmod_info_t *, void *)
 		return KERN_FAILURE;	/* no teardown yet */
 	for (auto *o : gOids)
 		sysctl_unregister_oid(o);
+	xg_hdcp_gsc_fini();
+	xg_mei_fini();
 	if (gIrqoffLock) {
 		IOLockLock(gIrqoffLock);
 		gIrqoffStopping = true;

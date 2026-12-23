@@ -44,6 +44,7 @@ static volatile uint32_t gXeHeadFrameUs[kNvMaxFB] = {
     XF_FRAME_US_FALLBACK_HDMI, XF_FRAME_US_FALLBACK_EDP
 };
 static int gXeActiveFrameUs = (int)XF_FRAME_US_FALLBACK_EDP;
+static volatile uint32_t gXeHdmiOnline = 0u;
 static volatile uint32_t gXePublishedFrameUs = 0u;
 static volatile uint32_t gXeLastTimingEpoch = 0xffffffffu;
 static volatile uint32_t gXeFlipTimingTick = 0u;
@@ -59,10 +60,9 @@ static inline uint32_t nvXeActiveFrameUs(void)
     const int raw = __atomic_load_n(&gXeActiveFrameUs, __ATOMIC_ACQUIRE);
     return xf_clamp_frame_us(raw > 0 ? (uint32_t)raw : 0u, XF_FRAME_US_FALLBACK_EDP);
 }
-static inline uint32_t nvXeForeignWaitMaxUs(void)
+static inline uint32_t nvXeForeignWaitMaxUs(uint32_t frameUs)
 {
-    return xfForeignWaitEffUs(__atomic_load_n(&gForeignSurfWaitMaxUs, __ATOMIC_RELAXED),
-                              nvXeActiveFrameUs());
+    return xfForeignWaitEffUsEx(__atomic_load_n(&gForeignSurfWaitMaxUs, __ATOMIC_RELAXED), frameUs, 0u);
 }
 static void nvXePublishFramePeriodProperty(NVAccel *a, uint32_t activeUs)
 {
@@ -77,10 +77,12 @@ static void nvXePublishFramePeriodProperty(NVAccel *a, uint32_t activeUs)
 static void nvXeRecomputeActiveFrameUs(NVAccel *a)
 {
     uint32_t best = nvXeHeadFrameUs(4u);
-    if (a && a->fFBs[3] && hdmiFbOnline(a->fFBs[3])) {
+    const bool h3Online = (a && a->fFBs[3] && hdmiFbOnline(a->fFBs[3]));
+    if (h3Online) {
         const uint32_t h3 = nvXeHeadFrameUs(3u);
         if (h3 < best) best = h3;
     }
+    __atomic_store_n(&gXeHdmiOnline, h3Online ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gXeActiveFrameUs, (int)best, __ATOMIC_RELEASE);
     nvXePublishFramePeriodProperty(a, best);
 }
@@ -205,6 +207,13 @@ struct XfScanoutHold {
     volatile uint32_t ggttAddr;
 };
 static XfScanoutHold gXfScanoutHold = { 0u, 0u, 0u, 0u };
+static volatile uint32_t gHdmiCopySid = 0u;
+static inline uint32_t nvXeForeignFrameUs(const uint32_t *sids, uint32_t count)
+{
+    const bool hdmi = xfForeignHdmiOnly(sids, count, __atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE));
+    return xfForeignWaitFrameUs(nvXeHeadFrameUs(4u), hdmi ? nvXeHeadFrameUs(3u) : 0u);
+}
+static SInt64 gCntHdmiCopyHoldWaits = 0, gCntHdmiCopyHoldTimeouts = 0, gCntHdmiCopyRaced = 0;
 static IOLock *gXfScanoutLock = nullptr;
 static IOLock *xfScanoutLock(void)
 {
@@ -213,6 +222,47 @@ static IOLock *xfScanoutLock(void)
         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXfScanoutLock)) IOLockFree(l);
     }
     return gXfScanoutLock;
+}
+static void xfHdmiCopyHoldSet(uint32_t sid)
+{
+    IOLock *sl = xfScanoutLock();
+    if (!sl) {
+        __atomic_store_n(&gHdmiCopySid, sid, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLockLock(sl);
+    const uint32_t prev = __atomic_exchange_n(&gHdmiCopySid, sid, __ATOMIC_ACQ_REL);
+    if (prev != 0u && prev != sid)
+        IOLockWakeup(sl, (event_t)&gXfScanoutHold, false);
+    IOLockUnlock(sl);
+}
+static void xfHdmiCopyHoldClear(uint32_t expectedSid)
+{
+    if (__atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    IOLock *sl = gXfScanoutLock;
+    if (!sl) {
+        __atomic_compare_exchange_n(&gHdmiCopySid, &expectedSid, 0u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return;
+    }
+    IOLockLock(sl);
+    const uint32_t cur = __atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE);
+    if (cur == expectedSid) {
+        __atomic_store_n(&gHdmiCopySid, 0u, __ATOMIC_RELEASE);
+        IOLockWakeup(sl, (event_t)&gXfScanoutHold, false);
+    }
+    IOLockUnlock(sl);
+}
+static void xfHdmiCopyHoldWake(void)
+{
+    if (__atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    IOLock *sl = gXfScanoutLock;
+    if (!sl) return;
+    IOLockLock(sl);
+    IOLockWakeup(sl, (event_t)&gXfScanoutHold, false);
+    IOLockUnlock(sl);
 }
 static void xfScanoutHoldSet(uint32_t dstSid, uint32_t origSid, uint32_t ggttAddr = 0u)
 {
@@ -269,46 +319,63 @@ static void xfScanoutHoldClear(void)
 }
 static void xfScanoutHoldWait(uint32_t sid)
 {
-    if (!sid || __atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE) == 0u ||
+    if (!sid ||
+        (__atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE) == 0u &&
+         __atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE) == 0u) ||
         __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
         __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0)
         return;
     {
+        const uint32_t act = __atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE);
         const uint32_t d = __atomic_load_n(&gXfScanoutHold.dstSid, __ATOMIC_ACQUIRE);
         const uint32_t o = __atomic_load_n(&gXfScanoutHold.origSid, __ATOMIC_ACQUIRE);
-        if (!xfScanoutHoldMatches(1u, d, o, sid))
+        const uint32_t h = __atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE);
+        if (!xfScanoutOrHdmiHoldMatches(act, d, o, h, sid))
             return;
     }
     IOLock *sl = gXfScanoutLock;
     if (!sl) return;
-    uint64_t deadline = 0;
-    bool waited = false, timedOut = false;
+    uint64_t pipeDeadline = 0, hdmiDeadline = 0;
+    bool timedOutPipeA = false, timedOutHdmi = false;
     IOLockLock(sl);
-    while (__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) == 0u &&
-           __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) == 0 &&
-           xfScanoutHoldMatches(__atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE),
-                                __atomic_load_n(&gXfScanoutHold.dstSid, __ATOMIC_ACQUIRE),
-                                __atomic_load_n(&gXfScanoutHold.origSid, __ATOMIC_ACQUIRE),
-                                sid)) {
-        const uint32_t holdGgtt = __atomic_load_n(&gXfScanoutHold.ggttAddr, __ATOMIC_ACQUIRE);
-        if (holdGgtt != 0u && xfScanoutHoldLiveCleared(holdGgtt)) {
-            xfScanoutHoldClearLocked(sl);
+    for (;;) {
+        if (__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0)
             break;
+        int matchMask = xfScanoutOrHdmiHoldMatches(
+            __atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gXfScanoutHold.dstSid, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gXfScanoutHold.origSid, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE),
+            sid);
+        if ((matchMask & 1) != 0) {
+            const uint32_t holdGgtt = __atomic_load_n(&gXfScanoutHold.ggttAddr, __ATOMIC_ACQUIRE);
+            if (holdGgtt != 0u && xfScanoutHoldLiveCleared(holdGgtt)) {
+                xfScanoutHoldClearLocked(sl);
+                matchMask &= ~1;
+            }
         }
-        if (!waited) {
-            const uint32_t holdMaxUs = xfScanoutHoldClampMaxUs(__atomic_load_n(&gXeFlipHoldMaxUs, __ATOMIC_RELAXED));
-            clock_interval_to_deadline(holdMaxUs, kMicrosecondScale, &deadline);
-            waited = true;
-        }
-        if (mach_absolute_time() >= deadline) {
-            timedOut = true;
+        if (matchMask == 0)
             break;
-        }
+        const uint32_t holdMaxUs = xfScanoutHoldClampMaxUs(__atomic_load_n(&gXeFlipHoldMaxUs, __ATOMIC_RELAXED));
+        if ((matchMask & 1) && !pipeDeadline)
+            clock_interval_to_deadline(holdMaxUs, kMicrosecondScale, &pipeDeadline);
+        if ((matchMask & 2) && !hdmiDeadline)
+            clock_interval_to_deadline(holdMaxUs, kMicrosecondScale, &hdmiDeadline);
+        const uint64_t now = mach_absolute_time();
+        if ((matchMask & 1) && now >= pipeDeadline) timedOutPipeA = true;
+        if ((matchMask & 2) && now >= hdmiDeadline) timedOutHdmi = true;
+        uint64_t deadline = ((matchMask & 1) && !timedOutPipeA) ? pipeDeadline : 0;
+        if ((matchMask & 2) && !timedOutHdmi && (!deadline || hdmiDeadline < deadline))
+            deadline = hdmiDeadline;
+        if (!deadline) break;
         IOLockSleepDeadline(sl, (event_t)&gXfScanoutHold, deadline, THREAD_UNINT);
     }
     IOLockUnlock(sl);
-    if (waited) OSAddAtomic64(1, &gCntXfScanoutWaits);
-    if (timedOut) OSAddAtomic64(1, &gCntXfScanoutTimeouts);
+    if (pipeDeadline) OSAddAtomic64(1, &gCntXfScanoutWaits);
+    if (timedOutPipeA) OSAddAtomic64(1, &gCntXfScanoutTimeouts);
+    if (hdmiDeadline) OSAddAtomic64(1, &gCntHdmiCopyHoldWaits);
+    if (timedOutHdmi) OSAddAtomic64(1, &gCntHdmiCopyHoldTimeouts);
 }
 static SInt64 gCntXfDirtyRxPartial, gCntXfDirtyRxFull, gCntXfDirtyAbsent, gCntXfDirtyFull, gCntXfDirtyPartial, gCntXfDirtyPairSplit;
 static SInt64 gCntXfDirtyRxFullNoArg, gCntXfDirtyRxFullBandAll, gCntXfDirtyRxFullBadRect, gCntXfDirtyStickyPoisoned;
@@ -492,6 +559,9 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_async_drops, CTLFLAG_RD | CTLFLAG_L
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_early_done, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfEarlyDone, "multi-buffer frames early-completed for 90Hz pipelining");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_scanout_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfScanoutWaits, "nvXeWsMark writes blocked by frontbuffer scanout barrier (2-buffer safety)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_scanout_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfScanoutTimeouts, "frontbuffer scanout barrier safety timeouts");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_hdmi_copy_hold_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntHdmiCopyHoldWaits, "nvXeWsMark writes blocked by HDMI async memcpy source-surface hold");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_hdmi_copy_hold_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntHdmiCopyHoldTimeouts, "HDMI async memcpy source-surface hold safety timeouts");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_hdmi_copy_raced, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntHdmiCopyRaced, "HDMI async copies aborted because source surface write generation changed mid-copy");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_wake_rebinds, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfWakeRebinds, "GGTT slot invalidation + re-pin cycles after sleep/wake or PTE mismatch");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_sleep_events, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfSleepEvents, "sleep/display-off transitions handled by XeGfxAccel");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_wake_events, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfWakeEvents, "wake/display-on transitions handled by XeGfxAccel");
@@ -581,7 +651,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_foreign_surf_wait_max_us, CTLFLAG_RW | CTLF
            "soft wait for foreign IOSurface GPU holds, us (0 = adaptive 0.85*T_vbl clamped 4500..16000, >0 = manual clamped 100..50000)");
 static int nvforeign_wait_eff_sysctl SYSCTL_HANDLER_ARGS
 {
-    int v = (int)nvXeForeignWaitMaxUs();
+    int v = (int)nvXeForeignWaitMaxUs(nvXeHeadFrameUs(4u));
     return sysctl_handle_int(oidp, &v, 0, req);
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_foreign_surf_wait_eff_us, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
@@ -637,6 +707,9 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_early_done);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scanout_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_scanout_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_copy_hold_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_copy_hold_timeouts);
+    sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_copy_raced);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_wake_rebinds);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_sleep_events);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_wake_events);
@@ -2783,8 +2856,8 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
         }
         IOLock *l = gForeignSurfLock;
         if (!l) { a->scalarOutput[0] = XF_FOREIGN_STATUS_OK; return kIOReturnSuccess; }
-        const uint32_t frameUs = nvXeActiveFrameUs();
-        const uint32_t maxUs = nvXeForeignWaitMaxUs();
+        const uint32_t frameUs = nvXeForeignFrameUs(sids, count);
+        const uint32_t maxUs = nvXeForeignWaitMaxUs(frameUs);
         const uint64_t staleNs = nvXeForeignStaleNs();
         uint64_t t0 = 0ull, waitStartNs = 0ull, deadline = 0ull;
         uint32_t expired = 0u;
@@ -2900,8 +2973,8 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
         }
         IOLock *l = xfForeignLock();
         if (!l) return kIOReturnNoMemory;
-        const uint32_t frameUs = nvXeActiveFrameUs();
-        const uint32_t maxUs = nvXeForeignWaitMaxUs();
+        const uint32_t frameUs = nvXeForeignFrameUs(sids, count);
+        const uint32_t maxUs = nvXeForeignWaitMaxUs(frameUs);
         const uint64_t staleNs = nvXeForeignStaleNs();
         uint64_t t0 = 0ull, waitStartNs = 0ull, deadline = 0ull, nowNs = 0ull;
         uint32_t expired = 0u, status = XF_FOREIGN_STATUS_OFF;
@@ -3742,6 +3815,7 @@ static void nvXeFlipShutdown(NVAccel *accel)
     gXeFlip = 0;
     __atomic_store_n(&gXfAs.stop, 1, __ATOMIC_RELEASE);
     xfScanoutHoldClear();
+    xfHdmiCopyHoldWake();
     struct thread_call *ic = nullptr;
     if (IOLock *il = xfIdleLock()) {
         IOLockLock(il);

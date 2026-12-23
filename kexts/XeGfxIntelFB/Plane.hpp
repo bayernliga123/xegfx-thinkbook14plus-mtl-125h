@@ -46,16 +46,25 @@ static inline unsigned planeWmSagvReg(unsigned stride) {
 }
 
 static inline unsigned planeWmTransReg(unsigned stride) {
-    return (planeWm0Blocks(stride) * 2u + 13u) & 0xfffu; // 0x89 @ 1080p, 0xb1 @ 1440p, 0x101 @ 4K30
+    return 0x80000000u | (planeWm0Blocks(stride) + 14u);
 }
 
 struct Plane {
     static constexpr unsigned colorCtl = 0x711cc, gammaDisable = 1u << 13; // i915 PLANE_COLOR_PLANE_GAMMA_DISABLE
-    static constexpr unsigned kSetupCount = 11u;
+    static constexpr unsigned mbusDboxCtlB = 0x7103cu;                     // i915 _PIPEB_MBUS_DBOX_CTL
+    // i915 skl_watermark.c pipe_mbus_dbox_ctl() for MTL Display 14.00 (unjoined MBUS, Pipe B sole pipe in Bank 1):
+    // B2B_MAX(16) | B2B_DELAY(1) | REGULATE_B2B_EN | BW_8CREDITS_MTL(3) | B_CREDIT(0xA) | I_CREDIT(2) | A_CREDIT(8)
+    static constexpr unsigned mbusDboxMtlPipeB =
+        (16u << 20) | (1u << 17) | (1u << 16) | (3u << 14) | (0xau << 8) | (2u << 5) | 8u; // 0x0103ca48u
+    static constexpr unsigned mbusDboxMask =
+        (0x1fu << 20) | (0x7u << 17) | (1u << 16) | (0x3u << 14) | (0x1fu << 8) | (0x7u << 5) | 0xfu; // 0x01ffdfefu
+    static constexpr unsigned kSetupCount = 13u;
 
     struct RegVal { unsigned offset, value; };
     RegVal activeSetup[kSetupCount] = {};
     unsigned saved[kSetupCount] = {};
+    uint32_t enabledDbufMask = 0u;
+    uint32_t savedDbuf[2] = {};
     unsigned count = 0, blocked = 0, got = 0, live = 0, restored = 0;
     unsigned curWidth = 0, curHeight = 0, curStride = 0, curFrameMs = 17u;
 
@@ -65,22 +74,26 @@ struct Plane {
         const unsigned wmSagv = planeWmSagvReg(stride);
         const unsigned wmTrans = planeWmTransReg(stride);
         const unsigned sizeReg = (((unsigned)m.vActive - 1u) << 16) | ((unsigned)m.hActive - 1u);
-        out[0]  = {0x7127c, 0x07d50000u};    // PLANE_BUF_CFG_1_B: DDB [0, 2006) on Slice 3/4
-        out[1]  = {0x71240, wm0};            // PLANE_WM_1_B_0
-        out[2]  = {0x71258, wmSagv};         // PLANE_WM_SAGV_1_B (+48 lines SAGV margin, < 2006 blocks)
-        out[3]  = {0x71268, wmTrans};        // PLANE_WM_TRANS_1_B
-        out[4]  = {0x71188, stride / 64u};   // PLANE_STRIDE_1_B (12-bit mask preserves [31:12])
-        out[5]  = {0x7118c, 0u};             // PLANE_POS_1_B
-        out[6]  = {0x71190, sizeReg};        // PLANE_SIZE_1_B
-        out[7]  = {0x711a4, 0u};             // PLANE_OFFSET_1_B
-        out[8]  = {colorCtl, gammaDisable};  // PLANE_COLOR_CTL_1_B bit 13 set (fb32 fix)
-        out[9]  = {0x71180, 0x84000008u};    // PLANE_CTL_1_B: linear XRGB8888 enable
-        out[10] = {0x7119c, initialSurf};    // PLANE_SURF_1_B
+        out[0]  = {mbusDboxCtlB, mbusDboxMtlPipeB}; // PIPE_MBUS_DBOX_CTL_B (MTL Display 14.00)
+        out[1]  = {0x7127c, 0x07d50000u};           // PLANE_BUF_CFG_1_B: DDB [0, 2006) on Slice 3/4
+        out[2]  = {0x71240, wm0};                   // PLANE_WM_1_B_0
+        out[3]  = {0x71258, wmSagv};                // PLANE_WM_SAGV_1_B (+48 lines SAGV margin, < 2006 blocks)
+        out[4]  = {0x71268, wmTrans};               // PLANE_WM_TRANS_1_B (PLANE_WM_EN set)
+        out[5]  = {0x7125c, 0x80000000u | (planeWmSagvBlocks(stride) + 14u)}; // PLANE_WM_SAGV_TRANS_1_B
+        out[6]  = {0x71188, stride / 64u};          // PLANE_STRIDE_1_B (12-bit mask preserves [31:12])
+        out[7]  = {0x7118c, 0u};                    // PLANE_POS_1_B
+        out[8]  = {0x71190, sizeReg};               // PLANE_SIZE_1_B
+        out[9]  = {0x711a4, 0u};                    // PLANE_OFFSET_1_B
+        out[10] = {colorCtl, gammaDisable};         // PLANE_COLOR_CTL_1_B bit 13 set (fb32 fix)
+        out[11] = {0x71180, 0x84000008u};           // PLANE_CTL_1_B: linear XRGB8888 enable
+        out[12] = {0x7119c, initialSurf};           // PLANE_SURF_1_B
     }
 
     bool program(unsigned reg, unsigned target, unsigned current) {
-        // i915 PLANE_STRIDE__MASK is bits 11:0; PLANE_COLOR_CTL only touches bit 13 (gammaDisable).
-        const unsigned mask = (reg == 0x71188u) ? 0xfffu : (reg == colorCtl ? gammaDisable : ~0u);
+        // Preserve reserved bits on PIPE_MBUS_DBOX_CTL_B, PLANE_STRIDE [31:12], and PLANE_COLOR_CTL outside bit 13.
+        const unsigned mask = (reg == mbusDboxCtlB) ? mbusDboxMask :
+                              (reg == 0x71188u) ? 0xfffu :
+                              (reg == colorCtl ? gammaDisable : ~0u);
         if (current != ~0u) {
             xw(reg, (current & ~mask) | (target & mask));
             current = xr(reg);
@@ -107,13 +120,39 @@ struct Plane {
         if (count) return false;
         if (initialSurf != kExternalSlot0 && initialSurf != kExternalSlot1) return false;
         if (!modeValid(m, false)) return false;
-        if ((xr(0x4438c) & 0x80000000u) || xr(0x71008) != 0xc0000000u ||
-            (xr(0x71180) & 0x80000000u) || xr(0x7119c) || xr(0x711ac))
-            return false;
-        constexpr unsigned slices[] = {0x45008, 0x44fe8, 0x44300, 0x44304};
-        for (unsigned r : slices) {
+        if (xr(0x4438c) & 0x80000000u) { blocked = 0x4438cu; got = xr(0x4438cu); return false; }
+        if (xr(0x71008) != 0xc0000000u) { blocked = 0x71008u; got = xr(0x71008u); return false; }
+        if (xr(0x71180) & 0x80000000u) { blocked = 0x71180u; got = xr(0x71180u); return false; }
+        if (xr(0x7119c)) { blocked = 0x7119cu; got = xr(0x7119cu); return false; }
+        if (xr(0x711ac)) { blocked = 0x711acu; got = xr(0x711acu); return false; }
+        // S0/S1 belong to Pipe A and must already be active.
+        constexpr unsigned pipeASlices[] = {0x45008u, 0x44fe8u};
+        for (unsigned r : pipeASlices) {
             const unsigned v = xr(r);
-            if ((v & 0xc0000000u) != 0xc0000000u || v == 0xffffffffu) return false;
+            if ((v & 0xc0000000u) != 0xc0000000u || v == 0xffffffffu) {
+                blocked = r; got = v; return false;
+            }
+        }
+        // S2/S3 may be powered off after S0ix/DC5; enable per i915 gen9_dbuf_slice_set and restore on disable().
+        constexpr unsigned extSlices[] = {0x44300u, 0x44304u};
+        for (unsigned si = 0; si < 2u; ++si) {
+            const unsigned r = extSlices[si];
+            const unsigned v = xr(r);
+            if (v == 0xffffffffu) { blocked = r; got = v; return false; }
+            if ((v & 0xc0000000u) != 0xc0000000u) {
+                savedDbuf[si] = v;
+                unsigned nv = v | 0x80000000u;
+                if ((nv & 0x00f80000u) == 0u) nv |= 0x00400000u; // DBUF_TRACKER_STATE_SERVICE(8)
+                xw(r, nv);
+                (void)xr(r);
+                enabledDbufMask |= (1u << si);
+                bool up = false;
+                for (unsigned t = 0; t < 200u; ++t) {
+                    if ((xr(r) & 0xc0000000u) == 0xc0000000u) { up = true; break; }
+                    IODelay(10);
+                }
+                if (!up) { blocked = r; got = xr(r); return false; }
+            }
         }
         buildSetup(m, initialSurf, activeSetup);
         curWidth = m.hActive;
@@ -168,7 +207,7 @@ struct Plane {
     }
 
     bool disable() {
-        if (!count) { restored = 1; return true; }
+        if (!count && !enabledDbufMask) { restored = 1; return true; }
         if (count >= kSetupCount - 1u) {
             xw(0x71180, 0u);
             xw(0x7119c, 0u);
@@ -182,6 +221,20 @@ struct Plane {
             const unsigned i = --count;
             const unsigned reg = activeSetup[i].offset;
             if (!program(reg, saved[i], xr(reg))) ok = false;
+        }
+        constexpr unsigned extSlices[] = {0x44300u, 0x44304u};
+        for (unsigned si = 0; si < 2u; ++si) {
+            if (!(enabledDbufMask & (1u << si))) continue;
+            const unsigned r = extSlices[si];
+            xw(r, savedDbuf[si] & ~0x80000000u);
+            (void)xr(r);
+            bool down = false;
+            for (unsigned t = 0; t < 200u; ++t) {
+                if (!(xr(r) & 0x40000000u)) { down = true; break; }
+                IODelay(10);
+            }
+            if (down) enabledDbufMask &= ~(1u << si);
+            else ok = false;
         }
         restored = ok ? 1u : 0u;
         return ok;

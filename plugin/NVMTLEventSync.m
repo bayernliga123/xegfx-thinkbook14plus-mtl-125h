@@ -1107,12 +1107,64 @@ static int nvmtl_ws_companion_nat_size(NVMTLTexture *t, uint32_t *outW, uint32_t
     }
     return 0;
 }
+static BOOL nvmtl_ws_query_hdmi_online(void) {
+    static io_service_t sHdmiSvc = IO_OBJECT_NULL;
+    if (sHdmiSvc == IO_OBJECT_NULL) {
+        CFMutableDictionaryRef match = IOServiceMatching("XeGfxHDMIFramebuffer");
+        if (match) {
+            sHdmiSvc = IOServiceGetMatchingService(kIOMainPortDefault, match);
+        }
+    }
+    if (sHdmiSvc == IO_OBJECT_NULL) return NO;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(sHdmiSvc, CFSTR("XIFBOnline"), kCFAllocatorDefault, 0);
+    if (!prop) {
+        IOObjectRelease(sHdmiSvc);
+        sHdmiSvc = IO_OBJECT_NULL;
+        return NO;
+    }
+    BOOL online = (CFGetTypeID(prop) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)prop));
+    CFRelease(prop);
+    return online;
+}
+
+static void nvmtl_ws_populate_xescale_host(NVMTLCommandBuffer *cb, NVMTLTexture *r, uint32_t srcSid) {
+    if (!cb || !r || !r->_surf || !r->_xescaleTiled) return;
+    if (r->_hostState == 0) {
+        const size_t row = IOSurfaceGetBytesPerRow(r->_surf);
+        const size_t sh = IOSurfaceGetHeight(r->_surf);
+        void *base = IOSurfaceGetBaseAddress(r->_surf);
+        if (!base && IOSurfaceLock(r->_surf, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+            base = IOSurfaceGetBaseAddress(r->_surf);
+            IOSurfaceUnlock(r->_surf, kIOSurfaceLockAvoidSync, NULL);
+        }
+        if (base && row >= (size_t)r->_i.w * 4u && (row & 3u) == 0 && sh >= r->_i.h &&
+            !nvmtl_vk_surface_host_import(base, IOSurfaceGetAllocSize(r->_surf), &r->_hostBuf)) {
+            r->_hostState = 1;
+        }
+    }
+    BOOL copiedInline = NO;
+    if (r->_hostState == 1 && r->_hostBuf.buf) {
+        const size_t row = IOSurfaceGetBytesPerRow(r->_surf);
+        if (row >= (size_t)r->_i.w * 4u && row <= UINT32_MAX &&
+            nvmtl_vk_cmd_copy_image_to_buffer_layer(&cb->_c, [r nvi], 0, 0, r->_i.w, r->_i.h,
+                                                    &r->_hostBuf, 0, (uint32_t)row, 0) == 0) {
+            copiedInline = YES;
+            static unsigned nCap;
+            if (nCap++ < 8)
+                nvlog("xescale: populated scaled IOSurface %u (%ux%u, row %zu) for capture/HDMI",
+                      srcSid, r->_i.w, r->_i.h, row);
+        }
+    }
+    r->_xescaleNeedsReadback = !copiedInline;
+}
+
 static void nvmtl_ws_scale_dirty_surfaces(NVMTLCommandBuffer *cb) {
     static int ws = -1;
     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer") && nvmtl_vk_vendor() == 0x8086) ? 1 : 0;
     if (!ws || !cb || !cb->_c.cb || !cb->_surfDirty.count) return;
 
     static uint32_t sNatW = 0, sNatH = 0, sScaledW = 0, sScaledH = 0;
+    static BOOL sHdmiOnline = NO;
     static uint64_t sSeenGen = 0;
 
     const uint64_t curGen = atomic_load_explicit(&g_nvmtl_ws_surf_gen, memory_order_relaxed);
@@ -1124,6 +1176,7 @@ static void nvmtl_ws_scale_dirty_surfaces(NVMTLCommandBuffer *cb) {
         needQuery = NO;
     }
     if (needQuery) {
+        sHdmiOnline = nvmtl_ws_query_hdmi_online();
         uint64_t info = 0;
         if (nvmtl_vk_scale_ctl(0, 0, &info) == 0) {
             const uint32_t nw = (uint32_t)((info >> 48) & 0xffffu);
@@ -1145,6 +1198,7 @@ static void nvmtl_ws_scale_dirty_surfaces(NVMTLCommandBuffer *cb) {
         }
     }
     const uint32_t natW = sNatW, natH = sNatH, scaledW = sScaledW, scaledH = sScaledH;
+    const BOOL hdmiOnline = sHdmiOnline;
     os_unfair_lock_unlock(&g_ws_scale_qlock);
     if (!natW || !natH) return;
     const BOOL nativeMode = (!scaledW || !scaledH || (scaledW == natW && scaledH == natH));
@@ -1228,9 +1282,17 @@ static void nvmtl_ws_scale_dirty_surfaces(NVMTLCommandBuffer *cb) {
                 }
                 continue;
             }
-            if (r->_i.w != natW || r->_i.h != natH) continue;
+            if (r->_i.w != natW || r->_i.h != natH) {
+                if (hdmiOnline) nvmtl_ws_populate_xescale_host(cb, r, (uint32_t)IOSurfaceGetID(r->_surf));
+                else r->_xescaleNeedsReadback = NO;
+                continue;
+            }
         } else {
             if (r->_i.w != scaledW || r->_i.h != scaledH) {
+                if (r->_xescaleTiled) {
+                    if (hdmiOnline) nvmtl_ws_populate_xescale_host(cb, r, (uint32_t)IOSurfaceGetID(r->_surf));
+                    else r->_xescaleNeedsReadback = NO;
+                }
                 if (!r->_xescaleTiled && re && nvmtl_ws_is_scanout_eligible_native(
                         r->_wsInternalCompanion ? 1 : 0,
                         (r->_wsCompSurf != NULL || r->_wsCompSid != 0u) ? 1 : 0,
@@ -1443,21 +1505,8 @@ static void nvmtl_ws_scale_dirty_surfaces(NVMTLCommandBuffer *cb) {
             if (cb->_writeResources) [cb->_writeResources addObject:comp->_compTex];
             [cb->_surfDirty addObject:comp->_compTex];
         }
-        if (r->_xescaleTiled && isCaptureSurface) {
-            BOOL copiedInline = NO;
-            if (r->_hostState == 1 && r->_hostBuf.buf) {
-                const size_t row = IOSurfaceGetBytesPerRow(r->_surf);
-                if (row >= (size_t)r->_i.w * 4u && row <= UINT32_MAX &&
-                    nvmtl_vk_cmd_copy_image_to_buffer_layer(&cb->_c, [r nvi], 0, 0, r->_i.w, r->_i.h,
-                                                            &r->_hostBuf, 0, (uint32_t)row, 0) == 0) {
-                    copiedInline = YES;
-                    static unsigned nCap;
-                    if (nCap++ < 8)
-                        nvlog("xescale: populated non-scanout scaled IOSurface %u (%ux%u, row %zu) for screenshot/capture",
-                              srcSid, r->_i.w, r->_i.h, row);
-                }
-            }
-            r->_xescaleNeedsReadback = !copiedInline;
+        if (nvmtl_ws_xescale_needs_host_copy(r->_xescaleTiled ? 1 : 0, isCaptureSurface ? 1 : 0, hdmiOnline ? 1 : 0)) {
+            nvmtl_ws_populate_xescale_host(cb, r, srcSid);
         } else {
             r->_xescaleNeedsReadback = NO;
         }

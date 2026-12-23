@@ -6,7 +6,8 @@
 #define HDMI_SIGNAL_INTERRUPT(pipe) _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv((pipe), nullptr)
 #endif
 #ifndef HDMI_MODE_CHANGING
-#define HDMI_MODE_CHANGING() (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0)
+#define HDMI_MODE_CHANGING() (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 || \
+                              __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u)
 #endif
 
 static IOLock *hdmiLock;
@@ -21,6 +22,12 @@ static volatile SInt32 hdmiInRun;
 static SInt64 hdmiReplaced;
 static SInt64 hdmiIrqs;
 static SInt64 hdmiFlips;
+
+static bool hdmiCopyCurrent(uint32_t epoch)
+{
+    return !HDMI_MODE_CHANGING() && !__atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE) == epoch;
+}
 
 static void hdmiRun(void *, void *)
 {

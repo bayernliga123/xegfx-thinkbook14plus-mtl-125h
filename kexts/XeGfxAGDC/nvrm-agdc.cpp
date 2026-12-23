@@ -24,7 +24,7 @@ void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64
 // the same AGDC for the Intel GPU over XeGfx (branch xe): IOPresentment pairs a framebuffer with its display pipe only
 // through an AGDC service on the GPU, so without one WindowServer finds no pipe for the boot framebuffer (N-249).
 // Own class, bundle and sysctl names, because NVRMAGDC loads on the same machine.
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.4", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.5", _start, _stop) }
 #define NVDADeviceControl XeGfxDeviceControl
 #define NVDAGDCLoader     XeGfxAGDCLoader
 #define AGDC_FB_CLASS     "IONDRVFramebuffer"

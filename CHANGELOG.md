@@ -1,5 +1,14 @@
 # Changelog
 
+## ThinkBook r79 — XeGfx 0.0.60, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22, XeGfxAGDC 0.1.5
+
+- Move stage-4 framebuffer relocation into XeGfx and add MEI/GSC proxy support. HuC authenticates for all workloads and PXP reports ready. Live HDMI HDCP was disabled (`XIFBHDCPState=0`). HDCP 2.2, Widevine L1 and protected playback remain unverified.
+- Raise the HDMI clock limit to 594 MHz and update Pipe B scanout, cache flushing and audio handling. The Samsung UA43BU8000 ran at 4K 60 Hz with separate ThinkBook audio drivers. Routing is fixed to DDI B and gated to `17AA:384C`.
+- Update xeflip synchronization and NVMTLDriver 0.1 (local r79) so tiled WindowServer surfaces populate IOSurface memory for HDMI and capture.
+- Source only. Two local XeGfxAccel 0.9.22 builds differ. See the [runtime manifest](docs/RUNTIME-MANIFEST.md) for hashes and release limitations.
+
+## Upstream history
+
 Versions are the kext's `CFBundleVersion`. "Booted" means the version ran on the test laptop (Legion 5 15IAX10, Arrow Lake iGPU `8086:7D67`); "built" means it compiled and has not been run. Prereleases with a binary: v0.0.27, v0.0.35, v0.0.36, v0.0.38, v0.0.45, v0.0.46 and v0.0.47.
 
 ## 0.0.47 (booted: N-355)

@@ -89,7 +89,7 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.42", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.47", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -101,6 +101,8 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 static volatile uint32_t *gRegs;
 static uint32_t xr(uint32_t o) { return gRegs[o / 4]; }
 static void xw(uint32_t o, uint32_t v) { gRegs[o / 4] = v; }
+#include "CacheFlush.hpp"
+#include "HdmiHdcp.hpp"
 #include "HdmiB.hpp"
 #include "PipeB.hpp"
 #include "HdmiFramebuffer.hpp"
@@ -290,12 +292,23 @@ static bool xifbAddConsoleRange(IOService *pci)
 #define XIFB_BL_MAX  1024
 #define XIFB_BL_LMAX 65536   // the linear keys' range, as on Intel MacBooks
 static volatile uint32_t *gBlRegs;   // set by the framebuffer once its BAR 0 is mapped
+static IOLock  *gBlLock = nullptr;   // serializes gBlRegs access against stop()/free()
 static bool     gBlPresent = false;  // latched at boot so transient sleep PWM-off never hides built-in panel identity
 static uint32_t gBlSavedCtl = 0, gBlSavedFreq = 0;
 static uint32_t gBlLastNonZeroPwm = XIFB_BL_MAX;
 static uint32_t gBlPendingWakePwm = 0;
+static IOLock *xifbBlGetLock() {
+    IOLock *l = __atomic_load_n(&gBlLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    if (!OSCompareAndSwapPtr(nullptr, fresh, &gBlLock)) {
+        IOLockFree(fresh);
+    }
+    return __atomic_load_n(&gBlLock, __ATOMIC_ACQUIRE);
+}
 static bool xifbBlOff() { int off = 0; return PE_parse_boot_argn("-xeintelfbnobl", &off, sizeof off); }
-static uint32_t xifbBlFreq()         // the PWM period, 0 when the controller is off or not reachable
+static uint32_t xifbBlFreqLocked()   // the PWM period, 0 when the controller is off or not reachable
 {
     if (!gBlRegs) return 0;
     const uint32_t ctl = gBlRegs[XIFB_BL_CTL / 4];
@@ -303,17 +316,30 @@ static uint32_t xifbBlFreq()         // the PWM period, 0 when the controller is
     const uint32_t f = gBlRegs[XIFB_BL_FREQ / 4];
     return (f == 0xFFFFFFFFu) ? 0 : f;
 }
+static uint32_t xifbBlFreq()
+{
+    IOLock *l = xifbBlGetLock();
+    if (!l) return 0;
+    IOLockLock(l);
+    const uint32_t f = xifbBlFreqLocked();
+    IOLockUnlock(l);
+    return f;
+}
 static int xifbBlGet()
 {
-    const uint32_t f = xifbBlFreq();
-    if (!f) return -1;
+    IOLock *l = xifbBlGetLock();
+    if (!l) return -1;
+    IOLockLock(l);
+    const uint32_t f = xifbBlFreqLocked();
+    if (!f) { IOLockUnlock(l); return -1; }
     const uint32_t duty = gBlRegs[XIFB_BL_DUTY / 4];
+    IOLockUnlock(l);
     if (duty == 0xFFFFFFFFu) return -1;
     if (duty == 0) return 0;
     const uint64_t pm = (uint64_t)duty * 1000 / f;   // per mille
     return pm <= 10 ? 1 : pm >= 1000 ? XIFB_BL_MAX : (int)((pm - 10) * XIFB_BL_MAX / 990);
 }
-static bool xifbBlSetZero()
+static bool xifbBlSetZeroLocked()
 {
     if (!gBlRegs) return false;
     const uint32_t ctl = gBlRegs[XIFB_BL_CTL / 4];
@@ -325,19 +351,36 @@ static bool xifbBlSetZero()
     gBlPendingWakePwm = 0;
     return true;
 }
+static bool xifbBlSetZero()
+{
+    IOLock *l = xifbBlGetLock();
+    if (!l) return false;
+    IOLockLock(l);
+    const bool ok = xifbBlSetZeroLocked();
+    IOLockUnlock(l);
+    return ok;
+}
 static bool xifbBlSet(uint32_t v)
 {
-    if (!gBlRegs) return false;
-    if (v == 0)
-        return xifbBlSetZero();
+    IOLock *l = xifbBlGetLock();
+    if (!l) return false;
+    IOLockLock(l);
+    if (!gBlRegs) { IOLockUnlock(l); return false; }
+    if (v == 0) {
+        const bool ok = xifbBlSetZeroLocked();
+        IOLockUnlock(l);
+        return ok;
+    }
     if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
     const uint32_t curCtl  = gBlRegs[XIFB_BL_CTL / 4];
     const uint32_t curFreq = gBlRegs[XIFB_BL_FREQ / 4];
     bool needFreq = false, needCtl = false;
     uint32_t useFreq = 0, useCtl = 0;
     if (!XifbWake::computeBlPwmWakeValues(curCtl, curFreq, gBlSavedCtl, gBlSavedFreq,
-                                          &needFreq, &useFreq, &needCtl, &useCtl))
+                                          &needFreq, &useFreq, &needCtl, &useCtl)) {
+        IOLockUnlock(l);
         return false;
+    }
     // Restore eDP PP_CONTROL (PANEL_POWER_ON | EDP_BLC_ENABLE) if cleared across S0ix.
     const uint32_t curPp = gBlRegs[XIFB_PP_CTL / 4];
     uint32_t newPp = 0;
@@ -363,6 +406,7 @@ static bool xifbBlSet(uint32_t v)
     gBlRegs[XIFB_BL_DUTY / 4] = (uint32_t)((uint64_t)useFreq * (10 + (uint64_t)v * 990 / XIFB_BL_MAX) / 1000);
     (void)gBlRegs[XIFB_BL_DUTY / 4];
     gBlPendingWakePwm = 0;
+    IOLockUnlock(l);
     return true;
 }
 // </backlight>
@@ -506,32 +550,11 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         return XifbCursor::isHardwareQuiesced(rd(0x70008u), rd(XIFB_CUR_CTL), rd(XIFB_CUR_SURFLIVE));
     }
     static uint8_t detectCacheFlushMode() {
-        uint32_t maxLeaf = 0, b = 0, c = 0, d = 0;
-        __asm__ __volatile__("cpuid" : "=a"(maxLeaf), "=b"(b), "=c"(c), "=d"(d) : "a"(0u), "c"(0u));
-        if (maxLeaf >= 7u) {
-            uint32_t a7 = 0, b7 = 0, c7 = 0, d7 = 0;
-            __asm__ __volatile__("cpuid" : "=a"(a7), "=b"(b7), "=c"(c7), "=d"(d7) : "a"(7u), "c"(0u));
-            if (b7 & (1u << 24)) return 2u; // CLWB (Meteor Lake / Arrow Lake)
-            if (b7 & (1u << 23)) return 1u; // CLFLUSHOPT
-        }
-        return 0u; // CLFLUSH
+        return XifbCache::mode();
     }
     // Drain CPU WB cache lines to LPDDR5x DRAM before Display Engine PAT=2 (UC) DMA reads them.
     void curFlushRange(const void *ptr, size_t bytes) const {
-        if (!ptr || !bytes) return;
-        uintptr_t a = (uintptr_t)ptr & ~(uintptr_t)63u;
-        const uintptr_t end = (uintptr_t)ptr + bytes;
-        if (fCurFlushMode == 2u) {
-            for (; a < end; a += 64u)
-                __asm__ __volatile__("clwb (%0)" :: "r"(a) : "memory");
-        } else if (fCurFlushMode == 1u) {
-            for (; a < end; a += 64u)
-                __asm__ __volatile__("clflushopt (%0)" :: "r"(a) : "memory");
-        } else {
-            for (; a < end; a += 64u)
-                __asm__ __volatile__("clflush (%0)" :: "r"(a) : "memory");
-        }
-        __asm__ __volatile__("sfence" ::: "memory");
+        XifbCache::flushRange(ptr, bytes, fCurFlushMode);
     }
     // Verify/program every GGTT PTE in [startPage, startPage + pageCount) inside [0xfffa0000, 0xfffdffff].
     // Returns false if BAR0 is unavailable (0xffffffff / ~0ull) so callers never arm CUR_BASE_A on stale PTEs.
@@ -1042,6 +1065,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     }
     volatile UInt32 fTrialStarted = 0;
     HdmiB::HdmiManager *fHdmiMgr = nullptr;
+    IOLock *fGmbusLock = nullptr; // Shared with the manager after the boot EDID probe.
 public:
     void stop(IOService *provider) override {
         __atomic_store_n(&fConsoleStopping, true, __ATOMIC_RELEASE);
@@ -1076,7 +1100,13 @@ public:
             }
             IOLockUnlock(fCurImgLock);
         }
-        if (gBlRegs == fR) gBlRegs = nullptr;
+        if (IOLock *bl = xifbBlGetLock()) {
+            IOLockLock(bl);
+            if (gBlRegs == fR) gBlRegs = nullptr;
+            IOLockUnlock(bl);
+        } else if (gBlRegs == fR) {
+            gBlRegs = nullptr;
+        }
         if (fHdmiMgr) {
             if (fHdmiMgr->shutdown()) {
                 IOFree(fHdmiMgr, sizeof(HdmiB::HdmiManager));
@@ -1107,8 +1137,15 @@ public:
         if (fVblSleepLock) { IOLockFree(fVblSleepLock); fVblSleepLock = nullptr; }
         fConsoleKva = nullptr;
         OSSafeReleaseNULL(fConsoleMap);
+        if (!fHdmiMgr && fGmbusLock) { IOLockFree(fGmbusLock); fGmbusLock = nullptr; }
         if (!fCurDmaPinned && !fHdmiMgr) {
-            if (gBlRegs == fR) gBlRegs = nullptr;
+            if (IOLock *bl = xifbBlGetLock()) {
+                IOLockLock(bl);
+                if (gBlRegs == fR) gBlRegs = nullptr;
+                IOLockUnlock(bl);
+            } else if (gBlRegs == fR) {
+                gBlRegs = nullptr;
+            }
             fR = nullptr;
             OSSafeReleaseNULL(fMmio);
         }
@@ -1158,7 +1195,8 @@ public:
         }
         bzero(mgr, sizeof(*mgr));
         mgr->initDefaults();
-        if (!mgr->startManager(this, gpu)) {
+        if (!fGmbusLock) fGmbusLock = IOLockAlloc();
+        if (!mgr->startManager(this, gpu, fGmbusLock)) {
             if (!mgr->threadRunning && !mgr->quarantined && !mgr->surface.pinned) {
                 IOFree(mgr, sizeof(HdmiB::HdmiManager));
                 gRegs = nullptr;
@@ -1312,7 +1350,11 @@ public:
             int off = 0;
             if (!PE_parse_boot_argn("-xeintelfbnoedid", &off, sizeof off))
                 if (IOMemoryMap *m = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0)) {
-                    gRegs = (volatile uint32_t *)m->getVirtualAddress();
+                    if (m->getLength() < (IOByteCount)(XIFB_BL_DUTY + 4u)) {
+                        XIFBLOG("MMIO BAR0 too small (%llu B), skipping register access", (unsigned long long)m->getLength());
+                        m->release();
+                    } else {
+                        gRegs = (volatile uint32_t *)m->getVirtualAddress();
                     if (xifbReadEdid(fEdid, &fEdidLen))
                         XIFBLOG("EDID %d B, maker %02x%02x product %02x%02x, %ux%u mm", fEdidLen, fEdid[8], fEdid[9], fEdid[11],
                                 fEdid[10], fEdid[21] * 10, fEdid[22] * 10);
@@ -1329,7 +1371,13 @@ public:
                         setProperty("XIFBHDMIRequested", kOSBooleanTrue);
                         uint8_t sink[HdmiB::kMaxEdidBytes] = {};
                         unsigned edidLen = 0u;
-                        HdmiB::Result result = HdmiB::readEdid(sink, sizeof(sink), edidLen);
+                        if (!fGmbusLock) fGmbusLock = IOLockAlloc();
+                        HdmiB::Result result = HdmiB::Busy;
+                        if (fGmbusLock) {
+                            IOLockLock(fGmbusLock);
+                            result = HdmiB::readEdid(sink, sizeof(sink), edidLen);
+                            IOLockUnlock(fGmbusLock);
+                        }
                         setProperty("XIFBHDMIBStatus", (unsigned long long)result, 32);
                         if (result == HdmiB::Ok && edidLen >= 128u)
                             setProperty("XIFBHDMIBEDID", sink, edidLen);
@@ -1341,9 +1389,10 @@ public:
                         if (fEdidMmW && fEdidMmH)
                             XIFBLOG("EDID physical active size: %ux%u mm", (unsigned)fEdidMmW, (unsigned)fEdidMmH);
                     }
-                    XIFBLOG("refresh measured %u.%02u Hz, reported %u.%02u Hz", meas >> 16, ((meas & 0xffff) * 100) >> 16,
-                            fHz16 >> 16, ((fHz16 & 0xffff) * 100) >> 16);
-                    gRegs = nullptr; fMmio = m; fR = (volatile uint32_t *)m->getVirtualAddress();
+                        XIFBLOG("refresh measured %u.%02u Hz, reported %u.%02u Hz", meas >> 16, ((meas & 0xffff) * 100) >> 16,
+                                fHz16 >> 16, ((fHz16 & 0xffff) * 100) >> 16);
+                        gRegs = nullptr; fMmio = m; fR = (volatile uint32_t *)m->getVirtualAddress();
+                    }
                 }
         }
         if (!fCurLock) fCurLock = IOSimpleLockAlloc();
@@ -1357,7 +1406,13 @@ public:
         if (!curSetup()) fCurReady = false;
         if (fR) xifbSnapshotPipeA();
         if (fR && !xifbBlOff()) {   // <backlight>
-            gBlRegs = fR;
+            if (IOLock *bl = xifbBlGetLock()) {
+                IOLockLock(bl);
+                gBlRegs = fR;
+                IOLockUnlock(bl);
+            } else {
+                gBlRegs = fR;
+            }
             const uint32_t blFreq = xifbBlFreq();
             if (blFreq) {
                 gBlPresent = true;

@@ -1,4 +1,4 @@
-// test_intelfb_cursor.cpp -- Host C++17 ASan+UBSan unit tests for XeGfxIntelFB 0.9.42 cursor fixes:
+// test_intelfb_cursor.cpp -- Host C++17 ASan+UBSan unit tests for XeGfxIntelFB 0.9.47 cursor fixes:
 //   1. Dynamic Meteor Lake Display v14 mode selection (64x64=0x27, 128x128=0x22, 256x256=0x23; NEVER bit 14).
 //   2. Wait-free 4-slot quad-buffering inside [0xfffa0000, 0xfffdffff] with 10,000-step randomized
 //      60Hz/30Hz/burst-vs-90Hz CUR_SURFLIVE_A simulation proving selectedSlot != liveSlot 100% of the time.
@@ -374,9 +374,12 @@ static void test_intelfb_source_invariants(void)
     char *src = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
     assert(strstr(src, "#include \"CursorLogic.hpp\"") != nullptr);
     assert(strstr(src, "#include \"DisplayScaleLogic.hpp\"") != nullptr);
-    assert(strstr(src, "\"0.9.42\"") != nullptr);
+    assert(strstr(src, "\"0.9.47\"") != nullptr);
     assert(strstr(src, "kIOMapDefaultCache") != nullptr);
-    assert(strstr(src, "clwb (%0)") != nullptr);
+    assert(strstr(src, "XifbCache::flushRange(ptr, bytes, fCurFlushMode)") != nullptr);
+    char *cache = read_file_all("kexts/XeGfxIntelFB/CacheFlush.hpp");
+    assert(strstr(cache, "clwb (%0)") != nullptr);
+    free(cache);
     assert(strstr(src, "XIFB_CUR_SURFLIVE") != nullptr);
     assert(strstr(src, "XIFB_CUR_FBC_CTL") != nullptr);
     assert(strstr(src, "XifbCursor::cleanStraightArgb") != nullptr);
@@ -399,7 +402,7 @@ static void test_intelfb_source_invariants(void)
     free(src);
 
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.42</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.47</string>") != nullptr);
     free(plist);
 
     printf("PASS: test_intelfb_source_invariants\n");
@@ -414,6 +417,6 @@ int main(void)
     test_straight_to_premul_and_bilinear_resampler();
     test_register_commit_and_disable_sequence();
     test_intelfb_source_invariants();
-    printf("ALL XeGfxIntelFB 0.9.42 CURSOR TESTS PASSED\n");
+    printf("ALL XeGfxIntelFB 0.9.47 CURSOR TESTS PASSED\n");
     return 0;
 }

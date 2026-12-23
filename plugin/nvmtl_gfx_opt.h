@@ -2127,6 +2127,14 @@ static inline int nvmtl_ws_is_capture_surface_v2(
     return (use_count > maxScanoutUse) ? 1 : 0;
 }
 
+/* Decide whether a _xescaleTiled WindowServer target must populate its linear IOSurface host
+ * pages on GPU (ScreenCaptureKit/replayd capture OR active external HDMI scanout). */
+static inline int nvmtl_ws_xescale_needs_host_copy(
+    int is_xescale_tiled, int is_capture_surface, int hdmi_online)
+{
+    return (is_xescale_tiled && (is_capture_surface || hdmi_online)) ? 1 : 0;
+}
+
 /* Stack-allocated 24-byte IOSurface texture cache key (r56):
  * Replaces per-wrap heap NSData(56B) + NSMapTable in newTextureWithDescriptor:iosurface:plane:. */
 typedef struct {

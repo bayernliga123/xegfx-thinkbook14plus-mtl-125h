@@ -5,7 +5,7 @@
 #include "C10Read.hpp"
 
 // Symmetric Pipe B + C10 PHY + DDI B + Plane 1B hardware bring-up and tear-down engine.
-// Supports any C10-verified HDMI mode <= 300 MHz without touching CDCLK (307.2 MHz) or Pipe A eDP (90 Hz).
+// Supports any C10-verified HDMI mode without touching CDCLK (307.2 MHz) or Pipe A eDP (90 Hz).
 namespace HdmiB {
 
 struct LinkEngine {
@@ -32,14 +32,26 @@ struct LinkEngine {
     bool stWidth    = false;
     bool stRoute    = false;
     bool stTrans    = false;
+    bool stDip      = false;
     bool stFunc     = false;
     bool stPipe     = false;
     bool stDdi      = false;
     bool stPlane    = false;
+    bool stAudio    = false;
+    bool stAudioDirty = false;
+    bool activeHdmiMode = false;
+    bool activeHighTmds = false;
 
     // Saved register snapshots
+    uint32_t portBBase = 0x01f09000u;
+    uint32_t savedClockB = 2u;
+    uint32_t savedBuf3 = 0u;
+    uint32_t savedDipCtl = 0u;
     uint32_t savedTimers[2] = {0x100u, 0x100u};
     uint32_t pmBefore0 = 0u, pmBefore1 = 0u, pmReq0 = 0u, pmReq1 = 0u;
+    struct AudioSnapshot {
+        uint32_t tsN, tsM, freq, pinBuf, pinEld, cfgB, mCtsB, dipEldB;
+    } savedAudio = {};
     uint8_t  c10Orig[kC10Count] = {};
     uint8_t  txOrig[kTxCount] = {};
     Timing   savedTrans[kTransCfgCount + kTransTimCount] = {};
@@ -56,11 +68,12 @@ struct LinkEngine {
 
     bool transfer(unsigned lane, unsigned addr, Op op, uint8_t &v, bool restoring, bool tx = false) {
         uint32_t raw = 0u;
-        LaneResult st = message(lane, raw, addr, op, op == Read ? 0u : v, restoring, tx);
+        const uint32_t expPortB = portBBase | 0x30000080u;
+        LaneResult st = message(lane, raw, addr, op, op == Read ? 0u : v, restoring, tx, expPortB);
         if (st != ReadOK) {
             if (!failedReg) { failedReg = (lane << 16) | addr; failedGot = raw; }
             if (!restoring || st != ReadFailed || !busIdle() ||
-                message(lane, raw, addr, op, op == Read ? 0u : v, true, tx) != ReadOK)
+                message(lane, raw, addr, op, op == Read ? 0u : v, true, tx, expPortB) != ReadOK)
                 return false;
         }
         if (op == Read) v = (uint8_t)(raw >> 16);
@@ -150,29 +163,162 @@ struct LinkEngine {
         xw(pclkB, 0x20008400u);
         if (!poll(pclkB, 0xffffffffu, 0x30008400u) || !busIdle()) return false;
         v = xr(buf2);
-        if ((v & 0xf30000ffu) != 0xf0000020u) return false;
+        if ((v & 0xf30000f0u) != 0xf0000020u) return false;
         xw(buf2, (v & ~0xff0000u) | 0x220000u);
         v = xr(buf2);
-        if ((v & 0xf3ff00ffu) != 0xf0220020u) return false;
+        if ((v & 0xf3ff00f0u) != 0xf0220020u) return false;
         xw(buf2, v | update);
         if (!poll(buf2, update, 0u) || !inReset(xr(buf2))) return false;
         v = xr(buf2);
         if (!inReset(v)) return false;
         xw(buf2, v & ~resetBits);
-        uint32_t polls = 0u;
         for (unsigned i = 0; i < 1500u; ++i) {
-            if (laneMatches(xr(buf2), 0u)) return applyP2(0u, polls);
+            if ((xr(buf2) & (resetBits | laneState | update)) == 0u) {
+                return changeState(0x22u) && laneMatches(xr(buf2), 0u);
+            }
             IODelay(10);
         }
         return false;
     }
 
     bool isUp() const { return stPlane && !(cleanupFlags & holdClock); }
+    bool isAudioReady() const { return stAudio && isUp(); }
     bool isClockHeld() const { return (cleanupFlags & holdClock) != 0u; }
     bool hasActiveStages() const {
         return stWells || stRef || stLane || stPm || stPllSnap || stPllProg || stPllLock ||
-               stD2D || stTx || stWidth || stRoute || stTrans || stFunc || stPipe || stDdi ||
-               stPlane || isClockHeld() || cleanupFlags != 0u;
+               stD2D || stTx || stWidth || stRoute || stTrans || stDip || stFunc || stPipe || stDdi ||
+               stPlane || stAudio || isClockHeld() || cleanupFlags != 0u;
+    }
+
+    // Meteor Lake Display 14 Pipe B HDMI audio bring-up (after PIPECONF_B + DDI_BUF_CTL_B, gated on hdmiMode && hasBasicAudio).
+    bool enableAudio(const ModeTiming &m, const SinkCaps &caps) {
+        if (stAudioDirty || !stPipe || !stDdi || !audioPipeActive()) return false;
+        savedAudio.tsN     = xr(audTsCdclkN);
+        savedAudio.tsM     = xr(audTsCdclkM);
+        savedAudio.freq    = xr(audFreqCntrl);
+        savedAudio.pinBuf  = xr(audPinBufCtl);
+        savedAudio.pinEld  = xr(audPinEldCpVld);
+        savedAudio.cfgB    = xr(audCfgB);
+        savedAudio.mCtsB   = xr(audMCtsEnableB);
+        savedAudio.dipEldB = xr(audDipEldCtrlB);
+        if (savedAudio.tsN == 0xffffffffu || savedAudio.tsM == 0xffffffffu ||
+            savedAudio.freq == 0xffffffffu || savedAudio.pinBuf == 0xffffffffu ||
+            savedAudio.pinEld == 0xffffffffu || savedAudio.cfgB == 0xffffffffu ||
+            savedAudio.mCtsB == 0xffffffffu || savedAudio.dipEldB == 0xffffffffu)
+            return false;
+
+        stAudioDirty = true;
+
+        // 1. Display 14 global audio clock & iDisp pin buffer (CDCLK 307.2 MHz, BCLK 96 MHz)
+        xw(audTsCdclkM, savedAudio.tsM & ~audTsCdclkMEn);
+        xw(audTsCdclkN, audTsCdclkNVal);
+        xw(audTsCdclkM, audTsCdclkMVal | audTsCdclkMEn);
+        xw(audFreqCntrl, audFreqGen12);
+        xw(audPinBufCtl, savedAudio.pinBuf | audPinBufEnable);
+
+        // 2. Assert AUDIO_OUTPUT_ENABLE(TRANS_B) with ELD_VALID cleared, wait 1 vblank
+        xw(audPinEldCpVld, (savedAudio.pinEld & ~audEldValidB) | audOutputEnableB);
+        if (!waitVblanks(1u, plane.curFrameMs) || !audioPipeActive()) return false;
+
+        // 3. Program HW ELD buffer for Transcoder B and assert AUDIO_ELD_VALID(1)
+        uint8_t eld[64] = {};
+        const unsigned eldBytes = buildEld(caps, eld);
+        const unsigned eldDwords = eldBytes / 4u;
+        const uint32_t ctrl = xr(audDipEldCtrlB);
+        if (ctrl == 0xffffffffu) return false;
+        const unsigned hwBufDwords = (ctrl >> 10) & 0x1fu;
+        if (!eldDwords || hwBufDwords < eldDwords) return false;
+        const unsigned padDwords = (hwBufDwords > eldDwords && hwBufDwords <= 21u) ? hwBufDwords : eldDwords;
+        xw(audDipEldCtrlB, ctrl & ~audEldAddrMask);
+        for (unsigned i = 0u; i < padDwords; ++i) {
+            uint32_t dw = 0u;
+            if (i < eldDwords) {
+                dw = (uint32_t)eld[i * 4u] |
+                     ((uint32_t)eld[i * 4u + 1u] << 8) |
+                     ((uint32_t)eld[i * 4u + 2u] << 16) |
+                     ((uint32_t)eld[i * 4u + 3u] << 24);
+            }
+            xw(audEdidDataB, dw);
+        }
+        const uint32_t ctrlAfter = xr(audDipEldCtrlB);
+        if (ctrlAfter == 0xffffffffu) return false;
+        xw(audDipEldCtrlB, ctrlAfter & ~audEldAddrMask);
+        const uint32_t vldNow = xr(audPinEldCpVld);
+        if (vldNow == 0xffffffffu) return false;
+        constexpr uint32_t readyBits = audOutputEnableB | audEldValidB;
+        xw(audPinEldCpVld, vldNow | readyBits);
+
+        // 4. Program HSW_AUD_CFG(1) (HDMI mode + PIXEL_CLOCK_HDMI + 48 kHz N) & clear manual CTS bits
+        uint32_t cfg = xr(audCfgB);
+        if (cfg == 0xffffffffu) return false;
+        cfg &= ~(audCfgNValueIndex | audCfgPixelClockMask | audCfgNProgEnable | audCfgNMask | audCfgDisableNcts);
+        cfg |= hdmiAudConfigValue(m.pclkKhz);
+        xw(audCfgB, cfg);
+
+        uint32_t mcts = xr(audMCtsEnableB);
+        if (mcts == 0xffffffffu) return false;
+        mcts &= ~audMCtsClearMask;
+        xw(audMCtsEnableB, mcts);
+        const uint32_t posted = xr(audPinEldCpVld);
+        if (posted == 0xffffffffu || (posted & readyBits) != readyBits) return false;
+        stAudio = true;
+        return true;
+    }
+
+    // Reverse Display 14 HDMI audio tear-down BEFORE PIPECONF_B off; never blocks PW_2 lowering to 0x0c03.
+    void disableAudio() {
+        stAudio = false;
+        if (!stAudioDirty) return;
+        bool restored = false;
+        const uint32_t f = xr(fuse);
+
+        // Only access 0x65xxx registers when PW_2 (fuse bit 25) is powered on (avoids unclaimed MMIO after S0ix/D3 reset).
+        const bool pw2Up = f != 0xffffffffu && (f & (1u << 25)) && xr(pipeB) != 0xffffffffu;
+        if (pw2Up) {
+            // 1. Disable audio timestamps (N_PROG_ENABLE=1, N=0, HDMI mode)
+            uint32_t cfg = xr(audCfgB);
+            if (cfg != 0xffffffffu) {
+                cfg &= ~(audCfgNValueIndex | audCfgUpperNMask | audCfgLowerNMask);
+                cfg |= audCfgNProgEnable;
+                xw(audCfgB, cfg);
+            }
+
+            // 2. Clear AUDIO_ELD_VALID(1), wait 2 vblanks while Pipe B is still active, clear AUDIO_OUTPUT_ENABLE(1)
+            uint32_t vld = xr(audPinEldCpVld);
+            if (vld != 0xffffffffu) xw(audPinEldCpVld, vld & ~audEldValidB);
+            if (audioPipeActive())
+                (void)waitVblanks(2u, plane.curFrameMs);
+            vld = xr(audPinEldCpVld);
+            if (vld != 0xffffffffu) xw(audPinEldCpVld, vld & ~(audOutputEnableB | audEldValidB));
+
+            // 3. Restore saved Transcoder B & PW_2 Display 14 audio registers cleanly before PW_2 drops
+            const uint32_t fNow = xr(fuse);
+            if (fNow != 0xffffffffu && (fNow & (1u << 25)) && xr(pipeB) != 0xffffffffu) {
+                xw(audMCtsEnableB, savedAudio.mCtsB);
+                xw(audCfgB, savedAudio.cfgB);
+                xw(audDipEldCtrlB, savedAudio.dipEldB);
+                const uint32_t curVld = xr(audPinEldCpVld);
+                if (curVld != 0xffffffffu) {
+                    xw(audPinEldCpVld, (curVld & ~(audOutputEnableB | audEldValidB)) |
+                                       (savedAudio.pinEld & (audOutputEnableB | audEldValidB)));
+                }
+                xw(audFreqCntrl, savedAudio.freq);
+                xw(audTsCdclkM, savedAudio.tsM & ~audTsCdclkMEn);
+                xw(audTsCdclkN, savedAudio.tsN);
+                if (savedAudio.tsM & audTsCdclkMEn) xw(audTsCdclkM, savedAudio.tsM);
+                const uint32_t posted = xr(audPinEldCpVld);
+                restored = curVld != 0xffffffffu && posted != 0xffffffffu &&
+                           !((posted ^ savedAudio.pinEld) & (audOutputEnableB | audEldValidB));
+            }
+        }
+        // Restore AUD_PIN_BUF_CTL enable bit (PG0/PW_1 domain) cleanly
+        const uint32_t curPinBuf = xr(audPinBufCtl);
+        if (curPinBuf != 0xffffffffu) {
+            xw(audPinBufCtl, (curPinBuf & ~audPinBufEnable) | (savedAudio.pinBuf & audPinBufEnable));
+            const uint32_t posted = xr(audPinBufCtl);
+            if (restored && posted != 0xffffffffu && !((posted ^ savedAudio.pinBuf) & audPinBufEnable))
+                stAudioDirty = false;
+        }
     }
 
     // Checks live hardware health while running (Pipe A intact, Pipe B + DDI B + Plane 1B active on Slot 0 or 1).
@@ -180,18 +326,20 @@ struct LinkEngine {
         if (!isUp()) return false;
         if (!panelOK()) return false;
         if (xr(pipeB) != 0xc0000000u) return false;
-        if (xr(portB) != 0x31f09006u) return false;
+        if (xr(portB) != (portBBase | 0x30000006u)) return false;
         if (xr(0x71180u) != 0x84000008u) return false;
         const unsigned live = xr(0x711acu) & ~0xfffu;
         return live == kExternalSlot0 || live == kExternalSlot1;
     }
 
-    bool bringUp(const ModeTiming &m, unsigned initialSurf = kExternalSlot0) {
+    bool bringUp(const ModeTiming &m, unsigned initialSurf = kExternalSlot0,
+                 bool hdmiMode = false, bool highTmds = false,
+                 const SinkCaps *audioCaps = nullptr) {
         if (hasActiveStages()) return false;
         failedStep = 0u; failedReg = 0u; failedGot = 0u; cleanupFlags = 0u; mismatch = 0u;
 
         const C10PllEntry *pll = findC10Pll(m.pclkKhz, false);
-        if (!pll || !modeValid(m, false)) { failedStep = 1u; return false; }
+        if (!pll || !modeValid(m, false) || (highTmds && !hdmiMode)) { failedStep = 1u; return false; }
 
         // 1. Power Wells (PW_2 + PW_B)
         if (!connected() || !wells.raise()) {
@@ -203,17 +351,52 @@ struct LinkEngine {
         if (!poll(fuse, 1u << 25, 1u << 25) || !poll(fuse, 1u << 20, 1u << 20)) {
             failedStep = 2u; tearDown(true); return false;
         }
-        if (!panelOK() || !idleB() || activePlane() || xr(portB) != 0x01f09080u ||
-            !inReset(xr(buf2)) || xr(clockB) != 2u || xr(freqB) != 0u) {
+        // A deferred audio snapshot must survive PW_2 loss without pinning scanout.
+        if (stAudioDirty) {
+            disableAudio();
+            if (stAudioDirty) { failedStep = 2u; tearDown(true); return false; }
+        }
+        if (panelBadReg(failedReg, failedGot) || idleBBadReg(failedReg, failedGot)) {
             failedStep = 3u; tearDown(true); return false;
+        }
+        if (unsigned ap = activePlane()) {
+            failedStep = 3u; failedReg = ap; failedGot = xr(ap); tearDown(true); return false;
+        }
+        // Per i915 intel_cx0_phy_lane_reset: wait for SOC_PHY_READY (bit 24) after PW_2/DC5 cycle.
+        (void)poll(portB, 1u << 24, 1u << 24);
+        const uint32_t pb1 = xr(portB);
+        if (pb1 == 0xffffffffu || !(pb1 & (1u << 24)) || !(pb1 & 0x80u) ||
+            (pb1 & ((1u << 29) | (1u << 28) | 0x0eu))) {
+            failedStep = 3u; failedReg = portB; failedGot = pb1; tearDown(true); return false;
+        }
+        portBBase = pb1 & ~((1u << 29) | (1u << 28) | 0x8eu);
+
+        uint32_t b2 = xr(buf2);
+        if (b2 == 0xffffffffu || (b2 & update)) {
+            failedStep = 3u; failedReg = buf2; failedGot = b2; tearDown(true); return false;
+        }
+        if ((b2 & (resetBits | laneState)) != (resetBits | laneState)) {
+            xw(buf2, (b2 & ~update) | resetBits);
+            if (!poll(buf2, resetBits | laneState, resetBits | laneState)) {
+                failedStep = 3u; failedReg = buf2; failedGot = xr(buf2); tearDown(true); return false;
+            }
+        }
+        const uint32_t clk0 = xr(clockB);
+        if (clk0 == 0xffffffffu || (clk0 & ~3u) != 0u) {
+            failedStep = 3u; failedReg = clockB; failedGot = clk0; tearDown(true); return false;
+        }
+        savedClockB = clk0 & 3u;
+        const uint32_t fq0 = xr(freqB);
+        if (fq0 != 0u) {
+            failedStep = 3u; failedReg = freqB; failedGot = fq0; tearDown(true); return false;
         }
 
         // 2. Reference clock request on Port B (MAXPCLK, forward clock ungated, no SSC)
         constexpr uint32_t mux = (8u << 12) | (1u << 10);
         xw(clockB, mux);
         if (xr(clockB) != mux || !connected()) {
-            failedStep = 4u;
-            xw(clockB, 1u << 10); (void)xr(clockB); xw(clockB, 2u);
+            failedStep = 4u; failedReg = clockB; failedGot = xr(clockB);
+            xw(clockB, 1u << 10); (void)xr(clockB); xw(clockB, savedClockB);
             tearDown(true);
             return false;
         }
@@ -224,32 +407,51 @@ struct LinkEngine {
             if (xr(clockB) == (mux | refRequest | refAck)) { refLocked = true; break; }
             IODelay(1);
         }
-        if (!refLocked) { failedStep = 5u; tearDown(true); return false; }
+        if (!refLocked) { failedStep = 5u; failedReg = clockB; failedGot = xr(clockB); tearDown(true); return false; }
 
-        // 3. C10 PHY lane reset exit & MsgBus readiness
+        // 3. C10 PHY lane reset exit & MsgBus readiness (mirrors i915 intel_cx0_phy_lane_reset + setup_powerdown)
         const uint32_t psr = xr(0x60800u), psr2 = xr(0x60900u);
+        savedBuf3 = xr(0x6410cu);
         savedTimers[0] = xr(timer); savedTimers[1] = xr(timer + 4u);
-        if (((psr | psr2) & 0x80000000u) || xr(0x6410cu) != 0u || !busIdle() ||
-            (savedTimers[0] != 0x100u && savedTimers[0] != 0u) ||
-            (savedTimers[1] != 0x100u && savedTimers[1] != 0u)) {
-            failedStep = 6u; tearDown(true); return false;
+        if (((psr | psr2) & 0x80000000u) || !busIdle() ||
+            savedBuf3 == 0xffffffffu || savedTimers[0] == 0xffffffffu || savedTimers[1] == 0xffffffffu) {
+            failedStep = 6u;
+            failedReg = ((psr | psr2) & 0x80000000u) ? 0x60800u : (!busIdle() ? m2p : 0x6410cu);
+            failedGot = xr(failedReg);
+            tearDown(true);
+            return false;
         }
         xw(timer, 0xa000u); xw(timer + 4u, 0xa000u);
         stLane = true;
-        uint32_t polls = 0u;
-        if (xr(timer) != 0xa000u || xr(timer + 4u) != 0xa000u || !applyP2(resetBits | laneState, polls)) {
-            failedStep = 7u; tearDown(true); return false;
-        }
         uint32_t v = xr(buf2);
-        if (!inReset(v)) { failedStep = 8u; tearDown(true); return false; }
+        if (xr(timer) != 0xa000u || xr(timer + 4u) != 0xa000u ||
+            (v & (resetBits | laneState | update)) != (resetBits | laneState) || !busIdle()) {
+            failedStep = 7u; failedReg = buf2; failedGot = v; tearDown(true); return false;
+        }
+        v = (v & ~0x00ff0000u) | 0x00220000u; // LANE0/1_POWERDOWN_NEW_STATE = CX0_P2_STATE_RESET (0x2)
+        xw(buf2, v);
+        xw(buf2, v | update);
+        if (!poll(buf2, update, 0u)) {
+            failedStep = 7u; failedReg = buf2; failedGot = xr(buf2); tearDown(true); return false;
+        }
+        // intel_cx0_setup_powerdown: POWER_STATE_READY = CX0_P2_STATE_READY (0x20), CTL3 ACTIVE = P0 / stagger = 0.
+        v = xr(buf2);
+        if ((v & 0xf0u) != 0x20u) xw(buf2, (v & ~0xf0u) | 0x20u);
+        if (savedBuf3 & 0x0000ff0fu) xw(0x6410cu, savedBuf3 & ~0x0000ff0fu);
+
+        v = xr(buf2);
+        if ((v & (resetBits | laneState | update)) != (resetBits | laneState) ||
+            (v & 0x00ff00f0u) != 0x00220020u) {
+            failedStep = 8u; failedReg = buf2; failedGot = v; tearDown(true); return false;
+        }
         xw(buf2, v & ~resetBits);
         bool laneReady = false;
         for (unsigned i = 0; i < 1500u; ++i) {
-            if (laneMatches(xr(buf2), 0u)) { laneReady = true; break; }
+            if ((xr(buf2) & (resetBits | laneState | update)) == 0u) { laneReady = true; break; }
             IODelay(10);
         }
-        if (!laneReady || !applyP2(0u, polls) || !laneMatches(xr(buf2), 0u)) {
-            failedStep = 9u; tearDown(true); return false;
+        if (!laneReady || !changeState(0x22u) || !laneMatches(xr(buf2), 0u)) {
+            failedStep = 9u; failedReg = buf2; failedGot = xr(buf2); tearDown(true); return false;
         }
         uint32_t r0 = 0u, r1 = 0u;
         if (message(0u, r0) != ReadOK || message(1u, r1) != ReadOK || r0 != 0xa0000000u || r1 != 0xa0000000u) {
@@ -262,13 +464,16 @@ struct LinkEngine {
         }
         const unsigned a = pmBefore0 = xr(pm0), b = pmBefore1 = xr(pm1);
         const unsigned needMhz = (pll->clockKhz + 999u) / 1000u;
-        if (a == 0xffffffffu || (b >> 31) || ((b >> 8) & 2047u) < needMhz || (b >> 20) != 308u ||
+        if (a == 0xffffffffu || (b >> 31) || needMhz > 600u || (b >> 20) != 308u ||
             !(a & 192u) || !(a & 7u) || !(b & 7u) || !(a & 48u)) {
-            failedStep = 12u; tearDown(true); return false;
+            failedStep = 12u; failedReg = pm1; failedGot = b; tearDown(true); return false;
         }
         unsigned x = ((a & 192u) == 64u) ? (a + 64u) : a;
         if ((a & 7u) == 1u) ++x;
+        const unsigned curDdiclk = (b >> 8) & 2047u;
+        const unsigned reqDdiclk = needMhz > curDdiclk ? needMhz : curDdiclk;
         unsigned y = ((b & 7u) < 3u) ? ((b & ~7u) | 3u) : b;
+        y = (y & ~(2047u << 8)) | ((reqDdiclk & 2047u) << 8);
         pmReq0 = x; pmReq1 = y;
         bool pmSubmitted = false;
         if (!demand(a, b, x, y, &pmSubmitted)) {
@@ -285,20 +490,21 @@ struct LinkEngine {
         stPllSnap = true;
         if (!c10Image(pll, false, false) || !c10Image(pll, false, true) ||
             !checkTx(true, false, false) || !checkTx(false, true, false) || mismatch ||
-            !connected() || xr(power) != expectedPower || xr(portB) != 0x01f09080u) {
+            !connected() || xr(power) != expectedPower || xr(portB) != (portBBase | 0x80u)) {
+            if (!failedReg) { failedReg = portB; failedGot = xr(portB); }
             failedStep = 15u; tearDown(true); return false;
         }
         stPllProg = true;
         if (!c10Image(pll, true, false)) { failedStep = 16u; tearDown(true); return false; }
 
         if (!idleB() || !connected() || xr(freqB) != 0u || xr(pclkB) != 0x30008400u ||
-            xr(0x46000u) != 0x380264u || xr(0x640e0u) != 0xf0008400u || xr(0x45504u) != 0u) {
-            failedStep = 17u; tearDown(true); return false;
+            xr(0x46000u) != 0x380264u || (xr(0x640e0u) & ~3u) != 0xf0008400u || xr(0x45504u) != 0u) {
+            failedStep = 17u; failedReg = pclkB; failedGot = xr(pclkB); tearDown(true); return false;
         }
         xw(freqB, pll->clockKhz);
         if (xr(freqB) != pll->clockKhz) {
             xw(freqB, 0u);
-            failedStep = 18u; tearDown(true); return false;
+            failedStep = 18u; failedReg = freqB; failedGot = xr(freqB); tearDown(true); return false;
         }
         stPllLock = true;
         xw(pclkB, 0xa0008400u);
@@ -307,22 +513,22 @@ struct LinkEngine {
             if (xr(pclkB) == 0xf0008400u) { pllLocked = true; break; }
             IODelay(10);
         }
-        if (!pllLocked) { failedStep = 19u; tearDown(true); return false; }
+        if (!pllLocked) { failedStep = 19u; failedReg = pclkB; failedGot = xr(pclkB); tearDown(true); return false; }
 
         // 6. C10 PHY P0/P2 toggle (Wa_13013502646), D2D link enable, TX preset 9, width, route
         const bool p0OK = changeState(0u);
         const uint32_t p0v = xr(buf2);
         const bool p2OK = changeState(0x22u);
         const uint32_t p2v = xr(buf2);
-        if (!p0OK || !p2OK || (p0v & 0xf3ffffffu) != 0x20u || (p2v & 0xf3ffffffu) != 0x222220u ||
+        if (!p0OK || !p2OK || (p0v & 0xf3fffff0u) != 0x20u || (p2v & 0xf3fffff0u) != 0x222220u ||
             !connected() || !idleB() || xr(power) != expectedPower || xr(pclkB) != 0xf0008400u ||
-            xr(portB) != 0x01f09080u) {
-            failedStep = 20u; tearDown(true); return false;
+            xr(portB) != (portBBase | 0x80u)) {
+            failedStep = 20u; failedReg = buf2; failedGot = p2v; tearDown(true); return false;
         }
-        xw(portB, 0x21f09080u);
-        if (!poll(portB, 0xffffffffu, 0x31f09080u)) {
-            xw(portB, 0x01f09080u);
-            failedStep = 21u; tearDown(true); return false;
+        xw(portB, portBBase | 0x20000080u);
+        if (!poll(portB, 0xffffffffu, portBBase | 0x30000080u)) {
+            xw(portB, portBBase | 0x80u);
+            failedStep = 21u; failedReg = portB; failedGot = xr(portB); tearDown(true); return false;
         }
         stD2D = true;
 
@@ -333,14 +539,14 @@ struct LinkEngine {
         if (!writeTx(false)) {
             failedStep = 22u; tearDown(true); return false;
         }
-        if (!idleB() || !connected() || xr(portB) != 0x31f09080u || xr(power) != expectedPower ||
+        if (!idleB() || !connected() || xr(portB) != (portBBase | 0x30000080u) || xr(power) != expectedPower ||
             xr(pclkB) != 0xf0008400u || xr(0x45504u) != 0u) {
-            failedStep = 23u; tearDown(true); return false;
+            failedStep = 23u; failedReg = portB; failedGot = xr(portB); tearDown(true); return false;
         }
-        xw(portB, 0x21f09086u);
-        if (xr(portB) != 0x31f09086u || !idleB() || !connected()) {
-            xw(portB, 0x21f09080u);
-            failedStep = 24u; tearDown(true); return false;
+        xw(portB, portBBase | 0x20000086u);
+        if (xr(portB) != (portBBase | 0x30000086u) || !idleB() || !connected()) {
+            xw(portB, portBBase | 0x20000080u);
+            failedStep = 24u; failedReg = portB; failedGot = xr(portB); tearDown(true); return false;
         }
         stWidth = true;
 
@@ -388,7 +594,24 @@ struct LinkEngine {
             }
         }
 
-        const uint32_t funcTarget = transDdiFuncValue(m);
+        if (hdmiMode) {
+            savedDipCtl = xr(dipCtlB);
+            if (savedDipCtl == 0xffffffffu) {
+                failedStep = 29u; failedReg = dipCtlB; failedGot = savedDipCtl;
+                tearDown(true);
+                return false;
+            }
+            const uint32_t dipBase = savedDipCtl & ~dipEnableMask;
+            xw(dipCtlB, dipBase);
+            uint32_t avi[8];
+            buildAviInfoFrame(m, avi);
+            for (unsigned i = 0; i < 8u; ++i) xw(dipAviDataB + i * 4u, avi[i]);
+            xw(dipCtlB, dipBase | dipAviEnable);
+            (void)xr(dipCtlB);
+            stDip = true;
+        }
+
+        const uint32_t funcTarget = transDdiFuncValue(m, hdmiMode, highTmds);
         xw(funcB, funcTarget);
         stFunc = true;
         if (xr(funcB) != funcTarget || !connected()) { failedStep = 30u; tearDown(true); return false; }
@@ -402,8 +625,8 @@ struct LinkEngine {
         xw(ddiB, 0x80000006u);
         stDdi = true;
         if (!waitMask(portB, 128u, 0u, 10u) || !connected() ||
-            xr(ddiB) != 0x80000006u || xr(portB) != 0x31f09006u) {
-            failedStep = 32u; tearDown(true); return false;
+            xr(ddiB) != 0x80000006u || xr(portB) != (portBBase | 0x30000006u)) {
+            failedStep = 32u; failedReg = portB; failedGot = xr(portB); tearDown(true); return false;
         }
 
         // 8. Plane 1B enable on Slot 0
@@ -416,12 +639,21 @@ struct LinkEngine {
         stPlane = true;
         activeMode = m;
         activePclkKhz = pll->clockKhz;
+        activeHdmiMode = hdmiMode;
+        activeHighTmds = highTmds;
+
+        // 9. Meteor Lake Display 14 HDMI audio enable (after PIPECONF_B + DDI_BUF_CTL_B, gated on hdmiMode && hasBasicAudio)
+        if (hdmiMode && audioCaps && audioCaps->hasBasicAudio) {
+            (void)enableAudio(m, *audioCaps);
+        }
         return true;
     }
 
     // Exact reverse-order tear-down. Safe to call after partial bringUp, unplug, sleep, or mode-switch.
     bool tearDown(bool releaseBootWells = true) {
         cleanupFlags &= holdClock; // preserve holdClock if previously latched; re-verify other stages
+        // 9. Display 14 HDMI audio tear-down FIRST (while PIPECONF_B is still active for 2-vblank mute drain)
+        disableAudio();
         // 8. Plane 1B
         if (stPlane) {
             if (!plane.disable()) {
@@ -447,6 +679,11 @@ struct LinkEngine {
             }
             stFunc = false;
         }
+        if (stDip) {
+            xw(dipCtlB, savedDipCtl);
+            (void)xr(dipCtlB);
+            stDip = false;
+        }
         if (stDdi) {
             xw(ddiB, 6u);
             if (!waitMask(portB, 128u, 128u, 10u)) { cleanupFlags |= holdClock; return false; }
@@ -469,8 +706,8 @@ struct LinkEngine {
             stRoute = false;
         }
         if (stWidth) {
-            xw(portB, 0x21f09080u);
-            if (!poll(portB, 0xffffffffu, 0x31f09080u)) cleanupFlags |= 1024u;
+            xw(portB, portBBase | 0x20000080u);
+            if (!poll(portB, 0xffffffffu, portBBase | 0x30000080u)) cleanupFlags |= 1024u;
             stWidth = false;
         }
         bool txRestored = !stTx;
@@ -480,8 +717,8 @@ struct LinkEngine {
             stTx = false;
         }
         if (stD2D) {
-            xw(portB, 0x01f09080u);
-            if (!poll(portB, 0xffffffffu, 0x01f09080u)) cleanupFlags |= 256u;
+            xw(portB, portBBase | 0x80u);
+            if (!poll(portB, 0xffffffffu, portBBase | 0x80u)) cleanupFlags |= 256u;
             stD2D = false;
         }
         // 5. C10 PLL disable -> reopen MsgBus -> restore original C10 & TX -> clear 0xc70
@@ -541,6 +778,7 @@ struct LinkEngine {
             if (v != 0xffffffffu) xw(buf2, (v & ~update) | resetBits);
             if (!poll(buf2, resetBits | laneState, resetBits | laneState)) cleanupFlags |= 65536u;
             else stLane = false;
+            if (savedBuf3 & 0x0000ff0fu) xw(0x6410cu, savedBuf3);
             xw(timer, savedTimers[0]);
             xw(timer + 4u, savedTimers[1]);
         }
@@ -551,8 +789,8 @@ struct LinkEngine {
             (void)poll(clockB, 0xffffffffu, mux);
             xw(clockB, 1u << 10);
             (void)xr(clockB);
-            xw(clockB, 2u);
-            if (xr(clockB) != 2u) cleanupFlags |= 131072u;
+            xw(clockB, savedClockB);
+            if (xr(clockB) != savedClockB) cleanupFlags |= 131072u;
             else stRef = false;
         }
         // 1. Power Wells lower -> 0x0c03 (PC10=99%)
@@ -562,6 +800,8 @@ struct LinkEngine {
             expectedPower = xr(power);
         }
         activePclkKhz = 0u;
+        activeHdmiMode = false;
+        activeHighTmds = false;
         return cleanupFlags == 0u && !hasActiveStages();
     }
 };

@@ -18,6 +18,10 @@
 #include "gt/intel_gt.h"
 #include "gt/intel_reset.h"
 #include "gt/uc/intel_uc.h"
+#include "gt/uc/intel_gsc_fw.h"
+#include "pxp/intel_pxp.h"
+#include "pxp/intel_pxp_pm.h"
+#include "i915_reg.h"
 #include "gt/uc/intel_guc_reg.h"
 #include "gt/intel_gtt.h"
 #include "gem/i915_gem_object.h"
@@ -38,6 +42,60 @@ xg_i915_find(struct pci_dev **pdevp)
 			return (pdev_to_i915(pdev));
 		}
 	return (NULL);
+}
+
+static void
+xg_gsc_sample(struct intel_gt *mgt, struct xg_i915_gsc_state *gs)
+{
+	struct drm_i915_private *i915 = mgt->i915;
+
+	gs->heci1_fwsts1 = intel_uncore_read(mgt->uncore, HECI_FWSTS(MTL_GSC_HECI1_BASE, 1));
+	gs->heci1_fwsts5 = intel_uncore_read(mgt->uncore, HECI_FWSTS(MTL_GSC_HECI1_BASE, 5));
+	gs->heci2_h_csr = intel_uncore_read(mgt->uncore, HECI_H_CSR(MTL_GSC_HECI2_BASE));
+	gs->proxy_ready = gs->proxy_bound && intel_gsc_uc_fw_proxy_init_done(&mgt->uc.gsc, false);
+	gs->huc_auth_status = intel_huc_check_status(&mgt->uc.huc);
+	gs->pxp_status = intel_pxp_get_readiness_status(i915->pxp, 0);
+}
+
+int
+xg_i915_gsc_state(struct xg_i915_gsc_state *gs, int wake_mmio)
+{
+	struct pci_dev *pdev;
+	struct drm_i915_private *i915;
+	struct intel_gt *mgt;
+	struct intel_gsc_uc *gsc;
+	intel_wakeref_t wf;
+
+	memset(gs, 0, sizeof(*gs));
+	gs->huc_auth_status = gs->pxp_status = -ENODEV;
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (-ENODEV);
+	mgt = i915->media_gt;
+	if (!mgt) {
+		pci_dev_put(pdev);
+		return (-ENODEV);
+	}
+	gsc = &mgt->uc.gsc;
+	gs->gsc_fw_status = __intel_uc_fw_status(&gsc->fw);
+	gs->huc_fw_status = __intel_uc_fw_status(&mgt->uc.huc.fw);
+	gs->gsc_release[0] = gsc->release.major;
+	gs->gsc_release[1] = gsc->release.minor;
+	gs->gsc_release[2] = gsc->release.patch;
+	gs->gsc_release[3] = gsc->release.build;
+	gs->gsc_compat_major = gsc->fw.file_selected.ver.major;
+	gs->gsc_compat_minor = gsc->fw.file_selected.ver.minor;
+	gs->gsc_svn = gsc->security_version;
+	gs->proxy_bound = READ_ONCE(gsc->proxy.component) != NULL;
+	gs->huc_auth_status = gs->pxp_status = -EAGAIN;
+	if (wake_mmio) {
+		with_intel_runtime_pm(&i915->runtime_pm, wf)
+			xg_gsc_sample(mgt, gs);
+	} else {
+		with_intel_runtime_pm_if_in_use(&i915->runtime_pm, wf)
+			xg_gsc_sample(mgt, gs);
+	}
+	pci_dev_put(pdev);
+	return (0);
 }
 
 int
@@ -436,6 +494,28 @@ xg_i915_gt_set_max(unsigned int mhz)
 	return (err);
 }
 
+int
+xg_pxp_disabled(void)
+{
+	extern int PE_parse_boot_argn(const char *, void *, int);
+	int value = 0;
+
+	return PE_parse_boot_argn("-xegfxnopxp", &value, sizeof(value));
+}
+
+int
+xg_i915_pm_suspend_prepare(void)
+{
+	struct pci_dev *pdev;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+
+	if (!i915)
+		return (-ENODEV);
+	intel_pxp_suspend_prepare(i915->pxp);
+	pci_dev_put(pdev);
+	return (0);
+}
+
 /*
  * Round 57 (r57): System Sleep quiesce.
  * - Drops SLPC/RPS GT clock floor to RPn (0) across all GTs BEFORE gSystemSleeping=1
@@ -466,6 +546,15 @@ xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info)
 			info->min_err = merr;
 	}
 
+	if (i915->media_gt) {
+		intel_wakeref_t wf;
+
+		with_intel_runtime_pm(&i915->runtime_pm, wf)
+			intel_uncore_rmw(i915->media_gt->uncore, HECI_H_CSR(MTL_GSC_HECI2_BASE),
+			    HECI_H_CSR_IE | HECI_H_CSR_RST | HECI_H_CSR_IG | HECI_H_CSR_IS, 0);
+		intel_gsc_uc_flush_work(&i915->media_gt->uc.gsc);
+	}
+
 	for_each_gt(gt, i915, id) {
 		int err;
 
@@ -476,6 +565,7 @@ xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info)
 			info->idle_err = err;
 	}
 
+	intel_pxp_suspend(i915->pxp);
 	i915_gem_flush_free_objects(i915);
 	{
 		unsigned long shrunk = i915_gem_shrink(NULL, i915, 65536, NULL, I915_SHRINK_UNBOUND);
@@ -502,9 +592,11 @@ xg_i915_pm_resume(struct xg_i915_pm_resume_info *info)
 	struct intel_gt *gt;
 	struct pci_dev *pdev;
 	unsigned int id;
+	struct xg_i915_pm_resume_info local;
 
-	if (info != NULL)
-		memset(info, 0, sizeof(*info));
+	if (!info)
+		info = &local;
+	memset(info, 0, sizeof(*info));
 	if ((i915 = xg_i915_find(&pdev)) == NULL)
 		return (-ENODEV);
 
@@ -513,17 +605,16 @@ xg_i915_pm_resume(struct xg_i915_pm_resume_info *info)
 		int wedged;
 		u32 st;
 
-		if (info != NULL)
-			info->gts++;
+		info->gts++;
 		wedged = intel_gt_is_wedged(gt) ? 1 : 0;
-		if (wedged && info != NULL && id < 32)
+		if (wedged && id < 32)
 			info->wedged_mask |= (1u << id);
 
 		wf = intel_runtime_pm_get(gt->uncore->rpm);
 		st = intel_uncore_read(gt->uncore, GUC_STATUS);
 		intel_runtime_pm_put(gt->uncore->rpm, wf);
 
-		if (info != NULL && id < 2)
+		if (id < 2)
 			info->guc_status[id] = st;
 
 		if (intel_uc_uses_guc_submission(&gt->uc) &&
@@ -534,15 +625,48 @@ xg_i915_pm_resume(struct xg_i915_pm_resume_info *info)
 			wf = intel_runtime_pm_get(gt->uncore->rpm);
 			st = intel_uncore_read(gt->uncore, GUC_STATUS);
 			intel_runtime_pm_put(gt->uncore->rpm, wf);
-			if (info != NULL) {
-				if (id < 2)
-					info->guc_status[id] = st;
-				if (id < 32)
-					info->reloaded_mask |= (1u << id);
+			if (id < 2)
+				info->guc_status[id] = st;
+			if (id < 32)
+				info->reloaded_mask |= (1u << id);
+		}
+	}
+
+	if (i915->media_gt) {
+		struct intel_gt *mgt = i915->media_gt;
+		struct intel_gsc_uc *gsc = &mgt->uc.gsc;
+		intel_wakeref_t wf;
+
+		with_intel_runtime_pm(&i915->runtime_pm, wf) {
+			bool survived = intel_gsc_uc_fw_init_done(gsc);
+
+			if (READ_ONCE(gsc->proxy.component))
+				intel_uncore_rmw(mgt->uncore, HECI_H_CSR(MTL_GSC_HECI2_BASE),
+				    HECI_H_CSR_RST | HECI_H_CSR_IG, HECI_H_CSR_IE);
+			if (!survived || (info->reloaded_mask & BIT(1)))
+				intel_gsc_uc_load_start(gsc);
+			/*
+			 * load_start skips a surviving GSC, but GT1 may have lost its HuC auth
+			 * or missed a proxy IRQ during suspend.
+			 */
+			if (survived && gsc->wq) {
+				u32 actions = 0;
+
+				if (info->reloaded_mask & BIT(1))
+					actions |= XG_GSC_ACTION_HUC_AUTH;
+				if (READ_ONCE(gsc->proxy.component))
+					actions |= GSC_ACTION_SW_PROXY;
+				if (actions) {
+					spin_lock_irq(mgt->irq_lock);
+					gsc->gsc_work_actions |= actions;
+					spin_unlock_irq(mgt->irq_lock);
+					queue_work(gsc->wq, &gsc->work);
+				}
 			}
 		}
 	}
 
+	intel_pxp_resume_complete(i915->pxp);
 	pci_dev_put(pdev);
 	return (0);
 }

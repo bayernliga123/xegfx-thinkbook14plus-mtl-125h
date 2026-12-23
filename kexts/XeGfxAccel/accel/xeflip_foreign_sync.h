@@ -201,24 +201,48 @@ static inline int xfForeignSameActor(uint64_t tokA, uint64_t taskA,
     return 0;
 }
 
+/* The foreign ABI carries no head. Mixed or unidentified batches use the panel budget. */
+static inline int xfForeignHdmiOnly(const uint32_t *sids, uint32_t count, uint32_t copySid)
+{
+    return copySid && count == 1u && sids && sids[0] == copySid;
+}
+
+/* Pass a nonzero HDMI period only for an HDMI-associated wait. */
+static inline uint32_t xfForeignWaitFrameUs(uint32_t panelFrameUs, uint32_t hdmiFrameUs)
+{
+    uint32_t base = (panelFrameUs != 0u) ? panelFrameUs : 11111u;
+    if (base < 4000u) base = 4000u;
+    if (base > 41667u) base = 41667u;
+    if (hdmiFrameUs != 0u) {
+        uint32_t h = hdmiFrameUs;
+        if (h < 4000u) h = 4000u;
+        if (h > 41667u) h = 41667u;
+        if (h > base) base = h;
+    }
+    return base;
+}
+
 /* Effective foreign_surf wait timeout (us):
  *   cfgUs > 0  -> manual override clamped [100, 50000] us
- *   cfgUs <= 0 -> adaptive clamp((T_vbl_us * 85) / 100, 4500, 16000) us */
-static inline uint32_t xfForeignWaitEffUs(int cfgUs, uint32_t frameUs)
+ *   cfgUs <= 0 -> adaptive clamp((max(panelFrameUs, hdmiFrameUs) * 85) / 100, 4500, 16000) us */
+static inline uint32_t xfForeignWaitEffUsEx(int cfgUs, uint32_t panelFrameUs, uint32_t hdmiFrameUs)
 {
-    uint32_t eff;
+    uint32_t frameUs, eff;
     if (cfgUs > 0) {
         if (cfgUs < 100) return 100u;
         if (cfgUs > 50000) return 50000u;
         return (uint32_t)cfgUs;
     }
-    if (frameUs == 0u) frameUs = 11111u;
-    if (frameUs < 4000u) frameUs = 4000u;
-    if (frameUs > 41667u) frameUs = 41667u;
+    frameUs = xfForeignWaitFrameUs(panelFrameUs, hdmiFrameUs);
     eff = (uint32_t)(((uint64_t)frameUs * 85ull) / 100ull);
     if (eff < 4500u) eff = 4500u;
     if (eff > 16000u) eff = 16000u;
     return eff;
+}
+
+static inline uint32_t xfForeignWaitEffUs(int cfgUs, uint32_t frameUs)
+{
+    return xfForeignWaitEffUsEx(cfgUs, frameUs, 0u);
 }
 
 /*

@@ -13,8 +13,8 @@ enum LaneResult {
 };
 
 static inline bool laneMatches(uint32_t value, uint32_t state) {
-    // Bits 27:26 changed on refclk ACK in 0.9.16; low word can be 0020 or 2220 after P2.
-    const uint32_t fields = value & ~0x0c000000u;
+    // Bits 27:26 changed on refclk ACK in 0.9.16; bits 3:0 are reserved; low word can be 0020 or 2220 after P2.
+    const uint32_t fields = value & ~0x0c00000fu;
     return fields == (state | 0x00220020u) || fields == (state | 0x00222220u);
 }
 
@@ -41,10 +41,11 @@ static inline bool applyP2(uint32_t state, uint32_t &polls) {
 enum Op : uint32_t { Read = 0x98000000u, Write = 0x90000000u, Stage = 0x88000000u };
 
 static inline LaneResult message(unsigned lane, uint32_t &response, unsigned addr = 0xc70u,
-                                 Op op = Read, uint8_t byte = 0u, bool restore = false, bool tx = false) {
+                                 Op op = Read, uint8_t byte = 0u, bool restore = false, bool tx = false,
+                                 uint32_t expectedPortB = 0x31f09080u) {
     if (lane > 1u || !busIdle() || (!restore && !connected()) || !laneMatches(xr(buf2), 0u) ||
         !idleB() || xr(0x45504u) || xr(clockB) != (tx ? 0xf0008400u : 0x30008400u) ||
-        (tx && (xr(power) != expectedPower || xr(portB) != 0x31f09080u)))
+        (tx && (xr(power) != expectedPower || xr(portB) != expectedPortB)))
         return BusyLane;
     const uint32_t request = m2p + 4u * lane, reply = p2m + 4u * lane;
     if (addr > 0xfffu) return BusyLane;

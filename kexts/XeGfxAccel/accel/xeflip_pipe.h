@@ -368,6 +368,115 @@ static inline int xfScanoutHoldMatches(uint32_t holdActive, uint32_t holdDstSid,
 }
 
 /*
+ * Independent dual-pipe scanout/copy hold matcher:
+ *   bit 0 (1) = Pipe A zero-copy frontbuffer scanout hold (`gXfScanoutHold`)
+ *   bit 1 (2) = Pipe B async HDMI CPU memcpy source-surface hold (`gHdmiCopySid`)
+ * Keeping the two holds independent ensures Pipe A 90 Hz flips and Pipe B 60 Hz
+ * copies never clear or overwrite each other's active barrier.
+ */
+static inline int xfScanoutOrHdmiHoldMatches(uint32_t holdActive, uint32_t holdDstSid,
+                                             uint32_t holdOrigSid, uint32_t hdmiCopySid,
+                                             uint32_t sid)
+{
+    int mask = 0;
+    if (sid == 0u)
+        return 0;
+    if (xfScanoutHoldMatches(holdActive, holdDstSid, holdOrigSid, sid))
+        mask |= 1;
+    if (hdmiCopySid != 0u && sid == hdmiCopySid)
+        mask |= 2;
+    return mask;
+}
+
+/*
+ * Per-IOSurface monotonic write-generation table persisted across MARK_READY clears.
+ * Detects mid-memcpy producer races on HDMI source surfaces even when a producer
+ * completes a full MARK_PENDING -> MARK_READY cycle before `hdmiRun` finishes memcpy,
+ * with fail-safe `evictMaxGen` tracking if > 64 distinct surfaces are marked.
+ */
+#define XF_SURF_WRITE_GEN_SLOTS 64u
+
+struct XfSurfWriteGenEntry {
+    uint32_t sid;
+    uint64_t gen;
+};
+
+struct XfSurfWriteGenTable {
+    uint64_t seq;
+    uint64_t evictMaxGen;
+    struct XfSurfWriteGenEntry slots[XF_SURF_WRITE_GEN_SLOTS];
+};
+
+static inline void xfSurfWriteGenInit(struct XfSurfWriteGenTable *t)
+{
+    uint32_t i;
+    if (!t) return;
+    t->seq = 0ull;
+    t->evictMaxGen = 0ull;
+    for (i = 0u; i < XF_SURF_WRITE_GEN_SLOTS; i++) {
+        t->slots[i].sid = 0u;
+        t->slots[i].gen = 0ull;
+    }
+}
+
+static inline uint64_t xfSurfWriteGenBump(struct XfSurfWriteGenTable *t, uint32_t sid)
+{
+    uint32_t i, empty = XF_SURF_WRITE_GEN_SLOTS, lru = 0u;
+    uint64_t nextGen;
+    if (!t || sid == 0u)
+        return 0ull;
+    nextGen = ++t->seq;
+    for (i = 0u; i < XF_SURF_WRITE_GEN_SLOTS; i++) {
+        if (t->slots[i].sid == sid) {
+            t->slots[i].gen = nextGen;
+            return nextGen;
+        }
+        if (empty == XF_SURF_WRITE_GEN_SLOTS && t->slots[i].sid == 0u)
+            empty = i;
+        if (t->slots[i].sid != 0u &&
+            (t->slots[lru].sid == 0u || t->slots[i].gen < t->slots[lru].gen))
+            lru = i;
+    }
+    if (empty < XF_SURF_WRITE_GEN_SLOTS) {
+        t->slots[empty].sid = sid;
+        t->slots[empty].gen = nextGen;
+        return nextGen;
+    }
+    if (t->slots[lru].gen > t->evictMaxGen)
+        t->evictMaxGen = t->slots[lru].gen;
+    t->slots[lru].sid = sid;
+    t->slots[lru].gen = nextGen;
+    return nextGen;
+}
+
+static inline uint64_t xfSurfWriteGenSnapshot(const struct XfSurfWriteGenTable *t, uint32_t sid)
+{
+    uint32_t i;
+    if (!t || sid == 0u)
+        return 0ull;
+    for (i = 0u; i < XF_SURF_WRITE_GEN_SLOTS; i++) {
+        if (t->slots[i].sid == sid)
+            return t->slots[i].gen;
+    }
+    return t->evictMaxGen;
+}
+
+static inline int xfSurfWriteGenVerify(const struct XfSurfWriteGenTable *t, uint32_t sid,
+                                       uint64_t snapGen, int isPendingNow)
+{
+    uint32_t i;
+    if (isPendingNow)
+        return 0;
+    if (!t || sid == 0u)
+        return 1;
+    for (i = 0u; i < XF_SURF_WRITE_GEN_SLOTS; i++) {
+        if (t->slots[i].sid == sid)
+            return (t->slots[i].gen == snapGen) ? 1 : 0;
+    }
+    return (t->evictMaxGen <= snapGen) ? 1 : 0;
+}
+
+/*
  * Decide whether the `kept` branch in xfAsyncRun (when nvSurfWaitReady fails and no
  * new frame latched onto PLANE_SURFLIVE) may clear the active frontbuffer scanout hold.
  * Preserves the hold while the pipe is alive and PLANE_SURFLIVE still scans the held

@@ -14,10 +14,15 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <drm.h>
 #include <i915_drm.h>
+
+#ifndef I915_PARAM_PXP_STATUS
+#define I915_PARAM_PXP_STATUS 58
+#endif
 
 /* the kext's map ioctls (xkpi/src/i915/xg_i915_map.c; NullMoth's Darwin libdrm ABI) */
 struct xg_drm_mmap { uint64_t offset, size; uint32_t prot, flags; uint64_t addr; };
@@ -101,15 +106,40 @@ bo_close(uint32_t h)
 		io(DRM_IOCTL_GEM_CLOSE, &c);
 }
 
+static int
+submit(const char *name, uint64_t ring, uint32_t ctx, uint32_t hb, uint32_t ht, uint32_t len)
+{
+	struct drm_i915_gem_exec_object2 obj[2];
+	struct drm_i915_gem_execbuffer2 eb;
+	struct drm_i915_gem_wait w = { .bo_handle = hb, .timeout_ns = 2000000000ll };
+	char what[64];
+
+	memset(obj, 0, sizeof(obj));
+	obj[0].handle = ht;
+	obj[0].offset = TARGET_VA;
+	obj[0].flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS | EXEC_OBJECT_WRITE;
+	obj[1].handle = hb;	/* the batch goes last */
+	obj[1].offset = BATCH_VA;
+	obj[1].flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS;
+	memset(&eb, 0, sizeof(eb));
+	eb.buffers_ptr = (uint64_t)(uintptr_t)obj;
+	eb.buffer_count = 2;
+	eb.batch_len = len;
+	eb.flags = ring | I915_EXEC_NO_RELOC;
+	eb.rsvd1 = ctx;
+	snprintf(what, sizeof(what), "execbuffer (%s)", name);
+	if (step(what, io(DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb)) != 0)
+		return -1;
+	snprintf(what, sizeof(what), "wait (%s)", name);
+	return step(what, io(DRM_IOCTL_I915_GEM_WAIT, &w));
+}
+
 /* one batch on ring `ring` in context ctx: store `value` at TARGET_VA, wait, read it back through the mapping */
 static int
 store_on(const char *name, uint64_t ring, uint32_t ctx, uint32_t value)
 {
 	uint32_t hb = bo(4096), ht = bo(4096);
 	volatile uint32_t *batch = hb ? map(hb, 4096) : NULL, *target = ht ? map(ht, 4096) : NULL;
-	struct drm_i915_gem_exec_object2 obj[2];
-	struct drm_i915_gem_execbuffer2 eb;
-	struct drm_i915_gem_wait w = { .bo_handle = hb, .timeout_ns = 2000000000ll };
 	char what[64];
 	int rc = -1;
 
@@ -123,24 +153,7 @@ store_on(const char *name, uint64_t ring, uint32_t ctx, uint32_t value)
 	batch[3] = value;
 	batch[4] = MI_BATCH_BUFFER_END;
 	batch[5] = 0;
-	memset(obj, 0, sizeof(obj));
-	obj[0].handle = ht;
-	obj[0].offset = TARGET_VA;
-	obj[0].flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS | EXEC_OBJECT_WRITE;
-	obj[1].handle = hb;	/* the batch goes last */
-	obj[1].offset = BATCH_VA;
-	obj[1].flags = EXEC_OBJECT_PINNED | EXEC_OBJECT_SUPPORTS_48B_ADDRESS;
-	memset(&eb, 0, sizeof(eb));
-	eb.buffers_ptr = (uint64_t)(uintptr_t)obj;
-	eb.buffer_count = 2;
-	eb.batch_len = 24;
-	eb.flags = ring | I915_EXEC_NO_RELOC;
-	eb.rsvd1 = ctx;
-	snprintf(what, sizeof(what), "execbuffer (%s)", name);
-	if (step(what, io(DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb)) != 0)
-		goto out;
-	snprintf(what, sizeof(what), "wait (%s)", name);
-	if (step(what, io(DRM_IOCTL_I915_GEM_WAIT, &w)) != 0)
+	if (submit(name, ring, ctx, hb, ht, 24) != 0)
 		goto out;
 	printf("xgprobe: %-28s 0x%08x, want 0x%08x\n", "readback", target[0], value);
 	rc = target[0] == value ? 0 : -1;
@@ -150,6 +163,80 @@ out:
 	bo_close(hb);
 	bo_close(ht);
 	return rc;
+}
+
+static int
+poll_status(int param, int *value)
+{
+	int rc = getparam(param, value);
+
+	for (int i = 0; !rc && *value == 2 && i < 20; i++) {
+		usleep(100000);
+		rc = getparam(param, value);
+	}
+	return rc;
+}
+
+enum { PXP_SKIPPED = 1 };
+
+static int
+pxp_smoke(void)
+{
+#if defined(DRM_IOCTL_I915_GEM_CONTEXT_CREATE_EXT) && defined(I915_CONTEXT_CREATE_EXT_SETPARAM) && \
+    defined(I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS) && defined(I915_CONTEXT_PARAM_RECOVERABLE) && \
+    defined(I915_CONTEXT_PARAM_PROTECTED_CONTENT) && defined(DRM_IOCTL_I915_GEM_CONTEXT_GETPARAM) && \
+    defined(DRM_IOCTL_I915_GEM_CREATE_EXT) && defined(I915_GEM_CREATE_EXT_PROTECTED_CONTENT)
+	struct drm_i915_gem_context_create_ext_setparam protect = {
+		.base.name = I915_CONTEXT_CREATE_EXT_SETPARAM,
+		.param = { .param = I915_CONTEXT_PARAM_PROTECTED_CONTENT, .value = 1 },
+	};
+	struct drm_i915_gem_context_create_ext_setparam recover = {
+		.base = { .name = I915_CONTEXT_CREATE_EXT_SETPARAM, .next_extension = (uintptr_t)&protect },
+		.param = { .param = I915_CONTEXT_PARAM_RECOVERABLE, .value = 0 },
+	};
+	struct drm_i915_gem_context_create_ext cc = {
+		.flags = I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS, .extensions = (uintptr_t)&recover,
+	};
+	struct drm_i915_gem_context_param check = { .param = I915_CONTEXT_PARAM_PROTECTED_CONTENT };
+	struct drm_i915_gem_create_ext_protected_content ext = { .base.name = I915_GEM_CREATE_EXT_PROTECTED_CONTENT };
+	struct drm_i915_gem_create_ext target = { .size = 4096, .extensions = (uintptr_t)&ext };
+	struct drm_i915_gem_context_destroy cd = { 0 };
+	uint32_t hb = 0;
+	volatile uint32_t *batch = NULL;
+	int rc = -1;
+
+	if (step("PXP context create", io(DRM_IOCTL_I915_GEM_CONTEXT_CREATE_EXT, &cc)) != 0)
+		return -1;
+	cd.ctx_id = check.ctx_id = cc.ctx_id;
+	if (step("PXP context getparam", io(DRM_IOCTL_I915_GEM_CONTEXT_GETPARAM, &check)) != 0)
+		goto out;
+	if (check.value != 1) {
+		printf("xgprobe: PXP context is not protected\n");
+		goto out;
+	}
+	if (step("PXP protected BO", io(DRM_IOCTL_I915_GEM_CREATE_EXT, &target)) != 0)
+		goto out;
+
+	/* Track the protected BO in the exec list without CPU mapping it. */
+	hb = bo(4096);
+	if (hb)
+		batch = map(hb, 4096);
+	if (step("PXP map batch", batch ? 0 : -1) != 0)
+		goto out;
+	batch[0] = MI_BATCH_BUFFER_END;
+	batch[1] = 0;
+	rc = submit("PXP render", I915_EXEC_RENDER, cc.ctx_id, hb, target.handle, 8);
+out:
+	unmap((void *)batch, 4096);
+	bo_close(hb);
+	bo_close(target.handle);
+	if (step("PXP context destroy", io(DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &cd)) != 0)
+		return -1;
+	return rc;
+#else
+	printf("xgprobe: SKIP PXP smoke (missing i915 UAPI)\n");
+	return PXP_SKIPPED;
+#endif
 }
 
 int
@@ -169,7 +256,7 @@ main(int argc, char **argv)
 	struct drm_i915_query_engine_info *info;
 	struct drm_i915_gem_context_create cc = { 0 };
 	struct drm_i915_gem_context_destroy cd;
-	int chip = 0, rev = 0, softpin = 0, has[5] = { 0 }, failed = 0;
+	int chip = 0, rev = 0, softpin = 0, has[5] = { 0 }, failed = 0, skipped = 0;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	fd = open(path, O_RDWR | O_CLOEXEC);
@@ -183,6 +270,24 @@ main(int argc, char **argv)
 	getparam(I915_PARAM_REVISION, &rev);
 	getparam(I915_PARAM_HAS_EXEC_SOFTPIN, &softpin);
 	printf("xgprobe: %-28s 0x%04x rev %d softpin %d\n", "device", chip, rev, softpin);
+
+	int huc, pxp;
+	int rc = poll_status(I915_PARAM_HUC_STATUS, &huc);
+	if (!rc)
+		printf("xgprobe: %-28s %d\n", "HuC status", huc);
+	else
+		printf("xgprobe: HuC status unavailable (%s)\n", strerror(errno));
+	rc = poll_status(I915_PARAM_PXP_STATUS, &pxp);
+	if (!rc)
+		printf("xgprobe: %-28s %d\n", "PXP status", pxp);
+	else
+		printf("xgprobe: PXP status unavailable (%s)\n", strerror(errno));
+	char mei[1024];
+	size_t mei_len = sizeof(mei);
+	if (sysctlbyname("debug.xegfx_mei", mei, &mei_len, NULL, 0) == 0)
+		printf("xgprobe: debug.xegfx_mei %s\n", mei);
+	else
+		printf("xgprobe: debug.xegfx_mei unavailable (%s)\n", strerror(errno));
 
 	/* two calls: the size, then the data */
 	if (step("query engines (size)", io(DRM_IOCTL_I915_QUERY, &q) || qi.length <= 0 ? -1 : 0) != 0)
@@ -206,6 +311,17 @@ main(int argc, char **argv)
 	cd.ctx_id = cc.ctx_id;
 	cd.pad = 0;
 	step("context destroy", io(DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &cd));
-	printf("xgprobe: %s\n", failed ? "FAILED" : "all rings stored their value");
+	if (rc || pxp != 1) {
+		printf("xgprobe: SKIP PXP smoke (not ready)\n");
+		skipped++;
+	} else {
+		rc = pxp_smoke();
+		if (rc == PXP_SKIPPED)
+			skipped++;
+		else if (rc)
+			failed++;
+	}
+	printf("xgprobe: %s (failed=%d, skipped=%d)\n",
+	       failed ? "FAILED" : "all rings stored their value", failed, skipped);
 	return failed ? 1 : 0;
 }
