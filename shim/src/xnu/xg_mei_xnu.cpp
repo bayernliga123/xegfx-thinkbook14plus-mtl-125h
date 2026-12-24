@@ -107,7 +107,7 @@ static void tick(OSObject *, IOTimerEventSource *source)
                 source->setTimeoutMS(10);
         } else if (e != -ESHUTDOWN && e != -ENODEV && ++resumeRetries < 200) {
             source->setTimeoutMS(50);
-        } else {
+        } else if (e != -ESHUTDOWN) {	/* suspend cleared it already, and a new wake may have set it again */
             __atomic_store_n(&resumePending, 0, __ATOMIC_RELEASE);
         }
         return;
@@ -180,6 +180,7 @@ void xg_mei_resume_early(void)
     if (!pci) return;
     uint16_t cmd = pci->configRead16(4);
     resumeRetries = 0;
+    xg_mei_gate_waking();
     __atomic_store_n(&resumePending, 1, __ATOMIC_RELEASE);
     if (cmd == 0xffff) {
         timer->setTimeoutMS(50);

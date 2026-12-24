@@ -1377,11 +1377,24 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     [cb->_surfOverwrites addObject:r];
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+@implementation NVMTLSurfaceUse
+- (void)add:(IOSurfaceRef)surf {
+    if ([_surfs containsObject:(__bridge id)surf]) return;
+    if (!_surfs) _surfs = [NSMutableSet new];
+    [_surfs addObject:(__bridge id)surf];
+    IOSurfaceIncrementUseCount(surf);
+}
+- (void)dealloc { for (id surf in _surfs) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surf); }
+@end
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (r->_y422Surf) { [r nvmtlY422SurfaceIn]; return; }
     if (!r->_surf) return;
+    if (cb && !r->_wsScanoutPinned) {   /* scanout: nvmtl_ws_is_capture_surface counts its uses */
+        if (!cb->_surfUse) cb->_surfUse = [NVMTLSurfaceUse new];
+        [cb->_surfUse add:r->_surf];
+    }
     static int is_intel = -1;
     static int is_ws = -1;
     if (is_intel < 0) {

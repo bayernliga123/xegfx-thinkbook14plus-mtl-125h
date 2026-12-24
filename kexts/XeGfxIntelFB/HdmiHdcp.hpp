@@ -111,11 +111,15 @@ struct Machine {
             Message reply{};
             ok = command(XG_HDCP_CMD_CLOSE_SESSION, reply);
         }
+        if (!current()) return false;
         session = false;
         return ok;
     }
+    // A stale generation means the owner is waiting for hdcpLock to call stop(): keep every flag so it can undo the hardware.
     void abortLink() {
+        if (!current()) return;
         (void)close();
+        if (!current()) return;
         signalling = false;
         encryption = false;
         chicken = false;
@@ -144,6 +148,7 @@ struct Machine {
         if (chicken && !change(workaround, 1, false)) { abortLink(); return false; }
         chicken = false;
         const bool closeOk = close();
+        if (!current()) return false;
         state = Disabled;
         due = 0;
         return encCleared && closeOk;
@@ -216,8 +221,9 @@ struct Machine {
             }
             Payload<11> init{};
             const uint8_t protocol = XG_HDCP_PROTOCOL_HDMI;
-            if (!command(XG_HDCP_CMD_INITIATE_SESSION, init, &protocol, 1)) return fail();
-            session = true;
+            const bool opened = command(XG_HDCP_CMD_INITIATE_SESSION, init, &protocol, 1);
+            session = opened || !current(); // the firmware may have opened it before the generation changed
+            if (!opened) return fail();
             if (!send(2, init.bytes, 11)) return fail();
             return expect(Certificate, 100);
         }
@@ -259,15 +265,15 @@ struct Machine {
         case EnableWait:
             if (!read(0x510a0, v)) return abortLink();
             if ((v >> 22) == 14 && ((v >> 14) & 255u) == 0 && (v & 63u) >= 12) {
+                chicken = true; // flags go first: change() can write and then report a stale generation
                 if (!change(workaround, 1, true)) return abortLink();
-                chicken = true;
             }
-            if (!change(func, 1u << 9, true)) return abortLink();
             signalling = true;
+            if (!change(func, 1u << 9, true)) return abortLink();
             if (!read(status, v)) return abortLink();
             if (!(v & authenticated)) return fail();
-            if (!change(ctl, 1u << 31, true)) return abortLink();
             encryption = true;
+            if (!change(ctl, 1u << 31, true)) return abortLink();
             return expect(EncryptWait, 50);
         case EncryptWait:
             if (!read(status, v)) return abortLink();

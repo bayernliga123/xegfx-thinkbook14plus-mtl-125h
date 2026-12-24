@@ -13,7 +13,7 @@ MODULES = {"drm": "drivers/gpu/drm", "dmabuf": "drivers/dma-buf", "ttm": "driver
 
 MAKEVARS = {"MACHINE_CPUARCH": "amd64", "MACHINE_ARCH": "amd64", "NO_FBDEV": "1"}
 # drm-kmod features that have no counterpart on XNU
-KCONFIG_DROP = {"DEBUG_FS", "PROC_FS", "DRM_PANIC", "VIDEO_CMDLINE", "MTRR", "DRM_I915_PXP", "HWMON"}
+KCONFIG_DROP = {"DEBUG_FS", "PROC_FS", "DRM_PANIC", "VIDEO_CMDLINE", "MTRR", "HWMON"}
 
 
 def make_cond(expr, kconfig):
@@ -77,7 +77,7 @@ def make_list(path, var, kconfig=None):
 
 
 # features drm-kmod leaves off that the shim provides: MMU_NOTIFIER enables i915 userptr (X5, shim/include/linux/mmu_notifier.h)
-KCONFIG_ADD = ["MMU_NOTIFIER"]
+KCONFIG_ADD = ["MMU_NOTIFIER", "INTEL_MEI_GSC_PROXY", "DRM_I915_PXP"]
 
 
 def kconfig():
@@ -284,7 +284,7 @@ def main():
     if a.obj:
         OBJ = os.path.join(ROOT, "out/obj")
     jobs = [(m, p) for m in a.mods.split(",") for p in sources(m)]
-    with cf.ThreadPoolExecutor(max_workers=os.cpu_count()) as ex:
+    with cf.ThreadPoolExecutor(max_workers=int(os.environ.get("XEGFX_JOBS", os.cpu_count() or 4))) as ex:
         res = list(ex.map(compile_one, jobs))
     if OBJ:
         bad = licence_gate(jobs)

@@ -43,7 +43,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.60", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.61", _start, _stop)
 char xg_env[512];
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
 extern unsigned int xg_pci_irqs;
@@ -1032,6 +1032,10 @@ xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	if (v < 0 || v > 7)
 		return EINVAL;
 	IOLockLock(gStageLock);
+	if (gResult[1] < 0) {	/* a failed stage 1 left its threads running: a second run would start another set */
+		IOLockUnlock(gStageLock);
+		return ENXIO;
+	}
 	while (gStage < v) {
 		int s = gStage + 1, rc = xg_run_stage(s);
 		gResult[s] = rc;
@@ -1601,8 +1605,8 @@ _start(kmod_info_t *ki, void *)
 extern "C" kern_return_t
 _stop(kmod_info_t *, void *)
 {
-	if (gStage > 0)
-		return KERN_FAILURE;	/* no teardown yet */
+	if (gStage > 0 || gResult[1] != 0)
+		return KERN_FAILURE;	/* no teardown yet; a failed stage 1 leaves its threads running too */
 	for (auto *o : gOids)
 		sysctl_unregister_oid(o);
 	xg_hdcp_gsc_fini();

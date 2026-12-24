@@ -184,7 +184,10 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
         if (!me->fStopping && me->active()) nextDl = me->vblTick();
 
         IOLockLock(me->fVblSleepLock);
-        if (!me->fStopping && me->fVblTimer && nextDl && me->active()) {
+        if (!me->fStopping && me->fVblTimer && me->active()) {
+            // The tick saw a mode switch or an offline head that is online now: ensureVblArmed may already have
+            // run and left the re-arm to this callback, so poll instead of parking.
+            if (!nextDl) clock_interval_to_deadline(2, kMillisecondScale, &nextDl);
             thread_call_enter_delayed(me->fVblTimer, nextDl);
         } else {
             me->fVblScheduled = false;

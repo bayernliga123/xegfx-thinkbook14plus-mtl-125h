@@ -305,6 +305,7 @@ int thread_block(void *cont) {
     return r;
 }
 
+static atomic_int g_kthread_delay_us = 0;
 struct kthread_tramp {
     void (*fn)(void *, int);
     void *arg;
@@ -314,6 +315,8 @@ static void *kthread_entry(void *p) {
     void (*fn)(void *, int) = tr->fn;
     void *arg = tr->arg;
     free(tr);
+    if (atomic_load(&g_kthread_delay_us) != 0)
+        usleep((useconds_t)atomic_load(&g_kthread_delay_us));
     (void)self_mt();
     fn(arg, 0);
     return NULL;
@@ -1009,7 +1012,24 @@ static void test_r58_crit_spin_over5ms_diag(void) {
            xg_spin_crit_over5ms - before_over5, after_first_logs);
 }
 
+/* taskqueue_free before the workers first run (driver probe unwinding) must wait for them; ASan traps a late worker */
+extern void *taskqueue_create(const char *name, int mflags, void *enqueue, void *context);
+extern int taskqueue_start_threads(void **tqp, int count, int pri, const char *name, ...);
+extern void taskqueue_free(void *tq);
+static void test_taskqueue_free_before_worker_runs(void) {
+    atomic_store(&g_kthread_delay_us, 20000);
+    for (int i = 0; i < 10; i++) {
+        void *tq = taskqueue_create("early free", 2 /* M_WAITOK */, NULL, NULL);
+        assert(tq != NULL && taskqueue_start_threads(&tq, 4, 0, "early free") == 0);
+        taskqueue_free(tq);
+    }
+    usleep(60000);
+    atomic_store(&g_kthread_delay_us, 0);
+    printf("  [PASS] taskqueue_free waits for workers that have not started yet\n");
+}
+
 int main(void) {
+    test_taskqueue_free_before_worker_runs();
     test_xe2_condvar_lost_wakeup();
     test_xe3_xe7_rwlock_crit_and_spin_diag();
     test_xe4_callouts();

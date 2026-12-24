@@ -48,7 +48,7 @@ struct Sink {
     uint64_t us=0, gen=1, enabledAt=0, ctlAt=0, drainUntil=0;
     unsigned limit=0, ctl=0, func=0, chicken=0, traffic=0, polls=0, closes=0;
     unsigned faultCmd=0, error=0, lcFailures=0, nonce=0, bar=0, unplug=0;
-    unsigned encryptionMs=1, malformed=0, badRx=0;
+    unsigned encryptionMs=1, malformed=0, badRx=0, staleWrite=0;
     bool capable=true, stored=false, repeater=false, auth=true, lost=false, reauth=false;
     State timeout=Disabled;
     std::vector<unsigned> trace;
@@ -185,13 +185,24 @@ struct Sink {
             ctl=v; break;
         default: assert(false);
         }
+        if (v && reg==staleWrite) ++gen; // teardown starts between the write and change()'s generation check
+    }
+    // Reserved.hpp stopHdcpLocked(): the generation is bumped first, then the owner gets the lock and stops.
+    void ownerStop() {
+        m.startGen=gen;
+        if (m.state!=Disabled) (void)m.stop();
+        assert(m.state==Disabled && !m.session && !m.chicken && !m.signalling && !m.encryption);
+        assert(!ctl && !func && !chicken);
     }
     void tick() {
         if (m.due>m.now()) us=m.due*1000;
         m.step(false,limit);
     }
     void run(State target=Encrypted) {
-        for (int i=0;i<1500 && m.state!=target && m.state!=Failed && m.state!=Unsupported;i++) tick();
+        for (int i=0;i<1500 && m.state!=target && m.state!=Failed && m.state!=Unsupported;i++) {
+            tick();
+            if (!m.current()) return;
+        }
         assert(m.state==target || m.state==Failed || m.state==Unsupported);
     }
     void failed() {
@@ -332,8 +343,30 @@ static void faults()
         Sink s;
         s.unplug=0x31000+i;
         s.run();
-        assert(s.m.state==Failed && s.gen==2 && !s.closes && !s.ctl && !s.m.session);
-        assert(s.trace.back()==s.unplug && s.m.due==UINT64_MAX);
+        assert(s.gen==2 && !s.closes && s.m.session && s.trace.back()==s.unplug);
+        unsigned before=s.traffic;
+        s.m.step(false,0);
+        assert(s.traffic==before && s.m.session);
+        s.ownerStop();
+        assert(s.closes==1);
+    }
+    for (unsigned reg : {0x614e0,0x61400,0x665b0}) {
+        Sink s;
+        s.staleWrite=reg;
+        s.run();
+        assert(s.gen==2 && s.chicken);
+        s.ownerStop();
+        assert(s.closes==1);
+    }
+    for (State st : {EncryptWait,Encrypted}) {
+        Sink s;
+        s.encryptionMs=20;
+        s.run(st);
+        assert(s.ctl);
+        ++s.gen;
+        s.tick();
+        s.ownerStop();
+        assert(s.closes==1);
     }
 }
 
@@ -357,7 +390,8 @@ static void fuzz(unsigned long count)
         case 5: s.lcFailures=3; break;
         }
         s.run();
-        if (mode<6) assert(s.m.state==Failed && !s.ctl && !s.m.session);
+        if (mode==2) { s.ownerStop(); assert(s.closes==1); }
+        else if (mode<6) assert(s.m.state==Failed && !s.ctl && !s.m.session);
         else {
             assert(s.m.state==Encrypted && s.ctl && s.m.current() && s.m.type==(s.limit<4));
             s.m.stop();
@@ -385,8 +419,8 @@ static void stress()
             ++s.gen;
             unsigned before=s.traffic;
             s.m.step(false,0);
-            assert(s.m.state==Failed && !s.m.session && before==s.traffic);
-            s.m=Machine{s.m.host};
+            assert(before==s.traffic);
+            s.ownerStop();
         } else {
             s.m.stop();
             ++s.gen;

@@ -87,7 +87,6 @@ xg_tq_worker(void *arg, int wr)
 	free(arg, M_XGTQ);
 	mtx_lock(&tq->tq_mutex);
 	tq->tq_td[a.slot] = curthread;
-	tq->tq_alive++;
 	for (;;) {
 		while (STAILQ_EMPTY(&tq->tq_queue) && !tq->tq_exit)
 			cv_wait(&tq->tq_cv, &tq->tq_mutex);
@@ -121,10 +120,17 @@ taskqueue_start_threads(struct taskqueue **tqp, int count, int pri, const char *
 		struct xg_tq_arg *a = malloc(sizeof(*a), M_XGTQ, M_WAITOK);
 
 		a->tq = tq;
+		/* counted before the worker first runs, so taskqueue_free cannot free tq under it */
+		mtx_lock(&tq->tq_mutex);
 		a->slot = tq->tq_nthreads++;
+		tq->tq_alive++;
+		mtx_unlock(&tq->tq_mutex);
 		if (kernel_thread_start(xg_tq_worker, a, &th) != 0) {
 			free(a, M_XGTQ);
+			mtx_lock(&tq->tq_mutex);
 			tq->tq_nthreads--;
+			tq->tq_alive--;
+			mtx_unlock(&tq->tq_mutex);
 			return (ENOMEM);
 		}
 		thread_deallocate(th);

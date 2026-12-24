@@ -389,25 +389,6 @@ static bool path_ends_with_bare_C(const char *path) {
     return false;
 }
 
-#ifdef __APPLE__
-extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
-static bool fsc_sandbox_can_create(const char *path) {
-    if (!path || path[0] != '/') return false;
-    const pid_t pid = getpid();
-    /* SANDBOX_FILTER_PATH (1) | SANDBOX_CHECK_NO_REPORT (0x40000000) */
-    if (sandbox_check(pid, "file-write-create", 1 | 0x40000000, path) == 0) return true;
-    const size_t n = strlen(path);
-    if (n > 0u && path[n - 1u] != '/' && n + 2u <= NVMTL_FSC_PATH_MAX) {
-        char with_slash[NVMTL_FSC_PATH_MAX];
-        memcpy(with_slash, path, n);
-        with_slash[n] = '/';
-        with_slash[n + 1u] = '\0';
-        if (sandbox_check(pid, "file-write-create", 1 | 0x40000000, with_slash) == 0) return true;
-    }
-    return false;
-}
-#endif
-
 static bool dir_is_real_dir(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return false;
@@ -454,11 +435,7 @@ static bool ensure_dir_no_symlink(const char *path) {
         while (pos < len && buf[pos] != '/') pos++;
         char saved = buf[pos];
         buf[pos] = '\0';
-#ifdef __APPLE__
-        if (!dir_is_real_dir(buf) && !fsc_sandbox_can_create(buf)) {
-            return false;
-        }
-#endif
+        /* No sandbox_check() first: it denies every path that does not exist yet, even unsandboxed. */
         if (mkdir(buf, 0755) != 0) {
             if (errno != EEXIST) {
                 return false;

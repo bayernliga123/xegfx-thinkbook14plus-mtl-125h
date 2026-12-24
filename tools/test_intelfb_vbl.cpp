@@ -207,14 +207,14 @@ static void test_source_contracts(void)
 {
     char *src = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
     assert(strstr(src, "#include \"VblLogic.hpp\"") != nullptr);
-    assert(strstr(src, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.47\"") != nullptr);
+    assert(strstr(src, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.48\"") != nullptr);
     assert(strstr(src, "XifbVbl::planSleep(") != nullptr);
     assert(strstr(src, "XifbVbl::planFineStep(") != nullptr);
     assert(strstr(src, "XifbVbl::nextWakeAbs(") != nullptr);
     assert(strstr(src, "if (line >= vVis) { c = rd(0x70040); break; }") == nullptr);
     free(src);
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.47</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.48</string>") != nullptr);
     free(plist);
     printf("PASS: test_source_contracts\n");
 }

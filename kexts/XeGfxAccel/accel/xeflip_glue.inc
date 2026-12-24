@@ -435,6 +435,9 @@ static struct thread_call *gXeGtApplyCall = nullptr;
 static volatile SInt32 gXeGtApplyInRun = 0;
 static volatile SInt32 gXeGtStopped = 0;
 static IOService *gXeGtResident = nullptr;
+static int gXeCpuFloorMhz = 3000;
+static const OSSymbol *gXeSymCpuFlip = nullptr;
+static IOService *gXeCpuTopo = nullptr; // MeteorLakeTopo: up since early boot, never unloads
 static void nvXeGtScheduleApply(void);
 #endif
 static void xfArmIdle(void);
@@ -613,6 +616,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_high_mhz, CTLFLAG_RW | CTLFLAG_LOCK
            "GT floor MHz requested during active WindowServer flips");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_batt_max_mhz, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeAutoGtBattMaxMhz, 0,
            "maximum GT floor/boost MHz on Battery for auto_gt (default 2200)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_cpu_floor_mhz, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeCpuFloorMhz, 0,
+           "minimum P-core MHz while the panel is animating, through MeteorLakeTopo (0 = off)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_idle_mhz, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeAutoGtIdleMhz, 0,
            "GT floor MHz restored when idle (0 = i915 RPn minimum)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeAutoGtIdleMs, 0,
@@ -731,6 +736,13 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_high_mhz);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_batt_max_mhz);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_idle_mhz);
+    sysctl_register_oid(&sysctl__debug_nvaccel_cpu_floor_mhz);
+    if (!gXeSymCpuFlip) gXeSymCpuFlip = OSSymbol::withCStringNoCopy("mtlDisplayFlip");
+    if (OSDictionary *m = gXeCpuTopo || !gXeSymCpuFlip ? nullptr : IOService::serviceMatching("MeteorLakeTopo")) {
+        gXeCpuTopo = IOService::copyMatchingService(m);
+        m->release();
+    }
+    IOLog("XeGfxAccel: CPU clock floor while animating: %s\n", gXeCpuTopo ? "on" : "MeteorLakeTopo not found");
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_idle_ms);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_tier);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_util_tier);
@@ -2018,8 +2030,16 @@ static void nvXeGtIdleFire(void *, void *)
         __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) == 0u)
         nvXeGtSyncFloor();
 }
+// Tell MeteorLakeTopo a frame went out, so P-cores keep a minimum clock while the panel is animating.
+static void nvXeCpuFloorOnFlip(void)
+{
+    const int mhz = gXeCpuFloorMhz;
+    if (gXeCpuTopo)
+        (void)gXeCpuTopo->callPlatformFunction(gXeSymCpuFlip, false, (void *)(uintptr_t)(mhz < 0 ? 0 : mhz), nullptr, nullptr, nullptr);
+}
 static void nvXeGtOnFlip(uint64_t dirtyArea)
 {
+    nvXeCpuFloorOnFlip();
     if (!gXeAutoGtBoost) return;
     IOLock *l = nvXeGtLock();
     if (!l) return;

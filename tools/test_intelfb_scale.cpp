@@ -1,4 +1,4 @@
-// test_intelfb_scale.cpp -- Host C++17 ASan+UBSan unit tests for XeGfxIntelFB 0.9.47 DisplayScaleLogic.hpp:
+// test_intelfb_scale.cpp -- Host C++17 ASan+UBSan unit tests for XeGfxIntelFB 0.9.48 DisplayScaleLogic.hpp:
 //   1. Exact 12-bit EDID DTD physical mm extraction (312 x 195 mm on live ThinkBook 14+ 51a1:07e7) + fallback.
 //   2. Unified detailed-timing & scaler validator (evaluateDetailedTimingRequest: wire timing locked at 2560x1600,
 //      even 640..4096 x 480..4096 bounds, rejecting malformed scaled/wire requests before superclass).
@@ -237,6 +237,6 @@ int main(void)
     test_timing_and_pitch_validation();
     test_mode_id_domain_and_seed_generations();
     test_codex_p1_01_p1_02_p2_03_state_machine();
-    printf("ALL XeGfxIntelFB 0.9.47 DISPLAY SCALE TESTS PASSED\n");
+    printf("ALL XeGfxIntelFB 0.9.48 DISPLAY SCALE TESTS PASSED\n");
     return 0;
 }

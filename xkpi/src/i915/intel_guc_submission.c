@@ -4,6 +4,7 @@
  */
 
 #include <drm/drm_cache.h>
+#include <drm/xg_nt_write.h>
 #include <linux/circ_buf.h>
 
 #include "gem/i915_gem_context.h"
@@ -815,11 +816,13 @@ static inline void guc_set_lrc_tail(struct i915_request *rq)
 	u32 prev_tail = rq->ring->tail;
 	u32 new_tail = intel_ring_set_tail(rq->ring, rq->tail);
 
-	rq->context->lrc_reg_state[CTX_RING_TAIL] = new_tail;
 	if (rq->engine->gt->type == GT_MEDIA) {
-		drm_clflush_virt_range(&rq->context->lrc_reg_state[CTX_RING_TAIL], sizeof(u32));
+		/* the commands first: a context switch may pick the new tail up before the H2G is sent */
 		if (rq->ring->vaddr)
 			guc_clflush_ring_range(rq->ring->vaddr, rq->ring->size, prev_tail, new_tail);
+		xg_write32_nt(&rq->context->lrc_reg_state[CTX_RING_TAIL], new_tail);
+	} else {
+		rq->context->lrc_reg_state[CTX_RING_TAIL] = new_tail;
 	}
 }
 

@@ -30,6 +30,7 @@ int xg_mei_irq(void)
 
 int xg_mei_sleeping(void) { return LOAD(gate); }
 void xg_mei_gate(void) { STORE(gate, 1); }
+void xg_mei_gate_waking(void) { STORE(gate, 2); }
 
 static int claim_ex(uint32_t ms, int pm, int wait_busy)
 {
@@ -509,7 +510,8 @@ int xg_mei_core_suspend(void)
 int xg_mei_reconnect(void)
 {
     TRY(claim(5000, 2));
-    STORE(gate, 2);
+    /* only xg_mei_gate_waking() starts a wake: a late timer must not undo a suspend that closed the gate again */
+    if (LOAD(gate) != 2) return finish(-ESHUTDOWN);
     int e = connect_me();
     if (!e) {
         s.wake_reconnects++;

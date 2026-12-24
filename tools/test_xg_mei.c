@@ -254,6 +254,10 @@ int main(void)
     reset(); assert(!boot()); xg_mei_gate();
     assert(xg_mei_proxy_send(data,1,1) == -ESHUTDOWN);
     assert(!xg_mei_core_suspend() && f.d == 4 && !(f.h & 0x21));
+    /* a resume timer that fires after the suspend must leave the ME asleep */
+    assert(xg_mei_reconnect() == -ESHUTDOWN && f.d == 4 && xg_mei_sleeping() && !stats().wake_reconnects);
+    xg_mei_gate_waking();
+    assert(xg_mei_proxy_send(data,1,1) == -ESHUTDOWN);
     assert(!xg_mei_reconnect() && !f.d && f.exits == 1 && stats().wake_reconnects == 1);
     exchange(64);
     puts("gate / D0i3 / wake reconnect");

@@ -4,6 +4,7 @@
  */
 
 #include <drm/drm_cache.h>
+#include <drm/xg_nt_write.h>
 #include <linux/circ_buf.h>
 #include <linux/ktime.h>
 #include <linux/time64.h>
@@ -538,11 +539,10 @@ static int ct_write(struct intel_guc_ct *ct,
 	atomic_sub(len + GUC_CTB_HDR_LEN, &ctb->space);
 
 	/* now update descriptor */
-	WRITE_ONCE(desc->tail, tail);
-	if (intel_gt_needs_wa_22016122933(guc_to_gt(ct_to_guc(ct)))) {
-		drm_clflush_virt_range(desc, sizeof(*desc));
-		wmb();
-	}
+	if (intel_gt_needs_wa_22016122933(guc_to_gt(ct_to_guc(ct))))
+		xg_write32_nt(&desc->tail, tail);
+	else
+		WRITE_ONCE(desc->tail, tail);
 
 	return 0;
 
@@ -1057,9 +1057,10 @@ static int ct_read(struct intel_guc_ct *ct, struct ct_incoming_msg **msg)
 	ctb->head = head;
 
 	/* now update descriptor */
-	WRITE_ONCE(desc->head, head);
 	if (intel_gt_needs_wa_22016122933(guc_to_gt(ct_to_guc(ct))))
-		drm_clflush_virt_range(desc, sizeof(*desc));
+		xg_write32_nt(&desc->head, head);
+	else
+		WRITE_ONCE(desc->head, head);
 
 	intel_guc_write_barrier(ct_to_guc(ct));
 

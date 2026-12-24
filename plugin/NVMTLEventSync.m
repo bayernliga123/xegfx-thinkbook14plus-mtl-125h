@@ -1811,6 +1811,7 @@ static inline CFTimeInterval nvmtl_now_media_time(void) {
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:p];
+            if (_surfUse) [nvmtl_quarantined_parts addObject:_surfUse];   // the GPU may still read them
         }
     }
     double deviceStart = 0, deviceEnd = 0;
@@ -1829,6 +1830,7 @@ static inline CFTimeInterval nvmtl_now_media_time(void) {
     // wakes up on a still-marked-pending synced drawable, and release any early-present inflight token now
     // that foreign marks are cleared (r73 / r74).
     nvmtl_surface_finish_writes(self);
+    _surfUse = nil;
     if (__atomic_exchange_n(&_earlyPresentInflight, NO, __ATOMIC_ACQ_REL) && _queue) {
         atomic_fetch_sub_explicit(&_queue->_presentInflight, 1, memory_order_acq_rel);
     }
@@ -2469,6 +2471,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:part];
+            if (_surfUse) [nvmtl_quarantined_parts addObject:_surfUse];   // the GPU may still read them
         }
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;

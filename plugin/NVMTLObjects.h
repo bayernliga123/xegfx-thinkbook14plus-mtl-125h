@@ -254,6 +254,11 @@ typedef struct { uint16_t v[16], f[16]; __unsafe_unretained id sel; } nvmtl_sv_f
 void nvmtl_flush_held_queue(NVMTLCommandQueue *q);
 void nvmtl_flush_all_held_queues(void);
 BOOL nvmtl_has_held_queues(void);
+/* Marks the IOSurfaces a command buffer reads as in use until its GPU work is done, as Apple's drivers do.
+ * Without it a CVPixelBufferPool hands a frame back to the video decoder while the GPU still reads it. */
+@interface NVMTLSurfaceUse : NSObject { NSMutableSet *_surfs; }
+- (void)add:(IOSurfaceRef)surf;
+@end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;
@@ -266,6 +271,7 @@ BOOL nvmtl_has_held_queues(void);
   NSMutableSet *_resources;
   NVMTLResSet *_writeResources;
   NSMutableSet *_surfDirty;
+  NVMTLSurfaceUse *_surfUse;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;

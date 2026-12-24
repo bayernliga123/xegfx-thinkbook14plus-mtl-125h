@@ -37,6 +37,7 @@ int xg_mei_service(void);
 int xg_mei_reconnect(void);
 int xg_mei_core_suspend(void);
 void xg_mei_gate(void);
+void xg_mei_gate_waking(void);	/* on wake, before xg_mei_reconnect */
 int xg_mei_sleeping(void);
 #ifdef __cplusplus
 }
