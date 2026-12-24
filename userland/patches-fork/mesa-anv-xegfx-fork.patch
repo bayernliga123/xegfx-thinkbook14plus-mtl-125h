@@ -3267,7 +3267,7 @@ index 293426a..dac7baa 100644
     UNREACHABLE("Invalid call");
  #endif
 diff --git a/src/intel/vulkan/genX_cmd_video.c b/src/intel/vulkan/genX_cmd_video.c
-index feeabe9..716e209 100644
+index feeabe9..0e009d0 100644
 --- a/src/intel/vulkan/genX_cmd_video.c
 +++ b/src/intel/vulkan/genX_cmd_video.c
 @@ -27,6 +27,7 @@
@@ -4746,7 +4746,7 @@ index feeabe9..716e209 100644
        }
     }
  }
-@@ -2604,29 +3113,26 @@ static void
+@@ -2604,42 +3113,39 @@ static void
  anv_av1_calculate_xstep_qn(struct anv_cmd_buffer *cmd_buffer,
                             const VkVideoDecodeInfoKHR *frame_info,
                             const StdVideoAV1SequenceHeader *seq_hdr,
@@ -4783,7 +4783,12 @@ index feeabe9..716e209 100644
  
     for (uint8_t i = 0; i < 2; i++) { /* i == 0 : luma, i == 1 : chroma */
        int subsampling_x = seq_hdr->pColorConfig->subsampling_x;
-@@ -2637,9 +3143,9 @@ anv_av1_calculate_xstep_qn(struct anv_cmd_buffer *cmd_buffer,
+       int ssx = i & subsampling_x;
+-      int downscaled = align(downscaled_width, 2) >> ssx;
+-      int upscaled = align(frameExtent.width, 2) >> ssx;
++      int downscaled = (downscaled_width + ssx) >> ssx;
++      int upscaled = (frameExtent.width + ssx) >> ssx;
+ 
        int xstep_qn = ((downscaled << av1_rs_scale_subpel_bits) + upscaled / 2) / upscaled;
  
        if (i == 0)
@@ -5478,16 +5483,15 @@ index feeabe9..716e209 100644
     }
  
     vid->vp9_last_frame.width = frame_width;
-@@ -3545,7 +4314,7 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
+@@ -3544,6 +4313,7 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
+       flush.VDCommandMessageParserDone = true;
     }
  
++   /* LastFrameType is the coded frame type: an intra-only frame is not a KEY frame here */
     const uint32_t lft_val =
--      std_pic->frame_type == STD_VIDEO_VP9_FRAME_TYPE_KEY ?
-+      key_frame_or_intra_only ?
+       std_pic->frame_type == STD_VIDEO_VP9_FRAME_TYPE_KEY ?
        0 : ANV_VP9_PIC_DW2_LAST_FRAME_TYPE_MASK;
- 
-    anv_batch_emit(&cmd_buffer->batch, GENX(MI_STORE_DATA_IMM), sdi) {
-@@ -3560,7 +4329,24 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
+@@ -3560,7 +4330,24 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
     if (save_restore_inter_probs)
        anv_vp9_emit_restore_inter_probs(cmd_buffer, vid);
  
@@ -5513,7 +5517,7 @@ index feeabe9..716e209 100644
  }
  
  static void
-@@ -3589,9 +4375,83 @@ genX(CmdDecodeVideoKHR)(VkCommandBuffer commandBuffer,
+@@ -3589,9 +4376,83 @@ genX(CmdDecodeVideoKHR)(VkCommandBuffer commandBuffer,
  {
     ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
  
@@ -5598,7 +5602,7 @@ index feeabe9..716e209 100644
     const VkVideoInlineQueryInfoKHR *inline_query =
        vk_find_struct_const(frame_info->pNext, VIDEO_INLINE_QUERY_INFO_KHR);
  
-@@ -3614,6 +4474,22 @@ genX(CmdDecodeVideoKHR)(VkCommandBuffer commandBuffer,
+@@ -3614,6 +4475,22 @@ genX(CmdDecodeVideoKHR)(VkCommandBuffer commandBuffer,
        assert(0);
     }
  
@@ -7046,7 +7050,7 @@ index 933dcb6..8d17925 100644
  
        break;
 diff --git a/src/intel/vulkan/i915/anv_batch_chain.c b/src/intel/vulkan/i915/anv_batch_chain.c
-index 3f721b4..028cee1 100644
+index 3f721b4..0b6f80e 100644
 --- a/src/intel/vulkan/i915/anv_batch_chain.c
 +++ b/src/intel/vulkan/i915/anv_batch_chain.c
 @@ -31,6 +31,23 @@
@@ -7285,7 +7289,7 @@ index 3f721b4..028cee1 100644
     }
  
     exec->syncobjs[exec->syncobj_count] = (struct drm_i915_gem_exec_fence) {
-@@ -382,98 +491,233 @@ calc_batch_start_offset(struct anv_bo *bo)
+@@ -382,98 +491,237 @@ calc_batch_start_offset(struct anv_bo *bo)
  }
  
  static VkResult
@@ -7364,6 +7368,16 @@ index 3f721b4..028cee1 100644
     }
  
 -   result = pin_state_pool(device, execbuf, anv_device_get_internal_surface_state_pool(device));
++   /* Every engine: video and copy batches put second-level batches, HuC DMEM
++    * and status in dynamic state. Relocations only list the pool's first BO, so
++    * without this the BOs added when the pool grows are not in the exec list.
++    */
++   result = pin_state_pool(device, execbuf,
++                           anv_device_get_dynamic_state_pool(device));
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   result = pin_state_pool(device, execbuf, anv_device_get_dynamic_state_pool(device));
 -   if (result != VK_SUCCESS)
 -      return result;
 +   if (!is_fixed_fn_non_gfx) {
@@ -7372,7 +7386,7 @@ index 3f721b4..028cee1 100644
 +      if (result != VK_SUCCESS)
 +         return result;
  
--   result = pin_state_pool(device, execbuf, anv_device_get_dynamic_state_pool(device));
+-   result = pin_shader_heap(device, execbuf, &device->shader_heap);
 -   if (result != VK_SUCCESS)
 -      return result;
 +      if (anv_physical_device_get_bindless_surface_state_pool_va(device->physical)->size > 0) {
@@ -7382,7 +7396,7 @@ index 3f721b4..028cee1 100644
 +            return result;
 +      }
  
--   result = pin_shader_heap(device, execbuf, &device->shader_heap);
+-   result = pin_state_pool(device, execbuf, anv_device_get_binding_table_pool(device));
 -   if (result != VK_SUCCESS)
 -      return result;
 +      if (anv_physical_device_get_indirect_push_descriptor_pool_va(device->physical)->size > 0) {
@@ -7392,18 +7406,10 @@ index 3f721b4..028cee1 100644
 +            return result;
 +      }
  
--   result = pin_state_pool(device, execbuf, anv_device_get_binding_table_pool(device));
--   if (result != VK_SUCCESS)
--      return result;
-+      result = pin_state_pool(device, execbuf,
-+                              anv_device_get_internal_surface_state_pool(device));
-+      if (result != VK_SUCCESS)
-+         return result;
- 
 -   if (anv_physical_device_get_aux_tt_pool_va(device->physical)->size > 0) {
 -      result = pin_state_pool(device, execbuf, anv_device_get_aux_tt_pool(device));
 +      result = pin_state_pool(device, execbuf,
-+                              anv_device_get_dynamic_state_pool(device));
++                              anv_device_get_internal_surface_state_pool(device));
        if (result != VK_SUCCESS)
           return result;
 -   }
@@ -7424,8 +7430,8 @@ index 3f721b4..028cee1 100644
 -      result = anv_execbuf_add_bo(device, execbuf, mem->bo, NULL, 0);
 +      result = pin_state_pool(device, execbuf,
 +                              anv_device_get_binding_table_pool(device));
-       if (result != VK_SUCCESS)
-          return result;
++      if (result != VK_SUCCESS)
++         return result;
 +
 +      if (anv_physical_device_get_aux_tt_pool_va(device->physical)->size > 0) {
 +         result = pin_state_pool(device, execbuf,
@@ -7442,8 +7448,8 @@ index 3f721b4..028cee1 100644
 +      }
 +
 +      result = anv_execbuf_add_trtt_bos(device, execbuf);
-+      if (result != VK_SUCCESS)
-+         return result;
+       if (result != VK_SUCCESS)
+          return result;
 +   } else {
 +      if (anv_physical_device_get_aux_tt_pool_va(device->physical)->size > 0) {
 +         result = pin_state_pool(device, execbuf,
@@ -7451,8 +7457,9 @@ index 3f721b4..028cee1 100644
 +         if (result != VK_SUCCESS)
 +            return result;
 +      }
-+   }
-+
+    }
+ 
+-   result = anv_execbuf_add_trtt_bos(device, execbuf);
 +   return VK_SUCCESS;
 +}
 +
@@ -7497,9 +7504,11 @@ index 3f721b4..028cee1 100644
 +
 +   VkResult result =
 +      anv_execbuf_add_steady_bos_locked(device, execbuf, is_fixed_fn_non_gfx);
-+   if (result != VK_SUCCESS)
-+      return result;
-+
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   /* Add all the private BOs from images because we can't track after binding
+-    * updates of VK_EXT_descriptor_indexing.
 +   device->i915_exec.base_bo_count = execbuf->bo_count;
 +   device->i915_exec.base_pool_gen = cur_pool_gen;
 +   device->i915_exec.base_stub_gen = cur_stub_gen;
@@ -7523,9 +7532,8 @@ index 3f721b4..028cee1 100644
 +   if (unlikely(device->physical->measure_device.config)) {
 +      for (uint32_t i = 0; i < num_cmd_buffers; i++)
 +         anv_measure_submit(cmd_buffers[i]);
-    }
- 
--   result = anv_execbuf_add_trtt_bos(device, execbuf);
++   }
++
 +   /* Fixed-function VIDEO (VCS) and COPY (BCS) engines never execute shaders
 +    * or graphics descriptor pipelines, so they can skip graphics/shader state
 +    * pools. We still seed memory_objects because Mesa 26 lowers vkCmdCopyBuffer
@@ -7539,22 +7547,20 @@ index 3f721b4..028cee1 100644
 +
 +   /* Reuse or rebuild steady-state [0..base_bo_count-1] prefix in place:
 +    * memory_objects + image_private_objects + state pools + shader_heap + trtt.
-+    */
-+   result = anv_execbuf_seed_prefix_locked(device, execbuf, is_fixed_fn_non_gfx);
-    if (result != VK_SUCCESS)
-       return result;
- 
--   /* Add all the private BOs from images because we can't track after binding
--    * updates of VK_EXT_descriptor_indexing.
-+   /* Add workaround_bo and printf.bo in the dynamic tail (>= base_bo_count)
-+    * under device->mutex. Async submissions use exec->local_bo_indices and
-+    * never touch bo->exec_obj_index.
      */
 -   list_for_each_entry(struct anv_image, image,
 -                       &device->image_private_objects, link) {
 -      struct anv_bo *private_bo =
 -         image->bindings[ANV_IMAGE_MEMORY_BINDING_PRIVATE].address.bo;
 -      result = anv_execbuf_add_bo(device, execbuf, private_bo, NULL, 0);
++   result = anv_execbuf_seed_prefix_locked(device, execbuf, is_fixed_fn_non_gfx);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* Add workaround_bo and printf.bo in the dynamic tail (>= base_bo_count)
++    * under device->mutex. Async submissions use exec->local_bo_indices and
++    * never touch bo->exec_obj_index.
++    */
 +   result =
 +      anv_execbuf_add_bo(device, execbuf, device->workaround_bo, NULL, 0);
 +   if (result != VK_SUCCESS)
@@ -7577,7 +7583,7 @@ index 3f721b4..028cee1 100644
        if (result != VK_SUCCESS)
           return result;
     }
-@@ -492,6 +736,11 @@ setup_execbuf_for_cmd_buffers(struct anv_execbuf *execbuf,
+@@ -492,6 +740,11 @@ setup_execbuf_for_cmd_buffers(struct anv_execbuf *execbuf,
        uint32_t idx = first_batch_bo_real->exec_obj_index;
        uint32_t last_idx = execbuf->bo_count - 1;
  
@@ -7589,7 +7595,7 @@ index 3f721b4..028cee1 100644
        struct drm_i915_gem_exec_object2 tmp_obj = execbuf->objects[idx];
        assert(execbuf->bos[idx] == first_batch_bo_real);
  
-@@ -505,9 +754,13 @@ setup_execbuf_for_cmd_buffers(struct anv_execbuf *execbuf,
+@@ -505,9 +758,13 @@ setup_execbuf_for_cmd_buffers(struct anv_execbuf *execbuf,
     }
  
  #ifdef SUPPORT_INTEL_INTEGRATED_GPUS
@@ -7605,7 +7611,7 @@ index 3f721b4..028cee1 100644
  #endif
  
     assert(!cmd_buffers[0]->is_companion_rcs_cmd_buffer || device->physical->has_vm_control);
-@@ -539,9 +792,20 @@ static VkResult
+@@ -539,9 +796,20 @@ static VkResult
  setup_empty_execbuf(struct anv_execbuf *execbuf, struct anv_queue *queue)
  {
     struct anv_device *device = queue->device;
@@ -7629,7 +7635,7 @@ index 3f721b4..028cee1 100644
     if (result != VK_SUCCESS)
        return result;
  
-@@ -565,14 +829,14 @@ setup_empty_execbuf(struct anv_execbuf *execbuf, struct anv_queue *queue)
+@@ -565,14 +833,14 @@ setup_empty_execbuf(struct anv_execbuf *execbuf, struct anv_queue *queue)
  static void
  setup_execbuf_fence_params(struct anv_execbuf *execbuf)
  {
@@ -7646,7 +7652,7 @@ index 3f721b4..028cee1 100644
        execbuf->execbuf.flags |= I915_EXEC_FENCE_ARRAY;
        execbuf->execbuf.num_cliprects = execbuf->syncobj_count;
        execbuf->execbuf.cliprects_ptr = (uintptr_t)execbuf->syncobjs;
-@@ -649,21 +913,36 @@ setup_async_execbuf(struct anv_execbuf *execbuf,
+@@ -649,21 +917,36 @@ setup_async_execbuf(struct anv_execbuf *execbuf,
  
     struct anv_bo *batch_bo =
        *util_dynarray_element(&submit->batch_bos, struct anv_bo *, 0);
@@ -7690,7 +7696,7 @@ index 3f721b4..028cee1 100644
     }
  
     uint64_t exec_flags = 0;
-@@ -687,16 +966,98 @@ setup_async_execbuf(struct anv_execbuf *execbuf,
+@@ -687,16 +970,98 @@ setup_async_execbuf(struct anv_execbuf *execbuf,
     return VK_SUCCESS;
  }
  
@@ -7791,7 +7797,7 @@ index 3f721b4..028cee1 100644
     if (ret) {
        return anv_queue_set_lost(queue, errno, "%s(%d) failed: %m", func, line);
     }
-@@ -745,6 +1106,7 @@ i915_queue_exec_async(struct anv_async_submit *submit,
+@@ -745,6 +1110,7 @@ i915_queue_exec_async(struct anv_async_submit *submit,
     struct anv_execbuf execbuf = {
        .alloc = &device->vk.alloc,
        .alloc_scope = VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
@@ -7799,7 +7805,7 @@ index 3f721b4..028cee1 100644
     };
  
     VkResult result = setup_async_execbuf(&execbuf, submit,
-@@ -759,12 +1121,12 @@ i915_queue_exec_async(struct anv_async_submit *submit,
+@@ -759,12 +1125,12 @@ i915_queue_exec_async(struct anv_async_submit *submit,
  
     ANV_RMV(bos_gtt_map, device, execbuf.bos, execbuf.bo_count);
  
@@ -7814,7 +7820,7 @@ index 3f721b4..028cee1 100644
  
     return result;
  }
-@@ -820,12 +1182,12 @@ i915_companion_rcs_queue_exec_locked(struct anv_queue *queue,
+@@ -820,12 +1186,12 @@ i915_companion_rcs_queue_exec_locked(struct anv_queue *queue,
  
     ANV_RMV(bos_gtt_map, device, execbuf.bos, execbuf.bo_count);
  
@@ -7829,7 +7835,7 @@ index 3f721b4..028cee1 100644
     return result;
  }
  
-@@ -842,9 +1204,24 @@ i915_queue_exec_locked(struct anv_queue *queue,
+@@ -842,9 +1208,24 @@ i915_queue_exec_locked(struct anv_queue *queue,
                         struct anv_utrace_submit *utrace_submit)
  {
     struct anv_device *device = queue->device;
@@ -7854,7 +7860,7 @@ index 3f721b4..028cee1 100644
     };
     VkResult result;
  
-@@ -868,21 +1245,6 @@ i915_queue_exec_locked(struct anv_queue *queue,
+@@ -868,21 +1249,6 @@ i915_queue_exec_locked(struct anv_queue *queue,
        utrace_submit = NULL;
     }
  
@@ -7876,7 +7882,7 @@ index 3f721b4..028cee1 100644
     for (uint32_t i = 0; i < wait_count; i++) {
        result = anv_execbuf_add_sync(device, &execbuf,
                                      waits[i].sync,
-@@ -976,7 +1338,7 @@ i915_queue_exec_locked(struct anv_queue *queue,
+@@ -976,7 +1342,7 @@ i915_queue_exec_locked(struct anv_queue *queue,
        };
        query_pass_execbuf.batch_start_offset += calc_batch_start_offset(pass_batch_bo);
  
@@ -7885,7 +7891,7 @@ index 3f721b4..028cee1 100644
        if (tmp_result != VK_SUCCESS)
           result = tmp_result;
     }
-@@ -984,7 +1346,13 @@ i915_queue_exec_locked(struct anv_queue *queue,
+@@ -984,7 +1350,13 @@ i915_queue_exec_locked(struct anv_queue *queue,
     ANV_RMV(bos_gtt_map, device, execbuf.bos, execbuf.bo_count);
  
     if (result == VK_SUCCESS) {
@@ -7900,7 +7906,7 @@ index 3f721b4..028cee1 100644
        if (result != VK_SUCCESS)
           anv_i915_debug_submit(&execbuf);
     }
-@@ -1003,7 +1371,7 @@ i915_queue_exec_locked(struct anv_queue *queue,
+@@ -1003,7 +1375,7 @@ i915_queue_exec_locked(struct anv_queue *queue,
     result = anv_queue_post_submit(queue, result);
  
   error:

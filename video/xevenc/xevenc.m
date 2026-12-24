@@ -51,7 +51,7 @@
 #endif
 #include <vulkan/vulkan.h>
 
-#include "../plugin/nvmtl_gpu_accounting.h"
+#include "../../plugin/nvmtl_gpu_accounting.h"
 #include "xevenc_bitstream.h"
 
 #define XEVENC_VKDMA_ENABLE_RUNTIME
@@ -3876,6 +3876,11 @@ static OSStatus xevenc_start_session(VTVideoEncoderRef encoder,
         dimensions.width > 4096 || dimensions.height > 4096) {
         return kVTParameterErr;
     }
+    /* These hang the GPU: HEVC and AV1 within one 64x64 block, and AV1 off its 8-pixel grid (AV1 cannot crop). */
+    if ((c->codecType != kCMVideoCodecType_H264 && (dimensions.width <= 64 || dimensions.height <= 64)) ||
+        (c->codecType == kCMVideoCodecType_AV1 && ((dimensions.width | dimensions.height) & 7))) {
+        return kVTParameterErr;
+    }
     c->session = session;
     c->width   = dimensions.width;
     c->height  = dimensions.height;
@@ -3896,7 +3901,8 @@ static OSStatus xevenc_start_session(VTVideoEncoderRef encoder,
             (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: fmts,
             (__bridge NSString *)kCVPixelBufferWidthKey: @(c->width),
             (__bridge NSString *)kCVPixelBufferHeightKey: @(c->height),
-            (__bridge NSString *)kCVPixelBufferBytesPerRowAlignmentKey: @(64),
+            /* no BytesPerRowAlignment: the GPU copy takes any stride, and asking for 64 makes VideoToolbox convert every
+             * frame of the sizes macOS lays out on 32 (852, 854, ...) */
             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
         (void)VTEncoderSessionSetPixelBufferAttributes(session, (__bridge CFDictionaryRef)pbAttrs);

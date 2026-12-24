@@ -1,5 +1,6 @@
 #!/bin/bash
 # Build & stage Intel Arc Xe-LPG/Xe-LPM+ Hardware VideoToolbox Decoder (libxevdec.dylib)
+# The default is the decoder in xevdec/native. XEV_NATIVE=0 links FFmpeg instead.
 set -euo pipefail
 
 R="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -15,6 +16,18 @@ mkdir -p "$(dirname "$OUT_DYLIB")"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xevdec-build.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+if [ "${XEV_NATIVE:-1}" = 1 ]; then
+  N="$R/video/xevdec/native"
+  CF=(-c -arch x86_64 -march=x86-64-v3 -O3 -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-parameter
+      -mmacosx-version-min=15.0 -DNDEBUG -I"$VK_INC" -I"$R/video/xevdec" -I"$N")
+  VULKAN_HEADERS="$VK_INC" bash "$N/parser/build.sh" "$TMP_DIR"
+  xcrun clang "${CF[@]}" -DXEV_NATIVE=1 -fobjc-arc "$R/video/xevdec/xevdec.m" -o "$TMP_DIR/xevdec.o"
+  xcrun clang "${CF[@]}" -std=c11 "$N/xev_av.c" -o "$TMP_DIR/xev_av.o"
+  xcrun clang "${CF[@]}" -std=c11 "$N/xev_bits.c" -o "$TMP_DIR/xev_bits.o"
+  xcrun clang++ "${CF[@]}" -std=c++17 "$N/xev_vk.cpp" -o "$TMP_DIR/xev_vk.o"
+  xcrun clang++ "${CF[@]}" -std=c++17 -isystem "$N/parser/include" "$N/xev_dec.cpp" -o "$TMP_DIR/xev_dec.o"
+  BACKEND=("$TMP_DIR"/xev_{av,bits,vk,dec}.o "$TMP_DIR/libxevparser.a" -lc++)
+else
 # Compile C/ObjC translation units separately so strict -Wall -Wextra -Werror applies cleanly
 # while FFmpeg internal headers in xevdec_ff_lowdelay.c stay warning-clean.
 xcrun clang -c -arch x86_64 -march=x86-64-v3 -O3 -fobjc-arc -fvisibility=hidden \
@@ -34,6 +47,8 @@ xcrun clang -c -arch x86_64 -march=x86-64-v3 -O3 -fvisibility=hidden \
   -mmacosx-version-min=15.0 \
   -I"$FF_BUILD" -I"$FF_PREFIX/include" -I"$FF_SRC" \
   "$R/video/xevdec/xevdec_ff_vp9.c" -o "$TMP_DIR/xevdec_ff_vp9.o"
+BACKEND=("$TMP_DIR"/xevdec_ff_{vp9,lowdelay}.o "$FF_PREFIX/lib/libavcodec.a" "$FF_PREFIX/lib/libavutil.a")
+fi
 
 xcrun clang -c -arch x86_64 -march=x86-64-v3 -O3 -fvisibility=hidden \
   -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -48,11 +63,8 @@ xcrun clang -dynamiclib \
   -Wl,-exported_symbols_list,"$EXPORTS_LIST" \
   -Wl,-dead_strip \
   "$TMP_DIR/xevdec.o" \
-  "$TMP_DIR/xevdec_ff_vp9.o" \
-  "$TMP_DIR/xevdec_ff_lowdelay.o" \
   "$TMP_DIR/nvmtl_gpu_accounting.o" \
-  "$FF_PREFIX/lib/libavcodec.a" \
-  "$FF_PREFIX/lib/libavutil.a" \
+  "${BACKEND[@]}" \
   -lm \
   -framework Foundation -framework CoreFoundation -framework CoreMedia \
   -framework CoreVideo -framework IOSurface -framework VideoToolbox -framework IOKit \

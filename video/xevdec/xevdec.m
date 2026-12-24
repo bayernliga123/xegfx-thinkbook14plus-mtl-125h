@@ -31,10 +31,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "xevdec_copy.h"
-#include "../plugin/nvmtl_gpu_accounting.h"
-#include "../plugin/nvmtl_gfx_opt.h"
-#include "../plugin/nvmtl_xpc_relay_logic.h"
+#include "../../plugin/nvmtl_gpu_accounting.h"
+#include "../../plugin/nvmtl_gfx_opt.h"
+#include "../../plugin/nvmtl_xpc_relay_logic.h"
 
+#ifdef XEV_NATIVE
+#include "native/xev_av.h"
+#define XEVDEC_SW_BACKEND "Apple-SW"
+#else
+#define XEVDEC_SW_BACKEND "libavcodec-SW"
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/dict.h>
@@ -44,6 +49,7 @@
 #include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/refstruct.h>
+#endif
 
 #ifdef XEVDEC_UNIT_TEST
 #define xevdec_ff_hold_vp9(c, slot) ((void)(slot))
@@ -65,9 +71,11 @@ static inline int xevdec_ff_flush_nontemporal_frame(AVCodecContext *avctx, AVFra
 #define XEVDEC_MFX_ENABLE_RUNTIME
 #include "xevdec_mfx_hw.h"
 
+#ifndef XEV_NATIVE
 extern void xevdec_ff_hold_vp9(AVCodecContext *, void **);
 extern void xevdec_ff_prepare_nontemporal_packet(AVCodecContext *avctx);
 extern int xevdec_ff_flush_nontemporal_frame(AVCodecContext *avctx, AVFrame *outFrame);
+#endif
 #endif
 
 #ifdef XEVDEC_UNIT_TEST
@@ -429,6 +437,9 @@ typedef struct {
     XeMfxHwContext           mfx;
     BOOL                     mfxActive;
     BOOL                     mfxMpeg2Failed;
+#ifdef XEV_NATIVE
+    VTDecompressionSessionRef appleSw;   /* MPEG-2/JPEG that the MFX engine cannot decode */
+#endif
     _Atomic uint64_t         fallbackFrames;
     _Atomic uint64_t         softwareFrames;
     _Atomic uint64_t         syncDrops;
@@ -733,6 +744,24 @@ static BOOL xevdec_dovi_format_supported(CMFormatDescriptionRef fmt) {
     return ok;
 }
 
+// qpprime_y_zero_transform_bypass_flag of a High 4:4:4 Predictive SPS NAL (no emulation prevention this early).
+static BOOL xevdec_h264_sps_lossless(const uint8_t *nal, size_t n) {
+    size_t pos = 32;                                   // NAL header, profile, constraints, level
+    uint32_t v[4] = {0};                               // sps id, chroma_format_idc, bit depths
+#define XEV_BIT() (pos < n * 8 ? (nal[pos >> 3] >> (7 - (pos & 7))) & 1u : 0u)
+    for (int i = 0; i < 4; i++) {
+        int z = 0;
+        while (z < 31 && !XEV_BIT()) { z++; pos++; }
+        pos++;
+        uint32_t x = 0;
+        for (int b = 0; b < z; b++, pos++) x = x << 1 | XEV_BIT();
+        v[i] = (1u << z) - 1u + x;
+        if (i == 1 && v[1] == 3u) pos++;               // separate_colour_plane_flag
+    }
+    return pos < n * 8 && XEV_BIT();
+#undef XEV_BIT
+}
+
 static void xevdec_fmt_probe_layout(CMVideoCodecType codecType, enum AVCodecID avId,
                                     CMFormatDescriptionRef fmt,
                                     int32_t *outBitDepth, BOOL *outChroma420, BOOL *outFullRange) {
@@ -822,10 +851,15 @@ static void xevdec_fmt_probe_layout(CMVideoCodecType codecType, enum AVCodecID a
                     const uint8_t *b = CFDataGetBytePtr(avcc);
                     if (b[0] == 1u) {
                         uint8_t profileIdc = b[1];
+                        /* The GPU has no transform bypass (lossless): report it as unsupported like 4:4:4. */
+                        const BOOL lossless = profileIdc == 244u && len >= 9 && (b[5] & 0x1fu) &&
+                            xevdec_h264_sps_lossless(b + 8, MIN(((size_t)b[6] << 8) | b[7], (size_t)len - 8u));
                         if (profileIdc == 110u) {
                             bitDepth = 10;
                         } else if (profileIdc == 122u || profileIdc == 144u || profileIdc == 244u) {
                             chroma420 = NO;
+                        } else if (profileIdc == 88u && !(b[2] & 0xC0u)) {
+                            chroma420 = NO;   // Extended without Baseline/Main compatibility: SP/SI slices, no hardware
                         }
                         if (profileIdc != 66u && profileIdc != 77u && profileIdc != 88u && len >= 7) {
                             size_t off = 6u;
@@ -854,7 +888,7 @@ static void xevdec_fmt_probe_layout(CMVideoCodecType codecType, enum AVCodecID a
                                 uint8_t cf = b[off] & 0x03u;
                                 int32_t bdL = 8 + (int32_t)(b[off + 1u] & 0x07u);
                                 int32_t bdC = 8 + (int32_t)(b[off + 2u] & 0x07u);
-                                chroma420 = (cf == 1u);
+                                chroma420 = (cf == 1u) && !lossless;
                                 int32_t extBd = (bdL > bdC) ? bdL : bdC;
                                 if (extBd > bitDepth || profileIdc != 110u)
                                     bitDepth = extBd;
@@ -1141,6 +1175,13 @@ static void xevdec_close_codec(XeVDecState *s) {
     xevdec_release_fallback_pool_locked(s);
     pthread_mutex_unlock(&s->poolLock);
     if (s->avctx) avcodec_free_context(&s->avctx);
+#ifdef XEV_NATIVE
+    if (s->appleSw) {
+        VTDecompressionSessionInvalidate(s->appleSw);
+        CFRelease(s->appleSw);
+        s->appleSw = NULL;
+    }
+#endif
     if (s->hwFrame) av_frame_free(&s->hwFrame);
     if (s->extradataRef) { CFRelease(s->extradataRef); s->extradataRef = NULL; }
     if (s->doviAtomRef) { CFRelease(s->doviAtomRef); s->doviAtomRef = NULL; }
@@ -1285,6 +1326,11 @@ static OSStatus xevdec_open_codec(XeVDecState *s, CMVideoFormatDescriptionRef fm
     if (probedBitDepth > 10 || (probedBitDepth > 8 && !probedChroma420) ||
         (s->avCodecId == AV_CODEC_ID_H264 && (probedBitDepth > 8 || !probedChroma420)))
         return -12910;
+#ifdef XEV_NATIVE
+    /* No software decoder behind the GPU here: refuse now, so VideoToolbox can choose its own. */
+    if (!probedChroma420)
+        return -12910;
+#endif
 
     s->avctx = avcodec_alloc_context3(codec);
     s->hwFrame = av_frame_alloc();
@@ -1903,7 +1949,7 @@ static CVPixelBufferRef xevdec_frame_to_pixelbuffer_ex(XeVDecState *s, AVFrame *
         if (backendOut) *backendOut = kAvx2;
     } else {
         atomic_fetch_add_explicit(&s->softwareFrames, 1, memory_order_relaxed);
-        static const char *const kSw = "libavcodec-SW";
+        static const char *const kSw = XEVDEC_SW_BACKEND;
         atomic_store_explicit(&s->lastBackend, kSw, memory_order_release);
         if (backendOut) *backendOut = kSw;
     }
@@ -2226,7 +2272,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                                         emitStatus = -12909;
                                         emitInfo |= kVTDecodeInfo_FrameDropped;
                                     } else {
-                                        const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : "libavcodec-SW";
+                                        const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
                                         /* dmaWaitQueue must not contend on vkdma slots without dmaSem; use direct fallback. */
                                         pb = xevdec_frame_to_pixelbuffer_ex(s, eframe, atts, &backendLabel, NO);
                                         if (pb) {
@@ -2245,7 +2291,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                                 emitStatus = -12909;
                                 emitInfo |= kVTDecodeInfo_FrameDropped;
                             } else {
-                                const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : "libavcodec-SW";
+                                const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
                                 /* dmaQueue already attempted vkdma submit under dmaSem; use direct fallback here. */
                                 pb = xevdec_frame_to_pixelbuffer_ex(s, eframe, atts, &backendLabel, NO);
                                 if (pb) {
@@ -2325,7 +2371,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                         atomic_load_explicit(&s->flushGen, memory_order_acquire) != jobGen) {
                         emitInfo |= kVTDecodeInfo_FrameDropped;
                     } else {
-                        const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : "libavcodec-SW";
+                        const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
                         pb = xevdec_frame_to_pixelbuffer(s, qframe, atts, &backendLabel);
                         if (pb) {
                             uint64_t n = __atomic_add_fetch(&s->decodedFrames, 1, __ATOMIC_RELAXED);
@@ -2367,7 +2413,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
             }
         }
 
-        const char *backendLabel = s->usingVulkan ? "Intel-GT1-VulkanVideo-AVX2" : "libavcodec-SW";
+        const char *backendLabel = s->usingVulkan ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
         CVPixelBufferRef pb = xevdec_frame_to_pixelbuffer(s, s->hwFrame, s->colorAtts, &backendLabel);
         av_frame_unref(s->hwFrame);
 
@@ -2612,7 +2658,7 @@ static OSStatus xevdec_base_copy_prop(CMBaseObjectRef obj, CFStringRef key, CFAl
     }
     if (CFEqual(key, CFSTR("UsingHardwareAcceleratedVideoDecoder"))) {
         const char *backend = atomic_load(&s->lastBackend);
-        *out = CFRetain((backend ? strcmp(backend, "libavcodec-SW") != 0 : (s->mfxActive || xevdec_codec_uses_vulkan(s->avCodecId))) ? kCFBooleanTrue : kCFBooleanFalse);
+        *out = CFRetain((backend ? strcmp(backend, XEVDEC_SW_BACKEND) != 0 : (s->mfxActive || xevdec_codec_uses_vulkan(s->avCodecId))) ? kCFBooleanTrue : kCFBooleanFalse);
         return noErr;
     }
     if (CFEqual(key, CFSTR("XeVDecDirectDMACount"))) {
@@ -3082,9 +3128,27 @@ typedef struct {
     BOOL hasSyncVcl;      /* H.264 IDR (5); HEVC IRAP (16..21) */
     BOOL hasNonSyncVcl;   /* H.264 non-IDR VCL (1..4); HEVC non-IRAP VCL (0..15, 22..31) */
     BOOL hasParamOrSei;   /* H.264 SEI/SPS/PPS (6,7,8); HEVC VPS/SPS/PPS/PREFIX_SEI (32,33,34,39) */
+    BOOL recoveryPoint;   /* H.264 recovery point SEI with recovery_frame_cnt 0 */
 } XeVDecH26xProbe;
 
-static inline void xevdec_h26x_classify_nal(enum AVCodecID codecId, uint8_t nal0, XeVDecH26xProbe *out) {
+// An SEI NAL with a recovery point of zero frames: decoding starts exactly there (open-GOP I frame).
+static BOOL xevdec_h264_sei_recovers_now(const uint8_t *nal, size_t n) {
+    size_t i = 1;
+    while (i + 2 < n) {                                // payload type, size, at least one byte
+        uint32_t type = 0, size = 0;
+        while (i < n && nal[i] == 0xffu) { type += 255; i++; }
+        if (i < n) type += nal[i++];
+        while (i < n && nal[i] == 0xffu) { size += 255; i++; }
+        if (i < n) size += nal[i++];
+        if (type == 6u) return size && i < n && (nal[i] & 0x80u);   // recovery_frame_cnt ue(v) == 0
+        if (size > n - i) break;
+        i += size;
+    }
+    return NO;
+}
+
+static inline void xevdec_h26x_classify_nal(enum AVCodecID codecId, const uint8_t *nal, size_t n, XeVDecH26xProbe *out) {
+    const uint8_t nal0 = nal[0];
     if (codecId == AV_CODEC_ID_H264) {
         uint8_t t = nal0 & 0x1Fu;
         if (t == 5u) {
@@ -3093,6 +3157,7 @@ static inline void xevdec_h26x_classify_nal(enum AVCodecID codecId, uint8_t nal0
             out->hasNonSyncVcl = YES;
         } else if (t == 6u || t == 7u || t == 8u) {
             out->hasParamOrSei = YES;
+            if (t == 6u && xevdec_h264_sei_recovers_now(nal, n)) out->recoveryPoint = YES;
         }
     } else if (codecId == AV_CODEC_ID_HEVC) {
         uint8_t t = (nal0 >> 1) & 0x3Fu;
@@ -3127,7 +3192,7 @@ static XeVDecH26xProbe xevdec_h26x_probe_packet(enum AVCodecID codecId, uint8_t 
                 break;
             }
             framedOk = YES;
-            xevdec_h26x_classify_nal(codecId, data[pos], &framed);
+            xevdec_h26x_classify_nal(codecId, data + pos, nlen, &framed);
             pos += nlen;
         }
         if (framedOk && pos == len) {
@@ -3144,7 +3209,7 @@ static XeVDecH26xProbe xevdec_h26x_probe_packet(enum AVCodecID codecId, uint8_t 
             else if (i + 4u < len && data[i + 2u] == 0u && data[i + 3u] == 1u) sc = 4u;
             if (sc > 0u && i + sc < len) {
                 res.parsed = YES;
-                xevdec_h26x_classify_nal(codecId, data[i + sc], &res);
+                xevdec_h26x_classify_nal(codecId, data + i + sc, len - i - sc, &res);
                 i += sc - 1u;
             }
         }
@@ -3180,6 +3245,58 @@ static void xevdec_perform_reset_locked(VTVideoDecoderRef dec, XeVDecState *s) {
     s->awaitingSync = (s->avCodecId != AV_CODEC_ID_MJPEG);
     atomic_fetch_add_explicit(&s->resets, 1, memory_order_relaxed);
 }
+
+#ifdef XEV_NATIVE
+/* Decodes one MPEG-2/JPEG packet with Apple's software decoder. Asking for no hardware acceleration keeps
+ * VideoToolbox from choosing this plugin again. Returns a pool buffer, or NULL. */
+static CVPixelBufferRef xevdec_apple_sw_decode(XeVDecState *s, const AVPacket *pkt) {
+    const OSType fmt = s->fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (!s->appleSw) {
+        NSDictionary *spec = @{ (__bridge NSString *)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @NO };
+        NSDictionary *want = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(fmt) };
+        if (VTDecompressionSessionCreate(NULL, s->fmtDesc, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)want,
+                                         NULL, &s->appleSw) != noErr) {
+            s->appleSw = NULL;
+            return NULL;
+        }
+    }
+    CMBlockBufferRef block = NULL;
+    CMSampleBufferRef sample = NULL;
+    const size_t size = (size_t)pkt->size;
+    __block CVPixelBufferRef src = NULL;
+    if (CMBlockBufferCreateWithMemoryBlock(NULL, pkt->data, size, kCFAllocatorNull, NULL, 0, size, 0, &block) == noErr &&
+        CMSampleBufferCreateReady(NULL, block, s->fmtDesc, 1, 0, NULL, 1, &size, &sample) == noErr) {
+        VTDecompressionSessionDecodeFrameWithOutputHandler(s->appleSw, sample, 0, NULL,
+            ^(OSStatus st, VTDecodeInfoFlags info, CVImageBufferRef img, CMTime pts, CMTime dur) {
+                if (st == noErr && img && !src) src = CVPixelBufferRetain(img);
+            });
+    }
+    if (sample) CFRelease(sample);
+    if (block) CFRelease(block);
+    if (!src) return NULL;
+
+    const int w = (int)CVPixelBufferGetWidth(src), h = (int)CVPixelBufferGetHeight(src);
+    CVPixelBufferRef pb = CVPixelBufferGetPixelFormatType(src) == fmt ? xevdec_borrow_pool_buffer(s, w, h, fmt) : NULL;
+    BOOL ok = NO;
+    if (pb && CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+            if (xevdec_pixelbuffer_matches(pb, w, h, NO, (size_t)w, (size_t)((w + 1) / 2) * 2u)) {
+                xevdec_copy_nv12_planes(CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                                        CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                                        CVPixelBufferGetBaseAddressOfPlane(src, 0), CVPixelBufferGetBytesPerRowOfPlane(src, 0),
+                                        CVPixelBufferGetBaseAddressOfPlane(src, 1), CVPixelBufferGetBytesPerRowOfPlane(src, 1), w, h);
+                ok = YES;
+            }
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+        }
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    }
+    CVPixelBufferRelease(src);
+    if (!ok && pb) { CVPixelBufferRelease(pb); pb = NULL; }
+    return pb;
+}
+#endif
 
 static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, AVPacket *pkt, VTDecompressionFrameRef frameRef,
                                          CMFormatDescriptionRef curFmt, BOOL doReset, BOOL sampleNotSync,
@@ -3292,7 +3409,7 @@ static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, 
             }
             packetCanClearSync = (av1HasFrame && av1Sync);
         } else if (s->avCodecId == AV_CODEC_ID_H264 || s->avCodecId == AV_CODEC_ID_HEVC) {
-            if (h26xProbe.hasSyncVcl) {
+            if (h26xProbe.hasSyncVcl || (h26xProbe.recoveryPoint && h26xProbe.hasNonSyncVcl)) {
                 packetCanClearSync = YES;
             } else if (isParamOnlyPacket) {
                 /* Parameter/SEI-only packet: feed to prime SPS/PPS while keeping awaitingSync = YES. */
@@ -3322,6 +3439,23 @@ static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, 
         }
     }
 
+#ifdef XEV_NATIVE
+    if (xevdec_codec_uses_mfx(s->avCodecId)) {
+        CVPixelBufferRef pb = atomic_load(&s->requireHardware) ? NULL : xevdec_apple_sw_decode(s, pkt);
+        const BOOL drop = !pb || (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
+        if (pb) {
+            xevdec_attach_frame_colorspace(s->colorAtts, NULL, pb);
+            atomic_store_explicit(&s->lastBackend, XEVDEC_SW_BACKEND, memory_order_release);
+            atomic_fetch_add_explicit(&s->softwareFrames, 1, memory_order_relaxed);
+            if (packetCanClearSync)
+                s->awaitingSync = NO;
+        }
+        xevdec_emit_ordered(dec, s, frameRef, pb ? noErr : -12909, asyncFlag | (drop ? kVTDecodeInfo_FrameDropped : 0),
+                            drop ? NULL : pb, NO, !isAsync);
+        if (pb) CVPixelBufferRelease(pb);
+        return;
+    }
+#endif
     if ((atomic_load(&s->requireHardware) && !s->avctx->hw_device_ctx) ||
         (!avcodec_is_open(s->avctx) && xevdec_open_avcodec(s) != noErr)) {
         xevdec_emit_ordered(dec, s, frameRef, -12911, asyncFlag | kVTDecodeInfo_FrameDropped, NULL, isAsync, !isAsync);
@@ -3902,9 +4036,11 @@ static OSStatus xevdec_create_common(CFAllocatorRef allocator, CMVideoCodecType 
     return xevdec_create_backend(allocator, codecType, avId, outInstance, NO);
 }
 
+#ifndef XEV_NATIVE
 static OSStatus xevdec_mpeg2_software(void *unused, CFAllocatorRef allocator, VTVideoDecoderRef *outInstance) {
     return xevdec_create_backend(allocator, kCMVideoCodecType_MPEG2Video, AV_CODEC_ID_MPEG2VIDEO, outInstance, YES);
 }
+#endif
 
 static OSStatus xevdec_xpc_h264_create(void *unused, CFAllocatorRef allocator, VTVideoDecoderRef *outInstance) {
     (void)unused;
@@ -4410,6 +4546,7 @@ int32_t XeVDec_RegisterAll(int rating) {
                 os_log(OS_LOG_DEFAULT, "XeVDec: registered %{public}s hardware decoder in %{public}s -> %d",
                        codecs[i].label, getprogname() ?: "?", (int)st);
             }
+#ifndef XEV_NATIVE   /* native: Apple's own MPEG-2 decoder serves requests without hardware */
             /* VT filters factories by acceleration before it passes format dimensions. */
             NSMutableDictionary *sw = [@{@"CMClassImplementationID": @"com.xegfx.videodecoder.mpeg2.sw",
                                          @"VTRating": @(useRating - 1), @"VTIsHardwareAccelerated": @NO} mutableCopy];
@@ -4417,11 +4554,20 @@ int32_t XeVDec_RegisterAll(int rating) {
             OSStatus swStatus = VTRegisterVideoDecoderWithInfo(kCMVideoCodecType_MPEG2Video,
                 (__bridge CFDictionaryRef)sw, (void *)xevdec_mpeg2_software);
             if (!gStatus) gStatus = swStatus;
+#endif
             /* After the 11 VTRegisterVideoDecoderWithInfo calls have initialized VideoToolbox's FigRegistry,
              * register exact AVD/GVA implementation ID overrides so delegated XPC clients requesting
              * DecoderID="com.apple.videotoolbox.videodecoder.avd.*" instantiate XeVDec instead of AppleAVD. */
             OSStatus ovStatus = xevdec_register_avd_gva_overrides(useRating, hwKey);
             if (!gStatus && ovStatus != noErr) gStatus = ovStatus;
+            /* macOS loads only Apple-signed encoder plug-ins from the plug-in folders, so our encoder is registered here,
+             * in the processes that already use this decoder. XEGFX_NO_XEVENC turns it off. */
+            if (!getenv("XEGFX_NO_XEVENC") && strcmp(getprogname() ?: "", "VTDecoderXPCService") != 0) {
+                void *enc = dlopen("/Library/Video/Plug-Ins/XeVEnc.bundle/Contents/MacOS/XeVEnc", RTLD_NOW | RTLD_LOCAL);
+                int32_t (*registerEncoders)(int) = enc ? (int32_t (*)(int))dlsym(enc, "XeVEnc_RegisterAll") : NULL;
+                os_log(OS_LOG_DEFAULT, "XeVDec: hardware encoders in %{public}s -> %d", getprogname() ?: "?",
+                       registerEncoders ? (int)registerEncoders(rating) : -1);
+            }
         }
     });
     return gStatus;

@@ -40,9 +40,13 @@ Licenses by folder
                                              GPL-3.0 text in translator/COPYING)
   video/xevdec/, video/xevenc/               BSD 2-Clause (note: build links
                                              plugin/nvmtl_gpu_accounting.c under
-                                             PolyForm Noncommercial 1.0.0; xevdec
-                                             links FFmpeg libavcodec/libavutil
-                                             under LGPL/GPL when built)
+                                             PolyForm Noncommercial 1.0.0; with
+                                             XEV_NATIVE=0 xevdec links FFmpeg
+                                             libavcodec/libavutil under LGPL/GPL)
+  video/xevdec/native/                       MIT (per file)
+  video/xevdec/native/parser/                Apache-2.0, from Khronos
+                                             Vulkan-Video-Samples (commit cdd9ff6);
+                                             changed files are marked XEV
   userland/ scripts, tools, docs             BSD 2-Clause
   userland/patches/*-macos.patch             PolyForm Noncommercial 1.0.0
                                              (NullMoth Darwin patches, bf2dee3)
@@ -59,6 +63,8 @@ Credits
 - NullMoth Systems (nullmoth/nvidia-macos-driver, commit f9e3dd0 and bf2dee3)
   for NVMTLDriver, XeGfxAccel/XeGfxAGDC base, NMTrust, and the shader
   translator (fork of steelbrain's metal2vulkan).
+- Khronos Vulkan-Video-Samples (NVIDIA and contributors) for the video
+  bitstream parser.
 - samwu07/xegfx-thinkbook14plus-mtl for the zero-copy GGTT flip foundation
   (xeflip_core.h and xeflip_glue.inc) on Meteor Lake 8086:7D55.
 

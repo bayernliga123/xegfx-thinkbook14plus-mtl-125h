@@ -528,11 +528,15 @@ static inline void xevdec_vkdma_lru_clear(XeVkDmaLruCache *c, XeVkDmaEvictFn evi
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
 #include <os/log.h>
+#ifdef XEV_NATIVE
+#include "native/xev_av.h"
+#else
 #include <libavutil/avutil.h>
 #include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
+#endif
 
 #define XEVDEC_VKDMA_WAIT_TIMEOUT_NS (5ULL * 1000000000ULL)
 
