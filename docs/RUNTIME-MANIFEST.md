@@ -2,7 +2,7 @@
 
 **Reference hashes only — no prebuilt binaries hosted.**
 
-The reference machine runs macOS Tahoe 26.7.3 on a Core Ultra 5 125H with PCI subsystem `17AA:384C`. Versions below are bundle versions. The local label `r84` identifies the newest installed part, the video and Vulkan libraries. The hashes cover individual files, measured on 2026-12-24 from the installed copies. XeGfx is the exception: its hash comes from the installer payload, because the EFI partition was not mounted. They are not whole-bundle checksums or a guarantee of reproducible builds.
+The reference machine runs macOS Tahoe 26.7.3 on a Core Ultra 5 125H with PCI subsystem `17AA:384C`. Versions below are bundle versions. The local label `r84` identifies the newest installed part, the video and Vulkan libraries. The hashes cover individual files, measured on 2026-12-24 from the installed copies. They are not whole-bundle checksums or a guarantee of reproducible builds. The XeGfx hash comes from the installer payload, because the EFI partition was not mounted.
 
 ## Load locations
 

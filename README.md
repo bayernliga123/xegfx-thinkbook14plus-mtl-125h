@@ -13,7 +13,7 @@ Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/is
 | Item | Details |
 |---|---|
 | Laptop | Lenovo ThinkBook 14+ 2024 (`21LD`, iGPU only, BIOS `NJCN67WW`, 2025-12-17) |
-| CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake, 18 threads. macOS runs 16, with the two LP E-cores parked), 16 GB LPDDR5x-7467 |
+| CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake, 18 threads), 16 GB LPDDR5x-7467. macOS runs 16 threads, because the two LP E-cores are parked. |
 | iGPU | PCI `8086:7D55` rev `08`, subsystem `17aa:384c`, `GMD_ID` graphics `12.71` step 4, display `14.00` step 8, GT clock up to 2200 MHz |
 | GPU firmware | GuC `70.83.0`, HuC `8.5.4` (authenticated for all workloads), GSC `102.1.15.1926` |
 | Internal panel | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), 2560x1600 @ 90.001 Hz eDP, 312x195 mm |
@@ -27,7 +27,7 @@ HDMI audio, laptop speakers and the internal digital microphone (DMIC) worked to
 
 ### Test results
 
-Measured on 2026-12-24 on AC power unless the row says otherwise. The installed versions were XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 and NVMTLDriver r80.
+Measured on 2026-12-24 unless the row says otherwise. The installed versions were XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 and NVMTLDriver r80.
 
 | Test | Result |
 |---|---|
@@ -35,7 +35,7 @@ Measured on 2026-12-24 on AC power unless the row says otherwise. The installed 
 | Metal | macOS reports `Metal 3` and 6144 MB of dynamic VRAM |
 | Internal panel | 2560x1600 at 90.01 Hz, read from the display pipe |
 | Zero-copy scanout | 44,835 flips in the first 25 minutes after boot: 0 copies, 0 scanout timeouts, 0 failures |
-| 90 Hz frame pacing | A Metal test window ran at 88.7 and 89.3 fps, with 1.0% and 0.5% late frames (two 6-second runs, Chrome playing video). Before the P-core clock floor: 84.2 fps and 7.8% late. |
+| 90 Hz frame pacing | A Metal test window ran at 88.7 and 89.3 fps, with 1.0% and 0.5% late frames (two 6-second runs on AC power, with Chrome playing video). Before the P-core clock floor: 84.2 fps and 7.8% late. |
 | GPU waits on shared surfaces | 4 timeouts in 44,132 waits, longest 56.6 ms |
 | VP9 replay | 0 bad frames in 24,000 (4 in 24,000 with XeGfx 0.0.60) |
 | Hardware decode | AV1 443 of 443 cases, VP9 1029 of 1091, H.264 781 of 792, HEVC 741 of 751. See the [decoder notes](video/xevdec/native/README.md) for the cases that did not pass. |
@@ -106,7 +106,7 @@ The reference XeGfx build embeds `mtl_guc_70.bin`, `mtl_huc_gsc.bin` and `mtl_gs
 
 The MEI/GSC proxy works, HuC authenticates for all workloads and the driver reports PXP readiness. HDMI HDCP via GSC is experimental. The live reading was **`XIFBHDCPState=0` (`Disabled`)**. End-to-end HDCP 2.2, Widevine L1 and protected playback remain unverified.
 
-The laptop still runs `XeGfxIntelFB 0.9.47`. Version `0.9.48` adds two fixes, for the HDMI vblank timer and HDCP teardown. They pass the host tests but have not run on the laptop yet.
+The laptop still runs `XeGfxIntelFB 0.9.47`. Version `0.9.48` has two fixes, for the HDMI vblank timer and HDCP teardown. Both pass the host tests but have not run on the laptop yet.
 
 See the [runtime manifest](docs/RUNTIME-MANIFEST.md) for reference hashes. Prebuilt releases are on hold. The clean-install userland tools are incomplete, mixed licenses require review (including the macOS scope of the `LICENSE.i915` patent grant), and local builds leak home-directory paths.
 

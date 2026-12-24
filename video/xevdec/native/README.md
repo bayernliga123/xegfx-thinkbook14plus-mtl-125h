@@ -33,7 +33,7 @@ At 1080p, compared with the FFmpeg-based decoder it replaces. Other programs wer
 
 - H.264 10-bit, 4:2:2, 4:4:4 and 12-bit video are refused when the session opens, so that VideoToolbox can choose another decoder.
 - AV1 film grain plays without the grain.
-- VP9 and AV1 streams with several spatial layers output the highest layer for VP9. AV1 spatial layers are untested.
+- For VP9 streams with several spatial layers, the decoder outputs only the highest layer. AV1 spatial layers are untested.
 - The fuzzer never reached some HEVC paths, such as the PPS range extension.
 
 ## Tests

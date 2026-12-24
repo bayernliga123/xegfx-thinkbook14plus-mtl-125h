@@ -15,10 +15,10 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Mục | Chi tiết |
 |---|---|
 | Máy | Lenovo ThinkBook 14+ 2024 (`21LD`, chỉ có iGPU, BIOS `NJCN67WW`, 2025-12-17) |
-| CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake, 18 luồng; macOS dùng 16, hai nhân LP E được cho nghỉ), 16 GB LPDDR5x-7467 |
+| CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake, 18 luồng), 16 GB LPDDR5x-7467. macOS dùng 16 luồng, vì hai nhân LP E được cho nghỉ. |
 | iGPU | PCI `8086:7D55` rev `08`, subsystem `17aa:384c`, `GMD_ID` đồ họa `12.71` step 4, hiển thị `14.00` step 8, xung GT tối đa 2200 MHz |
 | Firmware GPU | GuC `70.83.0`, HuC `8.5.4` (đã xác thực cho mọi loại tác vụ), GSC `102.1.15.1926` |
-| Màn hình trong | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), eDP 2560x1600 @ 90.001 Hz, 312x195 mm |
+| Màn hình trong | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), eDP 2560x1600 @ 90,001 Hz, 312x195 mm |
 | Màn hình ngoài | Đã thử HDMI với TV Samsung Crystal UHD 4K 43 inch `UA43BU8000` ở mọi độ phân giải TV hỗ trợ, gồm cả 4K 60 Hz (pixel clock 594 MHz). Chưa thử USB-C DP. |
 | Thiết bị khác | Host bridge `8086:7d14`, NPU `8086:7d1d` (không có driver), NVMe UMIS RPJYJ512MLR1QWY 512 GB `1cc4:6b13` (PCIe 16 GT/s), Wi-Fi CNVi `8086:7e40` (subsystem `8086:0094`), Ethernet `8086:550b`, HD Audio `8086:7e28`, đầu đọc thẻ SD `1217:8621`. Kext cho các thiết bị này không nằm trong repo. |
 | HĐH / bảo mật | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`), SIP tùy chỉnh `0x0a43` (`430a0000`). Đang tắt: Kext Signing, Filesystem Protections, NVRAM Protections. Đang bật: Debugging Restrictions, DTrace Restrictions, BaseSystem Verification. |
@@ -29,21 +29,21 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 
 ### Kết quả test
 
-Đo ngày 2026-12-24 khi cắm sạc, trừ những dòng ghi khác. Phiên bản đang cài lúc đó: XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80.
+Đo ngày 2026-12-24, trừ những dòng ghi khác. Phiên bản đang cài lúc đó: XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80.
 
 | Bài test | Kết quả |
 |---|---|
 | Khởi tạo GPU | Cả hai GT chạy với GuC submission. HuC xác thực cho mọi loại tác vụ, proxy GSC và PXP đều báo sẵn sàng. 25 thông điệp MEI mỗi chiều, 0 lần quá hạn. |
 | Metal | macOS báo `Metal 3` và 6144 MB VRAM động |
-| Màn hình trong | 2560x1600 ở 90.01 Hz, đọc từ display pipe |
+| Màn hình trong | 2560x1600 ở 90,01 Hz, đọc từ display pipe |
 | Quét hình không sao chép | 44.835 lần lật khung trong 25 phút đầu sau khởi động: 0 lần sao chép, 0 lần quá hạn, 0 lỗi |
-| Nhịp khung 90 Hz | Cửa sổ thử Metal đạt 88.7 và 89.3 fps, khung trễ 1.0% và 0.5% (hai lượt 6 giây, Chrome đang phát video). Trước khi có mức sàn xung lõi P: 84.2 fps và 7.8% khung trễ. |
-| GPU chờ surface dùng chung | 4 lần quá hạn trong 44.132 lần chờ, lâu nhất 56.6 ms |
+| Nhịp khung 90 Hz | Cửa sổ thử Metal đạt 88,7 và 89,3 fps, khung trễ 1,0% và 0,5% (hai lượt 6 giây, đang cắm sạc, Chrome đang phát video). Trước khi có mức sàn xung lõi P: 84,2 fps và 7,8% khung trễ. |
+| GPU chờ surface dùng chung | 4 lần quá hạn trong 44.132 lần chờ, lâu nhất 56,6 ms |
 | Phát lại VP9 | 0 khung hỏng trong 24.000 (XeGfx 0.0.60 hỏng 4 trong 24.000) |
 | Giải mã phần cứng | AV1 đạt 443/443 ca, VP9 1029/1091, H.264 781/792, HEVC 741/751. Các ca không đạt nằm ở [ghi chú bộ giải mã](video/xevdec/native/README.md). |
 | Mã hóa phần cứng | H.264, HEVC và AV1: đạt 12/12 bài, sau đó hơn 1.300 phiên liên tiếp không lần nào GPU phải reset |
 | % GPU trong Activity Monitor | Hiện 79 đến 82% khi tải thật là 77% |
-| Kho shader dùng chung | Lần đổi màu VideoToolbox đầu tiên trong một ứng dụng mất 0.2 giây, trước đó là 5.75 giây |
+| Kho shader dùng chung | Lần đổi màu VideoToolbox đầu tiên trong một ứng dụng mất 0,2 giây, trước đó là 5,75 giây |
 | HDMI | Đã thử trước ngày 2026-12-24 với TV Samsung: mọi độ phân giải TV hỗ trợ, tới 4K 60 Hz, có âm thanh. Các bài test khác trong bảng không cắm màn hình ngoài. |
 | Wi-Fi | Đã kết nối 802.11ax ở 5 GHz, độ rộng kênh 80 MHz (`ForbiddenItlwm 0.7.1`) |
 | NVMe | Liên kết PCIe 16 GT/s |
@@ -85,13 +85,13 @@ Các giá trị NVRAM khác đáng lưu ý:
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |
-| `tools/` | Test chạy trên máy dựng, `nvmtl_prewarm_system_cache.m`, `prewarm_vt_transfers.m` | local | `WTLIntelGfx` `v0.0.47` |
+| `tools/` | Test không cần nạp kext, `nvmtl_prewarm_system_cache.m`, `prewarm_vt_transfers.m` | local | `WTLIntelGfx` `v0.0.47` |
 | `config/` | Cấu hình khi chạy và override màn hình | local | `nvrm610.conf`, `intel_icd.json`, `DisplayProductID-7e7`, `desktop-on.sh` |
 
 ## Khác biệt chính so với `WTLIntelGfx` `v0.0.47` gốc
 
 - **eDP trong máy và HDMI ngoài (`XeGfxIntelFB 0.9.48`, `XeGfxAGDC 0.1.5`).** Đọc kích thước tấm nền 12 bit từ EDID DTD (`312x195 mm`, đã gửi lên repo gốc ở [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), hỗ trợ co giãn HiDPI (`scalerFeatures`, co giãn con trỏ bilinear), khôi phục sau khi ngủ/thức, và framebuffer HDMI thường trực trên Pipe B, có hotplug và các chế độ EDID tới 594 MHz.
-- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.22`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Khi màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
+- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.22`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Khi hình trên màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
 - **Độ ổn định của lớp shim trong kernel (`XeGfx 0.0.61`).** Cập nhật `xg_kern.c`, `xg_lock.c`, `xg_mem.c`, `xg_vm.c`, `xg_fd.c` và `xg_i915_exec.c` để chạy lâu ổn định, xử lý ngủ/thức và vòng đời userptr. Bản 0.0.61 sửa lỗi tranh chấp ở media engine khiến một khung video có thể chạy hai lần và làm hỏng hình tới khung khóa kế tiếp. Firmware GuC, HuC và GSC được nhúng khi có trong `$XEGFX_FW` lúc liên kết.
 - **Plugin Metal và bộ dịch (`plugin/`, `translator/`).** Sửa lỗi cho Liquid Glass / WindowServer trên Tahoe, thêm cache shader trên đĩa (`nvmtl_fscache.c`), tinh chỉnh bộ nhớ hợp nhất và sửa lỗi dịch AIR sang SPIR-V.
 - **Chính sách tin cậy khi AMFI bật (`kexts/NMTrust/`).** Cho phép dylib driver đã ký/ad-hoc và `XeVEnc.bundle` nạp từ `/Library/GPUBundles/` và `/Library/Video/Plug-Ins/XeVEnc.bundle/` mà không phải tắt AMFI.
@@ -108,9 +108,9 @@ Bản XeGfx tham chiếu nhúng `mtl_guc_70.bin`, `mtl_huc_gsc.bin` và `mtl_gsc
 
 Proxy MEI/GSC hoạt động, HuC xác thực cho mọi loại tác vụ và driver báo PXP sẵn sàng. HDMI HDCP qua GSC còn là thử nghiệm. Giá trị đọc được trên máy là **`XIFBHDCPState=0` (`Disabled`)**. HDCP 2.2 đầu cuối, Widevine L1 và phát nội dung được bảo vệ vẫn chưa kiểm chứng.
 
-Máy vẫn đang chạy `XeGfxIntelFB 0.9.47`. Bản `0.9.48` thêm hai bản sửa, cho bộ hẹn giờ vblank của HDMI và bước đóng HDCP. Cả hai đã đạt các test trên máy dựng nhưng chưa chạy thật trên laptop.
+Máy vẫn đang chạy `XeGfxIntelFB 0.9.47`. Bản `0.9.48` sửa bộ hẹn giờ vblank của HDMI và bước đóng HDCP. Cả hai chỗ sửa đã đạt các test không cần nạp kext, nhưng chưa chạy thật trên laptop.
 
-Mã băm tham chiếu nằm ở [runtime manifest](docs/RUNTIME-MANIFEST.md) (tiếng Anh). Việc phát hành bản dựng sẵn đang tạm hoãn: bộ công cụ cài mới phần userland chưa hoàn chỉnh, các giấy phép lẫn nhau cần rà lại (gồm cả phạm vi của điều khoản bằng sáng chế trong `LICENSE.i915` trên macOS), và bản dựng local còn lộ đường dẫn thư mục home.
+Mã băm tham chiếu nằm ở [runtime manifest](docs/RUNTIME-MANIFEST.md) (tiếng Anh). Việc phát hành bản dựng sẵn đang tạm hoãn: bộ công cụ cài mới phần userland chưa hoàn chỉnh, nhiều giấy phép khác nhau cần rà lại (gồm cả phạm vi của điều khoản bằng sáng chế trong `LICENSE.i915` trên macOS), và bản dựng local còn lộ đường dẫn thư mục home.
 
 ## Dựng từ mã nguồn
 
@@ -153,6 +153,6 @@ Nếu strip `libvulkan_intel.dylib`, hãy dùng `strip -S`. `strip -x` xóa mấ
 
 ## Lưu ý cho laptop `8086:7D55` khác
 
-- **Đừng chép nguyên `config/DisplayVendorID-51a1/DisplayProductID-7e7`** sang máy khác. Override này chỉ dành cho tấm nền Tianma `0x51a1:0x07e7` 14.5 inch 2560x1600 90 Hz của ThinkBook 14+ 2024.
+- **Đừng chép nguyên `config/DisplayVendorID-51a1/DisplayProductID-7e7`** sang máy khác. Override này chỉ dành cho tấm nền Tianma `0x51a1:0x07e7` 14,5 inch 2560x1600 90 Hz của ThinkBook 14+ 2024.
 - **Cấu hình khi chạy:** đặt `config/nvrm610.conf` và `config/intel_icd.json` vào `/Library/GPUBundles/nvmtl/`. Giữ `NVMTL_DONTCARE_CLEARS=0` trên macOS Tahoe để Liquid Glass không bị vỡ hình.
 - **Giấy phép:** xem `LICENSE` và `NOTICE`. Một số thành phần (`plugin/`, `kexts/XeGfxAccel/`, `kexts/XeGfxAGDC/`, `kexts/NMTrust/`) theo **PolyForm Noncommercial License 1.0.0** (không dùng cho mục đích thương mại). `translator/` theo **LGPL-3.0**. Bộ phân tích trong `video/xevdec/native/parser/` theo **Apache-2.0**.
