@@ -1,4 +1,6 @@
-# XeGfx 0.0.60 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+# XeGfx 0.0.61 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+
+[![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`) running on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
@@ -11,15 +13,41 @@ Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/is
 | Item | Details |
 |---|---|
 | Laptop | Lenovo ThinkBook 14+ 2024 (`21LD`, iGPU only, BIOS `NJCN67WW`, 2025-12-17) |
-| CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake), 16 GB LPDDR5x |
-| iGPU | PCI `8086:7D55` rev `08`, subsystem `17aa:384c`, `GMD_ID` graphics `12.71` step 4, display `14.00` step 8 |
+| CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake, 18 threads. macOS runs 16, with the two LP E-cores parked), 16 GB LPDDR5x-7467 |
+| iGPU | PCI `8086:7D55` rev `08`, subsystem `17aa:384c`, `GMD_ID` graphics `12.71` step 4, display `14.00` step 8, GT clock up to 2200 MHz |
+| GPU firmware | GuC `70.83.0`, HuC `8.5.4` (authenticated for all workloads), GSC `102.1.15.1926` |
 | Internal panel | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), 2560x1600 @ 90.001 Hz eDP, 312x195 mm |
 | External display | Tested HDMI on a Samsung Crystal UHD 4K 43-inch `UA43BU8000` TV at all resolutions it offered, including 4K at 60 Hz (594 MHz pixel clock). USB-C DP is untested. |
+| Other devices | Host bridge `8086:7d14`, NPU `8086:7d1d` (no driver), UMIS RPJYJ512MLR1QWY 512 GB NVMe `1cc4:6b13` (PCIe 16 GT/s), Wi-Fi CNVi `8086:7e40` (subsystem `8086:0094`), Ethernet `8086:550b`, HD Audio `8086:7e28`, SD reader `1217:8621`. The kexts for these are not in this repository. |
 | OS / security | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI on (`NMTrust 1.0.2`), SIP custom `0x0a43` (`430a0000`). Kext Signing, Filesystem Protections and NVRAM Protections are disabled. Debugging Restrictions, DTrace Restrictions and BaseSystem Verification are enabled. |
 
-> **HDMI is specific to Lenovo PCI subsystem `17AA:384C`.** Both [XeGfx 0.0.60](shim/src/xnu/xg_kext.cpp) and [XeGfxIntelFB 0.9.47](kexts/XeGfxIntelFB/intelfb.cpp) check the subsystem ID. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) hardcodes DDI B. On another `8086:7D55` laptop, check the VBT and physical connector routing before adapting the code. Do not spoof the subsystem ID.
+> **HDMI is specific to Lenovo PCI subsystem `17AA:384C`.** Both [XeGfx 0.0.61](shim/src/xnu/xg_kext.cpp) and [XeGfxIntelFB 0.9.48](kexts/XeGfxIntelFB/intelfb.cpp) check the subsystem ID. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) hardcodes DDI B. On another `8086:7D55` laptop, check the VBT and physical connector routing before adapting the code. Do not spoof the subsystem ID.
 
 HDMI audio, laptop speakers and the internal digital microphone (DMIC) worked together with the separate ThinkBook drivers `LatSOFAudio 1.6.19` and `LatSOFMic.driver 1.0.3`. The ThinkBook also uses `VoodooI2CHID 1.0.3` for `SYNA2BA6` touchpad dropouts on HDMI hotplug. It logs `PtpModeSet=0` and `PtpModeReadback=3` (`Error`). The fallback keeps the touchpad working. These drivers are outside this repository.
+
+### Test results
+
+Measured on 2026-12-24 on AC power unless the row says otherwise. The installed versions were XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 and NVMTLDriver r80.
+
+| Test | Result |
+|---|---|
+| GPU bring-up | Both GTs run with GuC submission. HuC authenticates for all workloads, the GSC proxy is ready and PXP reports ready. 25 MEI messages each way, 0 timeouts. |
+| Metal | macOS reports `Metal 3` and 6144 MB of dynamic VRAM |
+| Internal panel | 2560x1600 at 90.01 Hz, read from the display pipe |
+| Zero-copy scanout | 44,835 flips in the first 25 minutes after boot: 0 copies, 0 scanout timeouts, 0 failures |
+| 90 Hz frame pacing | A Metal test window ran at 88.7 and 89.3 fps, with 1.0% and 0.5% late frames (two 6-second runs, Chrome playing video). Before the P-core clock floor: 84.2 fps and 7.8% late. |
+| GPU waits on shared surfaces | 4 timeouts in 44,132 waits, longest 56.6 ms |
+| VP9 replay | 0 bad frames in 24,000 (4 in 24,000 with XeGfx 0.0.60) |
+| Hardware decode | AV1 443 of 443 cases, VP9 1029 of 1091, H.264 781 of 792, HEVC 741 of 751. See the [decoder notes](video/xevdec/native/README.md) for the cases that did not pass. |
+| Hardware encode | H.264, HEVC and AV1: 12 of 12 tests, then more than 1,300 sessions in a row without a GPU reset |
+| Activity Monitor GPU % | 79 to 82% shown at 77% real load |
+| Shared shader store | The first VideoToolbox color conversion in an app takes 0.2 s, down from 5.75 s |
+| HDMI | Tested before 2026-12-24 on the Samsung TV: every resolution it offered, up to 4K at 60 Hz, with audio. No display was attached for the other tests in this table. |
+| Wi-Fi | Connected with 802.11ax at 5 GHz, 80 MHz wide (`ForbiddenItlwm 0.7.1`) |
+| NVMe | PCIe link at 16 GT/s |
+| Audio and touchpad | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
+| Ethernet and SD reader | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
+| Not tested | USB-C DP, battery life with these versions, live HDCP and protected playback. The NPU has no macOS driver. |
 
 ## BIOS and SREP settings (`NJCN67WW`)
 
@@ -46,37 +74,41 @@ Other observed NVRAM values worth noting:
 
 | Folder | Component | Version | Upstream base |
 |---|---|---|---|
-| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.60` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
-| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.47` | `WTLIntelGfx` `v0.0.47` |
+| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.61` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
+| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.48` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.22` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | `0.1` (local `r79`) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | `0.1` (local `r80`) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
-| `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | local Vulkan Video decode/encode |
+| `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | local Vulkan Video decode/encode; bitstream parser from Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Mesa ANV + libdrm patches | local | Mesa `bffd919`, libdrm `b97cbde` |
+| `tools/` | Host tests, `nvmtl_prewarm_system_cache.m`, `prewarm_vt_transfers.m` | local | `WTLIntelGfx` `v0.0.47` |
 | `config/` | Runtime config & display override | local | `nvrm610.conf`, `intel_icd.json`, `DisplayProductID-7e7`, `desktop-on.sh` |
 
 ## Main differences from upstream `WTLIntelGfx` `v0.0.47`
 
-- **Internal eDP and external HDMI (`XeGfxIntelFB 0.9.47`, `XeGfxAGDC 0.1.5`).** Adds 12-bit EDID DTD panel size decoding (`312x195 mm`, sent upstream as [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), HiDPI scaling support (`scalerFeatures`, bilinear cursor scaling), sleep/wake restore, and a persistent Pipe B external HDMI framebuffer supporting hotplug and EDID modes up to 594 MHz.
-- **Zero-copy GGTT flip and GPU boost (`XeGfxAccel 0.9.22`).** Integrates zero-copy GGTT `xeflip` scanout (built on `samwu07`'s `xeflip_core.h` / `xeflip_glue.inc`), async HDMI Pipe B flip (`hdmi_async.inc`), foreign IOSurface sync, and AC/battery auto-GT frequency boost.
-- **Kernel shim stability (`XeGfx 0.0.60`).** Updates `xg_kern.c`, `xg_lock.c`, `xg_mem.c`, `xg_vm.c`, `xg_fd.c`, and `xg_i915_exec.c` for long-uptime stability, sleep/wake handling, and userptr lifecycle management. Embeds GuC, HuC, and GSC firmware when present in `$XEGFX_FW` at link time.
+- **Internal eDP and external HDMI (`XeGfxIntelFB 0.9.48`, `XeGfxAGDC 0.1.5`).** Adds 12-bit EDID DTD panel size decoding (`312x195 mm`, sent upstream as [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), HiDPI scaling support (`scalerFeatures`, bilinear cursor scaling), sleep/wake restore, and a persistent Pipe B external HDMI framebuffer supporting hotplug and EDID modes up to 594 MHz.
+- **Zero-copy GGTT flip and GPU boost (`XeGfxAccel 0.9.22`).** Integrates zero-copy GGTT `xeflip` scanout (built on `samwu07`'s `xeflip_core.h` / `xeflip_glue.inc`), async HDMI Pipe B flip (`hdmi_async.inc`), foreign IOSurface sync, and AC/battery auto-GT frequency boost. While the panel is animating it asks `MeteorLakeTopo`, a separate kext that is not published here, to keep the P-cores at 3 GHz or more. Without that kext the request does nothing.
+- **Kernel shim stability (`XeGfx 0.0.61`).** Updates `xg_kern.c`, `xg_lock.c`, `xg_mem.c`, `xg_vm.c`, `xg_fd.c`, and `xg_i915_exec.c` for long-uptime stability, sleep/wake handling, and userptr lifecycle management. Version 0.0.61 fixes a media-engine race that could run a video frame twice and corrupt the picture until the next keyframe. Embeds GuC, HuC, and GSC firmware when present in `$XEGFX_FW` at link time.
 - **Metal plugin and translator (`plugin/`, `translator/`).** Adds Tahoe Liquid Glass / WindowServer fixes, shader disk cache (`nvmtl_fscache.c`), unified-memory tuning, and AIR-to-SPIR-V translation fixes.
 - **AMFI-ON trust policy (`kexts/NMTrust/`).** Allows signed/ad-hoc driver dylibs and `XeVEnc.bundle` to load under `/Library/GPUBundles/` and `/Library/Video/Plug-Ins/XeVEnc.bundle/` without disabling AMFI.
-- **Hardware VideoToolbox (`video/xevdec/`, `video/xevenc/`).** Direct Vulkan Video decode (H.264, HEVC, VP9, AV1, plus MFX/FFmpeg fallback) and FFmpeg-free Vulkan Video encode (H.264, HEVC, AV1) over Mesa ANV.
+- **Hardware VideoToolbox (`video/xevdec/`, `video/xevenc/`).** Vulkan Video decode (H.264, HEVC, VP9, AV1) and encode (H.264, HEVC, AV1) over Mesa ANV, without FFmpeg. MPEG-2 and JPEG use the MFX engine, then Apple's software decoder. See the [decoder notes](video/xevdec/native/README.md) for test results and limits. macOS does not load an ad-hoc signed encoder plug-in, so the decoder registers `XeVEnc` inside each app that loads it, such as Chrome. FaceTime and QuickTime do not get the hardware encoder.
 
 ## Runtime layout on the tested ThinkBook
 
 - **OpenCore EFI** — Load `XeGfx.kext` and `NMTrust.kext` 1.0.2 (after [Lilu](https://github.com/acidanthera/Lilu)), plus the machine-specific audio and touchpad kexts. [CASyncFix](https://github.com/trungkiengrxer/CASyncFix) and [SharedCacheWire](https://github.com/trungkiengrxer/SharedCacheWire) are optional. Only CASyncFix uses `casyncflush=256 casyncresizehz=0`. XeGfx needs neither argument.
 - **`/Library/Extensions/` (AuxKC)** — `XeGfxIntelFB.kext`, `XeGfxAccel.kext`, `XeGfxAGDC.kext` and the codeless `NMTrustList.kext` 1.0.0. Its CDHashes must match the user-space builds.
 - **`/Library/GPUBundles/`** — `NVMTLDriver.bundle` and matching user-space libraries. Keep `NVMTL_DONTCARE_CLEARS=0` on Tahoe.
+- **Shared shader store** — `system_functions.list` and `system_functions.data` in `/Library/GPUBundles/nvmtl/`. The store is keyed to the UUIDs of `NVMTLDriver`, `libvulkan_intel.dylib` and `libnvmtl_translate.dylib`. After you replace any of the three, rebuild it with `tools/nvmtl_prewarm_system_cache.m`. If you do not, every app ignores the store and compiles its shaders again.
 
 The reference XeGfx build embeds `mtl_guc_70.bin`, `mtl_huc_gsc.bin` and `mtl_gsc_1.bin` at link time. XeGfx relocates the framebuffer internally at stage 4. It no longer uses `XgFbMove.kext`.
 
 The MEI/GSC proxy works, HuC authenticates for all workloads and the driver reports PXP readiness. HDMI HDCP via GSC is experimental. The live reading was **`XIFBHDCPState=0` (`Disabled`)**. End-to-end HDCP 2.2, Widevine L1 and protected playback remain unverified.
 
-See the [runtime manifest](docs/RUNTIME-MANIFEST.md) for reference hashes. Prebuilt releases are on hold. The clean-install userland and shader tools are incomplete, mixed licenses require review (including the macOS scope of the `LICENSE.i915` patent grant), local builds leak home-directory paths, and two XeGfxAccel 0.9.22 executables have different hashes.
+The laptop still runs `XeGfxIntelFB 0.9.47`. Version `0.9.48` adds two fixes, for the HDMI vblank timer and HDCP teardown. They pass the host tests but have not run on the laptop yet.
+
+See the [runtime manifest](docs/RUNTIME-MANIFEST.md) for reference hashes. Prebuilt releases are on hold. The clean-install userland tools are incomplete, mixed licenses require review (including the macOS scope of the `LICENSE.i915` patent grant), and local builds leak home-directory paths.
 
 ## Building from source
 
@@ -93,8 +125,8 @@ Each component builds against external upstream repositories that are fetched se
 2. **Build commands:**
 
 ```bash
-# Core kext (XeGfx 0.0.60)
-bash build/build_xegfx.sh
+# Core kext (XeGfx 0.0.61)
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
 # Display, AGDC, and Accelerator kexts
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfxintelfb.sh
@@ -113,8 +145,12 @@ bash video/xevenc/build_xevenc.sh
 bash video/xevdec/build_xevdec.sh
 ```
 
+`build_xevdec.sh` builds the decoder in `video/xevdec/native/` and does not need FFmpeg. `XEV_NATIVE=0` links the older FFmpeg-based decoder instead.
+
+If you strip `libvulkan_intel.dylib`, use `strip -S`. `strip -x` removes `_anv_debug`, which `XeVEnc` needs to turn encoding on.
+
 ## Notes for other `8086:7D55` laptops
 
 - **Do not copy `config/DisplayVendorID-51a1/DisplayProductID-7e7` verbatim** to another laptop. That override is specific to the Tianma `0x51a1:0x07e7` 14.5-inch 2560x1600 90 Hz panel on the ThinkBook 14+ 2024.
 - **Runtime config:** `config/nvrm610.conf` and `config/intel_icd.json` go in `/Library/GPUBundles/nvmtl/`. Keep `NVMTL_DONTCARE_CLEARS=0` on macOS Tahoe to avoid Liquid Glass corruption.
-- **Licenses:** See `LICENSE` and `NOTICE`. Several components (`plugin/`, `kexts/XeGfxAccel/`, `kexts/XeGfxAGDC/`, `kexts/NMTrust/`) are under the **PolyForm Noncommercial License 1.0.0** (no commercial use). `translator/` is **LGPL-3.0**.
+- **Licenses:** See `LICENSE` and `NOTICE`. Several components (`plugin/`, `kexts/XeGfxAccel/`, `kexts/XeGfxAGDC/`, `kexts/NMTrust/`) are under the **PolyForm Noncommercial License 1.0.0** (no commercial use). `translator/` is **LGPL-3.0**. The parser in `video/xevdec/native/parser/` is **Apache-2.0**.

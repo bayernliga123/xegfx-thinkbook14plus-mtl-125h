@@ -1,5 +1,22 @@
 # Changelog
 
+## ThinkBook r84 — XeGfx 0.0.61, XeGfxIntelFB 0.9.48, NVMTLDriver r80, native video decoder
+
+Running on the laptop unless an entry says otherwise.
+
+- XeGfx 0.0.61: the media ring tail and GuC descriptors are written with `movnti` instead of a cached store plus `clflush`, and the ring commands are flushed before the new tail is visible. The old order could run a VP9 frame twice and corrupt the picture until the next keyframe. The replay test went from 4 bad frames in 24,000 to 0 in 24,000.
+- XeGfx 0.0.61: `taskqueue_free` waits for workers that have not started yet, a late MEI resume timer no longer undoes a new suspend, and a failed stage 1 cannot run twice or be unloaded.
+- XeGfxAccel 0.9.22 (new build, same version): asks `MeteorLakeTopo` to keep the P-cores at 3 GHz or more while the panel is animating. `debug.nvaccel_cpu_floor_mhz=0` turns this off. A 90 Hz Metal test window went from 84.2 fps with 7.8% late frames to 88.7 and 89.3 fps with 1.0% and 0.5% late frames. `MeteorLakeTopo` is a separate kext and is not published here.
+- NVMTLDriver r80: a command buffer marks the IOSurfaces it reads as in use until the GPU is done. Before this, a pixel buffer pool could hand a frame back to the video decoder while the GPU was still reading it (60 of 60 test frames, now 0 of 60).
+- NVMTLDriver r80: sandboxed apps such as Photos, Maps and Notes can create their shader cache folder. A `sandbox_check` call refused every path that did not exist yet.
+- libxevdec: new decoder for H.264, HEVC, VP9 and AV1 that calls Vulkan Video directly and replaces FFmpeg. See the [decoder notes](video/xevdec/native/README.md).
+- XeVEnc: the decoder registers it inside each app, because macOS skips ad-hoc signed encoder plug-ins. It accepts any row stride, and refuses three kinds of size that hang the GPU: HEVC and AV1 with a side of 64 pixels or less, and AV1 with a side that is not a multiple of 8.
+- Mesa ANV patch: fixes AV1 superres, the VP9 `LastFrameType` after an intra-only frame, and HEVC pictures with many slices (the video queue did not list every dynamic state buffer).
+- `NVMTL_GPU_ACCOUNTING=1` in `config/nvrm610.conf`: Activity Monitor showed 2 to 4% while the GPU was 75 to 90% busy. It now shows 79 to 82% at 77% busy. WindowServer, Safari and video decoding are not counted yet.
+- New tools: `nvmtl_prewarm_system_cache.m` builds the shared shader store and `prewarm_vt_transfers.m` adds the VideoToolbox color conversions to it. With a rebuilt store the first conversion took 0.2 s instead of 5.75 s.
+- XeGfxIntelFB 0.9.48 (built and host-tested, not yet run on the laptop): a stale HDCP generation keeps its state flags so that teardown can undo the hardware, and the HDMI vblank timer keeps polling after a mode switch. The laptop still runs 0.9.47.
+- Build fixes: `video/xevdec` and `video/xevenc` included `plugin/` headers through a path that does not exist in this repository, and `build_xegfx.sh` failed on a fresh clone without `out/`.
+
 ## ThinkBook r79 — XeGfx 0.0.60, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22, XeGfxAGDC 0.1.5
 
 - Move stage-4 framebuffer relocation into XeGfx and add MEI/GSC proxy support. HuC authenticates for all workloads and PXP reports ready. Live HDMI HDCP was disabled (`XIFBHDCPState=0`). HDCP 2.2, Widevine L1 and protected playback remain unverified.
