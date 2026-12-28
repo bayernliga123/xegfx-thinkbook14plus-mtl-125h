@@ -23,7 +23,7 @@ void nvmtl_log_end(FILE *f);
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int mtype1; /* memory type + 1 when known (imported) */ uint64_t gpu_addr; } nvk_buffer;
 #include "nvmtl_sample_positions.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; void *ipool; size_t ipoff; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint32_t a8;  uint64_t up_token;  uint32_t stale; } nvk_image;   // stale: 1 the memory was another image's before and still holds its bytes, 2 zeros are owed before the next submission
+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; void *ipool; size_t ipoff; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint32_t a8;  uint64_t up_token;  uint32_t stale;  nvmtl_sample_pattern ms_pattern; } nvk_image;   // stale: 1 the memory was another image's before and still holds its bytes, 2 zeros are owed before the next submission
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -155,6 +155,8 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *timing_pool; nvmtl_gpu_interval timing;
                  void *pt_pool; unsigned pt_n, pt_open; uint32_t pt_w[128], pt_h[128], pt_f[128]; uint32_t pt_fs[128][4];
                  void *counter_recording; unsigned counter_error;
+                 struct nvmtl_ms_use *ms_uses;
+                 unsigned ms_error;
                  nvmtl_sample_pattern sample_pattern;
                  void **rvs; unsigned nrv, caprv;
                  unsigned restart_off;  /* GL turned primitive restart off (setPrimitiveRestartEnabled:NO) */
@@ -724,7 +726,7 @@ void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_barrier_c2c_indirect(nvk_cmdbuf *c);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
 void nvmtl_vk_image_destroy(nvk_image *i);
-int  nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t vkfmt, uint32_t usage_want, int storage, int is_depth, uint32_t aspect, nvk_image *out);
+int  nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t samples, uint32_t vkfmt, uint32_t usage_want, int storage, int is_depth, uint32_t aspect, nvk_image *out);
 int  nvmtl_vk_rt_pool_put(nvk_image *i, int is_depth, uint32_t aspect);
 void nvmtl_vk_rt_pool_drain(void);
 void nvmtl_vk_rt_pool_live(int64_t bytes);
@@ -746,6 +748,7 @@ typedef struct { void *mem; void *map; size_t size; uint32_t memtype; int host_v
 int  nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out);
 int  nvmtl_vk_format_block(uint32_t vkfmt, uint32_t *bw, uint32_t *bh, uint32_t *block_bytes);
 static inline uint32_t nvmtl_vk_layers_for_type(uint32_t t, uint32_t n) { n = n ? n : 1; return (t == 1 || t == 3 || t == 8) ? n : t == 5 ? 6u : t == 6 ? 6u * n : 1u; }
+int nvmtl_ms_depth_unresolved(nvk_cmdbuf *c, nvk_image *img);
 int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img, int storage);
 int  nvmtl_vk_image_view_create_range(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer, uint32_t layerCount, uint32_t mtl_view_type, void **out_view);
 int  nvmtl_vk_image_view_create_range_aspect(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer, uint32_t layerCount, uint32_t mtl_view_type, void **out_view);

@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -564,6 +565,8 @@ typedef struct inflight_node {
     int      result_rc;
     void    *result_ptr;
     uint32_t refcount; /* 1 for owner + 1 per waiter */
+    pthread_t owner;
+    pthread_override_t lift; /* the owner runs at the priority of the first waiter: it may be a utility thread */
 } inflight_node_t;
 
 typedef struct inflight_stripe {
@@ -640,6 +643,7 @@ nvmtl_fsc_inflight_status_t nvmtl_fsc_inflight_begin(
         memcpy(node->key, key, 32u);
         node->done     = false;
         node->refcount = 1u; /* owner ref */
+        node->owner    = pthread_self();
         node->next     = s->head;
         s->head        = node;
         pthread_mutex_unlock(&s->mu);
@@ -654,6 +658,10 @@ nvmtl_fsc_inflight_status_t nvmtl_fsc_inflight_begin(
 
     /* Join as waiter */
     cur->refcount++;
+    if (!cur->lift) {
+        const qos_class_t mine = qos_class_self();
+        cur->lift = pthread_override_qos_class_start_np(cur->owner, mine < QOS_CLASS_USER_INITIATED ? QOS_CLASS_USER_INITIATED : mine, 0);   /* the next waiter may be the main thread */
+    }
     while (!cur->done) {
         pthread_cond_wait(&s->cv, &s->mu);
     }
@@ -684,6 +692,8 @@ void nvmtl_fsc_inflight_end(nvmtl_fsc_inflight_t *tbl,
     token->stripe = 0u;
 
     pthread_mutex_lock(&s->mu);
+    if (node->lift) (void)pthread_override_qos_class_end_np(node->lift);
+    node->lift = NULL;
     /* Unlink from active list so future callers start a new epoch if needed */
     inflight_node_t **pp = &s->head;
     while (*pp) {
@@ -704,6 +714,21 @@ void nvmtl_fsc_inflight_end(nvmtl_fsc_inflight_t *tbl,
         pthread_cond_broadcast(&s->cv);
     }
     pthread_mutex_unlock(&s->mu);
+}
+
+void nvmtl_fsc_inflight_drop_mine(nvmtl_fsc_inflight_t *tbl) {
+    for (uint32_t i = 0; tbl && i < NVMTL_FSC_INFLIGHT_SLOTS; i++) {
+        nvmtl_fsc_inflight_token_t t = { .stripe = i };
+        do {
+            pthread_mutex_lock(&tbl->stripes[i].mu);
+            inflight_node_t *n = tbl->stripes[i].head;
+            while (n && !pthread_equal(n->owner, pthread_self())) n = n->next;
+            pthread_mutex_unlock(&tbl->stripes[i].mu);
+            t.stripe = i; t._node = n;
+            if (n) nvmtl_fsc_inflight_end(tbl, &t, -1, NULL);
+            else break;
+        } while (1);
+    }
 }
 
 /* ============================================================================

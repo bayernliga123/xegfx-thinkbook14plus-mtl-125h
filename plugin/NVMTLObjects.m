@@ -110,6 +110,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
               /* Preserve r59 cache control, emergency kill-switch, and non-setugid staged ICD/xlate overrides. */
               if ((klen == 18 && !memcmp(*e, "NVMTL_LEGACY_CACHE", 18)) ||
                   (klen == 13 && !memcmp(*e, "NVMTL_FSCACHE", 13)) ||
+                  (klen == 13 && !memcmp(*e, "NVMTL_RECIPES", 13)) ||
                   (klen == 20 && !memcmp(*e, "NVMTL_FSCACHE_RW_DIR", 20)) ||
                   (klen == 20 && !memcmp(*e, "NVMTL_FSCACHE_MAX_MB", 20)) ||
                   (klen == 22 && !memcmp(*e, "NVMTL_SYSTEM_CACHE_DIR", 22)) ||
@@ -4496,6 +4497,72 @@ static void nvmtl_sampvar_put(NSString *k, id ps, NVMTLFunction *vf, NVMTLFuncti
     g_sampvar[k] = ps;
     pthread_mutex_unlock(&g_sampvar_lock);
 }
+/* A pipeline that came from the shader store never translated its function, so nobody has noticed yet that it calls visible functions. */
+BOOL nvmtl_fn_must_link(NVMTLFunction *fn) {
+    if (fn && !fn->_isLinked && !fn->_needsLink && !fn->_spirv.length) (void)nvmtl_fn_ensure_spirv(fn, NULL);
+    return fn && fn->_needsLink;
+}
+/* The pipeline of `base` with the states of its samplers built in (vS and fS, normalised; skey is the two as JSON). svPsoKey: its key in the
+ * shader store, or NULL. Used where the program draws, and by NVMTLRecipe.m ahead of that: whoever comes second waits for the first. */
+static void nvmtl_rcp_note_render(MTLRenderPipelineDescriptor *d, BOOL multi, uint32_t unit, NSData *skey, const uint8_t *key);
+static id nvmtl_sampler_variant_build(NVMTLRenderPipelineState *base, BOOL multi, NSDictionary *vS, NSDictionary *fS, const uint8_t *svPsoKey, NSData *skey, NSString **whyOut) {
+    NVMTL_COMPILE_OF_PROGRAM;
+    const BOOL hasSvPsoKey = svPsoKey != NULL;
+    NVMTLFunction *vf=base->_linkedVert?:(id)base->_descriptor.vertexFunction,*ff=base->_linkedFrag?:(id)base->_descriptor.fragmentFunction;
+    NSString *why=nil; NVMTLRenderPipelineState *selected=nil;
+    nvmtl_fsc_inflight_t *ift = hasSvPsoKey && nvmtl_fsc_global() ? nvmtl_fsc_inflight_table(nvmtl_fsc_global()) : NULL;
+    nvmtl_fsc_inflight_token_t tok = {0};
+    if (ift && nvmtl_fsc_inflight_begin(ift, NVMTL_FSC_REC_PSO_BINARY, svPsoKey, &tok, NULL, NULL) == NVMTL_FSC_INFLIGHT_DONE) {
+        BOOL have = NO;
+        selected = [(NVMTLDevice *)gNVMTLMainDevice nvmtlTryReplaySamplerVariant:base->_descriptor multiViewport:multi anyOffset:base->_anyUnit samplerKey:skey outKey:NULL hasKey:&have];
+        if (selected) return selected;
+    }
+    if (vf && !vf->_isLinked && (nvmtl_fn_must_link(vf) || nvmtl_linked_functions_has_any(base->_descriptor.vertexLinkedFunctions) || base->_descriptor.vertexPreloadedLibraries.count)) {
+        NSError *le = nil;
+        id<MTLFunction> lv = nvmtl_link_stage(vf, base->_descriptor.vertexLinkedFunctions, base->_descriptor.vertexPreloadedLibraries, &le);
+        if ([lv isKindOfClass:[NVMTLFunction class]]) { vf = (NVMTLFunction *)lv; base->_linkedVert = vf; }
+    }
+    if (ff && !ff->_isLinked && (nvmtl_fn_must_link(ff) || nvmtl_linked_functions_has_any(base->_descriptor.fragmentLinkedFunctions) || base->_descriptor.fragmentPreloadedLibraries.count)) {
+        NSError *le = nil;
+        id<MTLFunction> lfr = nvmtl_link_stage(ff, base->_descriptor.fragmentLinkedFunctions, base->_descriptor.fragmentPreloadedLibraries, &le);
+        if ([lfr isKindOfClass:[NVMTLFunction class]]) { ff = (NVMTLFunction *)lfr; base->_linkedFrag = ff; }
+    }
+    NSData *v=nvmtl_translate_samplers(vf,vS,0,&why),*f=(!v)?nil:(ff?nvmtl_translate_samplers(ff,fS,base->_a8mask,&why):[NSData data]);
+    if(v && f) {
+        (void)nvmtl_function_reflection(vf);
+        if (ff) (void)nvmtl_function_reflection(ff);
+        NVMTLFunction *vs=[NVMTLFunction new],*fs=ff?[NVMTLFunction new]:nil;
+        vs->_spirv=v;vs->_fname=vf->_fname;vs->_stage=vf->_stage;
+        vs->_airBitcode=vf->_airBitcode;vs->_air=vf->_air;vs->_lib=vf->_lib;vs->_fc=vf->_fc;vs->_isLinked=vf->_isLinked;vs->_hashSpirv=YES;
+        @synchronized(vf){vs->_refl=vf->_refl;vs->_airNames=vf->_airNames;vs->_arguments=vf->_arguments;vs->_embedded=vf->_embedded;}
+        if(fs){
+            fs->_spirv=f;fs->_fname=ff->_fname;fs->_stage=ff->_stage;
+            /* Do not copy _airBitcode/_air/_lib onto the lowered fragment clone (r70):
+             * fs->_spirv already includes both pixel-coordinate sampler lowering (fS) AND
+             * base->_a8mask; keeping AIR/lib nil prevents nvmtlBuildRenderPSO: from
+             * re-translating from raw AIR with states=nil and wiping sampler lowering. */
+            fs->_fc=ff->_fc;fs->_isLinked=ff->_isLinked;fs->_hashSpirv=YES;
+            @synchronized(ff){fs->_refl=ff->_refl;fs->_airNames=ff->_airNames;fs->_arguments=ff->_arguments;fs->_embedded=ff->_embedded;}
+        }
+        MTLRenderPipelineDescriptor *desc=[base->_descriptor copy];desc.vertexFunction=vs;desc.fragmentFunction=fs;
+        desc.vertexLinkedFunctions=nil;desc.fragmentLinkedFunctions=nil;
+        desc.vertexPreloadedLibraries=@[];desc.fragmentPreloadedLibraries=@[];
+        NSError *error=nil;
+        NSData *svBlob = nil;
+        selected=(id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:desc multiViewport:multi anyOffset:base->_anyUnit options:MTLPipelineOptionNone captureBlob:(hasSvPsoKey ? &svBlob : NULL) outKey:NULL error:&error];
+        if(!selected)why=error.description;
+        else {
+            if (hasSvPsoKey && svBlob.length && nvmtl_fsc_global()) {
+                (void)nvmtl_fsc_put(nvmtl_fsc_global(), NVMTL_FSC_REC_PSO_BINARY, svPsoKey, svBlob.bytes, svBlob.length,
+                                    NVMTL_FSC_PUT_ASYNC | NVMTL_FSC_PUT_REPLACE);
+                nvmtl_rcp_note_render(base->_descriptor, multi, base->_anyUnit, skey, svPsoKey);
+            }
+        }
+    }
+    if (ift && tok._node) nvmtl_fsc_inflight_end(ift, &tok, selected ? 0 : -1, NULL);
+    if (whyOut) *whyOut = why;
+    return selected;
+}
 static NSDictionary *nvmtl_pixel_sampler_norm(NSDictionary *m) {
     static int off = -1; if (off < 0) off = getenv("NVMTL_NO_SAMPKEY") != NULL;
     if (off || !m.count) return m ?: @{};
@@ -4604,48 +4671,8 @@ static NSString *const kNVMTLSampIdxStr[16] = {
                     if (selected) nvmtl_sampvar_put(gk, selected, vf, ff);
                 }
                 if (!selected) {
-                    if (vf && !vf->_isLinked && (vf->_needsLink || nvmtl_linked_functions_has_any(base->_descriptor.vertexLinkedFunctions) || base->_descriptor.vertexPreloadedLibraries.count)) {
-                        NSError *le = nil;
-                        id<MTLFunction> lv = nvmtl_link_stage(vf, base->_descriptor.vertexLinkedFunctions, base->_descriptor.vertexPreloadedLibraries, &le);
-                        if ([lv isKindOfClass:[NVMTLFunction class]]) { vf = (NVMTLFunction *)lv; base->_linkedVert = vf; }
-                    }
-                    if (ff && !ff->_isLinked && (ff->_needsLink || nvmtl_linked_functions_has_any(base->_descriptor.fragmentLinkedFunctions) || base->_descriptor.fragmentPreloadedLibraries.count)) {
-                        NSError *le = nil;
-                        id<MTLFunction> lfr = nvmtl_link_stage(ff, base->_descriptor.fragmentLinkedFunctions, base->_descriptor.fragmentPreloadedLibraries, &le);
-                        if ([lfr isKindOfClass:[NVMTLFunction class]]) { ff = (NVMTLFunction *)lfr; base->_linkedFrag = ff; }
-                    }
-                    NSData *v=nvmtl_translate_samplers(vf,vS,0,&why),*f=(!v)?nil:(ff?nvmtl_translate_samplers(ff,fS,base->_a8mask,&why):[NSData data]);
-                    if(v && f) {
-                        (void)nvmtl_function_reflection(vf);
-                        if (ff) (void)nvmtl_function_reflection(ff);
-                        NVMTLFunction *vs=[NVMTLFunction new],*fs=ff?[NVMTLFunction new]:nil;
-                        vs->_spirv=v;vs->_fname=vf->_fname;vs->_stage=vf->_stage;
-                        vs->_airBitcode=vf->_airBitcode;vs->_air=vf->_air;vs->_lib=vf->_lib;vs->_fc=vf->_fc;vs->_isLinked=vf->_isLinked;vs->_hashSpirv=YES;
-                        @synchronized(vf){vs->_refl=vf->_refl;vs->_airNames=vf->_airNames;vs->_arguments=vf->_arguments;vs->_embedded=vf->_embedded;}
-                        if(fs){
-                            fs->_spirv=f;fs->_fname=ff->_fname;fs->_stage=ff->_stage;
-                            /* Do not copy _airBitcode/_air/_lib onto the lowered fragment clone (r70):
-                             * fs->_spirv already includes both pixel-coordinate sampler lowering (fS) AND
-                             * base->_a8mask; keeping AIR/lib nil prevents nvmtlBuildRenderPSO: from
-                             * re-translating from raw AIR with states=nil and wiping sampler lowering. */
-                            fs->_fc=ff->_fc;fs->_isLinked=ff->_isLinked;fs->_hashSpirv=YES;
-                            @synchronized(ff){fs->_refl=ff->_refl;fs->_airNames=ff->_airNames;fs->_arguments=ff->_arguments;fs->_embedded=ff->_embedded;}
-                        }
-                        MTLRenderPipelineDescriptor *desc=[base->_descriptor copy];desc.vertexFunction=vs;desc.fragmentFunction=fs;
-                        desc.vertexLinkedFunctions=nil;desc.fragmentLinkedFunctions=nil;
-                        desc.vertexPreloadedLibraries=@[];desc.fragmentPreloadedLibraries=@[];
-                        NSError *error=nil;
-                        NSData *svBlob = nil;
-                        selected=(id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:desc multiViewport:multi anyOffset:base->_anyUnit options:MTLPipelineOptionNone captureBlob:(hasSvPsoKey ? &svBlob : NULL) outKey:NULL error:&error];
-                        if(!selected)why=error.description;
-                        else {
-                            if (hasSvPsoKey && svBlob.length && nvmtl_fsc_global()) {
-                                (void)nvmtl_fsc_put(nvmtl_fsc_global(), NVMTL_FSC_REC_PSO_BINARY, svPsoKey, svBlob.bytes, svBlob.length,
-                                                    NVMTL_FSC_PUT_ASYNC | NVMTL_FSC_PUT_REPLACE);
-                            }
-                            nvmtl_sampvar_put(gk,selected,vf,ff);
-                        }
-                    }
+                    selected = nvmtl_sampler_variant_build(base, multi, vS, fS, hasSvPsoKey ? svPsoKey : NULL, key, &why);
+                    if (selected) nvmtl_sampvar_put(gk, selected, base->_linkedVert ?: vf, base->_linkedFrag ?: ff);
                 }
                 if(!selected){nvlog("pixel sampler specialization REFUSED %s: %s",base->_fname.UTF8String,why.UTF8String);base->_samplerVariants[key]=[NSNull null];_svSel=[NSNull null];return nil;}
                 base->_samplerVariants[key]=selected;
@@ -5703,12 +5730,9 @@ static inline BOOL nvmtl_tex_subresource_overlaps(NVMTLTexture *nt, uint32_t att
 }
 // One-sample depth is written through to its surface. The surface of multisampled depth is valid only after a transition
 // that resolves the hierarchical depth buffer, 1.4 ms for a full screen: done where a shader is given the texture.
-static BOOL nvmtl_ms_depth_unresolved(NVMTLTexture *t) {
-    const nvk_image *im = [t nvi];
-    return im->samples > 1 && im->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-}
 - (void)nvmtlReadsDepth:(NVMTLTexture *)t {
-    if (!nvmtl_ms_depth_unresolved(t) || [t nvi] == _pass.ds) return;
+    nvk_image *im = [t nvi];
+    if (im == _pass.ds || !nvmtl_ms_depth_unresolved(&_cb->_c, im)) return;
     const BOOL resume = _begun && _cb->_c.in_rp;
     if (resume) { [self nvmtlAccumPassDirtyBounds]; [self nvmtlSuspendPass]; _begun = NO; }
     (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [t nvi], 0);
@@ -7425,7 +7449,7 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
                 NVMTLFunction *fn = _ps->_function;
                 NSString *why = nil;
                 if (fn && !fn->_isLinked &&
-                    (fn->_needsLink || nvmtl_linked_functions_has_any(_ps->_linkedFunctions) || _ps->_preloadedLibraries.count)) {
+                    (nvmtl_fn_must_link(fn) || nvmtl_linked_functions_has_any(_ps->_linkedFunctions) || _ps->_preloadedLibraries.count)) {
                     NSError *le = nil;
                     id<MTLFunction> lf = nvmtl_link_stage(fn, _ps->_linkedFunctions, _ps->_preloadedLibraries, &le);
                     if ([lf isKindOfClass:[NVMTLFunction class]]) {
@@ -7949,7 +7973,7 @@ static void nvmtl_zprobe_drain(void) {
         nvmtl_retain_write(_cb, r);
     }
     nvmtl_retain_resource(_cb, r);
-    if ([(id)r isKindOfClass:[NVMTLTexture class]] && nvmtl_ms_depth_unresolved((NVMTLTexture *)r))
+    if ([(id)r isKindOfClass:[NVMTLTexture class]] && nvmtl_ms_depth_unresolved(&_cb->_c, [(NVMTLTexture *)r nvi]))
         (void)nvmtl_vk_cmd_prepare_sampled_image(&_cb->_c, [(NVMTLTexture *)r nvi], 0);
     nvmtl_use_resource_sync(_cb, r, u);
 }

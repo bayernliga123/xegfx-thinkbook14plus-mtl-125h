@@ -204,6 +204,7 @@ nvmtl_fsc_t *nvmtl_fsc_global(void) {
         atomic_store_explicit(&g_nvmtl_fsc_pub, g_nvmtl_fsc, memory_order_release);
         if (g_nvmtl_fsc) {
             atexit(nvmtl_fsc_atexit_flush);
+            nvmtl_rcp_kick();
             nvlog("fscache: UP ro=%s rw=%s",
                   nvmtl_fsc_ro_data_path(g_nvmtl_fsc),
                   nvmtl_fsc_rw_data_path(g_nvmtl_fsc));

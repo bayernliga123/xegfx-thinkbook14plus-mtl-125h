@@ -2683,8 +2683,14 @@ typedef struct {
 #define NVMTL_RT_POOL_MAX_ONE   (64ull << 20)
 static size_t nvmtl_rt_pool_max_bytes(void)
 {
-    return (g_has_sysmem_type || nvmtl_vk_is_windowserver())
-        ? (size_t)NVMTL_RT_POOL_MAX_BYTES : (size_t)(64ull << 20);
+    const size_t base = (g_has_sysmem_type || nvmtl_vk_is_windowserver())
+        ? (size_t)NVMTL_RT_POOL_MAX_BYTES : (size_t)(64ull << 20), part = (size_t)(nvmtl_vk_vram_bytes() / 64);
+    return part > base ? part : base;   // a pair of targets with 4 samples for a whole screen is larger than the base
+}
+static size_t nvmtl_rt_pool_max_one(void)
+{
+    const size_t half = nvmtl_rt_pool_max_bytes() / 2;
+    return half > NVMTL_RT_POOL_MAX_ONE ? half : (size_t)NVMTL_RT_POOL_MAX_ONE;
 }
 static nvmtl_rt_pool_entry g_rt_pool[NVMTL_RT_POOL_CAP];   // oldest first
 static unsigned g_rt_pool_n;
@@ -2767,7 +2773,7 @@ void nvmtl_vk_rt_pool_drain(void)
     nvmtl_rt_pool_free(ev, n);
 }
 
-int nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t vkfmt, uint32_t usage_want,
+int nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t samples, uint32_t vkfmt, uint32_t usage_want,
                           int storage, int is_depth, uint32_t aspect, nvk_image *out)
 {
     if (g_state != 1 || !out || w < 64 || h < 64 || w > 4096 || h > 4096) return -1;
@@ -2777,7 +2783,7 @@ int nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t vkfmt,
         nvmtl_rt_pool_entry *e = &g_rt_pool[k];
         if (e->is_depth != (is_depth != 0)) continue;
         if (is_depth && e->aspect != aspect) continue;
-        if (e->img.w != w || e->img.h != h || e->img.mips != mips || e->img.fmt != vkfmt) continue;
+        if (e->img.w != w || e->img.h != h || e->img.mips != mips || e->img.fmt != vkfmt || MAX(e->img.samples, 1u) != samples) continue;   // one-sample colour images carry 0
         if (!is_depth && (int)e->img.storage != (storage != 0)) continue;
         if (usage_want && (e->img.usage & usage_want) != usage_want) continue;
         const uint64_t wait = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - e->put;
@@ -2798,9 +2804,9 @@ int nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t vkfmt,
 int nvmtl_vk_rt_pool_put(nvk_image *i, int is_depth, uint32_t aspect)
 {
     if (g_state != 1 || !i || !i->img || !i->mem || !i->view) return -1;
-    if (i->placed == 1 || i->sysmem || i->vfl || i->a8 || i->mtl_type != 2 || i->layers != 1 || i->samples > 1)   // colour images carry 0 here
+    if (i->placed == 1 || i->sysmem || i->vfl || i->a8 || i->mtl_type != (i->samples > 1 ? 4 : 2) || i->layers != 1)
         return -1;
-    if (i->w < 64 || i->h < 64 || i->w > 4096 || i->h > 4096 || i->alloc == 0 || i->alloc > NVMTL_RT_POOL_MAX_ONE)
+    if (i->w < 64 || i->h < 64 || i->w > 4096 || i->h > 4096 || i->alloc == 0 || i->alloc > nvmtl_rt_pool_max_one())
         return -1;
     nvmtl_vk_image_upload_barrier(i);
     nvmtl_rt_pool_entry ev[NVMTL_RT_POOL_CAP];
@@ -5623,6 +5629,7 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
    slab does not. */
 int nvmtl_vk_rt_pool_renew(nvk_image *i, int is_depth, uint32_t aspect)
 {
+    if (i->samples > 1) return -1;   // always cleared through the image (nvmtl_first_use_resets), never renewed
     nvk_image n;
     const int was = t_skip_suballoc_pool;
     t_skip_suballoc_pool = 1;
@@ -7565,7 +7572,7 @@ static NSData *nvmtl_compute_source(const nvk_pipeline *p)
     if (!ps) return nil;
     if (ps->_variantSpirv) return ps->_variantSpirv;
     NVMTLFunction *fn = ps->_function;
-    if (fn && !fn->_isLinked && (fn->_needsLink || nvmtl_linked_functions_has_any(ps->_linkedFunctions) || ps->_preloadedLibraries.count)) {
+    if (fn && !fn->_isLinked && (nvmtl_fn_must_link(fn) || nvmtl_linked_functions_has_any(ps->_linkedFunctions) || ps->_preloadedLibraries.count)) {
         id linked = nvmtl_link_stage(fn, ps->_linkedFunctions, ps->_preloadedLibraries, NULL);
         fn = [linked isKindOfClass:[NVMTLFunction class]] ? linked : nil;
     }
@@ -7688,6 +7695,7 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
     }
 
     if (!found) {
+        NVMTL_COMPILE_OF_PROGRAM;
         VkPipelineCreateFlags2CreateInfoKHR flags2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, NULL, VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR };
         if (p->mod) {
             VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, have_cvar_key ? (const void *)&flags2 : NULL, 0,
@@ -7738,6 +7746,7 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
                 (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_PSO_BINARY, cvar_key, bin, binLen,
                                     NVMTL_FSC_PUT_ASYNC | (replace_cvar ? NVMTL_FSC_PUT_REPLACE : 0u));
                 free(bin);
+                nvmtl_rcp_note_group(p, l);
             }
         }
     }
@@ -8762,6 +8771,51 @@ void nvmtl_vk_fb_cache_stats(uint64_t *hits, uint64_t *misses, uint32_t *live_fb
     if (live_av) *live_av = atomic_load_explicit(&g_av_cache_count, memory_order_relaxed);
 }
 
+// Whether multisampled depth is resolved is a matter of the last SUBMITTED use, not of the last recorded one. A recording
+// notes the first and the last layout it gives such an image (which the part retains); the transition into the first one goes
+// into the prologue of its submission. Not for an image in a heap: a transition writes its memory, and at the start of
+// the part that can still be another resource's.
+typedef struct nvmtl_ms_use {
+    struct nvmtl_ms_use *next;
+    nvk_image *image;
+    VkImageLayout first, last;
+    nvmtl_sample_pattern pattern;   // the positions its samples were last drawn with here; count 0: not drawn here
+} nvmtl_ms_use;
+
+static int nvmtl_ms_depth(const nvk_image *im)
+{
+    return im->samples > 1 && im->placed != 1 && (nvmtl_barrier_aspect(im) & VK_IMAGE_ASPECT_DEPTH_BIT);
+}
+static nvmtl_ms_use *nvmtl_ms_local(nvk_cmdbuf *c, nvk_image *im)
+{
+    for (nvmtl_ms_use *u = c->ms_uses; u; u = u->next)
+        if (u->image == im) return u;
+    nvmtl_ms_use *u = calloc(1, sizeof *u);
+    if (!u) { c->ms_error = 1; return NULL; }
+    u->image = im;
+    u->next = c->ms_uses;
+    return c->ms_uses = u;
+}
+// A first sample needs no pass suspension. Its barrier precedes the part.
+int nvmtl_ms_depth_unresolved(nvk_cmdbuf *c, nvk_image *im)
+{
+    if (!nvmtl_ms_depth(im)) return im->samples > 1 && im->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    nvmtl_ms_use *u = nvmtl_ms_local(c, im);
+    if (!u) return 0;
+    if (u->last) return u->last != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    u->first = u->last = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return 0;
+}
+static void nvmtl_depth_attached(nvk_cmdbuf *c, nvk_image *im, const nvmtl_sample_pattern *drawn)
+{
+    if (!nvmtl_ms_depth(im)) im->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    else {
+        nvmtl_ms_use *u = nvmtl_ms_local(c, im);
+        if (u) { u->last = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; u->pattern = *drawn; if (!drawn->count) nvmtl_sample_default(im->samples, &u->pattern); }
+    }
+}
+static void nvmtl_image_barrier(nvk_cmdbuf *, nvk_image *, VkImageLayout, VkImageLayout,
+                                VkAccessFlags, VkAccessFlags, VkPipelineStageFlags, VkPipelineStageFlags);
 static void nvmtl_private_depth_layout(nvk_cmdbuf *, nvk_image *, VkImageLayout);
 static void img_to(nvk_cmdbuf *, nvk_image *, VkImageLayout, VkAccessFlags, VkAccessFlags, VkPipelineStageFlags, VkPipelineStageFlags);
 /* A transfer clear uses the image format and cannot select individual 3D planes. */
@@ -8914,9 +8968,11 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
             if (!dl && !ddc && (all & VK_IMAGE_ASPECT_DEPTH_BIT)) clr |= VK_IMAGE_ASPECT_DEPTH_BIT;
             if (ds_stencil && !sl && !sdc && (all & VK_IMAGE_ASPECT_STENCIL_BIT)) clr |= VK_IMAGE_ASPECT_STENCIL_BIT;
             if (clr && (!p->has_depth || dw > ps->w || dh > ps->h)) {
+                if (clr != all && nvmtl_ms_depth(d))
+                    nvmtl_private_depth_layout(c, d, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 VkImageSubresourceRange r = { all, ps->ds_level, 1, ps->ds_layer, nl };
                 VkImageMemoryBarrier b0 = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    clr == all ? VK_IMAGE_LAYOUT_UNDEFINED : (VkImageLayout)d->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    clr == all ? VK_IMAGE_LAYOUT_UNDEFINED : nvmtl_ms_depth(d) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : (VkImageLayout)d->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)d->img, r };
                 pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
                 VkClearDepthStencilValue dv = { ps->clear_depth, ps->clear_stencil };
@@ -8928,7 +8984,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)d->img, r };
                 pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0, 0, NULL, 0, NULL, 1, &b1);
-                d->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                nvmtl_depth_attached(c, d, &pattern);
                 add |= ((clr & VK_IMAGE_ASPECT_DEPTH_BIT) ? NVMTL_LOAD_DEPTH : 0u) | ((clr & VK_IMAGE_ASPECT_STENCIL_BIT) ? NVMTL_LOAD_STENCIL : 0u);
                 if (!ds_stencil) add |= NVMTL_LOAD_STENCIL;
             }
@@ -8947,7 +9003,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
             if (nvmtl_vk_cmd_clear_image(c, img, ps->clear[i])) return -1;
         } else if (nvmtl_clear_attachment_view(c, ps, i)) return -1;
     }
-    if (p->has_depth && ps->ds && ps->ds->samples > 1 && g_sample_locations &&
+    if (p->has_depth && ps->ds && ps->ds->samples > 1 && (g_sample_locations || nvmtl_ms_depth(ps->ds)) &&
         (ps->load & (NVMTL_LOAD_DEPTH | NVMTL_LOAD_STENCIL)))
         nvmtl_private_depth_layout(c, ps->ds, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     else if (!c->in_rp && p->has_depth && ps->ds && (ps->load & (NVMTL_LOAD_DEPTH | NVMTL_LOAD_STENCIL)) &&
@@ -8996,7 +9052,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
         colviews[i] = cv;
         views[nviews++] = (VkImageView)cv;
     }
-    if (p->has_depth) { views[nviews++] = (VkImageView)ps->dsview; if (ps->ds) ps->ds->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; }
+    if (p->has_depth) { views[nviews++] = (VkImageView)ps->dsview; if (ps->ds) nvmtl_depth_attached(c, ps->ds, &pattern); }
     for (uint32_t i = 0; p->samples > 1 && i < ncol; i++) {
         if (!cf[i] || !(prm & (1u << i))) continue;
         void *rv = ps->resview[i];
@@ -10254,6 +10310,11 @@ static void nvmtl_cmd_clear_parked_tex(nvk_cmdbuf *c)
 
 static void nvmtl_cmd_retire(nvk_cmdbuf *c)
 {
+    while (c->ms_uses) {
+        nvmtl_ms_use *u = c->ms_uses;
+        c->ms_uses = u->next;
+        free(u);
+    }
     nvmtl_counter_retire(c);
     nvmtl_vk_cmd_retire_occlusion(c);
     if (c->timing_pool) {
@@ -10465,13 +10526,59 @@ int nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who)
     const int r = nvmtl_vk_submit_begin_at(c, &f, who);
     return r ? r : nvmtl_vk_submit_finish(&f);
 }
+// Under nvmtl_submit_mutex, after the zero fills: member i of a submission takes each image from the layout that the member
+// before it, or else the last submission, left it in.
+static void nvmtl_ms_prepare(nvk_cmdbuf **cs, uint32_t i, nvmtl_prologue *pre)
+{
+    for (nvmtl_ms_use *u = cs[i]->ms_uses; u; u = u->next) {
+        if (!u->first) continue;   // its first pass clears or discards
+        VkImageLayout from = (VkImageLayout)u->image->layout;
+        const nvmtl_sample_pattern *drawn = &u->image->ms_pattern;
+        for (uint32_t j = 0; j < i; j++)
+            for (nvmtl_ms_use *v = cs[j]->ms_uses; v; v = v->next)
+                if (v->image == u->image) { from = v->last; if (v->pattern.count) drawn = &v->pattern; }
+        if (from == u->first) continue;
+        if (!pre->begun) {
+            if (nvmtl_vk_cmd_begin(NULL, &pre->cb)) { g_pre_fail++; cs[i]->ms_error = 1; nvlog("vk: no prologue for multisampled depth - a shader may read an older picture"); return; }
+            pre->begun = 1;
+        }
+        const VkAccessFlags rw = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        pre->cb.sample_pattern = *drawn;
+        nvmtl_image_barrier(&pre->cb, u->image, from, u->first, from ? rw : 0, rw,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        pre->n++;
+    }
+}
+static void nvmtl_ms_submitted(nvk_cmdbuf *c)
+{
+    for (nvmtl_ms_use *u = c->ms_uses; u; u = u->next) {
+        if (!c->ms_error || u->first != u->last) u->image->layout = u->last;   // its first change was lost: the next submission makes it
+        if (u->pattern.count) u->image->ms_pattern = u->pattern;
+    }
+}
+// Ends the prologue of member i and puts it before the member's commands.
+static void nvmtl_pre_close(nvk_cmdbuf **cs, uint32_t i, nvmtl_prologue *pre, VkCommandBuffer *cbs, uint32_t *ncb)
+{
+    const unsigned transfers = pre->n;
+    if (cs[i]->ms_uses) nvmtl_ms_prepare(cs, i, pre);
+    if (!pre->begun) return;
+    VkResult pr = VK_SUCCESS;
+    if (transfers) {
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+        pvkCmdPipelineBarrier(pre->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    if (pre->n) pr = pvkEndCommandBuffer(pre->cb.cb);
+    if (pre->n && pr == VK_SUCCESS) { cbs[(*ncb)++] = pre->cb.cb; return; }
+    if (pre->n) { g_pre_fail++; cs[i]->ms_error = 1; nvlog("vk: pre-submit prologue End -> %d - %u uploads/fills (%llu bytes) LOST, the GPU keeps the old bytes", pr, pre->n, pre->bytes); }
+    nvmtl_cmd_retire(&pre->cb); nvmtl_pre_drop(pre); pre->begun = 0;
+}
 int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
 {
     nvmtl_subwho_note(who, 0);
     memset(f, 0, sizeof *f); f->c = c;
     uint64_t *const pt = f->pt;
     if (g_state != 1 || !c || !c->cb) return -2;
-    if (c->counter_error) { nvmtl_cmd_retire(c); return -1; }
+    if (c->ms_error || c->counter_error) { nvmtl_cmd_retire(c); return -1; }
     VkCommandBuffer counter_reset = VK_NULL_HANDLE;
     if (nvmtl_counter_reset_finish(c, &counter_reset)) { nvmtl_cmd_retire(c); return -1; }
     c->timing.host_before_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -10524,19 +10631,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sD = nvmtl_perf_now();
     VkCommandBuffer cbs[3]; uint32_t ncb = 0;
     if (counter_reset) cbs[ncb++] = counter_reset;
-    if (pre->begun) {
-        VkResult pr = VK_SUCCESS;
-        if (pre->n) {
-            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
-            pvkCmdPipelineBarrier(pre->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-            pr = pvkEndCommandBuffer(pre->cb.cb);
-        }
-        if (pre->n && pr == VK_SUCCESS) cbs[ncb++] = pre->cb.cb;
-        else {
-            if (pre->n) { g_pre_fail++; nvlog("vk: pre-submit prologue End -> %d - %u uploads/fills (%llu bytes) LOST, the GPU keeps the old bytes", pr, pre->n, pre->bytes); }
-            nvmtl_cmd_retire(&pre->cb); nvmtl_pre_drop(pre); pre->begun = 0;
-        }
-    }
+    nvmtl_pre_close(&c, 0, pre, cbs, &ncb);
     cbs[ncb++] = c->cb;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, ncb, cbs, 0, NULL };
     c->wseq = wseq;
@@ -10545,6 +10640,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     f->accounting_submitted = nvmtl_gpu_accounting_submit_stamp();
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    if (result == VK_SUCCESS) nvmtl_ms_submitted(c);
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();
     g_cmd_submitted++;
@@ -10584,7 +10680,7 @@ int nvmtl_vk_submit_begin_batch(nvk_cmdbuf **cs, nvmtl_inflight **fs, uint32_t c
     uint32_t wseqs[8] = { 0 };
     for (uint32_t i = 0; i < count; i++) {
         nvk_cmdbuf *c = cs[i];
-        if (c->counter_error || nvmtl_counter_reset_finish(c, &counter_resets[i])) {
+        if (c->ms_error || c->counter_error || nvmtl_counter_reset_finish(c, &counter_resets[i])) {
             free(frefs);
             nvmtl_fpool_push(fence);
             for (uint32_t k = 0; k < count; k++) nvmtl_cmd_retire(cs[k]);
@@ -10622,24 +10718,12 @@ int nvmtl_vk_submit_begin_batch(nvk_cmdbuf **cs, nvmtl_inflight **fs, uint32_t c
         const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0;
         g_pre_cur = up;
     }
-    VkCommandBuffer cbs[18];
+    VkCommandBuffer cbs[3 * 8]; // reset, prologue and body per member
     uint32_t ncb = 0;
-    if (pre->begun) {
-        VkResult pr = VK_SUCCESS;
-        if (pre->n) {
-            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
-            pvkCmdPipelineBarrier(pre->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-            pr = pvkEndCommandBuffer(pre->cb.cb);
-        }
-        if (pre->n && pr == VK_SUCCESS) cbs[ncb++] = pre->cb.cb;
-        else {
-            if (pre->n) { g_pre_fail++; nvlog("vk: pre-submit prologue End -> %d - %u uploads/fills (%llu bytes) LOST", pr, pre->n, pre->bytes); }
-            nvmtl_cmd_retire(&pre->cb); nvmtl_pre_drop(pre); pre->begun = 0;
-        }
-    }
     const uint64_t acct_stamp = nvmtl_gpu_accounting_submit_stamp();
     for (uint32_t i = 0; i < count; i++) {
         if (counter_resets[i]) cbs[ncb++] = counter_resets[i];
+        nvmtl_pre_close(cs, i, &fs[i]->pre, cbs, &ncb);
         cbs[ncb++] = cs[i]->cb;
         cs[i]->wseq = wseqs[i];
         nvmtl_wit_control(wseqs[i]);
@@ -10647,6 +10731,7 @@ int nvmtl_vk_submit_begin_batch(nvk_cmdbuf **cs, nvmtl_inflight **fs, uint32_t c
     }
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, ncb, cbs, 0, NULL };
     VkResult result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    if (result == VK_SUCCESS) for (uint32_t i = 0; i < count; i++) nvmtl_ms_submitted(cs[i]);
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     g_cmd_submitted += count;
     if (result != VK_SUCCESS) {
@@ -11407,10 +11492,29 @@ static int nvmtl_copy_has_image(const char *what, const nvk_image *img)
 static void img_to(nvk_cmdbuf *c, nvk_image *img, VkImageLayout to,
                    VkAccessFlags srcA, VkAccessFlags dstA, VkPipelineStageFlags srcS, VkPipelineStageFlags dstS)
 {
+    if (nvmtl_ms_depth(img)) {
+        nvmtl_ms_use *u = nvmtl_ms_local(c, img);
+        if (!u || u->last == to) return;
+        if (!u->last) u->first = to;
+        else {   // the positions of the pass that drew it, not those of a pass since then
+            const nvmtl_sample_pattern now = c->sample_pattern;
+            if (u->pattern.count) c->sample_pattern = u->pattern;
+            nvmtl_image_barrier(c, img, u->last, to, srcA, dstA, srcS, dstS);
+            c->sample_pattern = now;
+        }
+        u->last = to;
+        return;
+    }
     if ((VkImageLayout)img->layout == to) return;
+    nvmtl_image_barrier(c, img, img->layout, to, srcA, dstA, srcS, dstS);
+    img->layout = to;
+}
+static void nvmtl_image_barrier(nvk_cmdbuf *c, nvk_image *img, VkImageLayout from, VkImageLayout to,
+                                VkAccessFlags srcA, VkAccessFlags dstA, VkPipelineStageFlags srcS, VkPipelineStageFlags dstS)
+{
     VkImageSubresourceRange r = { nvmtl_barrier_aspect(img), 0, img->mips ? img->mips : 1, 0, img->mtl_type == 7 ? 1 : (img->layers ? img->layers : 1) };
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, srcA, dstA,
-        (VkImageLayout)img->layout, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, r };
+        from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, r };
     nvmtl_sample_pattern pattern = c->sample_pattern;
     VkSampleLocationEXT positions[8]; VkSampleLocationsInfoEXT locations;
     if (g_sample_locations && img->samples > 1 && (r.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)) {
@@ -11420,7 +11524,6 @@ static void img_to(nvk_cmdbuf *c, nvk_image *img, VkImageLayout to,
         b.pNext = &locations;
     }
     pvkCmdPipelineBarrier(c->cb, srcS, dstS, 0, 0, NULL, 0, NULL, 1, &b);
-    img->layout = to;
 }
 /* Zeros in the levels of `mask` of a colour target, between two encoders. The layout stays what it was. */
 void nvmtl_vk_cmd_zero_levels(nvk_cmdbuf *c, nvk_image *img, uint32_t mask)
@@ -11463,6 +11566,15 @@ int nvmtl_vk_zero_image(nvk_cmdbuf *c, nvk_image *i)
     } else {
         const VkClearDepthStencilValue zero = {0};
         pvkCmdClearDepthStencilImage(cb, (VkImage)i->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &r);
+        if (i->samples > 1) {   // no shader reads the coarse depth of several samples, so the zeros must be in the samples themselves: only leaving the layout writes them there
+            VkImageMemoryBarrier out = b;
+            for (int k = 0; k < 2; k++) {
+                out.oldLayout = k ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                out.newLayout = k ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                out.srcAccessMask = out.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &out);
+            }
+        }
     }
     if (p) { p->n++; p->fills++; p->bytes += i->alloc; }
     return 0;
@@ -12788,7 +12900,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
     if (layer >= (img->layers ? img->layers : 1) || !w || !h || x > lw || w > lw-x || y > lh || h > lh-y
         || row_bytes < tight || row_bytes % bpp || off > b->size || (uint64_t)(rows-1)*row_bytes+tight > b->size-off) return -1;
     if (!w || !h || (uint64_t)x + w > lw || (uint64_t)y + h > lh) { nvlog("copy_image_to_buffer: out of bounds (level %u is %ux%u)", level, lw, lh); return -1; }
-    if ((VkImageLayout)img->layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+    if (!nvmtl_ms_depth(img) && (VkImageLayout)img->layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
             VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -13824,7 +13936,7 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
                         (VkImage)dst->img, VK_IMAGE_LAYOUT_GENERAL, count, regions);
         img_to(c, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        dst->layout = src->layout;
+        if (!nvmtl_ms_depth(src)) dst->layout = src->layout;
         return 0;
     }
     if (nvmtl_copy_full_barrier() || src->samples > 1 || dst->samples > 1) {

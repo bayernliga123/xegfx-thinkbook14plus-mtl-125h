@@ -211,6 +211,27 @@ BOOL nvmtl_compute_render_pso_key(MTLRenderPipelineDescriptor *d, NVMTLFunction 
                                   const void *rt_, const void *vin_, uint32_t samples, uint32_t a8mask,
                                   const void *td_, uint8_t out_key[32]);
 BOOL nvmtl_compute_compute_pso_key(NVMTLFunction *f, uint8_t out_key[32]);
+// NVMTLRecipe.m. Its thread builds pipelines with a mode set: RCP_KEY stops when the key is known, RCP_SKIP also when the store has the
+// pipeline, RCP_PLAIN builds. Such a build is no compile of the program: not noted, not counted, not kept in the RAM cache.
+enum { RCP_NONE = 0, RCP_KEY, RCP_SKIP, RCP_PLAIN };
+typedef struct { uint8_t mode; BOOL have, stored; uint8_t key[32]; } nvmtl_rcp_state;
+extern _Thread_local nvmtl_rcp_state tl_rcp;
+extern _Atomic int g_rcp_fg;
+extern _Atomic unsigned g_rcp_fg_count;
+extern _Atomic uint64_t g_rcp_fg_last;
+static inline int nvmtl_rcp_fg_begin(void) {
+    if (tl_rcp.mode) return 0;
+    atomic_fetch_add_explicit(&g_rcp_fg, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_rcp_fg_count, 1, memory_order_relaxed);
+    return 1;
+}
+static inline void nvmtl_rcp_fg_end(const int *on) {
+    if (!*on) return;
+    atomic_store_explicit(&g_rcp_fg_last, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_rcp_fg, 1, memory_order_relaxed);
+}
+// From here to the end of the block the program waits for a compile: nothing is started ahead of time meanwhile.
+#define NVMTL_COMPILE_OF_PROGRAM __attribute__((cleanup(nvmtl_rcp_fg_end), unused)) const int rcp_fg_here = nvmtl_rcp_fg_begin()
+BOOL nvmtl_fn_must_link(NVMTLFunction *fn);
 BOOL nvmtl_compute_compute_pso_key_ex(NVMTLFunction *f, MTLLinkedFunctions *lf, NSArray *dylibs, uint8_t out_key[32]);
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);

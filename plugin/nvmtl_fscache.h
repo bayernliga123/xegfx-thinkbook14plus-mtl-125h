@@ -355,6 +355,8 @@ void nvmtl_fsc_inflight_end(nvmtl_fsc_inflight_t *tbl,
                             nvmtl_fsc_inflight_token_t *token,
                             int result_rc,
                             void *result_ptr);
+/* After an exception: ends what the calling thread still owns, as failed, so that nobody waits for it for ever. */
+void nvmtl_fsc_inflight_drop_mine(nvmtl_fsc_inflight_t *tbl);
 
 /* ============================================================================
  * Standalone Archive Builder & Mmap Reader (MTLBinaryArchive / Prewarm)
