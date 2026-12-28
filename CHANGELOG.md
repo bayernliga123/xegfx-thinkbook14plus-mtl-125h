@@ -1,5 +1,71 @@
 # Changelog
 
+## ThinkBook r105 — XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27, NVMTLDriver r105
+
+Installed on the laptop on 2026-12-28. This entry covers everything since r84. The [README](README.md#test-results) says what was measured on this version.
+
+**Kernel panics.** The laptop had five between 2026-12-24 and 2026-12-27.
+
+| Panic | Cause | State |
+|---|---|---|
+| 12-24 23:27 | Send queue of the Wi-Fi kext, which is not in this repository | Fixed there |
+| 12-25 05:05 and 08:13 | Both in a stackshot that `sandboxd` asked for | Unknown |
+| 12-27 10:36 | Packaging error in a local build: `libvulkan_intel.dylib` looked for libdrm under a home directory, WindowServer died at every start and the IOGraphics power watchdog fired | Fixed: the packaging refuses such paths, and XeGfxIntelFB 0.9.54 registers its source in `enableController()` |
+| 12-27 23:01 | Most likely the reader lists of RCU and SRCU, see XeGfx 0.0.66 | Fixed, not proven to be this panic |
+
+### XeGfx 0.0.62 to 0.0.67
+
+- 0.0.62: a request for a buffer of 1 GB or more could stop WindowServer for 40 seconds. Lists of more than 64 segments now use `XgSegMemory`, which finds a segment by binary search.
+- 0.0.63: quitting an app while the GPU still worked for it kept one CPU core at 100% until that work was done. `signal_pending()` now reports the signal.
+- 0.0.64: fixes from Linux: `4cd3c5bdf167`, `d2da6696e0c4`, `1e33f0de5fdc`, `936b73feab5c`, `bd46cece51a3`, `6ca87397aeeb`, `4fe2bd195435`, `eed3de2acf6a`, `2b56757a9a74`, `914a76a9f083`, `a36b5f39809d`, `8f8c07d1eeaa`, `2b95a7db6e0f`, `4d6c45910319`, `e5b93bd6fdb9`.
+- 0.0.65: new apps could hang until the next restart. When the clone handler of a `/dev/dri` node returned an error, XNU's devfs kept that node blocked for every process. The kext no longer refuses the lookup.
+- 0.0.66: `shim/include/sys/pcpu.h` gave RCU and SRCU the same per-CPU reader list. Each has its own now. The upstream shim had the same code on 2026-12-27.
+- 0.0.66: a callout can be drained with preemption off, and a call by number keeps its process's descriptor table (both from [rodgod-rr/XeGfx-intel-drivers](https://github.com/rodgod-rr/XeGfx-intel-drivers)).
+- 0.0.67: `i915_request_wait` returns only after its waker is done with the thread. A GPU reset no longer waits forever for a disabled tasklet (FreeBSD `f739d9f46c24`). Shadows of dead threads are reclaimed. Linux `236c9d89ca54` and `ebe162db6558`.
+- 0.0.67: two more fixes from rodgod-rr/XeGfx-intel-drivers: `xg_vm` waits for memory without its lock, and `XG_THREAD_ABORTSAFE` has XNU's value.
+- 0.0.67: the binary no longer contains paths of the build machine. 0.0.66 had 253.
+
+### XeGfxIntelFB 0.9.48 to 0.9.61
+
+- 0.9.51: after a sleep with dark wakes the screen could stay black with only the cursor. HDMI power changes now follow the order IOGraphics expects.
+- 0.9.52: a crash guard refuses one start only. It still gives the console area to `IONDRVFramebuffer`, so the next start has a picture. `-xeintelfboff` does the same.
+- 0.9.55 to 0.9.58: HDMI above 340 MHz asks the display whether scrambling is still on and repairs the link by itself. The last picture stays while the link restarts. The kext keeps its last 32 HDMI events; `tools/hdmi-events.py` prints them without `sudo`.
+- 0.9.59: the HDMI timer runs only while macOS wants vblank interrupts. The kext checks the panel link after a wake and only reports it (`XIFBEdpWake`).
+- 0.9.61: HDMI modes at 59.94 and 23.976 Hz, DVI displays and the HDMI Forum block. The kext reads the EDID again after a short unplug pulse. An EDID block with a wrong checksum no longer costs the other blocks.
+- 0.9.61: the kext can offer the refresh rates from the panel's EDID, but shows one rate until a trial was confirmed. This has only run in host tests.
+- 0.9.61 contains HDR10 code that is compiled out (`XIFB_HDR`), because XeGfxAccel cannot draw HDR frames yet.
+
+### XeGfxAccel 0.9.23 to 0.9.27
+
+- 0.9.25: the last frame of a movement is no longer dropped when the GPU is late. Single short jobs on battery no longer raise the GPU clock.
+- 0.9.26: a frame is reported as done when it is on the screen, so WindowServer uses three buffers instead of waiting for the one being shown. `debug.nvaccel_xeflip_pipe=1` goes back to the old way.
+- 0.9.27: a refused frame waits for the frame before it. GPU marks survive mode changes and sleep. The kext measures the refresh rate itself if the display driver does not publish it. `debug.nvaccel_drrs_set` is gone.
+
+### NVMTLDriver r87 to r105
+
+- Protected video in Chrome (Widevine L3) no longer leaves an HDMI display black.
+- OpenGL apps no longer freeze while a surface is marked as in use.
+- Argument buffers with arrays of textures, pointers and samplers work. MPSGraph `matmul`, `cumulativeSum`, `sort` and `argsort` give correct results.
+- Shader stages: tessellation, mesh shaders, raster order groups, barycentric coordinates and 32-wide SIMD groups work.
+- Also new: several viewports, 3D textures with mip levels, dynamic libraries, and patches and meshes in indirect command buffers.
+- Of the image analysis functions of macOS (Vision), the 24 tested ones run on the GPU. An older local build could hang the GPU in face detection.
+- Separate depth and stencil textures are drawn correctly, also multisampled. Before this, some format pairs lost their stencil texture.
+- IOSurface memory and private textures are listed only with the command buffers that use them. A test with 1,500 live surfaces and 20 in use went from 9.92 to 1.09 million CPU instructions and from 2.40 to 0.24 ms of kernel time per command buffer.
+- Small textures reuse memory and always start as zeros.
+- The shared shader store locks one record at a time. macOS had stopped widgets that were suspended while they held the lock. A store that is more than half full is no longer emptied.
+
+### Translator, Mesa and video
+
+- Translator: see [FORK.md](translator/FORK.md) for the list of changes.
+- Mesa: 16 wrong-code errors in NIR and the Intel compiler are repaired here, and fixes from later Mesa versions are included. None of our repairs has been sent to Mesa yet. See the [patch notes](userland/patches-fork/README.md).
+- `libxevdec`: a VP9 or AV1 stream that changes its picture size keeps playing when the app keeps its session. Before this, 20 of 30 and 10 of 20 frames were lost in two test streams.
+
+### Scripts and tests
+
+- `config/desktop-on.sh`: the crash guard counts every start of WindowServer and ends a hung `loginwindow`. Three later repairs are not on the laptop yet: the script survives the end of Terminal, a slow start does not count as a crash, and the guard keeps trying until the GPU path is off.
+- New: `tools/run-host-tests.sh` runs the 45 host tests. They need neither a GPU nor `sudo`. `tools/metal/` has 42 test programs for the Metal driver.
+- The translator's integration tests were run again: 187 pass and 36 fail. `translator/FORK.md` lists them.
+
 ## ThinkBook r84 — XeGfx 0.0.61, XeGfxIntelFB 0.9.48, NVMTLDriver r80, native video decoder
 
 Running on the laptop unless an entry says otherwise.

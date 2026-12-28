@@ -20,3 +20,6 @@ build-r*/
 target/
 translator/wrapper/target/
 translator/translator/target/
+kexts/tests/test_hdmi_r45
+kexts/tests/test_xeflip_opt_c
+kexts/tests/test_xeflip_opt_cxx
