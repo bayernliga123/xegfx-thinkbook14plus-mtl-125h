@@ -1224,7 +1224,10 @@ static BOOL xevdec_format_requires_reopen(XeVDecState *s, CMFormatDescriptionRef
     if (CMFormatDescriptionGetMediaSubType(curFmt) != s->codecType) return YES;
     CMVideoDimensions oldDim = CMVideoFormatDescriptionGetDimensions(s->fmtDesc);
     CMVideoDimensions newDim = CMVideoFormatDescriptionGetDimensions(curFmt);
-    if (oldDim.width != newDim.width || oldDim.height != newDim.height) return YES;
+    /* VP9 and AV1 pictures may refer to pictures of another size: Chromium makes a new format description for every coded
+     * size, and a new decoder would lose the references until the next key frame. */
+    if (s->avCodecId != AV_CODEC_ID_VP9 && s->avCodecId != AV_CODEC_ID_AV1 &&
+        (oldDim.width != newDim.width || oldDim.height != newDim.height)) return YES;
     int32_t oldBitDepth = 8, newBitDepth = 8;
     BOOL oldChroma420 = YES, newChroma420 = YES;
     BOOL oldFullRange = NO, newFullRange = NO;
@@ -4052,10 +4055,7 @@ static OSStatus xevdec_xpc_vp9_create(void *unused, CFAllocatorRef allocator, VT
     return xevdec_create_common(allocator, NVMTL_XPC_RELAY_FOURCC_VP9, AV_CODEC_ID_VP9, outInstance);
 }
 
-/* Note: VideoToolbox's factory signature is (CFAllocatorRef allocator, VTVideoDecoderRef *out) OR
- * (CFAllocatorRef allocator, CFDictionaryRef/void *arg, VTVideoDecoderRef *out)?
- * WAIT: Look back at AV1Decoder_CreateInstance (0x108cf9: movq %rdx, %rbx; movq %rsi, %r14; movq %r14, %rdi -> CMDerivedObjectCreate; movq %rdi, (%rbx))!
- * %rdi = unused/type, %rsi = CFAllocatorRef allocator, %rdx = VTVideoDecoderRef *outInstance!! */
+/* VideoToolbox calls the factory as (void *unused, CFAllocatorRef allocator, VTVideoDecoderRef *outInstance). */
 __attribute__((visibility("default")))
 OSStatus XeVDecH264_CreateInstance(void *unused, CFAllocatorRef allocator, VTVideoDecoderRef *outInstance) {
     (void)unused;
