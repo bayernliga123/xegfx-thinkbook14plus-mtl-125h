@@ -41,6 +41,11 @@ static xg_lck_grp_t *xg_lck_grp;
  *  - If all XG_TD_SLOTS are ever occupied, the oldest idle non-kthread slot is reclaimed instead of panicking.
  * Shadows (struct thread *) are recycled, never freed, so concurrent tdfind()/proc0 readers never hit UAF.
  */
+/*
+ * Safety limits, not sizes to tune. A call through the device file or from another kext gives its shadow back at the end while more
+ * than XG_TD_SOFT_LIM are live (below that they are kept, which is faster), so any number of threads and processes can come and go;
+ * XG_TD_SLOTS only bounds how many are inside the driver at the same moment, out of all the threads XNU allows (kern.num_threads).
+ */
 #define XG_TD_BITS		14
 #define XG_TD_SLOTS		(1u << XG_TD_BITS)
 #define XG_TD_BUCKET_BITS	12
@@ -53,9 +58,12 @@ struct xg_td_slot {
 	struct thread		*td;
 	struct xg_td_slot	*next;
 	unsigned long long	last_seq;
+	void			*stale_task;
 	uint32_t		fd_depth;
 	uint8_t			in_table;
 	uint8_t			is_user;
+	uint8_t			pinned;
+	uint8_t			recycle_pending;	/* XG_TD_PENDING, XG_TD_RECYCLING or 0 */
 };
 
 struct xg_td_bucket {
@@ -63,12 +71,15 @@ struct xg_td_bucket {
 	struct xg_td_slot	*head;
 };
 
+#define XG_TD_PENDING	1	/* the shadow still carries a dead thread's registration */
+#define XG_TD_RECYCLING	2	/* its new owner is replacing that now: not reclaimable */
 static struct xg_td_slot xg_td[XG_TD_SLOTS];
 static struct xg_td_bucket xg_td_buckets[XG_TD_BUCKETS];
 static struct xg_td_slot *xg_td_free_head;
 static volatile u_int xg_td_pool_lock;
-static u_int xg_td_allocated;
+static volatile u_int xg_td_allocated;
 static volatile u_int xg_td_live_count;
+static volatile u_int xg_td_reclaimed;
 static volatile u_int xg_td_evict_cursor;
 static volatile uint64_t xg_td_seq;
 static lwpid_t xg_next_tid = 100000;
@@ -129,7 +140,7 @@ xg_td_slot_reclaimable(const struct xg_td_slot *s, bool user_only)
 {
 	struct thread *td;
 
-	if (!s->in_table || s->key == NULL || s->fd_depth != 0)
+	if (!s->in_table || s->key == NULL || s->fd_depth != 0 || s->pinned || s->recycle_pending == XG_TD_RECYCLING)
 		return (false);
 	if (user_only && !s->is_user)
 		return (false);
@@ -138,18 +149,22 @@ xg_td_slot_reclaimable(const struct xg_td_slot *s, bool user_only)
 		return (false);
 	if ((td->td_pflags & TDP_KTHREAD) != 0)
 		return (false);
-	if (td->td_critnest != 0 || td->td_md.md_spinlock_count != 0)
+	if (td->td_critnest != 0 || td->td_md.md_spinlock_count != 0 || td->td_pinned != 0)
 		return (false);
 	return (true);
 }
 
-/* Reclaim the oldest idle non-kthread slot when all XG_TD_SLOTS are allocated and the free list is empty. */
+/* Reclaim the oldest idle unpinned slot when all XG_TD_SLOTS are allocated and the free list is empty.
+ * Pass 0 prefers user slots with fd_depth == 0; Pass 1 falls back to non-user unpinned slots.
+ * shortcut: XNU exposes no safe kext KPI to test whether an unreferenced thread_t exited; non-shim external
+ * threads sleeping outside xg_fd remain reclaimable in Pass 1 if all 16384 slots fill with no user slots left. */
 static struct xg_td_slot *
 xg_td_reclaim_idle(void)
 {
 	for (int pass = 0; pass < 2; pass++) {
 		bool user_only = (pass == 0);
-		for (int attempt = 0; attempt < 8; attempt++) {
+		/* all callers want the same oldest slot: one that loses it to another takes the next, however many they are */
+		for (;;) {
 			struct xg_td_slot *best = NULL;
 			unsigned long long best_seq = ~0ULL;
 			u_int start = atomic_fetchadd_int(&xg_td_evict_cursor, 64) & (XG_TD_SLOTS - 1);
@@ -172,7 +187,8 @@ xg_td_reclaim_idle(void)
 			int en = ml_set_interrupts_enabled(0);
 			xg_spin_lock(&bk->lock);
 			bool taken = false;
-			if (best->in_table && best->key == ckey && xg_td_slot_reclaimable(best, user_only)) {
+			/* used since the scan: its thread may be in the driver again without the guard of the device file */
+			if (best->in_table && best->key == ckey && best->last_seq == best_seq && xg_td_slot_reclaimable(best, user_only)) {
 				struct xg_td_slot **pp;
 				for (pp = &bk->head; *pp != NULL; pp = &(*pp)->next) {
 					if (*pp == best) {
@@ -180,10 +196,12 @@ xg_td_reclaim_idle(void)
 						best->next = NULL;
 						best->in_table = 0;
 						best->is_user = 0;
+						best->pinned = 0;
 						best->fd_depth = 0;
 						best->xtid = 0;
 						atomic_store_rel_ptr((volatile uintptr_t *)&best->key, 0);
 						atomic_subtract_int(&xg_td_live_count, 1);
+						atomic_add_int(&xg_td_reclaimed, 1);
 						taken = true;
 						break;
 					}
@@ -232,6 +250,26 @@ xg_in_atomic(void)
 	return (atomic);
 }
 
+/* Finish handing a shadow to its new thread, or leave it pending for a later curthread. */
+static void
+xg_td_recycle(struct xg_td_bucket *bk, void *k, struct thread *td, void *stale_ts)
+{
+	bool done = xg_sched_td_finish_recycle(td, stale_ts);
+	struct xg_td_slot *s;
+	int en;
+
+	en = ml_set_interrupts_enabled(0);
+	xg_spin_lock(&bk->lock);
+	for (s = bk->head; s != NULL; s = s->next) {
+		if (s->key == k) {
+			s->recycle_pending = done ? 0 : XG_TD_PENDING;
+			break;
+		}
+	}
+	xg_spin_unlock(&bk->lock);
+	ml_set_interrupts_enabled(en);
+}
+
 struct thread *
 xg_curthread(void)
 {
@@ -240,7 +278,9 @@ xg_curthread(void)
 	struct xg_td_bucket *bk = &xg_td_buckets[xg_td_bucket_of(k)];
 	struct xg_td_slot *s, *cand = NULL;
 	struct thread *td = NULL;
-	bool recycled_existing = false;
+	void *stale_ts = NULL;
+	void *overflow_ts = NULL;
+	bool do_recycle = false;
 	bool reclaimed_victim = false;
 	int en;
 
@@ -251,37 +291,64 @@ xg_curthread(void)
 			td = s->td;
 			/* Relaxed timestamp read avoids global cacheline bounce on every curthread() */
 			s->last_seq = xg_td_seq;
-			if (s->xtid != xtid) {
+			if (__predict_false(s->xtid != xtid)) {
 				/* XNU reused this thread_t address for a brand-new thread */
+				lwpid_t ntid = atomic_fetchadd_int((volatile u_int *)&xg_next_tid, 1);
+				void *dead_ts;
+
 				s->xtid = xtid;
 				s->fd_depth = 0;
 				s->is_user = 0;
-				recycled_existing = true;
+				s->pinned = 0;
+				dead_ts = xg_sched_td_reset_nosleep(td, (int)ntid);
+				if (dead_ts != NULL) {
+					if (s->stale_task == NULL)
+						s->stale_task = dead_ts;
+					else
+						overflow_ts = dead_ts;
+				}
+				if (en && td->td_critnest == 0 && td->td_md.md_spinlock_count == 0) {
+					s->recycle_pending = XG_TD_RECYCLING;
+					stale_ts = s->stale_task;
+					s->stale_task = NULL;
+					do_recycle = true;
+				} else {
+					s->recycle_pending = XG_TD_PENDING;
+				}
+			} else if (__predict_false(s->recycle_pending == XG_TD_PENDING)) {
+				if (en && td->td_critnest == 0 && td->td_md.md_spinlock_count == 0) {
+					s->recycle_pending = XG_TD_RECYCLING;
+					stale_ts = s->stale_task;
+					s->stale_task = NULL;
+					do_recycle = true;
+				}
 			}
 			break;
 		}
 	}
 	xg_spin_unlock(&bk->lock);
 	ml_set_interrupts_enabled(en);
+	if (__predict_false(overflow_ts != NULL))
+		xg_sched_td_defer_put(overflow_ts);
 	if (td != NULL) {
-		if (recycled_existing) {
-			lwpid_t ntid = atomic_fetchadd_int((volatile u_int *)&xg_next_tid, 1);
-			if (ml_get_interrupts_enabled() && td->td_critnest == 0)
-				xg_sched_td_recycle(td, (int)ntid);
-			else
-				xg_sched_td_reset_nosleep(td, (int)ntid);
-		}
+		if (__predict_false(do_recycle))
+			xg_td_recycle(bk, k, td, stale_ts);
 		return (td);
 	}
 
 	/* First FreeBSD-side call on this XNU thread: reuse a free slot, allocate a new one, or reclaim an idle slot */
 	cand = xg_td_free_pop();
-	if (cand == NULL) {
+	if (cand != NULL) {
+		if (cand->recycle_pending)
+			reclaimed_victim = true;
+	} else {
 		u_int idx = XG_TD_SLOTS;
 		en = ml_set_interrupts_enabled(0);
 		xg_spin_lock(&xg_td_pool_lock);
-		if (xg_td_allocated < XG_TD_SLOTS)
-			idx = xg_td_allocated++;
+		if (xg_td_allocated < XG_TD_SLOTS) {
+			idx = xg_td_allocated;
+			atomic_store_rel_int(&xg_td_allocated, idx + 1);
+		}
 		xg_spin_unlock(&xg_td_pool_lock);
 		ml_set_interrupts_enabled(en);
 		if (idx < XG_TD_SLOTS) {
@@ -321,6 +388,12 @@ xg_curthread(void)
 			td = s->td;
 			s->xtid = xtid;
 			s->last_seq = (unsigned long long)atomic_fetchadd_64(&xg_td_seq, 1);
+			if (s->recycle_pending == XG_TD_PENDING && en && td->td_critnest == 0 && td->td_md.md_spinlock_count == 0) {
+				s->recycle_pending = XG_TD_RECYCLING;
+				stale_ts = s->stale_task;
+				s->stale_task = NULL;
+				do_recycle = true;
+			}
 			break;
 		}
 	}
@@ -328,7 +401,26 @@ xg_curthread(void)
 		cand->xtid = xtid;
 		cand->fd_depth = 0;
 		cand->is_user = 0;
+		cand->pinned = 0;
 		cand->in_table = 1;
+		if (reclaimed_victim) {
+			lwpid_t ntid = atomic_fetchadd_int((volatile u_int *)&xg_next_tid, 1);
+			void *dead_ts = xg_sched_td_reset_nosleep(td, (int)ntid);
+			if (dead_ts != NULL) {
+				if (cand->stale_task == NULL)
+					cand->stale_task = dead_ts;
+				else
+					overflow_ts = dead_ts;
+			}
+			if (en && td->td_critnest == 0 && td->td_md.md_spinlock_count == 0) {
+				cand->recycle_pending = XG_TD_RECYCLING;
+				stale_ts = cand->stale_task;
+				cand->stale_task = NULL;
+				do_recycle = true;
+			} else {
+				cand->recycle_pending = XG_TD_PENDING;
+			}
+		}
 		cand->last_seq = (unsigned long long)atomic_fetchadd_64(&xg_td_seq, 1);
 		atomic_store_rel_ptr((volatile uintptr_t *)&cand->key, (uintptr_t)k);
 		cand->next = bk->head;
@@ -338,32 +430,34 @@ xg_curthread(void)
 	}
 	xg_spin_unlock(&bk->lock);
 	ml_set_interrupts_enabled(en);
+	if (__predict_false(overflow_ts != NULL))
+		xg_sched_td_defer_put(overflow_ts);
 
 	if (cand != NULL) {
-		if (reclaimed_victim && ml_get_interrupts_enabled())
-			xg_sched_td_cleanup(cand->td);
+		if (reclaimed_victim)	/* its next owner cleans it up */
+			cand->recycle_pending = XG_TD_PENDING;
 		xg_td_free_push(cand);
+		if (__predict_false(do_recycle))
+			xg_td_recycle(bk, k, td, stale_ts);
 		return (td);
 	}
 	if (reclaimed_victim) {
-		lwpid_t ntid = atomic_fetchadd_int((volatile u_int *)&xg_next_tid, 1);
-		if (ml_get_interrupts_enabled() && td->td_critnest == 0)
-			xg_sched_td_recycle(td, (int)ntid);
-		else
-			xg_sched_td_reset_nosleep(td, (int)ntid);
+		if (do_recycle)
+			xg_td_recycle(bk, k, td, stale_ts);
 	} else {
 		xg_sched_td_register(td);	/* tid lookup (tdfind) and proc0's thread list */
 	}
 	return (td);
 }
 
-/* Detach and recycle current thread's shadow slot (called at kthread_exit after td cleanup). */
+/* Detach and recycle current thread's shadow slot (called at kthread_exit / worker exit after td cleanup). */
 void
 xg_td_detach_current(void)
 {
 	void *k = current_thread();
 	struct xg_td_bucket *bk = &xg_td_buckets[xg_td_bucket_of(k)];
 	struct xg_td_slot **pp, *s = NULL;
+	void *stale = NULL;
 	int en;
 
 	en = ml_set_interrupts_enabled(0);
@@ -375,6 +469,11 @@ xg_td_detach_current(void)
 			s->next = NULL;
 			s->in_table = 0;
 			s->is_user = 0;
+			s->pinned = 0;
+			/* a pending recycle can register td again after its cleanup: then the next owner refiles it */
+			s->recycle_pending = s->td->td_hash.le_prev != NULL ? XG_TD_PENDING : 0;
+			stale = s->stale_task;
+			s->stale_task = NULL;
 			s->fd_depth = 0;
 			s->xtid = 0;
 			atomic_store_rel_ptr((volatile uintptr_t *)&s->key, 0);
@@ -384,8 +483,46 @@ xg_td_detach_current(void)
 	}
 	xg_spin_unlock(&bk->lock);
 	ml_set_interrupts_enabled(en);
+	xg_sched_td_defer_put(stale);
 	if (s != NULL)
 		xg_td_free_push(s);
+}
+
+/* Mark current shim-created thread's shadow slot non-reclaimable until it detaches on exit. */
+void
+xg_td_pin_current(void)
+{
+	void *k = current_thread();
+	struct xg_td_bucket *bk = &xg_td_buckets[xg_td_bucket_of(k)];
+	struct xg_td_slot *s;
+	int en;
+
+	for (;;) {
+		(void)xg_curthread();
+		en = ml_set_interrupts_enabled(0);
+		xg_spin_lock(&bk->lock);
+		for (s = bk->head; s != NULL; s = s->next) {
+			if (s->key == k) {
+				s->pinned = 1;
+				xg_spin_unlock(&bk->lock);
+				ml_set_interrupts_enabled(en);
+				return;
+			}
+		}
+		xg_spin_unlock(&bk->lock);
+		ml_set_interrupts_enabled(en);
+	}
+}
+
+/* for debug.xegfx_td: live, allocated and reclaimed thread shadows */
+void
+xg_td_diag(char *buf, unsigned long len)
+{
+	snprintf(buf, len, "live %u allocated %u reclaimed %u max %u",
+	    atomic_load_acq_int(&xg_td_live_count),
+	    atomic_load_acq_int(&xg_td_allocated),
+	    atomic_load_acq_int(&xg_td_reclaimed),
+	    XG_TD_SLOTS);
 }
 
 /* Track userland boundary calls (xg_fd.cpp) so exited/short-lived user threads recycle cleanly. */
@@ -399,15 +536,16 @@ xg_td_user_enter(void)
 	bool found = false;
 	int en;
 
+	xg_sched_td_drain_stale();
 	/* Fast single-lookup path when the user thread already has a valid shadow slot */
 	en = ml_set_interrupts_enabled(0);
 	xg_spin_lock(&bk->lock);
 	for (s = bk->head; s != NULL; s = s->next) {
 		if (s->key == k) {
-			if (s->xtid == xtid) {
+			if (s->xtid == xtid && !s->recycle_pending) {
 				s->is_user = 1;
 				s->fd_depth++;
-				s->last_seq = ++xg_td_seq;
+				s->last_seq = (unsigned long long)atomic_fetchadd_64(&xg_td_seq, 1);
 				found = true;
 			}
 			break;
@@ -415,22 +553,24 @@ xg_td_user_enter(void)
 	}
 	xg_spin_unlock(&bk->lock);
 	ml_set_interrupts_enabled(en);
-	if (found)
-		return;
-
-	(void)xg_curthread();
-	en = ml_set_interrupts_enabled(0);
-	xg_spin_lock(&bk->lock);
-	for (s = bk->head; s != NULL; s = s->next) {
-		if (s->key == k) {
-			s->is_user = 1;
-			s->fd_depth++;
-			s->last_seq = ++xg_td_seq;
-			break;
+	while (!found) {	/* with every slot taken, a new one can be reclaimed before it is marked */
+		(void)xg_curthread();
+		en = ml_set_interrupts_enabled(0);
+		xg_spin_lock(&bk->lock);
+		for (s = bk->head; s != NULL; s = s->next) {
+			if (s->key == k) {
+				s->is_user = 1;
+				s->fd_depth++;
+				s->last_seq = (unsigned long long)atomic_fetchadd_64(&xg_td_seq, 1);
+				found = true;
+				break;
+			}
 		}
+		xg_spin_unlock(&bk->lock);
+		ml_set_interrupts_enabled(en);
 	}
-	xg_spin_unlock(&bk->lock);
-	ml_set_interrupts_enabled(en);
+	/* fd_depth keeps the slot ours; an interruption an earlier call swallowed must not end this one's waits */
+	xg_sched_td_clear_intr(s->td);
 }
 
 void
@@ -448,15 +588,16 @@ xg_td_user_leave(void)
 	xg_spin_lock(&bk->lock);
 	for (s = bk->head; s != NULL; s = s->next) {
 		if (s->key == k) {
-			if (s->fd_depth > 0)
-				s->fd_depth--;
 			s->last_seq = xg_td_seq;
-			if (s->fd_depth == 0 && s->is_user && s->td != NULL &&
+			if (s->fd_depth == 1 && s->is_user && !s->pinned && !s->recycle_pending &&
+			    s->stale_task == NULL && s->td != NULL &&
 			    (s->td->td_pflags & TDP_KTHREAD) == 0 &&
 			    s->td->td_critnest == 0 && s->td->td_md.md_spinlock_count == 0 &&
 			    atomic_load_acq_int(&xg_td_live_count) > XG_TD_SOFT_LIM) {
 				td = s->td;
-				should_detach = true;
+				should_detach = true;	/* fd_depth stays 1 until the slot is unlinked, or it could be reclaimed under us */
+			} else if (s->fd_depth > 0) {
+				s->fd_depth--;
 			}
 			break;
 		}
@@ -474,6 +615,7 @@ xg_td_user_leave(void)
 	for (struct xg_td_slot **pp = &bk->head; *pp != NULL; pp = &(*pp)->next) {
 		s = *pp;
 		if (s->key == k && s->xtid == xtid) {
+			s->fd_depth--;
 			if (s->fd_depth == 0 && s->td == td && td->td_lkpi_task == NULL &&
 			    td->td_critnest == 0 && td->td_md.md_spinlock_count == 0) {
 				*pp = s->next;

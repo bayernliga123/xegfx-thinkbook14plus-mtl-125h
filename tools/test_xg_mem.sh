@@ -19,7 +19,7 @@ xcrun clang -O2 -Wall -Wno-sign-conversion -Wno-shorten-64-to-32 -Wno-macro-rede
   -I "$ROOT/shim/fbsd" -I "$SRC/freebsd/sys" -I "$SRC/freebsd/sys/contrib/ck/include" \
   -c "$ROOT/shim/src/fbsd/xg_mem.c" -o "$T/xg_mem.o"
 
-/opt/local/libexec/llvm-20/bin/llvm-objcopy \
+"${OBJCOPY:-/opt/local/libexec/llvm-20/bin/llvm-objcopy}" \
   --redefine-sym _malloc=_xg_fbsd_malloc \
   --redefine-sym _free=_xg_fbsd_free \
   --redefine-sym _realloc=_xg_fbsd_realloc \

@@ -16,7 +16,8 @@ extern "C" {
  * the low bits so fstat on an open fd still names its node (libdrm maps it to card%d/renderD%d through /dev/dri).
  */
 #define XG_FD_NCDEV		1024
-#define XG_FD_NINST		8192	/* 13 instance bits; every stat of a node holds one until devfs reclaims it */
+#define XG_FD_NINST		8191	/* 13 instance bits; every stat of a node holds one until devfs reclaims it */
+#define XG_FD_INST_NONE		8191	/* no instance: the node can be looked up, its open answers ENXIO (see xg_fd_clone) */
 #define XG_FD_INST_FLAG		0x800000
 #define XG_FD_SLOT_BITS		10
 #define XG_FD_INST_MINOR(inst, slot)	(XG_FD_INST_FLAG | (inst) << XG_FD_SLOT_BITS | (slot))
@@ -33,10 +34,11 @@ void	xg_fd_inst_free(int inst);
 int	xg_fd_dev_open(int inst, int fflags);
 int	xg_fd_dev_close(int inst);
 int	xg_fd_dev_ioctl(int inst, unsigned long cmd, void *data, int fflags);
-/* single-lock owner check + file acquire/ioctl/release for xg_fd_remote_ioctl */
-void	*xg_fd_inst_acquire(int inst, int owner_pid);
-int	xg_fd_file_ioctl(void *fp_opaque, unsigned long cmd, void *data, int fflags);
-void	xg_fd_file_release(void *fp_opaque);
+/* single-lock owner check + file acquire/ioctl/release for xg_fd_remote_ioctl. An acquire that gave a file ends with one
+ * of the other two; *tbl is the process's descriptor table, which the call holds for as long. */
+void	*xg_fd_inst_acquire(int inst, int owner_pid, void **tbl);
+int	xg_fd_file_ioctl(void *fp_opaque, void *tbl, unsigned long cmd, void *data, int fflags);
+void	xg_fd_file_release(void *fp_opaque, void *tbl);
 int	xg_fd_dev_rw(int inst, int write, unsigned long long uaddr, unsigned long len, long long *offset,
 	    int nonblock, unsigned long *done);
 int	xg_fd_dev_poll(int inst, int which);

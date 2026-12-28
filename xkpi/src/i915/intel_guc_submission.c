@@ -2768,6 +2768,7 @@ static int guc_context_policy_init_v70(struct intel_context *ce, bool loop)
 	u32 slpc_ctx_freq_req = 0;
 	unsigned long flags;
 	int ret;
+	u8 prio;
 
 	/* NB: For both of these, zero means disabled. */
 	GEM_BUG_ON(overflows_type(engine->props.timeslice_duration_ms * 1000,
@@ -2780,9 +2781,15 @@ static int guc_context_policy_init_v70(struct intel_context *ce, bool loop)
 	if (ce->flags & BIT(CONTEXT_LOW_LATENCY))
 		slpc_ctx_freq_req |= SLPC_CTX_FREQ_REQ_IS_COMPUTE;
 
+	/* Clear before sending: a guc_context_set_prio() that fails during the send sets it again. */
+	spin_lock_irqsave(&ce->guc_state.lock, flags);
+	prio = ce->guc_state.prio;
+	clr_context_policy_required(ce);
+	spin_unlock_irqrestore(&ce->guc_state.lock, flags);
+
 	__guc_context_policy_start_klv(&policy, ce->guc_id.id);
 
-	__guc_context_policy_add_priority(&policy, ce->guc_state.prio);
+	__guc_context_policy_add_priority(&policy, prio);
 	__guc_context_policy_add_execution_quantum(&policy, execution_quantum);
 	__guc_context_policy_add_preemption_timeout(&policy, preemption_timeout);
 	__guc_context_policy_add_slpc_ctx_freq_req(&policy, slpc_ctx_freq_req);
@@ -2793,10 +2800,8 @@ static int guc_context_policy_init_v70(struct intel_context *ce, bool loop)
 	ret = __guc_context_set_context_policies(guc, &policy, loop);
 
 	spin_lock_irqsave(&ce->guc_state.lock, flags);
-	if (ret != 0)
+	if (ret != 0 || ce->guc_state.prio != prio)
 		set_context_policy_required(ce);
-	else
-		clr_context_policy_required(ce);
 	spin_unlock_irqrestore(&ce->guc_state.lock, flags);
 
 	return ret;
@@ -5136,6 +5141,18 @@ int intel_guc_deregister_done_process_msg(struct intel_guc *guc,
 	if (unlikely(!ce))
 		return -EPROTO;
 
+	/*
+	 * A deregister H2G is only ever sent for a context that has been put in
+	 * one of these two states first, so anything else means this G2H does
+	 * not correspond to an outstanding request of ours.
+	 */
+	if (unlikely(!context_wait_for_deregister_to_register(ce) &&
+		     !context_destroyed(ce))) {
+		guc_err(guc, "Unexpected deregister done, ctx_id %u sched_state 0x%x\n",
+			ctx_id, ce->guc_state.sched_state);
+		return -EPROTO;
+	}
+
 	trace_intel_context_deregister_done(ce);
 
 #ifdef CONFIG_DRM_I915_SELFTEST
@@ -5372,10 +5389,16 @@ struct intel_engine_cs *
 intel_guc_lookup_engine(struct intel_guc *guc, u8 guc_class, u8 instance)
 {
 	struct intel_gt *gt = guc_to_gt(guc);
-	u8 engine_class = guc_class_to_engine_class(guc_class);
+	u8 engine_class;
 
-	/* Class index is checked in class converter */
-	GEM_BUG_ON(instance > MAX_ENGINE_INSTANCE);
+	/*
+	 * Both indices come from the GuC, so range check them here rather than
+	 * relying on the debug-only assertions in the class converter.
+	 */
+	if (guc_class > GUC_LAST_ENGINE_CLASS || instance > MAX_ENGINE_INSTANCE)
+		return NULL;
+
+	engine_class = guc_class_to_engine_class(guc_class);
 
 	return gt->engine_class[engine_class][instance];
 }

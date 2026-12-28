@@ -53,12 +53,23 @@ void xg_test_ww_destroy(void *ww) { ww_mutex_destroy((struct ww_mutex *)ww); }
 int xg_test_ww_lock(void *ww, void *ctx, int catch_sig) {
   return linux_ww_mutex_lock_sub((struct ww_mutex *)ww, (struct ww_acquire_ctx *)ctx, catch_sig);
 }
+int xg_test_ww_contended(void *ww) { return (((struct ww_mutex *)ww)->base.sx.sx_lock & SX_LOCK_EXCLUSIVE_WAITERS) != 0; }
 void xg_test_ww_unlock(void *ww) { linux_ww_mutex_unlock_sub((struct ww_mutex *)ww); }
 extern void linux_ww_init_test_hook(void);
 void xg_test_linux_ww_init(void) { linux_ww_init_test_hook(); }
 EOF
 
 cat > "$T/linux_lock_wrap.c" <<'EOF'
+/* The slow unlock releases with atomic_store_rel_ptr: let the test run another owner right after that store. */
+#include <sys/param.h>
+#include <machine/atomic.h>
+extern void (*xg_test_after_release)(void);
+static inline void xg_test_store_rel(volatile u_long *p, u_long v) {
+  atomic_store_rel_long(p, v);
+  if (xg_test_after_release) xg_test_after_release();
+}
+#undef atomic_store_rel_ptr
+#define atomic_store_rel_ptr(p, v) xg_test_store_rel((volatile u_long *)(p), (u_long)(v))
 #include "linux_lock.c"
 void linux_ww_init_test_hook(void) { linux_ww_init(NULL); }
 EOF
@@ -68,7 +79,7 @@ xcrun clang "${FBSD_CFLAGS[@]}" -c "$ROOT/shim/src/fbsd/xg_task.c" -o "$T/xg_tas
 xcrun clang "${FBSD_CFLAGS[@]}" -Wno-everything -I "$ROOT/xkpi/src/lkpi" -c "$T/linux_lock_wrap.c" -o "$T/linux_lock.o"
 xcrun clang "${FBSD_CFLAGS[@]}" -Wno-everything -c "$T/fbsd_layout.c" -o "$T/fbsd_layout.o"
 
-OBJCOPY=/opt/local/libexec/llvm-20/bin/llvm-objcopy
+OBJCOPY=${OBJCOPY:-/opt/local/libexec/llvm-20/bin/llvm-objcopy}
 "$OBJCOPY" \
   --redefine-sym _panic=_xg_fbsd_panic \
   "$T/xg_lock.o" "$T/xg_lock_renamed.o"

@@ -479,7 +479,7 @@ vmap(struct page **pages, unsigned int count, unsigned long flags, int prot)
 	off = xg_vm_vmap_pa(pa, count, ma);
 	free(pa, M_TEMP);
 	if (off != NULL)
-		vmmap_add(off, ptoa(count));
+		vmmap_add(off, ptoa((vm_offset_t)count));
 	return (off);
 }
 
@@ -498,7 +498,7 @@ linuxkpi_vmap_pfn(unsigned long *pfns, unsigned int count, int prot)
 	off = xg_vm_vmap_pa(pa, count, pgprot2cachemode(prot));
 	free(pa, M_TEMP);
 	if (off != NULL)
-		vmmap_add(off, ptoa(count));
+		vmmap_add(off, ptoa((vm_offset_t)count));
 	return (off);
 }
 

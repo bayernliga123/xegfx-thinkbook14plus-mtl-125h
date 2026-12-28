@@ -233,12 +233,21 @@ finit(struct file *fp, u_int flag, short type, void *data, const struct fileops 
 	atomic_store_rel_ptr((volatile uintptr_t *)&fp->f_ops, (uintptr_t)ops);
 }
 
+extern struct fileops linuxfileops;
+
 int
 _fdrop(struct file *fp, struct thread *td)
 {
 	int error;
 
 	KASSERT(refcount_load(&fp->f_count) == 0, ("fdrop: fp %p count %d", fp, refcount_load(&fp->f_count)));
+	/*
+	 * A device node's mappings end with its last reference, not in d_close: an ioctl still running then can add one.
+	 * Only xg_fd_dev_open() sets f_vnode on a struct file. Takes the map mutex: thread context with no lock held,
+	 * as linux_file_close() below needs anyway.
+	 */
+	if (xg_fd_map_close != NULL && fp->f_ops == &linuxfileops && fp->f_vnode != NULL)
+		xg_fd_map_close(fp);
 	error = fo_close(fp, td);
 	atomic_subtract_int(&xg_fd_openfiles, 1);
 	free(fp, M_XGFD);
@@ -248,12 +257,12 @@ _fdrop(struct file *fp, struct thread *td)
 /*
  * Private descriptor tables, one per XNU pid. XNU gives kexts no way to install a file in a process's own table, so
  * the numbers handed out here mean something only to XeGfx ioctls of the same process. A table is closed when the
- * last device instance its process opened is closed.
+ * last device instance its process opened is closed and no call by number of the process runs any more.
  */
 struct xg_fd_tbl {
 	LIST_ENTRY(xg_fd_tbl) ft_link;
 	int		ft_pid;
-	int		ft_devrefs;
+	int		ft_devrefs;	/* open instances and calls by number */
 	int		ft_nfiles;
 	struct file	**ft_files;
 };
@@ -284,6 +293,20 @@ xg_fd_tbl_get(int fd)
 	if (t == NULL || i >= (u_int)t->ft_nfiles)
 		return (NULL);
 	return (t->ft_files[i]);
+}
+
+/*
+ * An instance or a call by number is done with the table. The last one takes it off the list and gets it, for
+ * xg_fd_tbl_close without the lock.
+ */
+static struct xg_fd_tbl *
+xg_fd_tbl_rele(struct xg_fd_tbl *t)
+{
+	mtx_assert(&xg_fd_mtx, MA_OWNED);
+	if (--t->ft_devrefs != 0)
+		return (NULL);
+	LIST_REMOVE(t, ft_link);
+	return (t);
 }
 
 /* drops every file of a table taken off the list */
@@ -584,6 +607,17 @@ xg_fd_cdev_new(int flags, bool alias, struct xg_fd_cdev **xcp, const char *fmt, 
 	xc = malloc(sizeof(*xc), M_XGFD, M_ZERO | ((flags & MAKEDEV_NOWAIT) != 0 ? M_NOWAIT : M_WAITOK));
 	if (xc == NULL)
 		return (ENOMEM);
+	/*
+	 * Complete before it is listed. xc_gone hides it from lookup and open until its maker has made the XNU node: an
+	 * open before that could drop the only reference and free xc under the maker.
+	 */
+	xc->xc_refs = 1;
+	xc->xc_gone = true;
+	LIST_INIT(&xc->xc_cdev.si_children);
+	xc->xc_vnode.v_type = VCHR;
+	xc->xc_vnode.v_rdev = &xc->xc_cdev;
+	xc->xc_vnode.v_usecount = 1;	/* the cdev's own */
+	xc->xc_vnode.v_holdcnt = 1;
 	xg_fd_lock();
 	error = xg_fd_prep_name(&xc->xc_cdev, fmt, ap);
 	if (error == 0 && !alias) {
@@ -594,8 +628,10 @@ xg_fd_cdev_new(int flags, bool alias, struct xg_fd_cdev **xcp, const char *fmt, 
 		else
 			xg_fd_slots[slot] = xc;
 	}
-	if (error == 0)
+	if (error == 0) {
+		xc->xc_slot = slot;
 		LIST_INSERT_HEAD(&xg_fd_names, xc, xc_all);
+	}
 	xg_fd_unlock();
 	if (error != 0) {
 		/* FreeBSD panics here without MAKEDEV_CHECKNAME; an error is kinder to a running Mac */
@@ -603,15 +639,17 @@ xg_fd_cdev_new(int flags, bool alias, struct xg_fd_cdev **xcp, const char *fmt, 
 		free(xc, M_XGFD);
 		return (error);
 	}
-	xc->xc_slot = slot;
-	xc->xc_refs = 1;
-	LIST_INIT(&xc->xc_cdev.si_children);
-	xc->xc_vnode.v_type = VCHR;
-	xc->xc_vnode.v_rdev = &xc->xc_cdev;
-	xc->xc_vnode.v_usecount = 1;	/* the cdev's own */
-	xc->xc_vnode.v_holdcnt = 1;
 	*xcp = xc;
 	return (0);
+}
+
+/* the node exists and the cdev is filled in: lookups and opens may find it */
+static void
+xg_fd_cdev_publish(struct xg_fd_cdev *xc)
+{
+	xg_fd_lock();
+	xc->xc_gone = false;
+	xg_fd_unlock();
 }
 
 /* undoes xg_fd_cdev_new after the XNU node could not be made */
@@ -673,6 +711,7 @@ xg_fd_make_dev_sv(struct make_dev_args *args1, struct cdev **dres, const char *f
 	dev_lock();
 	LIST_INSERT_HEAD(&args.mda_devsw->d_devs, dev, si_list);
 	dev_unlock();
+	xg_fd_cdev_publish(xc);
 	*dres = dev;
 	return (0);
 }
@@ -719,6 +758,7 @@ make_dev_alias_p(int flags, struct cdev **cdev, struct cdev *pdev, const char *f
 	dev->si_flags |= SI_CHILD;
 	LIST_INSERT_HEAD(&pdev->si_children, dev, si_siblings);
 	dev_unlock();
+	xg_fd_cdev_publish(xc);
 	*cdev = dev;
 	return (0);
 }
@@ -893,6 +933,7 @@ struct xg_fd_inst {
 	int		xi_pid;		/* opener, owner of the private table */
 	struct xg_fd_cdev *xi_cdev;
 	struct file	*xi_fp;
+	struct xg_fd_tbl *xi_tbl;	/* while open: the table it counts in */
 	int		xi_stamp;	/* ticks when a lookup reserved it */
 	u_int		xi_orphans;	/* recycled lookups whose devfs FREE has not come yet */
 };
@@ -907,19 +948,18 @@ static int xg_fd_inst_next;
  */
 static u_int xg_fd_inst_allocs, xg_fd_inst_recycled, xg_fd_nlookup;
 
-static void
-xg_fd_inst_recycle(bool force)
+static u_int
+xg_fd_inst_recycle(int min_age)
 {
+	u_int n = 0;
 	int i, now_ticks;
 
-	if (!force && xg_fd_nlookup < 256)
-		return;
 	now_ticks = ticks;
 	for (i = 0; i < XG_FD_NINST; i++) {
 		struct xg_fd_inst *xi = &xg_fd_insts[i];
 
 		/* the last reference of a cdev being destroyed is freed outside the lock, by the normal path */
-		if (xi->xi_state != XI_LOOKUP || now_ticks - xi->xi_stamp < 5 * hz || xi->xi_cdev->xc_refs <= 1)
+		if (xi->xi_state != XI_LOOKUP || (int)((u_int)now_ticks - (u_int)xi->xi_stamp) < min_age || xi->xi_cdev->xc_refs <= 1)
 			continue;
 		xi->xi_state = XI_FREE;
 		if (xg_fd_nlookup > 0)
@@ -928,14 +968,16 @@ xg_fd_inst_recycle(bool force)
 		xi->xi_cdev->xc_refs--;
 		xi->xi_cdev = NULL;
 		xg_fd_inst_recycled++;
+		n++;
 	}
+	return (n);
 }
 
 int
 xg_fd_inst_alloc(int slot)
 {
 	struct xg_fd_cdev *xc;
-	int i = 0, n;
+	int age, i = 0, n;
 
 	if (slot < 0 || slot >= XG_FD_NCDEV)
 		return (-1);
@@ -950,9 +992,13 @@ xg_fd_inst_alloc(int slot)
 		if (xg_fd_insts[i].xi_state == XI_FREE)
 			break;
 	}
-	if (n == XG_FD_NINST || (++xg_fd_inst_allocs & 255u) == 0)
-		xg_fd_inst_recycle(n == XG_FD_NINST);
-	if (n == XG_FD_NINST) {
+	if (n != XG_FD_NINST) {
+		if ((++xg_fd_inst_allocs & 255u) == 0 && xg_fd_nlookup >= 256)
+			xg_fd_inst_recycle(5 * hz);
+	} else {
+		/* 8191 lookups within 5 s: younger ones go too, oldest first. An open that comes that late gets ENXIO. */
+		for (age = 5 * hz; xg_fd_inst_recycle(age) == 0 && age != 0; age /= 5)
+			;
 		for (n = 0; n < XG_FD_NINST; n++) {
 			i = (xg_fd_inst_next + n) % XG_FD_NINST;
 			if (xg_fd_insts[i].xi_state == XI_FREE)
@@ -1115,6 +1161,7 @@ xg_fd_dev_open(int inst, int fflags)
 		LIST_INSERT_HEAD(&xg_fd_tbls, t, ft_link);
 	}
 	t->ft_devrefs++;
+	xi->xi_tbl = t;
 	xg_fd_unlock();
 	free(nt, M_XGFD);
 	return (0);
@@ -1126,7 +1173,7 @@ xg_fd_dev_close(int inst)
 	struct thread *td = curthread;
 	struct xg_fd_inst *xi;
 	struct xg_fd_cdev *xc;
-	struct xg_fd_tbl *t, *dead = NULL;
+	struct xg_fd_tbl *dead;
 	struct file *fp;
 	int error;
 
@@ -1140,18 +1187,13 @@ xg_fd_dev_close(int inst)
 	}
 	fp = xi->xi_fp;
 	xc = xi->xi_cdev;
-	t = xg_fd_tbl_find(xi->xi_pid);
-	if (t != NULL && --t->ft_devrefs == 0) {
-		LIST_REMOVE(t, ft_link);
-		dead = t;
-	}
+	dead = xg_fd_tbl_rele(xi->xi_tbl);
+	xi->xi_tbl = NULL;
 	xi->xi_fp = NULL;
 	xi->xi_cdev = NULL;
 	xi->xi_state = XI_FREE;
 	xg_fd_unlock();
 
-	if (xg_fd_map_close != NULL)
-		xg_fd_map_close(fp);
 	error = fdrop(fp, td);
 	if (dead != NULL)
 		xg_fd_tbl_close(dead, td);
@@ -1208,7 +1250,7 @@ xg_fd_sync_nonblock(struct file *fp, int nonblock)
 /*
  * Device mmap(2) is not open to kexts, so GEM objects are mapped through ioctls in group 'N' (NullMoth's Darwin
  * libdrm ABI). The drm glue sets these; it gets the LinuxKPI file and uses the FreeBSD file only as a key.
- * Unlike mmap(2), a mapping ends when its node is closed (Mesa keeps the node open while it maps).
+ * Unlike mmap(2), a mapping ends when its node's file is dropped (Mesa keeps the node open while it maps).
  */
 extern struct fileops linuxfileops;
 int (*xg_fd_map_ioctl)(void *lfile, void *key, unsigned long cmd, void *data);
@@ -1248,8 +1290,13 @@ xg_fd_dev_ioctl(int inst, unsigned long cmd, void *data, int fflags)
 	return (xg_fd_do_ioctl(fp, cmd, data, fflags));
 }
 
+/*
+ * A call by number holds no descriptor of the node, so another thread can close the process's last one while it runs. It
+ * counts as a user of the descriptor table until xg_fd_file_ioctl or xg_fd_file_release, or a descriptor it makes after
+ * that close would go into a new table that no close ever counts.
+ */
 void *
-xg_fd_inst_acquire(int inst, int owner_pid)
+xg_fd_inst_acquire(int inst, int owner_pid, void **tbl)
 {
 	struct file *fp = NULL;
 
@@ -1258,23 +1305,41 @@ xg_fd_inst_acquire(int inst, int owner_pid)
 	xg_fd_lock();
 	if (xg_fd_insts[inst].xi_state == XI_OPEN &&
 	    xg_fd_insts[inst].xi_pid == owner_pid &&
-	    fhold(xg_fd_insts[inst].xi_fp))
+	    fhold(xg_fd_insts[inst].xi_fp)) {
 		fp = xg_fd_insts[inst].xi_fp;
+		xg_fd_insts[inst].xi_tbl->ft_devrefs++;
+		*tbl = xg_fd_insts[inst].xi_tbl;
+	}
 	xg_fd_unlock();
 	return (fp);
 }
 
-int
-xg_fd_file_ioctl(void *fp_opaque, unsigned long cmd, void *data, int fflags)
+static void
+xg_fd_call_done(void *tbl)
 {
-	return (xg_fd_do_ioctl((struct file *)fp_opaque, cmd, data, fflags));
+	struct xg_fd_tbl *dead;
+
+	xg_fd_lock();
+	dead = xg_fd_tbl_rele(tbl);
+	xg_fd_unlock();
+	if (dead != NULL)
+		xg_fd_tbl_close(dead, curthread);
+}
+
+int
+xg_fd_file_ioctl(void *fp_opaque, void *tbl, unsigned long cmd, void *data, int fflags)
+{
+	int error = xg_fd_do_ioctl((struct file *)fp_opaque, cmd, data, fflags);
+
+	xg_fd_call_done(tbl);
+	return (error);
 }
 
 void
-xg_fd_file_release(void *fp_opaque)
+xg_fd_file_release(void *fp_opaque, void *tbl)
 {
-	if (fp_opaque != NULL)
-		fdrop((struct file *)fp_opaque, curthread);
+	fdrop((struct file *)fp_opaque, curthread);
+	xg_fd_call_done(tbl);
 }
 
 int

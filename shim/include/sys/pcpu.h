@@ -9,21 +9,23 @@ int xg_curcpu(void);
 struct thread *xg_curthread(void);
 
 /* the variable itself is the initial value; xg_dpcpu_block() returns its per-CPU copies (made on first use, from the
- * template), and every access site caches that block in a local static */
+ * template). The pointer to them stands beside the variable and has its dimension: linux_rcu.c takes
+ * linux_epoch_record[type], and a pointer kept per access site gave every type the block of the first one asked for. RCU
+ * and SRCU readers then shared a list but not its links, finished readers stayed on it, and a later unlock wrote into a
+ * freed task_struct (kernel panic of 2026-12-27; tools/test_xg_rcu_readers.sh). */
 void *xg_dpcpu_block(const void *tmpl, unsigned long size);
 #undef DPCPU_DECLARE
 #undef DPCPU_DEFINE
 #undef DPCPU_DEFINE_STATIC
 #undef DPCPU_PTR
 #undef DPCPU_ID_PTR
-#define	DPCPU_DECLARE(t, n)	extern t DPCPU_NAME(n)
-#define	DPCPU_DEFINE(t, n)	struct _hack; t DPCPU_NAME(n)
-#define	DPCPU_DEFINE_STATIC(t, n)	static t DPCPU_NAME(n)
+#define	DPCPU_DECLARE(t, n)	extern t DPCPU_NAME(n); extern void *xg_blk_##n
+#define	DPCPU_DEFINE(t, n)	struct _hack; t DPCPU_NAME(n); void *xg_blk_##n
+#define	DPCPU_DEFINE_STATIC(t, n)	static t DPCPU_NAME(n); static void *xg_blk_##n
 #define	DPCPU_ID_PTR(i, n) __extension__ ({					\
-	static void *__xg_blk;							\
-	if (__builtin_expect(__xg_blk == 0, 0))					\
-		__xg_blk = xg_dpcpu_block(&DPCPU_NAME(n), sizeof(DPCPU_NAME(n)));	\
-	(__typeof(&DPCPU_NAME(n)))((char *)__xg_blk + (unsigned long)(i) * sizeof(DPCPU_NAME(n)));	\
+	if (__builtin_expect(xg_blk_##n == 0, 0))				\
+		xg_blk_##n = xg_dpcpu_block(&DPCPU_NAME(n), sizeof(DPCPU_NAME(n)));	\
+	(__typeof(&DPCPU_NAME(n)))((char *)xg_blk_##n + (unsigned long)(i) * sizeof(DPCPU_NAME(n)));	\
 })
 #define	DPCPU_PTR(n)		DPCPU_ID_PTR(xg_curcpu(), n)
 

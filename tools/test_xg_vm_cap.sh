@@ -33,7 +33,7 @@ COMMON_CFLAGS=(
 xcrun clang "${COMMON_CFLAGS[@]}" -c "$ROOT/shim/src/fbsd/xg_vm.c" -o "$T/xg_vm.o"
 xcrun clang "${COMMON_CFLAGS[@]}" -c "$ROOT/xkpi/src/lkpi/linux_shmemfs.c" -o "$T/linux_shmemfs.o"
 
-OBJCOPY=/opt/local/libexec/llvm-20/bin/llvm-objcopy
+OBJCOPY=${OBJCOPY:-/opt/local/libexec/llvm-20/bin/llvm-objcopy}
 "$OBJCOPY" \
   --redefine-sym _malloc=_xg_fbsd_malloc \
   --redefine-sym _free=_xg_fbsd_free \

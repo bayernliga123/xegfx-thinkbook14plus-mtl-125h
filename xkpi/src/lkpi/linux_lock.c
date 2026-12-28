@@ -180,6 +180,7 @@ void
 linux_ww_mutex_unlock_sub(struct ww_mutex *lock)
 {
 	volatile uintptr_t *c = &lock->base.sx.sx_lock;
+	bool waiters;
 
 	lock->ctx = NULL;
 	/*
@@ -191,8 +192,10 @@ linux_ww_mutex_unlock_sub(struct ww_mutex *lock)
 
 	/* Slow path: waiters present; hold ww_mutex_global across unlock + wakeup */
 	linux_ww_lock();
+	/* A waiter that backed off leaves its bit behind: then nothing keeps *lock alive after the release. */
+	waiters = lock->condvar.cv_waiters > 0;
 	atomic_store_rel_ptr(c, SX_LOCK_UNLOCKED);
-	if (lock->condvar.cv_waiters > 0)
+	if (waiters)
 		cv_signal(&lock->condvar);
 	linux_ww_unlock();
 }

@@ -19,10 +19,12 @@
 #include <machine/atomic.h>
 #include <machine/cpu.h>
 #include "xg_xnu.h"
+#include "xg_sched.h"
 
 sbintime_t xg_sbinuptime(void);
 void xg_lock_acquire(struct lock_object *lo);
 void xg_lock_release(struct lock_object *lo);
+bool xg_in_atomic(void);
 
 static MALLOC_DEFINE(M_XGTQ, "xgtq", "taskqueues");
 
@@ -85,6 +87,7 @@ xg_tq_worker(void *arg, int wr)
 	int pending;
 
 	free(arg, M_XGTQ);
+	xg_td_pin_current();
 	mtx_lock(&tq->tq_mutex);
 	tq->tq_td[a.slot] = curthread;
 	for (;;) {
@@ -107,6 +110,8 @@ xg_tq_worker(void *arg, int wr)
 	tq->tq_alive--;
 	cv_broadcast(&tq->tq_idle);
 	mtx_unlock(&tq->tq_mutex);
+	xg_sched_td_cleanup(curthread);
+	xg_td_detach_current();
 	thread_terminate(current_thread());
 }
 
@@ -259,10 +264,12 @@ taskqueue_free(struct taskqueue *tq)
 /*
  * Single sorted TAILQ under an IRQ-off spinlock driven by one kernel thread: callout_init() allocates nothing
  * (FreeBSD has no callout_destroy, so per-callout thread_call_t leaked on ephemeral timers/delayed_work), reset/stop
- * stay atomic-safe under spinlocks or IRQ filters, and c_cpu is incremented under xg_co_lock before dropping it so
+ * stay atomic-safe under spinlocks or IRQ filters, and xg_co_running is set under xg_co_lock before dropping it so
  * callout_drain() cannot race with dispatch.
  */
 static TAILQ_HEAD(, callout) xg_co_q = TAILQ_HEAD_INITIALIZER(xg_co_q);
+static struct callout *xg_co_dispatching;
+static struct callout *xg_co_running;	/* compared, never dereferenced: a stopped callout may be freed while its firing is skipped */
 static volatile u_int xg_co_lock;
 static int xg_co_wait;
 static int xg_co_drain_wait;
@@ -296,6 +303,7 @@ xg_co_worker(void *arg, int wr)
 {
 	int en;
 
+	xg_td_pin_current();
 	en = xg_co_acquire(__FILE__, __LINE__);
 	for (;;) {
 		struct callout *c = TAILQ_FIRST(&xg_co_q);
@@ -326,22 +334,25 @@ xg_co_worker(void *arg, int wr)
 		}
 		TAILQ_REMOVE(&xg_co_q, c, c_links.tqe);
 		c->c_iflags &= ~CALLOUT_PENDING;
-		sbintime_t gen = c->c_precision;
 		callout_func_t *fn = c->c_func;
 		void *carg = c->c_arg;
 		struct lock_object *lo = c->c_lock;
 		int ret_unlocked = (c->c_flags & CALLOUT_RETURNUNLOCKED) != 0;
-		c->c_cpu++;
+		xg_co_running = c;
+		if (lo != NULL)		/* without a lock the firing counts as started, as in FreeBSD: stop returns 0 */
+			xg_co_dispatching = c;
 		xg_co_release(en);
 
 		if (lo != NULL)
 			xg_lock_acquire(lo);
 		/*
 		 * Re-check after acquiring c_lock: if a caller stopped or rescheduled c while we waited on c_lock,
-		 * c_precision changed (or CALLOUT_PENDING was re-set), so skip this stale firing.
+		 * xg_co_dispatching was cleared, so skip this stale firing without reading c.
 		 */
 		en = xg_co_acquire(__FILE__, __LINE__);
-		int run = (c->c_precision == gen && !(c->c_iflags & CALLOUT_PENDING));
+		int run = lo == NULL || xg_co_dispatching == c;
+		if (xg_co_dispatching == c)
+			xg_co_dispatching = NULL;
 		xg_co_release(en);
 		if (run) {
 			fn(carg);
@@ -352,13 +363,14 @@ xg_co_worker(void *arg, int wr)
 		}
 
 		en = xg_co_acquire(__FILE__, __LINE__);
-		c->c_cpu--;
-		if (c->c_cpu == 0)
-			thread_wakeup_prim(&xg_co_drain_wait, 0, XG_THREAD_AWAKENED);
+		xg_co_running = NULL;
+		thread_wakeup_prim(&xg_co_drain_wait, 0, XG_THREAD_AWAKENED);
 	}
 	xg_co_alive = 0;
 	thread_wakeup_prim(&xg_co_drain_wait, 0, XG_THREAD_AWAKENED);
 	xg_co_release(en);
+	xg_sched_td_cleanup(curthread);
+	xg_td_detach_current();
 	thread_terminate(current_thread());
 }
 
@@ -428,6 +440,9 @@ callout_reset_sbt_on(struct callout *c, sbintime_t sbt, sbintime_t prec, callout
 	if (c->c_iflags & CALLOUT_PENDING) {
 		TAILQ_REMOVE(&xg_co_q, c, c_links.tqe);
 		was = 1;
+	} else if (xg_co_dispatching == c) {
+		xg_co_dispatching = NULL;
+		was = 1;
 	}
 	c->c_func = func;
 	c->c_arg = arg;
@@ -452,26 +467,40 @@ inserted:
 int
 _callout_stop_safe(struct callout *c, int flags)
 {
-	int en, was = 0;
+	int en, was = 0, can_sleep = !xg_in_atomic();
 
 	en = xg_co_acquire(__FILE__, __LINE__);
 	if (c->c_iflags & CALLOUT_PENDING) {
 		TAILQ_REMOVE(&xg_co_q, c, c_links.tqe);
 		c->c_iflags &= ~CALLOUT_PENDING;
 		was = 1;
+	} else if (xg_co_dispatching == c) {
+		xg_co_dispatching = NULL;
+		was = 1;
 	}
 	c->c_flags &= ~CALLOUT_ACTIVE;
 	c->c_precision++;
 	if (flags & CS_DRAIN) {
-		while ((c->c_iflags & CALLOUT_PENDING) || c->c_cpu != 0) {
+		while ((c->c_iflags & CALLOUT_PENDING) || xg_co_running == c) {
 			if (c->c_iflags & CALLOUT_PENDING) {
 				TAILQ_REMOVE(&xg_co_q, c, c_links.tqe);
 				c->c_iflags &= ~CALLOUT_PENDING;
 				c->c_flags &= ~CALLOUT_ACTIVE;
 				c->c_precision++;
+			} else if (xg_co_dispatching == c) {
+				xg_co_dispatching = NULL;
+				c->c_flags &= ~CALLOUT_ACTIVE;
+				c->c_precision++;
 			}
-			if (c->c_cpu == 0)
+			if (xg_co_running != c)
 				break;
+			if (!can_sleep) {	/* an irq_work function runs in an RCU section, which turns preemption off here */
+				xg_co_release(en);
+				while (atomic_load_acq_ptr((volatile uintptr_t *)&xg_co_running) == (uintptr_t)c)
+					cpu_spinwait();
+				en = xg_co_acquire(__FILE__, __LINE__);
+				continue;
+			}
 			assert_wait(&xg_co_drain_wait, XG_THREAD_UNINT);
 			xg_co_release(en);
 			thread_block(NULL);

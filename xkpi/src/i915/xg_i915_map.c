@@ -221,11 +221,11 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	m->pid = xg_fd_xnu_pid();
 	m->size = a->size;
 	m->obj = obj;	/* keeps the reference and the page pin */
+	a->addr = m->addr;	/* once listed, another thread's munmap can free m */
 	mutex_lock(&xg_maps_lock);
 	list_add(&m->link, &xg_maps);
 	hlist_add_head(&m->hnode, &xg_maps_ht[xg_map_hash(key, m->addr)]);
 	mutex_unlock(&xg_maps_lock);
-	a->addr = m->addr;
 	return 0;
 ranges:
 	if (pa != pa_stk)

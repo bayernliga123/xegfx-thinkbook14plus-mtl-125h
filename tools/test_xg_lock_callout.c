@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #define XG_THREAD_UNINT        0
-#define XG_THREAD_ABORTSAFE    1
+#define XG_THREAD_ABORTSAFE    2
 #define XG_THREAD_AWAKENED     0
 #define XG_THREAD_TIMED_OUT    1
 #define XG_THREAD_INTERRUPTED  2
@@ -64,6 +64,8 @@ extern void xg_test_ww_init(void *ww);
 extern void xg_test_ww_destroy(void *ww);
 extern int xg_test_ww_lock(void *ww, void *ctx, int catch_sig);
 extern void xg_test_ww_unlock(void *ww);
+extern int xg_test_ww_contended(void *ww);
+void (*xg_test_after_release)(void);
 extern void xg_test_linux_ww_init(void);
 
 extern void _mtx_init(volatile uintptr_t *c, const char *name, const char *type, int opts);
@@ -166,6 +168,12 @@ static struct mock_thread *self_mt(void) {
 
 /* Symbols required by xg_lock.c and xg_task.c */
 void *xg_curthread(void) { return self_mt()->fbsd_td; }
+
+bool xg_in_atomic(void) { return *xg_test_td_critnest(xg_curthread()) != 0; }
+/* xg_task.c's workers pin and retire their thread's shadow; here a shadow lives as long as its thread */
+void xg_td_pin_current(void) {}
+void xg_td_detach_current(void) {}
+void xg_sched_td_cleanup(void *td) { (void)td; }
 void *current_thread(void) { return self_mt(); }
 int cpu_number(void) { return 0; }
 
@@ -893,6 +901,53 @@ static void *ww_uaf_freer(void *p) {
     return NULL;
 }
 
+static uint8_t *ww_stale_a, *ww_stale_b;
+
+/* Next owner: takes the just released lock on the fast path (no ww_mutex_global), drops it and frees the object. */
+static void ww_stale_next_owner(void) {
+    xg_test_after_release = NULL;
+    assert(xg_test_ww_lock(ww_stale_a, NULL, 0) == 0);
+    xg_test_ww_unlock(ww_stale_a);
+    xg_test_ww_destroy(ww_stale_a);
+    free(ww_stale_a);
+}
+
+static void *ww_stale_backoff(void *p) {
+    atomic_int *held = (atomic_int *)p;
+    assert(xg_test_ww_lock(ww_stale_b, NULL, 0) == 0);
+    atomic_store(held, 1);
+    while (!xg_test_ww_contended(ww_stale_b))
+        sched_yield();
+    /* The owner of a waits for b: this must back off, and it leaves the waiters bit on a with nobody waiting. */
+    assert(xg_test_ww_lock(ww_stale_a, NULL, 0) == -EDEADLK);
+    xg_test_ww_unlock(ww_stale_b);
+    return NULL;
+}
+
+static void test_ww_unlock_after_backoff(void) {
+    atomic_int held = 0;
+    pthread_t t;
+    ww_stale_a = (uint8_t *)calloc(1, 256);
+    ww_stale_b = (uint8_t *)calloc(1, 256);
+    assert(ww_stale_a && ww_stale_b);
+    xg_test_ww_init(ww_stale_a);
+    xg_test_ww_init(ww_stale_b);
+    assert(xg_test_ww_lock(ww_stale_a, NULL, 0) == 0);
+    assert(pthread_create(&t, NULL, ww_stale_backoff, &held) == 0);
+    while (!atomic_load(&held))
+        sched_yield();
+    assert(xg_test_ww_lock(ww_stale_b, NULL, 0) == 0);
+    pthread_join(t, NULL);
+    assert(xg_test_ww_contended(ww_stale_a));
+    xg_test_after_release = ww_stale_next_owner;
+    xg_test_ww_unlock(ww_stale_a);
+    assert(xg_test_after_release == NULL);
+    xg_test_ww_unlock(ww_stale_b);
+    xg_test_ww_destroy(ww_stale_b);
+    free(ww_stale_b);
+    printf("  [PASS] ww_mutex unlock with a stale waiters bit does not touch the lock after release\n");
+}
+
 static void test_r56_spin_diag_xarray_and_ww_mutex(void) {
     /* 1. Verify xg_spin_max_file/line captured basename from nested spin in test_r53 */
     assert(xg_spin_max_file[0] != '\0');
@@ -1035,6 +1090,7 @@ int main(void) {
     test_xe4_callouts();
     test_r53_lnxspin_no_preempt_window();
     test_r56_spin_diag_xarray_and_ww_mutex();
+    test_ww_unlock_after_backoff();
     test_r58_crit_spin_over5ms_diag();
     printf("TEST_XG_LOCK_CALLOUT_PASSED: XE-2 + XE-3 + XE-4 + XE-7 + R53 + R56 + R58 all OK under ASan+UBSan\n");
     return 0;

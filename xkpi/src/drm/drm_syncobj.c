@@ -198,6 +198,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/sched/signal.h>
+#include <linux/sizes.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -218,6 +219,16 @@ struct syncobj_wait_entry {
 	struct dma_fence_cb fence_cb;
 	u64    point;
 };
+
+/*
+ * Upper limit for the number of handles passed to a single ioctl. This is a
+ * fixed number so that the limit is the same on all architectures. The
+ * largest per-handle allocation is the wait entry array, which must stay
+ * below the INT_MAX size limit of kvmalloc().
+ */
+#define DRM_SYNCOBJ_MAX_HANDLES	SZ_1M
+static_assert(DRM_SYNCOBJ_MAX_HANDLES <=
+	      INT_MAX / sizeof(struct syncobj_wait_entry));
 
 static void syncobj_wait_syncobj_func(struct drm_syncobj *syncobj,
 				      struct syncobj_wait_entry *wait);
@@ -449,13 +460,15 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 	u64 timeout = nsecs_to_jiffies64(DRM_SYNCOBJ_WAIT_FOR_SUBMIT_TIMEOUT);
 	int ret;
 
-	if (flags & ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT)
-		return -EINVAL;
-
 	if (!syncobj)
 		return -ENOENT;
 
-	/* Waiting for userspace with locks help is illegal cause that can
+	if (flags & ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	/* Waiting for userspace with locks held is illegal cause that can
 	 * trivial deadlock with page faults for example. Make lockdep complain
 	 * about it early on.
 	 */
@@ -512,10 +525,19 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 	} while (1);
 
 	__set_current_state(TASK_RUNNING);
-	*fence = wait.fence;
 
+	/*
+	 * XeGfx: the fence can arrive until the entry is off the list, so read it after that. If the wait was interrupted or
+	 * timed out in the same moment, nobody takes the reference: drop it. Linux (November 2026) still leaks it.
+	 */
 	if (wait.node.next)
 		drm_syncobj_remove_wait(syncobj, &wait);
+
+	*fence = wait.fence;
+	if (ret) {
+		dma_fence_put(*fence);
+		*fence = NULL;
+	}
 
 out:
 	drm_syncobj_put(syncobj);
@@ -1069,7 +1091,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 	if (count <= DRM_SYNCOBJ_STACK_MAX) {
 		points = points_stk;
 	} else {
-		points = kmalloc_array(count, sizeof(*points), GFP_KERNEL);
+		points = kvmalloc_array(count, sizeof(*points), GFP_KERNEL);
 		if (points == NULL)
 			return -ENOMEM;
 	}
@@ -1087,7 +1109,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 		entries = entries_stk;
 		memset(entries, 0, count * sizeof(*entries));
 	} else {
-		entries = kcalloc(count, sizeof(*entries), GFP_KERNEL);
+		entries = kvcalloc(count, sizeof(*entries), GFP_KERNEL);
 		if (!entries) {
 			timeout = -ENOMEM;
 			goto err_free_points;
@@ -1210,11 +1232,11 @@ cleanup_entries:
 		dma_fence_put(entries[i].fence);
 	}
 	if (entries != entries_stk)
-		kfree(entries);
+		kvfree(entries);
 
 err_free_points:
 	if (points != points_stk)
-		kfree(points);
+		kvfree(points);
 
 	return timeout;
 }
@@ -1300,10 +1322,13 @@ static int drm_syncobj_array_find_buf(struct drm_file *file_private,
 	struct drm_syncobj **syncobjs;
 	int ret = 0;
 
+	if (count_handles > DRM_SYNCOBJ_MAX_HANDLES)
+		return -EINVAL;
+
 	if (count_handles <= DRM_SYNCOBJ_STACK_MAX) {
 		handles = handles_stk;
 	} else {
-		handles = kmalloc_array(count_handles, sizeof(*handles), GFP_KERNEL);
+		handles = kvmalloc_array(count_handles, sizeof(*handles), GFP_KERNEL);
 		if (handles == NULL)
 			return -ENOMEM;
 	}
@@ -1317,7 +1342,7 @@ static int drm_syncobj_array_find_buf(struct drm_file *file_private,
 	if (stk_buf && count_handles <= stk_cap) {
 		syncobjs = stk_buf;
 	} else {
-		syncobjs = kmalloc_array(count_handles, sizeof(*syncobjs), GFP_KERNEL);
+		syncobjs = kvmalloc_array(count_handles, sizeof(*syncobjs), GFP_KERNEL);
 		if (syncobjs == NULL) {
 			ret = -ENOMEM;
 			goto err_free_handles;
@@ -1339,7 +1364,7 @@ static int drm_syncobj_array_find_buf(struct drm_file *file_private,
 		goto err_put_syncobjs;
 
 	if (handles != handles_stk)
-		kfree(handles);
+		kvfree(handles);
 	*syncobjs_out = syncobjs;
 	return 0;
 
@@ -1347,10 +1372,10 @@ err_put_syncobjs:
 	while (i-- > 0)
 		drm_syncobj_put(syncobjs[i]);
 	if (syncobjs != stk_buf)
-		kfree(syncobjs);
+		kvfree(syncobjs);
 err_free_handles:
 	if (handles != handles_stk)
-		kfree(handles);
+		kvfree(handles);
 
 	return ret;
 }
@@ -1364,7 +1389,7 @@ static void drm_syncobj_array_free_buf(struct drm_syncobj **syncobjs,
 	for (i = 0; i < count; i++)
 		drm_syncobj_put(syncobjs[i]);
 	if (syncobjs != stk_buf)
-		kfree(syncobjs);
+		kvfree(syncobjs);
 }
 
 int
@@ -1670,7 +1695,7 @@ drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 	if (args->count_handles <= DRM_SYNCOBJ_STACK_MAX) {
 		points = points_stk;
 	} else {
-		points = kmalloc_array(args->count_handles, sizeof(*points),
+		points = kvmalloc_array(args->count_handles, sizeof(*points),
 				       GFP_KERNEL);
 		if (!points) {
 			ret = -ENOMEM;
@@ -1688,7 +1713,7 @@ drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 	if (args->count_handles <= DRM_SYNCOBJ_STACK_MAX) {
 		chains = chains_stk;
 	} else {
-		chains = kmalloc_array(args->count_handles, sizeof(void *), GFP_KERNEL);
+		chains = kvmalloc_array(args->count_handles, sizeof(void *), GFP_KERNEL);
 		if (!chains) {
 			ret = -ENOMEM;
 			goto err_points;
@@ -1713,10 +1738,10 @@ drm_syncobj_timeline_signal_ioctl(struct drm_device *dev, void *data,
 	}
 err_chains:
 	if (chains != chains_stk)
-		kfree(chains);
+		kvfree(chains);
 err_points:
 	if (points != points_stk)
-		kfree(points);
+		kvfree(points);
 out:
 	drm_syncobj_array_free_buf(syncobjs, syncobjs_stk, args->count_handles);
 

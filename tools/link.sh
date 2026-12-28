@@ -14,7 +14,7 @@ xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -mkernel -ffreestanding -nost
 for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
   xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -nostdinc -isysroot "$SDK" -I"$K" \
     -I"$ROOT/shim/include" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -std=c++17 -fno-rtti -fno-exceptions \
-    -O2 -Wall -Wno-inconsistent-missing-override -Wno-deprecated-declarations -c "$cpp" -o "$O/$(basename "$cpp").o"
+    -ffile-prefix-map="$ROOT/=" -O2 -Wall -Wno-inconsistent-missing-override -Wno-deprecated-declarations -c "$cpp" -o "$O/$(basename "$cpp").o"
 done
 # firmware linked into the binary, so no daemon round trip is needed (empty table without linux-firmware)
 FW=${XEGFX_FW:-$HOME/src/xe-src/linux-firmware}
@@ -33,7 +33,7 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xli
   -Xlinker -filelist -Xlinker "$O/objs.txt" "$O/xg_stubs.o" "$O/xg_fwblob.o" "$O"/*.cpp.o -o "$B/MacOS/XeGfx" 2> "$O/ld.txt" || {
   grep -E 'Undefined|duplicate|error' "$O/ld.txt" | head -40; exit 1; }
 cp "$ROOT/kext/Info.plist" "$B/Info.plist"
-# GuC only for now: HuC and GSC need MEI (none on macOS), DMC only matters once i915 owns the display.
+# GuC, HuC and GSC firmware are linked in above; DMC only matters once i915 owns the display.
 # Blobs come from linux-firmware (LICENSE.i915, redistributable) and are not in this repo.
 if [ -f "$FW/LICENSE.i915" ]; then
   mkdir -p "$B/Resources"

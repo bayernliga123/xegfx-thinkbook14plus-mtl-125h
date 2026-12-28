@@ -38,3 +38,12 @@ intel_pxp_debugfs.c           # MIT; no debugfs on XNU
 intel_gsc_uc_heci_cmd_submit.c # MIT; GT1 batch coherence
 i915_gem_context.c            # MIT; balance protected proto-context wakerefs
 intel_hdcp_gsc.c              # MIT; replaced by src/i915/intel_hdcp_gsc.c (Wa_22016122933 + standalone xg_hdcp_gsc)
+i915_vma.c                    # MIT; replaced by src/i915/i915_vma.c (Linux 4cd3c5bdf167, vma freed after an RCU grace period)
+i915_gem_object.c             # MIT; replaced by src/i915/i915_gem_object.c (Linux d2da6696e0c4, fences dropped after the RCU grace period)
+i915_active.c                 # MIT; replaced by src/i915/i915_active.c (Linux 1e33f0de5fdc, NULL when the node allocation fails)
+intel_rps.c                   # MIT; replaced by src/i915/intel_rps.c (Linux 936b73feab5c, boost waiter count)
+drm_gem.c                     # MIT; replaced by src/drm/drm_gem.c (Linux bd46cece51a3, handle visible only when complete)
+linux_tasklet.c               # FreeBSD BSD-2; replaced by src/lkpi/linux_tasklet.c (FreeBSD f739d9f46c24: tasklet_unlock_wait does not wait for a disabled, queued tasklet)
+i915_request.c                # MIT; replaced by src/i915/i915_request.c (a waiter leaves only after its waker is done with the task)
+drm_file.c                    # MIT; replaced by src/drm/drm_file.c (drm_file_update_pid: no grace period when another thread uses the file)
+i915_gpu_error.c              # MIT; replaced by src/i915/i915_gpu_error.c (a reference to the task whose name is recorded)

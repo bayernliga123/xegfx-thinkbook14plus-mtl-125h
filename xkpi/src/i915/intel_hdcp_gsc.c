@@ -432,21 +432,3 @@ int xg_hdcp_gsc_is_ready_if_awake(void)
 	}
 	return ready;
 }
-
-void xg_hdcp_gsc_fini(void)
-{
-	mutex_lock(&xg_hdcp_mutex);
-	if (xg_hdcp_vma_busy && xg_hdcp_busy_gt) {
-		if (!intel_gt_is_wedged(xg_hdcp_busy_gt) &&
-		    intel_gt_wait_for_idle(xg_hdcp_busy_gt, msecs_to_jiffies(1000)) != 0) {
-			mutex_unlock(&xg_hdcp_mutex);
-			return;
-		}
-		xg_hdcp_vma_busy = false;
-		xg_hdcp_busy_gt = NULL;
-	}
-	if (xg_hdcp_msg.vma)
-		i915_vma_unpin_and_release(&xg_hdcp_msg.vma, I915_VMA_RELEASE_MAP);
-	memset(&xg_hdcp_msg, 0, sizeof(xg_hdcp_msg));
-	mutex_unlock(&xg_hdcp_mutex);
-}

@@ -8,6 +8,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <mach/vm_param.h>
 #include "xg_vm_xnu.h"
+IOMemoryDescriptor *xg_seg_descriptor(IOAddressRange *r, unsigned int n);	/* xg_seg.cpp */
 #include "xg_caller_policy.h"
 #include <libkern/OSAtomic.h>
 #include <sys/kauth.h>
@@ -180,8 +181,9 @@ xg_vm_map_ranges(task_t task, const unsigned long long *pa, const unsigned long 
 		r[i].length = len[i];
 		size += len[i];
 	}
-	md = IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryTypePhysical64 |
-	    kIOMemoryMapperNone, nullptr);
+	/* a short list keeps IOKit's own descriptor */
+	md = n > 64 ? xg_seg_descriptor(r, n) : IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut |
+	    kIOMemoryTypePhysical64 | kIOMemoryMapperNone, nullptr);
 	IOFree(r, n * sizeof(*r));
 	if (md == nullptr)
 		return nullptr;
@@ -224,7 +226,9 @@ xg_vm_x_map_at(xg_vm_xmem_t resv, void *va, const unsigned long long *pa, unsign
 	unsigned int i, nr = 0;
 	mach_vm_address_t base = resv->map->getAddress();
 
-	if ((mach_vm_address_t)va < base || (mach_vm_address_t)va + ptoa_64(n) > base + resv->map->getLength())
+	/* by subtraction: va + length can wrap in kernel VA */
+	if ((mach_vm_address_t)va < base || (mach_vm_address_t)va - base > resv->map->getLength() ||
+	    ptoa_64(n) > resv->map->getLength() - ((mach_vm_address_t)va - base))
 		return nullptr;
 	r = (IOAddressRange *)IOMalloc(sizeof(*r) * n);
 	if (r == nullptr)
@@ -259,7 +263,8 @@ xg_vm_x_unmap_at(xg_vm_xmem_t resv, void *va, unsigned long long size)
 	IOMemoryMap *map;
 	mach_vm_address_t base = resv->map->getAddress();
 
-	if ((mach_vm_address_t)va < base || (mach_vm_address_t)va + size > base + resv->map->getLength())
+	if ((mach_vm_address_t)va < base || (mach_vm_address_t)va - base > resv->map->getLength() ||
+	    size > resv->map->getLength() - ((mach_vm_address_t)va - base))
 		return -1;
 	/* Unique: a fresh mapping of the reservation's backing, never its own map reused */
 	map = resv->md->createMappingInTask(kernel_task, (mach_vm_address_t)va, kIOMapOverwrite | kIOMapUnique,

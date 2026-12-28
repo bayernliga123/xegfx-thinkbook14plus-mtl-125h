@@ -269,34 +269,130 @@ xg_sched_td_unregister_locked(struct thread *td)
 	xg_sched_spin_unlock(&xg_sched_reg_lock, en);
 }
 
-void
+/* The caller holds PROC_LOCK(td->td_proc). File a registered td under its present tid; tdfind never misses it, and doing it
+ * twice is harmless. */
+static void
+xg_sched_td_refile_locked(struct thread *td)
+{
+	int en;
+
+	en = xg_sched_spin_lock(&xg_sched_reg_lock);
+	if (td->td_hash.le_prev != NULL) {
+		LIST_REMOVE(td, td_hash);
+		LIST_INSERT_HEAD(&xg_sched_tidhash[xg_sched_tid_bucket(td->td_tid)], td, td_hash);
+	}
+	xg_sched_spin_unlock(&xg_sched_reg_lock, en);
+}
+
+/* shortcut: a full list leaks the task, raise it or drain from a thread call if that ever shows */
+#define XG_STALE_TASK_MAX 1024
+static struct task_struct *xg_stale_tasks[XG_STALE_TASK_MAX];
+static volatile u_int xg_stale_task_cnt;
+
+void *
 xg_sched_td_reset_nosleep(struct thread *td, int new_tid)
 {
+	struct task_struct *ts = td->td_lkpi_task;
+
+	if (ts != NULL)
+		td->td_lkpi_task = NULL;
+	XG_TD_XTHREAD(td) = NULL;	/* here, not when the recycle finishes: by then kthread_add may have stored the new one */
 	td->td_pflags &= ~TDP_KTHREAD;
 	td->td_flags &= ~(XG_TDF_BOUND | XG_TDF_FPU);
 	td->td_pinned = 0;
+	td->td_priority = PUSER;
 	SIGEMPTYSET(td->td_siglist);
 	strlcpy(td->td_name, "xnu", sizeof(td->td_name));
 	if (new_tid > 0)
 		td->td_tid = (lwpid_t)new_tid;
+	return (ts);
+}
+
+void
+xg_sched_td_defer_put(void *ts)
+{
+	int en;
+
+	if (ts == NULL)
+		return;
+	en = xg_sched_spin_lock(&xg_sched_reg_lock);
+	if (xg_stale_task_cnt < XG_STALE_TASK_MAX) {
+		xg_stale_tasks[xg_stale_task_cnt] = (struct task_struct *)ts;
+		atomic_store_rel_int(&xg_stale_task_cnt, xg_stale_task_cnt + 1);
+	}
+	xg_sched_spin_unlock(&xg_sched_reg_lock, en);
+}
+
+void
+xg_sched_td_put_task(void *ts)
+{
+	if (ts != NULL)
+		put_task_struct((struct task_struct *)ts);
+}
+
+/* td is the calling thread's own shadow: forgets the interrupted sleep that signal_pending() reports */
+void
+xg_sched_td_clear_intr(struct thread *td)
+{
+	struct task_struct *ts = td->td_lkpi_task;
+
+	if (ts != NULL)
+		ts->bsd_interrupt_value = 0;
+}
+
+/* Sleeps: only where a thread starts or ends its stay in the driver, with no lock held. */
+void
+xg_sched_td_drain_stale(void)
+{
+	while (atomic_load_acq_int(&xg_stale_task_cnt) != 0) {
+		struct task_struct *ts = NULL;
+		int en;
+
+		en = xg_sched_spin_lock(&xg_sched_reg_lock);
+		if (xg_stale_task_cnt > 0) {
+			u_int n = xg_stale_task_cnt - 1;
+			ts = xg_stale_tasks[n];
+			atomic_store_rel_int(&xg_stale_task_cnt, n);
+		}
+		xg_sched_spin_unlock(&xg_sched_reg_lock, en);
+		if (ts == NULL)
+			return;
+		/* a tdfind caller that read td_lkpi_task before the reset takes its reference under this lock */
+		PROC_LOCK(&proc0);
+		PROC_UNLOCK(&proc0);
+		put_task_struct(ts);
+	}
+}
+
+/* Runs inside curthread, whose caller may hold a spin lock or have armed a wait, so it neither sleeps nor frees: the old
+ * task waits for xg_sched_td_drain_stale. false means try again later. */
+bool
+xg_sched_td_finish_recycle(struct thread *td, void *stale_ts)
+{
+	struct proc *p = td->td_proc != NULL ? td->td_proc : &proc0;
+
+	xg_sched_td_defer_put(stale_ts);
+	if (!PROC_TRYLOCK(p))
+		return (false);
+	xg_sched_td_refile_locked(td);
+	PROC_UNLOCK(p);
+	xg_sched_td_register(td);
+	return (true);
 }
 
 void
 xg_sched_td_cleanup(struct thread *td)
 {
 	struct proc *p = td->td_proc != NULL ? td->td_proc : &proc0;
-	struct task_struct *ts;
+	void *ts;
 
-	ts = td->td_lkpi_task;
-	if (ts != NULL)
-		td->td_lkpi_task = NULL;
+	ts = xg_sched_td_reset_nosleep(td, 0);
 	PROC_LOCK(p);
 	xg_sched_td_unregister_locked(td);
-	XG_TD_XTHREAD(td) = NULL;
 	PROC_UNLOCK(p);
-	xg_sched_td_reset_nosleep(td, 0);
 	if (ts != NULL)
-		put_task_struct(ts);
+		put_task_struct((struct task_struct *)ts);
+	xg_sched_td_drain_stale();
 }
 
 void
@@ -472,12 +568,18 @@ static void
 xg_sched_kthread_start(void *arg, int wr __unused)
 {
 	struct xg_sched_start *r = arg, **pp;
-	struct thread *td = curthread;
+	struct thread *td;
 	void (*func)(void *);
 	void *farg;
 	int en;
 
+	xg_td_pin_current();	/* first: an unpinned shadow can be handed to another thread */
+	td = curthread;
 	td->td_pflags |= TDP_KTHREAD;
+	/* a reused shadow can still be filed under its old tid if curthread found proc0 locked */
+	PROC_LOCK(&proc0);
+	xg_sched_td_refile_locked(td);
+	PROC_UNLOCK(&proc0);
 	xg_sched_td_register(td);
 	en = xg_sched_spin_lock(&xg_sched_start_lock);
 	r->td = td;
@@ -591,17 +693,16 @@ kthread_exit(void)
 
 	if ((td->td_pflags & TDP_KTHREAD) == 0)
 		panic("kthread_exit: %s was not made by kthread_add", td->td_name);
-	/* what FreeBSD's thread_dtor handler (linuxkpi_thread_dtor) does */
-	ts = td->td_lkpi_task;
-	if (ts != NULL) {
-		td->td_lkpi_task = NULL;
-		put_task_struct(ts);
-	}
 	PROC_LOCK(p);
+	ts = td->td_lkpi_task;
+	td->td_lkpi_task = NULL;
 	xg_sched_td_unregister_locked(td);
 	th = XG_TD_XTHREAD(td);
 	XG_TD_XTHREAD(td) = NULL;
 	PROC_UNLOCK(p);
+	/* what FreeBSD's thread_dtor handler (linuxkpi_thread_dtor) does, once tdfind can no longer hand it out */
+	if (ts != NULL)
+		put_task_struct(ts);
 	/* the shadow outlives the XNU thread and may be handed to the next thread at this address */
 	td->td_pflags &= ~TDP_KTHREAD;
 	td->td_flags &= ~(XG_TDF_BOUND | XG_TDF_FPU);
@@ -771,6 +872,7 @@ xg_sched_gtq_worker(void *arg, int wr __unused)
 	struct gtask *t;
 	int en;
 
+	xg_td_pin_current();
 	en = xg_sched_spin_lock(&q->tq_lock);
 	for (;;) {
 		while (STAILQ_EMPTY(&q->tq_queue) && !q->tq_exit) {
@@ -794,6 +896,8 @@ xg_sched_gtq_worker(void *arg, int wr __unused)
 	q->tq_alive = 0;
 	thread_wakeup_prim(&q->tq_alive, 0, XG_THREAD_AWAKENED);
 	xg_sched_spin_unlock(&q->tq_lock, en);
+	xg_sched_td_cleanup(curthread);
+	xg_td_detach_current();
 	thread_terminate(current_thread());
 }
 

@@ -613,6 +613,9 @@ contigmalloc(unsigned long size, struct malloc_type *type, int flags, vm_paddr_t
 	unsigned long long pa = 0;
 	void *p;
 
+	/* IOMallocContiguous and IOMalloc may sleep; refuse safely in non-sleepable context */
+	if (xg_in_atomic())
+		return (NULL);
 	size = round_page(size);
 	p = IOMallocContiguous(size, MAX(alignment, PAGE_SIZE), &pa);
 	if (p == NULL)
@@ -670,6 +673,7 @@ struct uma_zone {
 	uma_dtor dtor;
 	uma_init init;
 	uma_fini fini;
+	uint32_t flags;
 };
 
 static MALLOC_DEFINE(M_XGUMA, "xguma", "UMA zone items");
@@ -692,6 +696,7 @@ uma_zcreate(const char *name, size_t size, uma_ctor ctor, uma_dtor dtor, uma_ini
 	z->dtor = dtor;
 	z->init = uminit;
 	z->fini = fini;
+	z->flags = flags;
 	return (z);
 }
 
@@ -704,7 +709,8 @@ uma_zdestroy(uma_zone_t zone)
 void *
 uma_zalloc_arg(uma_zone_t zone, void *arg, int flags)
 {
-	void *item = malloc(zone->size, M_XGUMA, flags);
+	/* UMA_ZONE_ZINIT: every item is fresh memory here, so each one is zeroed (SLAB_TYPESAFE_BY_RCU caches) */
+	void *item = malloc(zone->size, M_XGUMA, flags | ((zone->flags & UMA_ZONE_ZINIT) != 0 ? M_ZERO : 0));
 
 	if (item == NULL)
 		return (NULL);

@@ -321,17 +321,17 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
 	size_t len = IOCPARM_LEN(cmd);
 	char small[256] __attribute__((aligned(16)));
 	char *buf = small;
-	void *fp;
+	void *fp, *tbl;
 
 	xg_fd_td_guard tdg;
-	if (inst < 0 || (fp = xg_fd_inst_acquire(inst, proc_selfpid())) == NULL)
+	if (inst < 0 || (fp = xg_fd_inst_acquire(inst, proc_selfpid(), &tbl)) == NULL)
 		return (EBADF);
 	if (len > IOCPARM_MAX) {
-		xg_fd_file_release(fp);
+		xg_fd_file_release(fp, tbl);
 		return (ENOTTY);
 	}
 	if (len > sizeof(small) && (buf = (char *)IOMalloc(len)) == NULL) {
-		xg_fd_file_release(fp);
+		xg_fd_file_release(fp, tbl);
 		return (ENOMEM);
 	}
 	error = 0;
@@ -349,10 +349,10 @@ xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)
 		xg_fd_wait_save sv;
 
 		xg_fd_rebase_wait(cmd, buf, &sv);
-		error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_file_ioctl(fp, cmd, buf, 0)));
+		error = xg_fd_ioctl_note(inst, cmd, xg_fd_ioctl_errno(xg_fd_file_ioctl(fp, tbl, cmd, buf, 0)));
 		xg_fd_restore_wait(&sv);
 	} else {
-		xg_fd_file_release(fp);
+		xg_fd_file_release(fp, tbl);
 	}
 	if (error == 0 && (cmd & IOC_OUT) && len != 0)
 		error = copyout(buf, (user_addr_t)uarg, len);
@@ -428,7 +428,11 @@ static struct cdevsw xg_fd_cdevsw = {
 	xg_fd_d_select, eno_mmap, eno_strat, eno_getc, eno_putc, 0
 };
 
-/* devfs calls this with its own lock held: ALLOC reserves an instance for the open that follows */
+/*
+ * devfs calls this with its own lock held: ALLOC reserves an instance for the open that follows. Never answer ALLOC
+ * with -1: devfs_dntovn() then leaves DN_CREATE set on the node, and every later stat or open of it sleeps for ever,
+ * in every process, until the restart (seen 2026-12-27; XNU bsd/miscfs/devfs/devfs_tree.c).
+ */
 static int
 xg_fd_clone(dev_t dev, int action)
 {
@@ -436,9 +440,9 @@ xg_fd_clone(dev_t dev, int action)
 
 	if (action == DEVFS_CLONE_ALLOC) {
 		if ((m & XG_FD_INST_FLAG) != 0)
-			return (-1);
+			return (m | XG_FD_INST_MINOR(XG_FD_INST_NONE, 0));
 		inst = xg_fd_inst_alloc(m);
-		return (inst < 0 ? -1 : XG_FD_INST_MINOR(inst, m));
+		return (XG_FD_INST_MINOR(inst < 0 ? XG_FD_INST_NONE : inst, m));
 	}
 	if ((m & XG_FD_INST_FLAG) != 0)
 		xg_fd_inst_free(XG_FD_MINOR_INST(m));

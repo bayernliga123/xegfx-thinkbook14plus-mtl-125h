@@ -9,12 +9,26 @@ KB=/System/Library/KernelCollections/BootKernelExtensions.kc; KS=/System/Library
 die() { echo "xegfx: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root"
 MODE=${XEGFX_MODE:-install}
+case $MODE in install|uninstall) ;; *) die "XEGFX_MODE is '$MODE', want install or uninstall";; esac
 BK=/Library/XeGfx/backup-$(date +%Y%m%d-%H%M%S); mkdir -p "$BK"; [ -f "$KC" ] && cp -p "$KC" "$BK/"
+NEW="$KC.xegfx-new"; rm -f "$NEW"
+# every path changed below is saved first; unless the new collection is in place at the end, all of them go back
+SAVED=(); DONE=0
+keep() { local p; for p in "$@"; do [ ! -e "$p" ] || { mkdir -p "$BK/files$(dirname "$p")" && ditto "$p" "$BK/files$p"; } || die "cannot back up $p"; SAVED+=("$p"); done; }
+undo() {
+  [ "$DONE" = 0 ] || return 0
+  set +e; rm -f "$NEW"
+  for p in ${SAVED[@]+"${SAVED[@]}"}; do rm -rf "$p"; [ ! -e "$BK/files$p" ] || ditto "$BK/files$p" "$p" || echo "xegfx: could not restore $p, copy it from $BK/files$p" >&2; done
+  [ ${#SAVED[@]} = 0 ] || echo "xegfx: nothing installed, the previous files are back" >&2
+}
+trap undo EXIT
 OLD=$(kmutil inspect -a x86_64 -A "$KC" 2>/dev/null | awk -F'\t' '$1 ~ /^[a-z]+\.[A-Za-z0-9.-]+$/ && $1 !~ /^com\.apple\./ && $1 != "org.watchthelight.XeGfx" && $1 != "org.watchthelight.XeGfxAccel" && $1 != "com.nullmoth.NMIntelFB" && $1 != "org.watchthelight.XeGfxAGDC" {print $1}' || true)
 # the Metal accelerator over XeGfx (build/build_xegfxaccel.sh) and ANV for the Metal plugin; both optional
 ACC=${XEGFX_ACCEL:-$HOME/src/XeGfx-build/kexts/XeGfxAccel/26/XeGfxAccel.kext}
 [ -n "${SUDO_USER:-}" ] && ACC=${XEGFX_ACCEL:-$(eval echo "~$SUDO_USER")/src/XeGfx-build/kexts/XeGfxAccel/26/XeGfxAccel.kext}
 XU=${XEGFX_USERLAND:-$(eval echo "~${SUDO_USER:-root}")/src/xe-userland/prefix/lib}; GB=/Library/GPUBundles/nvmtl
+keep "$EXT"/{XeGfx,XeGfxAccel,NMIntelFB,XeGfxAGDC}.kext{,.new} "$GB"/{libvulkan_intel.dylib,libdrm.2.dylib}{,.new} \
+  "$GB/intel_icd.json" /usr/local/bin/xgprobe{,.new}
 if [ "$MODE" = install ]; then
   rm -rf "$EXT/XeGfx.kext.new"; ditto "$ROOT/out/XeGfx.kext" "$EXT/XeGfx.kext.new"
   chown -R root:wheel "$EXT/XeGfx.kext.new"; chmod -R 755 "$EXT/XeGfx.kext.new"
@@ -58,14 +72,13 @@ else
   rm -f /usr/local/bin/xgprobe "$GB/libvulkan_intel.dylib" "$GB/libdrm.2.dylib" "$GB/intel_icd.json"
   rm -rf "$EXT/XeGfx.kext" "$EXT/XeGfxAccel.kext" "$EXT/NMIntelFB.kext" "$EXT/XeGfxAGDC.kext"
 fi
-NEW="$KC.xegfx-new"; rm -f "$NEW"
 kmutil create -n aux --volume-root / "${KARG[@]}" -B $KB -S $KS --repository "$EXT" -A "$NEW" -z > "$BK/kmutil.log" 2>&1 \
   || die "collection build failed (log $BK/kmutil.log; old collection kept)"
 INS=$(kmutil inspect -a x86_64 -A "$NEW" 2>/dev/null) || die "cannot inspect the new collection"
-if [ "$MODE" = install ]; then printf '%s\n' "$INS" | grep -q '^org.watchthelight.XeGfx[[:space:]]' || die "XeGfx missing from the new collection"
-  [ -d "$EXT/XeGfxAccel.kext" ] && { printf '%s\n' "$INS" | grep -q 'org.watchthelight.XeGfxAccel' || die "XeGfxAccel missing from the new collection"; }
-  [ -d "$EXT/XeGfxAGDC.kext" ] && { printf '%s\n' "$INS" | grep -q 'org.watchthelight.XeGfxAGDC' || die "XeGfxAGDC missing from the new collection"; }
-else printf '%s\n' "$INS" | grep -q '^org.watchthelight.XeGfx[[:space:]]' && die "XeGfx still in the new collection"; fi
-for b in $OLD; do printf '%s\n' "$INS" | grep -q "^$b[[:space:]]" || die "$b was in the old collection but is missing from the new one"; done
-mv -f "$NEW" "$KC"
+if [ "$MODE" = install ]; then grep -q '^org.watchthelight.XeGfx[[:space:]]' <<<"$INS" || die "XeGfx missing from the new collection"
+  [ -d "$EXT/XeGfxAccel.kext" ] && { grep -q '^org.watchthelight.XeGfxAccel[[:space:]]' <<<"$INS" || die "XeGfxAccel missing from the new collection"; }
+  [ -d "$EXT/XeGfxAGDC.kext" ] && { grep -q '^org.watchthelight.XeGfxAGDC[[:space:]]' <<<"$INS" || die "XeGfxAGDC missing from the new collection"; }
+else grep -q '^org.watchthelight.XeGfx[[:space:]]' <<<"$INS" && die "XeGfx still in the new collection"; fi
+for b in $OLD; do grep -q "^$b[[:space:]]" <<<"$INS" || die "$b was in the old collection but is missing from the new one"; done
+mv -f "$NEW" "$KC"; DONE=1
 echo "xegfx: $MODE done (backup $BK, kept: $(echo $OLD | wc -w | tr -d ' ') kexts); reboot to apply"

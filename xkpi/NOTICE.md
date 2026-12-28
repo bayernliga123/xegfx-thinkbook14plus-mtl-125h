@@ -24,6 +24,12 @@ that are GPL-only, so the kext contains no GPL-only code (Legion I-097), and Lin
 | `src/i915/intel_display_device.c` | drm-kmod `drivers/gpu/drm/i915/display/intel_display_device.c` with its own headers written as `display/` and one addition: the tunable `compat.linuxkpi.i915_xegfx_no_display` (default 1) sends the probe down i915's no-display path, because `disable_display` still sets up every connector (Legion N-223) | MIT, as the i915 file |
 | `src/drm/xg_drm_nohelpers.c` | Local stubs for generic DRM connector and writeback calls. The separate GSC path uses `intel_hdcp_gsc.c`. | MIT |
 | `src/i915/i915_gem_stolen.c` | drm-kmod `drivers/gpu/drm/i915/gem/i915_gem_stolen.c` with its own header include written as `gem/`, and `xg_stolen_start()`: the stolen allocator starts after the firmware's console image when pipe A was lit at probe. The lesson came from VedCloud's port and kitsuneislife/nmx-intel | MIT, as the i915 file |
+| `src/i915/i915_vma.c`, `i915_gem_object.c`, `i915_active.c`, `intel_rps.c` | drm-kmod i915 files of the same name, each with one Linux fix: `4cd3c5bdf167`, `d2da6696e0c4`, `1e33f0de5fdc` and `936b73feab5c` | MIT, as the originals |
+| `src/i915/i915_request.c`, `i915_gpu_error.c` | drm-kmod i915 files of the same name. XeGfx tasks are not freed after an RCU grace period, so a waiter stays until its waker is done with the task, and an error capture holds a reference to the task it names | MIT, as the originals |
+| `src/drm/drm_gem.c`, `drm_file.c`, `drm_syncobj.c` | drm-kmod `drivers/gpu/drm/` files of the same name: a handle becomes visible only when it is complete (Linux `bd46cece51a3`), no grace period when another thread uses the file, a stack array and one lock per lookup for up to 8 sync objects | MIT, as the originals |
+| `src/i915/intel_engine_heartbeat.c`, `intel_gsc.c`, `intel_gt.c`, `intel_guc_fw.c`, `intel_guc_slpc.c`, `i915_gem_execbuffer.c`, `i915_gem_shmem.c`, `i915_gem_shrinker.c`, `i915_gem_userptr.c`, `src/dmabuf/dma-resv.c` | drm-kmod files of the same name; `exclude.txt` gives the change in each | MIT, as the originals |
+| `src/lkpi/linux_tasklet.c` | FreeBSD `sys/compat/linuxkpi/common/src/linux_tasklet.c` with FreeBSD commit `f739d9f46c24`: do not wait for a tasklet that is queued and disabled | BSD-2-Clause, as the original |
+| `src/lkpi/linux_idr.c`, `linux_lock.c`, `linux_shmemfs.c`, `include/linux/spinlock.h`, `include/linux/xarray.h` | FreeBSD LinuxKPI files of the same name; `exclude.txt` and the file heads give the change in each | BSD-2-Clause, as the originals |
 
 # userland
 
@@ -31,6 +37,7 @@ that are GPL-only, so the kext contains no GPL-only code (Legion I-097), and Lin
 |---|---|---|
 | `patches/mesa-macos.patch`, `patches/libdrm-macos.patch`, `tools/vkprobe.c`, `drmlist.c`, `fill.comp` | NullMoth, nvidia-macos-driver commit bf2dee3, `gpu-port/` (audited) | PolyForm Noncommercial 1.0.0 |
 | `scripts/`, `BUILD.md`, `*.ini` | written for this fork | BSD 2-Clause |
+| `patches-fork/` | see `userland/patches-fork/README.md` for the base commits and the changes | MIT, with NullMoth's PolyForm Noncommercial 1.0.0 Darwin patches inside |
 | `patches/libdrm-xegfx.patch`, `patches/mesa-xegfx.patch` | written for this fork, applied after NullMoth's two patches: dma-buf and sync_file stand-ins in libdrm, Mesa ioctls and GEM mapping through libdrm | MIT |
 
 Upstream sources the scripts fetch: [Mesa](https://gitlab.freedesktop.org/mesa/mesa) bffd919 (MIT) and [libdrm](https://gitlab.freedesktop.org/mesa/drm) b97cbde (MIT).

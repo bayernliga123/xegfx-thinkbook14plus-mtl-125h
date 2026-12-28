@@ -157,6 +157,8 @@ void sleepq_add(const void *w, void *l, const char *m, int f, int q) {
 }
 void sleepq_wait(const void *w, int p) { (void)w; (void)p; }
 void sleepq_broadcast(const void *w, int f, int p, int q) { (void)w; (void)f; (void)p; (void)q; }
+int assert_wait(void *ev, int intr) { (void)ev; (void)intr; return 0; }
+int thread_block(void *cont) { (void)cont; return 0; }
 
 static int g_pause_calls = 0;
 int pause_sbt(const char *wmesg, int64_t sbt, int64_t pr, int flags) {

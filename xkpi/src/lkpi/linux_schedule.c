@@ -135,6 +135,15 @@ linux_signal_pending(struct task_struct *task)
 	struct thread *td;
 	sigset_t pending;
 
+	/*
+	 * XNU never sets td_siglist. An interruptible sleep it cut short leaves
+	 * this value until the ioctl ends (linux_get_error). When the thread is
+	 * being terminated every further sleep ends at once too, so a loop that
+	 * is told "no signal" spins until its fence signals.
+	 */
+	if (task->bsd_interrupt_value != 0)
+		return (true);
+
 	td = task->task_thread;
 	PROC_LOCK(td->td_proc);
 	pending = td->td_siglist;

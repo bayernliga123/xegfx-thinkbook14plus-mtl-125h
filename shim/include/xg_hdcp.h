@@ -49,7 +49,6 @@ struct xg_hdcp_gsc_req {
 int xg_hdcp_gsc_cmd(struct xg_hdcp_gsc_req *req);
 int xg_hdcp_gsc_is_ready(void);
 int xg_hdcp_gsc_is_ready_if_awake(void);
-void xg_hdcp_gsc_fini(void);
 
 #ifdef __cplusplus
 }

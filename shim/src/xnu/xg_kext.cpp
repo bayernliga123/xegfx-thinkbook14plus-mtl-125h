@@ -17,6 +17,7 @@
 #include <architecture/i386/pio.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include <kern/kern_types.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <mach/kmod.h>
@@ -31,8 +32,16 @@
 #include "xg_vmap.h"
 #include "xg_fbreloc.h"
 #include "xg_pm_policy.h"
+#include "xg_wait.h"
+
+/* the FreeBSD side cannot see XNU's headers, so the wait flags it uses are checked here */
+static_assert(XG_THREAD_UNINT == THREAD_UNINT && XG_THREAD_ABORTSAFE == THREAD_ABORTSAFE, "XG_THREAD_* flags");
+static_assert(XG_THREAD_AWAKENED == THREAD_AWAKENED && XG_THREAD_TIMED_OUT == THREAD_TIMED_OUT &&
+    XG_THREAD_INTERRUPTED == THREAD_INTERRUPTED, "XG_THREAD_* results");
 
 extern "C" {
+void xg_td_user_enter(void);
+void xg_td_user_leave(void);
 void xg_start_stage(int stage);
 int xg_drm_attached(void);
 int xg_pci_xnu_start(void *iopcidevice);
@@ -43,7 +52,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.61", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.67", _start, _stop)
 char xg_env[512];
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
 extern unsigned int xg_pci_irqs;
@@ -131,6 +140,12 @@ public:
 };
 
 static XeGfxResident *gResident;
+static IOLock *gResidentLock;	/* gResident */
+/*
+ * _stop() has no teardown, so it refuses once a thread call was armed. One word, so that exactly one side of a race
+ * between _stop() and a sysctl wins: 0 idle, 1 a call was armed (for good), 2 unloading.
+ */
+static volatile SInt32 gUnloadState;
 static int gStage;	/* highest stage done */
 static int gRunning;	/* stage in progress, 0 when idle */
 static int gResult[8];	/* per stage: 0 not run, 1 pass, negative errno-style failure */
@@ -171,6 +186,35 @@ static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 i
 
 static IOPCIDevice *xg_find_igpu(void);
 extern "C" long long xg_vm_x_userptr_pages(void);
+
+/* before a sysctl arms a thread call; false: the kext is unloading, do not arm */
+static bool
+xg_call_arm_ok(void)
+{
+	SInt32 s = 0;
+
+	return __atomic_compare_exchange_n(&gUnloadState, &s, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || s == 1;
+}
+
+/*
+ * XeGfxResident::stop() can run while another thread publishes a property, so hold a reference across setProperty().
+ * Thread context only. Lock order: gStageLock -> gResidentLock; nothing is taken under gResidentLock.
+ */
+static void
+xg_resident_set(const char *key, OSObject *val)
+{
+	XeGfxResident *r;
+
+	IOLockLock(gResidentLock);
+	r = gResident;
+	if (r)
+		r->retain();
+	IOLockUnlock(gResidentLock);
+	if (r) {
+		r->setProperty(key, val);
+		r->release();
+	}
+}
 
 static uint16_t
 xg_pm_ensure_pci_awake(void)
@@ -324,7 +368,9 @@ XeGfxResident::start(IOService *provider)
 	if (!IOService::start(provider))
 		return false;
 	__atomic_store_n(&gResidentStopping, 0, __ATOMIC_RELEASE);
+	IOLockLock(gResidentLock);
 	gResident = this;
+	IOLockUnlock(gResidentLock);
 	fSleepNotifier = registerSleepWakeInterest(xg_sleep_wake_handler, this, nullptr);
 	registerService();
 	return true;
@@ -340,12 +386,16 @@ XeGfxResident::stop(IOService *provider)
 		fSleepNotifier->remove();
 		fSleepNotifier = nullptr;
 	}
+	IOLockLock(gResidentLock);
 	if (gResident == this)
 		gResident = nullptr;
+	IOLockUnlock(gResidentLock);
 	IOService::stop(provider);
 }
 
 /* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
+/* the calls that sleep in the driver are guarded like those of the device file: a caller's thread shadow cannot be taken from it
+ * meanwhile, and goes back when there are many */
 IOReturn
 XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
@@ -363,7 +413,9 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 		}
 		int err = -EAGAIN;
 		if (xg_hdcp_enter()) {
+			xg_td_user_enter();
 			err = xg_hdcp_gsc_cmd(req);
+			xg_td_user_leave();
 			OSDecrementAtomic(&gHdcpInFlight);
 		} else {
 			req->fw_status = req->out_len = 0;
@@ -408,7 +460,9 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 		}
 		if (act == XG_GT_MIN_REJECT)
 			return kIOReturnNotReady;
+		xg_td_user_enter();
 		int err = xg_i915_gt_set_min(mhz);
+		xg_td_user_leave();
 		if (p2) *(int *)p2 = err;
 		return err == 0 ? kIOReturnSuccess : kIOReturnError;
 	}
@@ -421,14 +475,18 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 	/* "xgGtSetBoost" (unsigned int mhz, int *errno_out): SLPC waitboost cap */
 	if (name && name->isEqualTo("xgGtSetBoost")) {
 		if (gStage < 4 || gRunning || __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+		xg_td_user_enter();
 		int err = xg_i915_gt_set_boost((unsigned int)(uintptr_t)p1);
+		xg_td_user_leave();
 		if (p2) *(int *)p2 = err;
 		return err == 0 ? kIOReturnSuccess : kIOReturnError;
 	}
 	/* "xgGtSetMax" (unsigned int mhz, int *errno_out): SLPC/RPS max frequency cap */
 	if (name && name->isEqualTo("xgGtSetMax")) {
 		if (gStage < 4 || gRunning || __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+		xg_td_user_enter();
 		int err = xg_i915_gt_set_max((unsigned int)(uintptr_t)p1);
+		xg_td_user_leave();
 		if (p2) *(int *)p2 = err;
 		return err == 0 ? kIOReturnSuccess : kIOReturnError;
 	}
@@ -581,8 +639,7 @@ xg_probe(void)
 	}
 out:
 	xg_put(d, "result", (uint32_t)rc);
-	if (gResident)
-		gResident->setProperty("XeGfxProbe", d);
+	xg_resident_set("XeGfxProbe", d);
 	d->release();
 	OSSafeReleaseNULL(gpu);
 	OSSafeReleaseNULL(smb);
@@ -605,8 +662,7 @@ xg_display_check(void)
 		/* nothing of ours on the panel to lose; say so instead of failing on a stopped frame counter */
 		xg_put(d, "skipped-pipe-a-off", 1, 8);
 		xg_put(d, "result", 1);
-		if (gResident)
-			gResident->setProperty("XeGfxPost", d);
+		xg_resident_set("XeGfxPost", d);
 		rc = 1;
 	} else if (mm && d && mm->getLength() >= 16ull << 20) {
 		volatile uint32_t *r = (volatile uint32_t *)mm->getVirtualAddress();
@@ -620,8 +676,7 @@ xg_display_check(void)
 		xg_put(d, "frmcount-delta", f1 - f0);
 		rc = (gSurfPte && pte != gSurfPte) ? -71 : (f1 == f0 ? -70 : 1);
 		xg_put(d, "result", (uint32_t)rc);
-		if (gResident)
-			gResident->setProperty("XeGfxPost", d);
+		xg_resident_set("XeGfxPost", d);
 	}
 	OSSafeReleaseNULL(d);
 	OSSafeReleaseNULL(mm);
@@ -657,8 +712,7 @@ xg_gt_check(bool probe)
 		xg_put(d, "render-minor", (uint32_t)st.render_minor);
 		xg_put(d, "gtawake-gts", (uint32_t)awake);
 		xg_put(d, "result", (uint32_t)rc);
-		if (gResident)
-			gResident->setProperty("XeGfxGt", d);
+		xg_resident_set("XeGfxGt", d);
 		d->release();
 	}
 	return rc;
@@ -733,8 +787,7 @@ xg_refresh_gsc_mei(char *line, size_t len)
 		xg_put(d, "huc-auth-status", (uint32_t)gs.huc_auth_status);
 		xg_put(d, "hdcp-gsc-ready", hdcp_ready);
 		xg_put(d, "pxp-status", (uint32_t)gs.pxp_status);
-		if (gResident)
-			gResident->setProperty("XeGfxMei", d);
+		xg_resident_set("XeGfxMei", d);
 		d->release();
 	}
 	if (line)
@@ -839,8 +892,7 @@ xg_exec_check(void)
 		xg_put(d, "done", ex.done, 8);
 		xg_put(d, "irqs", xg_pci_irqs - irq0);
 		xg_put(d, "result", (uint32_t)rc);
-		if (gResident)
-			gResident->setProperty("XeGfxExec", d);
+		xg_resident_set("XeGfxExec", d);
 		d->release();
 	}
 	return rc;
@@ -867,8 +919,7 @@ xg_store_check(void)
 		xg_put(d, "engines", (uint32_t)sd.engines, 8);
 		xg_put(d, "ok", (uint32_t)sd.ok, 8);
 		xg_put(d, "result", (uint32_t)rc);
-		if (gResident)
-			gResident->setProperty("XeGfxStore", d);
+		xg_resident_set("XeGfxStore", d);
 		d->release();
 	}
 	return rc;
@@ -898,7 +949,8 @@ xg_fbmove_stage4(void)
 	if (!gpu)
 		return -ENODEV;
 	if (!(gpu->configRead16(kIOPCIConfigCommand) & kIOPCICommandMemorySpace)) {
-		gpu->release();
+		IOLog("XeGfx: stage 4 boot framebuffer move: PCI memory decoding off, i915 not started\n");
+		gpu->release();	/* no "xegfx-fbmove": XeGfxIntelFB reads the property as "the framebuffer moved" */
 		return XG_FBMOVE_MEM_OFF;
 	}
 	mm = gpu->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
@@ -1032,15 +1084,18 @@ xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	if (v < 0 || v > 7)
 		return EINVAL;
 	IOLockLock(gStageLock);
-	if (gResult[1] < 0) {	/* a failed stage 1 left its threads running: a second run would start another set */
+	/* unloading; or a failed stage 1 left its threads running: a second run would start another set */
+	if (__atomic_load_n(&gUnloadState, __ATOMIC_ACQUIRE) == 2 || gResult[1] < 0) {
 		IOLockUnlock(gStageLock);
 		return ENXIO;
 	}
 	while (gStage < v) {
 		int s = gStage + 1, rc = xg_run_stage(s);
 		gResult[s] = rc;
-		if (gResident)
-			gResident->setProperty("XeGfxStage", (unsigned long long)s, 32);
+		if (OSNumber *n = OSNumber::withNumber((unsigned long long)s, 32)) {
+			xg_resident_set("XeGfxStage", n);
+			n->release();
+		}
 		if (rc < 0)
 			break;
 		gStage = s;
@@ -1133,6 +1188,8 @@ xegfx_hold_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 		return err;
 	if (v < 0)
 		return EINVAL;
+	if (v > 0 && !xg_call_arm_ok())
+		return ENXIO;
 	thread_call_cancel(gHoldCall);
 	gHold = v;
 	if (v > 0) {
@@ -1152,6 +1209,8 @@ xegfx_trace_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	if (err || !req->newptr)
 		return err;
 	if (v && !gTraceOn && gTraceCall) {
+		if (!xg_call_arm_ok())
+			return ENXIO;
 		gTraceOn = true;
 		xg_trace_write();
 		thread_call_enter(gTraceCall);
@@ -1206,8 +1265,19 @@ xegfx_mem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	xg_mem_diag(b, sizeof(b));
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
+extern "C" void xg_td_diag(char *buf, unsigned long len);
+static int
+xegfx_td_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[128];
+
+	xg_td_diag(b, sizeof(b));
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_mem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_mem_sysctl, "A",
     "XeGfx M_NOWAIT reserve per size class and its misses");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_td, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_td_sysctl, "A",
+    "XeGfx thread shadows: live, allocated, reclaimed and max slots");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_fd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_fd_sysctl, "A",
     "XeGfx node instances by state and the fd lock holder");
 /* GT clock floor A/B: write MHz (0 = driver default), read the floor. ENXIO until stage 4 has attached i915 */
@@ -1342,7 +1412,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_wake_epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFL
     xegfx_wake_epoch_sysctl, "IU", "XeGfx sleep/wake resume epoch counter");
 
 static struct sysctl_oid *const gOids[] = {
-	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
+	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem,
+	&sysctl__debug_xegfx_td, &sysctl__debug_xegfx_running,
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
@@ -1368,13 +1439,25 @@ struct xg_va_format {
  * printf knows; drm prints most of its messages through it (N-225 logged "MCR Steering: 0x...V"). Every other
  * conversion goes to vsnprintf one at a time with its argument taken at the right width.
  */
-/* a Linux pointer extension: %p followed by a letter */
+/* a Linux pointer extension: %[flags][width/precision]p followed by a letter */
 static bool
 xg_has_pext(const char *f)
 {
-	for (; *f; f++)
-		if (f[0] == '%' && f[1] == 'p' && ((f[2] >= 'A' && f[2] <= 'Z') || (f[2] >= 'a' && f[2] <= 'z')))
+	for (; *f; f++) {
+		if (*f != '%')
+			continue;
+		if (f[1] == '%') {
+			f++;
+			continue;
+		}
+		const char *q = f + 1;
+		while (*q && strchr("-+ #0", *q))
+			q++;
+		while (*q == '*' || (*q >= '0' && *q <= '9') || *q == '.')
+			q++;
+		if (q[0] == 'p' && ((q[1] >= 'A' && q[1] <= 'Z') || (q[1] >= 'a' && q[1] <= 'z')))
 			return true;
+	}
 	return false;
 }
 
@@ -1392,12 +1475,27 @@ xg_fmt(char *out, size_t len, const char *fmt, va_list *ap)
 		}
 		const char *q = p + 1;
 		char spec[32];
-		int lng = 0, n = 0;
+		int lng = 0, n = 0, width = -1;
+		bool star = false;
 
 		while (*q && strchr("-+ #0", *q))
 			q++;
-		while (*q == '*' || (*q >= '0' && *q <= '9') || *q == '.')
+		if (*q == '*') {
+			star = true;
 			q++;
+		} else if (*q >= '0' && *q <= '9') {
+			width = 0;
+			while (*q >= '0' && *q <= '9') {
+				if (width < 65)
+					width = width * 10 + (*q - '0');
+				q++;
+			}
+		}
+		if (*q == '.') {
+			q++;
+			while (*q == '*' || (*q >= '0' && *q <= '9'))
+				q++;
+		}
 		while (*q && strchr("hlqjzt", *q)) {
 			if (*q == 'l' || *q == 'q' || *q == 'j' || *q == 'z' || *q == 't')
 				lng++;
@@ -1408,8 +1506,44 @@ xg_fmt(char *out, size_t len, const char *fmt, va_list *ap)
 		if (q[0] == 'p' && q[1] == 'e') {	/* an ERR_PTR, printed as its errno */
 			n = snprintf(out + o, len - o, "%ld", (long)(intptr_t)va_arg(*ap, void *));
 			p = q + 2;
+		} else if (q[0] == 'p' && q[1] == 'h') {
+			static const char hex[] = "0123456789abcdef";
+			int hlen = star ? va_arg(*ap, int) : (width >= 0 ? width : 1);
+			const uint8_t *hb = (const uint8_t *)va_arg(*ap, const void *);
+			char sep = ' ';
+
+			if (q[2] == 'C') {
+				sep = ':';
+				p = q + 3;
+			} else if (q[2] == 'D') {
+				sep = '-';
+				p = q + 3;
+			} else if (q[2] == 'N') {
+				sep = 0;
+				p = q + 3;
+			} else {
+				p = q + 2;
+			}
+			if (hlen > 64)
+				hlen = 64;
+			if (hlen > 0) {
+				if (hb == nullptr) {
+					n = snprintf(out + o, len - o, "(null)");
+				} else {
+					for (int i = 0; i < hlen && o + 1 < len; i++) {
+						if (i > 0 && sep)
+							out[o++] = sep;
+						if (o + 1 < len)
+							out[o++] = hex[hb[i] >> 4];
+						if (o + 1 < len)
+							out[o++] = hex[hb[i] & 0xf];
+					}
+				}
+			}
 		} else if (q[0] == 'p' && ((q[1] >= 'A' && q[1] <= 'Z') || (q[1] >= 'a' && q[1] <= 'z')) && q[1] != 'V') {
-			/* other Linux pointer extensions (%ps, %ph, %pI4...): the pointer, and skip the letters */
+			/* other Linux pointer extensions (%ps, %pI4, %*pb...): the pointer, and skip the letters */
+			if (star)	/* consume the width, or every later argument is off by one */
+				(void)va_arg(*ap, int);
 			n = snprintf(out + o, len - o, "%p", va_arg(*ap, void *));
 			p = q + 1;
 			while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'))
@@ -1569,15 +1703,18 @@ _start(kmod_info_t *ki, void *)
 	gStageLock = IOLockAlloc();
 	gLogLock = IOSimpleLockAlloc();
 	gSnapLock = IOLockAlloc();
+	gResidentLock = IOLockAlloc();
 	gWdogCall = thread_call_allocate(xg_wdog_fire, nullptr);
 	gHoldCall = thread_call_allocate(xg_hold_fire, nullptr);
 	gTraceCall = thread_call_allocate(xg_trace_fire, nullptr);
-	if (!gIrqoffCall || !gIrqoffLock || !gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLogLock || !gSnapLock) {
+	if (!gIrqoffCall || !gIrqoffLock || !gStageLock || !gWdogCall || !gHoldCall || !gTraceCall || !gLogLock || !gSnapLock ||
+	    !gResidentLock) {
 		if (gIrqoffCall) { thread_call_free(gIrqoffCall); gIrqoffCall = nullptr; }
 		if (gIrqoffLock) { IOLockFree(gIrqoffLock); gIrqoffLock = nullptr; }
 		if (gStageLock)  { IOLockFree(gStageLock); gStageLock = nullptr; }
 		if (gLogLock)    { IOSimpleLockFree(gLogLock); gLogLock = nullptr; }
 		if (gSnapLock)   { IOLockFree(gSnapLock); gSnapLock = nullptr; }
+		if (gResidentLock) { IOLockFree(gResidentLock); gResidentLock = nullptr; }
 		if (gWdogCall)   { thread_call_free(gWdogCall); gWdogCall = nullptr; }
 		if (gHoldCall)   { thread_call_free(gHoldCall); gHoldCall = nullptr; }
 		if (gTraceCall)  { thread_call_free(gTraceCall); gTraceCall = nullptr; }
@@ -1605,12 +1742,26 @@ _start(kmod_info_t *ki, void *)
 extern "C" kern_return_t
 _stop(kmod_info_t *, void *)
 {
-	if (gStage > 0 || gResult[1] != 0)
-		return KERN_FAILURE;	/* no teardown yet; a failed stage 1 leaves its threads running too */
+	bool busy;
+
+	/*
+	 * No teardown yet: refuse, before anything is freed, once a stage ran (a failed stage 1 leaves its threads running
+	 * too), one is running, or a thread call was armed (a callback may still be running, and XNU gives kexts no way to
+	 * wait for it). A held gStageLock is a running stage: refuse instead of waiting for it.
+	 */
+	if (!IOLockTryLock(gStageLock))
+		return KERN_FAILURE;
+	busy = gStage > 0 || gRunning != 0 || gResult[1] != 0;
+	if (!busy) {
+		SInt32 s = 0;
+
+		busy = !__atomic_compare_exchange_n(&gUnloadState, &s, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	}
+	IOLockUnlock(gStageLock);
+	if (busy)
+		return KERN_FAILURE;
 	for (auto *o : gOids)
 		sysctl_unregister_oid(o);
-	xg_hdcp_gsc_fini();
-	xg_mei_fini();
 	if (gIrqoffLock) {
 		IOLockLock(gIrqoffLock);
 		gIrqoffStopping = true;
@@ -1642,5 +1793,6 @@ _stop(kmod_info_t *, void *)
 	IOLockFree(gStageLock);
 	IOSimpleLockFree(gLogLock);
 	IOLockFree(gSnapLock);
+	IOLockFree(gResidentLock);
 	return KERN_SUCCESS;
 }

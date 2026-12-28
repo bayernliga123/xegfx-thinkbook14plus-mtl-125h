@@ -5,11 +5,7 @@
 typedef struct xg_xnu_thread *xg_thread_t;	/* thread_t */
 typedef struct xg_xnu_call *xg_call_t;		/* thread_call_t */
 typedef int xg_wait_result_t;
-#define XG_THREAD_UNINT		0
-#define XG_THREAD_ABORTSAFE	1
-#define XG_THREAD_AWAKENED	0
-#define XG_THREAD_TIMED_OUT	1
-#define XG_THREAD_INTERRUPTED	2
+#include "xg_wait.h"
 
 extern xg_thread_t current_thread(void);
 extern int cpu_number(void);

@@ -127,9 +127,14 @@ xg_spin_note(struct xg_spin *s, const char *kind, const char *name, const char *
 		    curthread->td_md.md_spinlock_count, cpu_number());
 }
 
-/* wait-channel chains: a spin lock per bucket, held inside a critical section */
+/* wait-channel chains: a spin lock per bucket, held inside a critical section. Two tables, as FreeBSD keeps its
+ * sleepqueue and turnstile chains apart: xg_sq for sleepq/cv/msleep channels, xg_ts for mutex/sx/rwlock words. Code
+ * holding a sleepq_lock() chain may unlock a mutex (DROP_GIANT), which must not need the lock it already holds.
+ * Lock order: xg_sq, then xg_ts; nothing is taken under xg_ts.
+ */
 #define XG_SQ_BUCKETS 512
-static struct { volatile u_int lock; char pad[CACHE_LINE_SIZE - sizeof(u_int)]; } xg_sq[XG_SQ_BUCKETS];
+struct xg_chain { volatile u_int lock; char pad[CACHE_LINE_SIZE - sizeof(u_int)]; };
+static struct xg_chain xg_sq[XG_SQ_BUCKETS], xg_ts[XG_SQ_BUCKETS];
 
 static u_int
 xg_sq_hash(const volatile void *w)
@@ -138,25 +143,30 @@ xg_sq_hash(const volatile void *w)
 }
 
 static void
-xg_sq_lock(const volatile void *w)
+xg_chain_lock(struct xg_chain *tab, const volatile void *w, const char *kind)
 {
-	volatile u_int *l = &xg_sq[xg_sq_hash(w)].lock;
+	volatile u_int *l = &tab[xg_sq_hash(w)].lock;
 	struct xg_spin s = { 0, 0, 0 };
 
 	critical_enter();
 	while (!atomic_cmpset_acq_int(l, 0, 1))
 		while (*l != 0) {
 			cpu_spinwait();
-			xg_spin_note(&s, "sleepq bucket", NULL, NULL, (int)xg_sq_hash(w), 0);
+			xg_spin_note(&s, kind, NULL, NULL, (int)xg_sq_hash(w), 0);
 		}
 }
 
 static void
-xg_sq_unlock(const volatile void *w)
+xg_chain_unlock(struct xg_chain *tab, const volatile void *w)
 {
-	atomic_store_rel_int(&xg_sq[xg_sq_hash(w)].lock, 0);
+	atomic_store_rel_int(&tab[xg_sq_hash(w)].lock, 0);
 	critical_exit();
 }
+
+#define	xg_sq_lock(w)	xg_chain_lock(xg_sq, (w), "sleepq bucket")
+#define	xg_sq_unlock(w)	xg_chain_unlock(xg_sq, (w))
+#define	xg_ts_lock(w)	xg_chain_lock(xg_ts, (w), "turnstile bucket")
+#define	xg_ts_unlock(w)	xg_chain_unlock(xg_ts, (w))
 
 static unsigned long long
 xg_sbt_deadline(sbintime_t abs_sbt)
@@ -171,9 +181,9 @@ xg_sbt_deadline(sbintime_t abs_sbt)
 	return (dl);
 }
 
-/* sleep on ev; the caller holds ev's chain lock, which is dropped here */
+/* sleep on ev; the caller holds ev's chain lock in tab, which is dropped here */
 static int
-xg_block(const volatile void *chain, const volatile void *ev, int intr, sbintime_t abs_timeo)
+xg_block(struct xg_chain *tab, const volatile void *chain, const volatile void *ev, int intr, sbintime_t abs_timeo)
 {
 	int r;
 
@@ -182,7 +192,7 @@ xg_block(const volatile void *chain, const volatile void *ev, int intr, sbintime
 		    xg_sbt_deadline(abs_timeo));
 	else
 		assert_wait((void *)(uintptr_t)ev, intr ? XG_THREAD_ABORTSAFE : XG_THREAD_UNINT);
-	xg_sq_unlock(chain);
+	xg_chain_unlock(tab, chain);
 	r = thread_block(NULL);
 	if (r == XG_THREAD_TIMED_OUT)
 		return (EWOULDBLOCK);
@@ -261,13 +271,13 @@ __mtx_lock_flags(volatile uintptr_t *c, int opts, const char *file, int line)
 			xg_spin_note(&s, "mtx (critical section)", m->lock_object.lo_name, file, line, *c & ~MTX_FLAGMASK);
 			continue;
 		}
-		xg_sq_lock(c);
+		xg_ts_lock(c);
 		v = *c;
 		if (v == MTX_UNOWNED || (!(v & MTX_WAITERS) && !atomic_cmpset_ptr(c, v, v | MTX_WAITERS))) {
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			continue;
 		}
-		xg_block(c, c, 0, 0);
+		xg_block(xg_ts, c, c, 0, 0);
 	}
 }
 
@@ -284,10 +294,10 @@ __mtx_unlock_flags(volatile uintptr_t *c, int opts, const char *file, int line)
 	}
 	if (atomic_cmpset_rel_ptr(c, tid, MTX_UNOWNED))
 		return;
-	xg_sq_lock(c);
+	xg_ts_lock(c);
 	atomic_store_rel_ptr(c, MTX_UNOWNED);
 	xg_wake_all(c);
-	xg_sq_unlock(c);
+	xg_ts_unlock(c);
 }
 
 int
@@ -363,14 +373,14 @@ xg_lnxspin_lock(volatile uintptr_t *c, int opts, const char *file, int line)
 			continue;
 		}
 		xg_spin_unpin_td(td);
-		xg_sq_lock(c);
+		xg_ts_lock(c);
 		v = *c;
 		if (v == MTX_UNOWNED || (!(v & MTX_WAITERS) && !atomic_cmpset_ptr(c, v, v | MTX_WAITERS))) {
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			xg_spin_pin_td(td);
 			continue;
 		}
-		xg_block(c, c, 0, 0);
+		xg_block(xg_ts, c, c, 0, 0);
 		xg_spin_pin_td(td);
 	}
 }
@@ -411,10 +421,10 @@ xg_lnxspin_unlock(volatile uintptr_t *c, int opts, const char *file, int line)
 		xg_spin_unpin_td(td);
 		return;
 	}
-	xg_sq_lock(c);
+	xg_ts_lock(c);
 	atomic_store_rel_ptr(c, MTX_UNOWNED);
 	xg_wake_all(c);
-	xg_sq_unlock(c);
+	xg_ts_unlock(c);
 	xg_spin_unpin_td(td);
 }
 
@@ -534,14 +544,14 @@ _sx_xlock(struct sx *sx, int opts, const char *file, int line)
 				return (0);
 			cpu_spinwait();
 		}
-		xg_sq_lock(c);
+		xg_ts_lock(c);
 		v = *c;
 		if (v == SX_LOCK_UNLOCKED ||
 		    (!(v & SX_LOCK_EXCLUSIVE_WAITERS) && !atomic_cmpset_ptr(c, v, v | SX_LOCK_EXCLUSIVE_WAITERS))) {
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			continue;
 		}
-		if ((e = xg_block(c, c, (opts & SX_INTERRUPTIBLE) != 0, 0)) != 0)
+		if ((e = xg_block(xg_ts, c, c, (opts & SX_INTERRUPTIBLE) != 0, 0)) != 0)
 			return (e);
 	}
 }
@@ -558,10 +568,10 @@ _sx_xunlock(struct sx *sx, const char *file, int line)
 	}
 	if (atomic_cmpset_rel_ptr(c, (uintptr_t)curthread, SX_LOCK_UNLOCKED))
 		return;
-	xg_sq_lock(c);
+	xg_ts_lock(c);
 	atomic_store_rel_ptr(c, SX_LOCK_UNLOCKED);
 	xg_wake_all(c);
-	xg_sq_unlock(c);
+	xg_ts_unlock(c);
 }
 
 /* readers get in whenever the lock is not held exclusively (writers can starve, readers cannot deadlock) */
@@ -579,14 +589,14 @@ _sx_slock(struct sx *sx, int opts, const char *file, int line)
 				return (0);
 			continue;
 		}
-		xg_sq_lock(c);
+		xg_ts_lock(c);
 		v = *c;
 		if ((v & SX_LOCK_SHARED) ||
 		    (!(v & SX_LOCK_EXCLUSIVE_WAITERS) && !atomic_cmpset_ptr(c, v, v | SX_LOCK_EXCLUSIVE_WAITERS))) {
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			continue;
 		}
-		if ((e = xg_block(c, c, (opts & SX_INTERRUPTIBLE) != 0, 0)) != 0)
+		if ((e = xg_block(xg_ts, c, c, (opts & SX_INTERRUPTIBLE) != 0, 0)) != 0)
 			return (e);
 	}
 }
@@ -600,13 +610,13 @@ _sx_sunlock(struct sx *sx, const char *file, int line)
 	for (;;) {
 		v = *c;
 		if (SX_SHARERS(v) == 1 && (v & SX_LOCK_WAITERS)) {
-			xg_sq_lock(c);
+			xg_ts_lock(c);
 			if (!atomic_cmpset_rel_ptr(c, v, SX_LOCK_UNLOCKED)) {
-				xg_sq_unlock(c);
+				xg_ts_unlock(c);
 				continue;
 			}
 			xg_wake_all(c);
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			return;
 		}
 		if (atomic_cmpset_rel_ptr(c, v, v - SX_ONE_SHARER))
@@ -656,14 +666,14 @@ _rw_wlock_cookie(volatile uintptr_t *c, const char *file, int line)
 			    RW_OWNER(*c));
 			continue;
 		}
-		xg_sq_lock(c);
+		xg_ts_lock(c);
 		v = *c;
 		if (v == RW_UNLOCKED ||
 		    (!(v & RW_LOCK_WRITE_WAITERS) && !atomic_cmpset_ptr(c, v, v | RW_LOCK_WRITE_WAITERS))) {
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			continue;
 		}
-		xg_block(c, c, 0, 0);
+		xg_block(xg_ts, c, c, 0, 0);
 	}
 }
 
@@ -679,10 +689,10 @@ _rw_wunlock_cookie(volatile uintptr_t *c, const char *file, int line)
 	}
 	if (atomic_cmpset_rel_ptr(c, (uintptr_t)curthread, RW_UNLOCKED))
 		return;
-	xg_sq_lock(c);
+	xg_ts_lock(c);
 	atomic_store_rel_ptr(c, RW_UNLOCKED);
 	xg_wake_all(c);
-	xg_sq_unlock(c);
+	xg_ts_unlock(c);
 }
 
 void
@@ -707,14 +717,14 @@ __rw_rlock(volatile uintptr_t *c, const char *file, int line)
 			    RW_OWNER(*c));
 			continue;
 		}
-		xg_sq_lock(c);
+		xg_ts_lock(c);
 		v = *c;
 		if ((v & RW_LOCK_READ) ||
 		    (!(v & RW_LOCK_WRITE_WAITERS) && !atomic_cmpset_ptr(c, v, v | RW_LOCK_WRITE_WAITERS))) {
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			continue;
 		}
-		xg_block(c, c, 0, 0);
+		xg_block(xg_ts, c, c, 0, 0);
 	}
 }
 
@@ -726,13 +736,13 @@ _rw_runlock_cookie(volatile uintptr_t *c, const char *file, int line)
 	for (;;) {
 		v = *c;
 		if (RW_READERS(v) == 1 && (v & RW_LOCK_WAITERS)) {
-			xg_sq_lock(c);
+			xg_ts_lock(c);
 			if (!atomic_cmpset_rel_ptr(c, v, RW_UNLOCKED)) {
-				xg_sq_unlock(c);
+				xg_ts_unlock(c);
 				continue;
 			}
 			xg_wake_all(c);
-			xg_sq_unlock(c);
+			xg_ts_unlock(c);
 			return;
 		}
 		if (atomic_cmpset_rel_ptr(c, v, v - RW_ONE_READER))
@@ -803,6 +813,62 @@ xg_lock_take(struct lock_object *lo, int how)
 	}
 }
 
+/*
+ * A recursed lock must be free while its owner sleeps: msleep and cv_wait take off the levels above the first before
+ * xg_lock_drop() and put them back after xg_lock_take(). The caller owns the lock both times. Not recursed: no-op.
+ */
+static u_int *
+xg_lock_recursion(struct lock_object *lo, volatile uintptr_t **c, uintptr_t *bit)
+{
+	switch (lo->lo_flags & LO_CLASSMASK) {
+	case XG_LC_SX:
+		*c = &((struct sx *)lo)->sx_lock;
+		*bit = SX_LOCK_RECURSED;
+		return (&((struct sx *)lo)->sx_recurse);
+	case XG_LC_RW:
+		*c = &((struct rwlock *)lo)->rw_lock;
+		*bit = RW_LOCK_WRITER_RECURSED;
+		return (&((struct rwlock *)lo)->rw_recurse);
+	default:	/* XG_LC_MTX, XG_LC_SPIN */
+		*c = &((struct mtx *)lo)->mtx_lock;
+		*bit = MTX_RECURSED;
+		return (&((struct mtx *)lo)->mtx_recurse);
+	}
+}
+
+static u_int
+xg_lock_unrecurse(struct lock_object *lo)
+{
+	volatile uintptr_t *c;
+	uintptr_t bit;
+	u_int *count = xg_lock_recursion(lo, &c, &bit), n = *count;
+
+	if (n == 0)
+		return (0);
+	*count = 0;
+	atomic_clear_ptr(c, bit);
+	if ((lo->lo_flags & LO_CLASSMASK) == XG_LC_SPIN)
+		for (u_int i = 0; i < n; i++)	/* each level did its own spinlock_enter() */
+			spinlock_exit();
+	return (n);
+}
+
+static void
+xg_lock_rerecurse(struct lock_object *lo, u_int n)
+{
+	volatile uintptr_t *c;
+	uintptr_t bit;
+
+	if (n == 0)
+		return;
+	*xg_lock_recursion(lo, &c, &bit) = n;
+	if ((lo->lo_flags & LO_CLASSMASK) == XG_LC_SPIN)
+		for (u_int i = 0; i < n; i++)
+			spinlock_enter();
+	else
+		atomic_set_ptr(c, bit);
+}
+
 /* ---- condition variables ---- */
 void
 cv_init(struct cv *cvp, const char *desc)
@@ -819,6 +885,7 @@ cv_destroy(struct cv *cvp)
 static int
 xg_cv_sleep(struct cv *cvp, struct lock_object *lock, int intr, sbintime_t abs_timeo, int relock)
 {
+	u_int n = 0;
 	int how, r;
 
 	xg_sq_lock(cvp);
@@ -827,10 +894,14 @@ xg_cv_sleep(struct cv *cvp, struct lock_object *lock, int intr, sbintime_t abs_t
 	else
 		assert_wait(cvp, intr ? XG_THREAD_ABORTSAFE : XG_THREAD_UNINT);
 	xg_sq_unlock(cvp);
+	if (relock)
+		n = xg_lock_unrecurse(lock);
 	how = xg_lock_drop(lock);
 	r = thread_block(NULL);
-	if (relock)
+	if (relock) {
 		xg_lock_take(lock, how);
+		xg_lock_rerecurse(lock, n);
+	}
 	return (r == XG_THREAD_TIMED_OUT ? EWOULDBLOCK : r == XG_THREAD_INTERRUPTED ? EINTR : 0);
 }
 
@@ -929,7 +1000,7 @@ xg_sleepq_block(const void *wchan, int timed)
 	struct thread *td = curthread;
 	int e;
 
-	e = xg_block(wchan, xg_sq_event(wchan, td->td_sqqueue), (td->td_flags & TDF_SINTR) != 0,
+	e = xg_block(xg_sq, wchan, xg_sq_event(wchan, td->td_sqqueue), (td->td_flags & TDF_SINTR) != 0,
 	    timed ? td->td_sleeptimo : 0);
 	td->td_wchan = NULL;
 	td->td_flags &= ~TDF_SINTR;
@@ -980,7 +1051,7 @@ pause_sbt(const char *wmesg, sbintime_t sbt, sbintime_t pr, int flags)
 	int e;
 
 	xg_sq_lock(td);
-	e = xg_block(td, &td->td_sleeptimo, (flags & C_CATCH) != 0, xg_sbinuptime() + sbt);
+	e = xg_block(xg_sq, td, &td->td_sleeptimo, (flags & C_CATCH) != 0, xg_sbinuptime() + sbt);
 	return (e == 0 ? EWOULDBLOCK : e);
 }
 
@@ -1009,6 +1080,7 @@ int
 _sleep(const void *chan, struct lock_object *lock, int pri, const char *wmesg, sbintime_t sbt, sbintime_t pr,
     int flags)
 {
+	u_int n = 0;
 	int how = 0, r, intr = (pri & PCATCH) != 0;
 
 	xg_sq_lock(chan);
@@ -1018,11 +1090,16 @@ _sleep(const void *chan, struct lock_object *lock, int pri, const char *wmesg, s
 	else
 		assert_wait((void *)(uintptr_t)chan, intr ? XG_THREAD_ABORTSAFE : XG_THREAD_UNINT);
 	xg_sq_unlock(chan);
-	if (lock != NULL)
+	if (lock != NULL) {
+		if (!(pri & PDROP))
+			n = xg_lock_unrecurse(lock);
 		how = xg_lock_drop(lock);
+	}
 	r = thread_block(NULL);
-	if (lock != NULL && !(pri & PDROP))
+	if (lock != NULL && !(pri & PDROP)) {
 		xg_lock_take(lock, how);
+		xg_lock_rerecurse(lock, n);
+	}
 	return (r == XG_THREAD_TIMED_OUT ? EWOULDBLOCK : r == XG_THREAD_INTERRUPTED ? EINTR : 0);
 }
 

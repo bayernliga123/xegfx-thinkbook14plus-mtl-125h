@@ -52,6 +52,11 @@ static inline void smr_exit(smr_t smr) { }
 #include "xg_vm_xnu.h"
 #include "xg_pm_policy.h"
 #include "xg_vmap.h"
+#include "xg_xnu.h"
+
+/* sys/param.h's ptoa keeps its argument's type: an int count of 2 GiB or more overflows (pmap_qremove, kva_free) */
+#undef ptoa
+#define	ptoa(x)		((unsigned long)(x) << PAGE_SHIFT)
 
 static MALLOC_DEFINE(M_XGVM, "xgvm", "XeGfx VM shim");
 
@@ -440,10 +445,15 @@ xg_vm_busy_sleep(vm_object_t obj, vm_page_t m, vm_pindex_t pindex, int allocflag
 		if ((x & VPB_BIT_WAITERS) != 0)
 			break;
 	} while (!atomic_fcmpset_int(&m->busy_lock, &x, x | VPB_BIT_WAITERS));
+	/*
+	 * As _sleep does: assert the wait, drop the chain lock, then unlock. Releasing the object lock may take its own
+	 * chain lock, which can be this one (same hash bucket); FreeBSD's turnstile and sleepqueue chains are separate.
+	 */
+	assert_wait(m, XG_THREAD_UNINT);
+	sleepq_release(m);
 	if (locked)
 		VM_OBJECT_WUNLOCK(obj);
-	sleepq_add(m, NULL, "vmpba", 0, 0);
-	sleepq_wait(m, PVM);
+	thread_block(NULL);
 	return (true);
 }
 
@@ -1044,11 +1054,11 @@ vm_page_iter_insert(vm_page_t m, vm_object_t object, vm_pindex_t pindex, struct 
 {
 	m->object = object;
 	m->pindex = pindex;
-	m->ref_count |= VPRC_OBJREF;
+	atomic_set_int(&m->ref_count, VPRC_OBJREF);	/* wire and unwire take no object lock */
 	if (vm_radix_iter_insert(pages, m) != 0) {
 		m->object = NULL;
 		m->pindex = 0;
-		m->ref_count &= ~VPRC_OBJREF;
+		atomic_clear_int(&m->ref_count, VPRC_OBJREF);
 		return (1);
 	}
 	xg_vm_insert_done(m, object);
@@ -1060,61 +1070,55 @@ xg_vm_insert(vm_page_t m, vm_object_t object, vm_pindex_t pindex)
 {
 	m->object = object;
 	m->pindex = pindex;
-	m->ref_count |= VPRC_OBJREF;
+	atomic_set_int(&m->ref_count, VPRC_OBJREF);
 	if (vm_radix_insert(&object->rtree, m) != 0) {
 		m->object = NULL;
 		m->pindex = 0;
-		m->ref_count &= ~VPRC_OBJREF;
+		atomic_clear_int(&m->ref_count, VPRC_OBJREF);
 		return (1);
 	}
 	xg_vm_insert_done(m, object);
 	return (0);
 }
 
-/* the caller holds the page xbusy; true when the object's reference was the page's last */
+/*
+ * The caller holds the page xbusy; true when the object's reference was the page's last. FreeBSD drops and then
+ * unbusies, which is safe because its vm_page array is never freed. Here the last unwire frees the run, so unbusy
+ * first: after a drop that returns false the page is no longer the caller's to touch.
+ */
 static bool
-xg_vm_remove_xbusy(vm_page_t m)
+xg_vm_unbusy_drop_objref(vm_page_t m)
 {
-	vm_radix_remove(&m->object->rtree, m->pindex);
-	xg_vm_remove_done(m);
+	vm_page_xunbusy(m);
 	return (vm_page_drop(m, VPRC_OBJREF) == VPRC_OBJREF);
 }
 
 bool
 vm_page_remove(vm_page_t m)
 {
-	bool dropped = xg_vm_remove_xbusy(m);
-
-	vm_page_xunbusy(m);
-	return (dropped);
+	vm_radix_remove(&m->object->rtree, m->pindex);
+	xg_vm_remove_done(m);
+	return (xg_vm_unbusy_drop_objref(m));
 }
 
 bool
 vm_page_iter_remove(struct pctrie_iter *pages, vm_page_t m)
 {
-	bool dropped;
-
 	vm_radix_iter_remove(pages);
 	xg_vm_remove_done(m);
-	dropped = vm_page_drop(m, VPRC_OBJREF) == VPRC_OBJREF;
-	vm_page_xunbusy(m);
-	return (dropped);
+	return (xg_vm_unbusy_drop_objref(m));
 }
 
 void
 vm_page_replace(vm_page_t mnew, vm_object_t object, vm_pindex_t pindex, vm_page_t mold)
 {
-	bool dropped;
-
 	mnew->object = object;
 	mnew->pindex = pindex;
 	atomic_set_int(&mnew->ref_count, VPRC_OBJREF);
 	if (vm_radix_replace(&object->rtree, mnew) != mold)
 		panic("xegfx: vm: vm_page_replace: %p was not at index %lu", mold, (u_long)pindex);
 	mold->object = NULL;
-	dropped = vm_page_drop(mold, VPRC_OBJREF) == VPRC_OBJREF;
-	vm_page_xunbusy(mold);
-	if (dropped)
+	if (xg_vm_unbusy_drop_objref(mold))
 		vm_page_free(mold);
 }
 
@@ -1126,7 +1130,7 @@ vm_page_free(vm_page_t m)
 		VM_OBJECT_ASSERT_WLOCKED(m->object);
 		vm_radix_remove(&m->object->rtree, m->pindex);
 		xg_vm_remove_done(m);
-		m->ref_count &= ~VPRC_OBJREF;
+		atomic_clear_int(&m->ref_count, VPRC_OBJREF);
 	}
 	/* fictitious pages are never freed (vm_page_free_prep) */
 	if ((m->flags & PG_FICTITIOUS) != 0) {
@@ -1168,6 +1172,19 @@ vm_page_unwire(vm_page_t m, uint8_t queue)
 		vm_page_free(m);
 }
 
+/* no memory for the page or for its node in the tree: WAITFAIL drops the lock and waits, and the caller looks the page up again */
+static void
+xg_vm_alloc_wait(vm_object_t object, int req, struct pctrie_iter *pages)
+{
+	if ((req & VM_ALLOC_WAITFAIL) == 0)
+		return;
+	VM_OBJECT_WUNLOCK(object);
+	vm_wait(object);
+	VM_OBJECT_WLOCK(object);
+	if (pages != NULL)
+		pctrie_iter_reset(pages);
+}
+
 /* a new zero-filled page at pindex; the object is write locked, WAITFAIL may drop it to wait */
 static vm_page_t
 xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_iter *pages)
@@ -1184,13 +1201,7 @@ xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_i
 	m = vm_page_alloc_noobj_contig_domain(0, req & (VM_ALLOC_ZERO | VM_ALLOC_NOFREE), 1, 0,
 	    ~(vm_paddr_t)0, PAGE_SIZE, 0, object->memattr);
 	if (m == NULL) {
-		if ((req & VM_ALLOC_WAITFAIL) != 0) {
-			VM_OBJECT_WUNLOCK(object);
-			vm_wait(object);
-			VM_OBJECT_WLOCK(object);
-			if (pages != NULL)
-				pctrie_iter_reset(pages);
-		}
+		xg_vm_alloc_wait(object, req, pages);
 		return (NULL);
 	}
 	m->busy_lock = VPB_CURTHREAD_EXCLUSIVE;
@@ -1198,6 +1209,7 @@ xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_i
 	    0) {
 		m->busy_lock = VPB_UNBUSIED;
 		vm_page_free(m);
+		xg_vm_alloc_wait(object, req, pages);	/* or vm_page_grab_iter tries again at once, for ever, with the lock held */
 		return (NULL);
 	}
 	if ((req & VM_ALLOC_WIRED) != 0)
@@ -1260,7 +1272,8 @@ vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags, struct
 				pmap_zero_page(m);
 			break;
 		}
-		if ((allocflags & (VM_ALLOC_NOWAIT | VM_ALLOC_WAITFAIL)) != 0)
+		if ((allocflags & (VM_ALLOC_NOWAIT | VM_ALLOC_WAITFAIL)) != 0 ||
+		    (long)atomic_load_acq_long(&xg_vm_npages) >= xg_vm_max_obj_pages())
 			return (NULL);
 	}
 	if ((allocflags & VM_ALLOC_NOBUSY) != 0) {
@@ -1319,9 +1332,11 @@ vm_page_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex, int al
 out:
 	if ((allocflags & VM_ALLOC_WIRED) != 0)
 		xg_vm_wire(m);
-	if ((allocflags & VM_ALLOC_SBUSY) != 0 && vm_page_xbusied(m))
-		atomic_store_rel_int(&m->busy_lock, VPB_SHARERS_WORD(1));
-	else if ((allocflags & VM_ALLOC_NOBUSY) != 0)
+	if ((allocflags & VM_ALLOC_SBUSY) != 0 && vm_page_xbusied(m)) {
+		/* vm_page_busy_downgrade: the shared word drops the waiters bit, so wake whoever set it */
+		if ((atomic_swap_int(&m->busy_lock, VPB_SHARERS_WORD(1)) & VPB_BIT_WAITERS) != 0)
+			xg_vm_wakeup(m);
+	} else if ((allocflags & VM_ALLOC_NOBUSY) != 0)
 		xg_vm_busy_release(m);
 	*mp = m;
 	return (VM_PAGER_OK);
@@ -1365,9 +1380,13 @@ restart:
 			pctrie_iter_reset(&pages);
 			goto restart;
 		}
+		/* a page someone else wires may be freed as soon as it is removed: read it first */
+		bool fake = (m->flags & PG_FICTITIOUS) != 0;
+		vm_paddr_t pa = m->phys_addr;
+
 		if (vm_page_iter_remove(&pages, m))
 			vm_page_free(m);
-		else if ((m->flags & PG_FICTITIOUS) != 0 && xg_vm_run_find(m->phys_addr) == NULL)
+		else if (fake && xg_vm_run_find(pa) == NULL)
 			vm_page_putfake(m);	/* a vm_page_getfake page (dev_pager_free_page) */
 	}
 	VM_OBJECT_WUNLOCK(obj);
@@ -1763,7 +1782,7 @@ xg_vm_kva_range(void *va, int count, const char *who)
 	mtx_lock(&xg_vm_mtx);
 	k = xg_vm_kmap_find_locked((vm_offset_t)va);
 	mtx_unlock(&xg_vm_mtx);
-	if (k == NULL || k->kind != XG_KM_KVA || (vm_offset_t)va + ptoa(count) > k->kva + k->size)
+	if (k == NULL || k->kind != XG_KM_KVA || ptoa(count) > k->kva + k->size - (vm_offset_t)va)
 		panic("xegfx: vm: %s(%p, %d) outside any kva_alloc range", who, va, count);
 	return (k);
 }
@@ -1807,6 +1826,11 @@ xg_vm_vmap_pa(const unsigned long long *pa, unsigned int n, int memattr)
 		free(v, M_XGVM);
 		return (NULL);
 	}
+	/* IOKit enters only the first page of each range of a split mapping; the others fault on first touch, which
+	 * panics under a spinlock. Touch them here, where a fault is allowed. */
+	if (nr > 1)
+		for (i = 0; i < n; i++)
+			(void)*(volatile uint8_t *)((char *)va + ptoa(i));
 	v->va = va;
 	mtx_lock(&xg_vm_mtx);
 	LIST_INSERT_HEAD(&xg_vm_vmaps, v, link);
@@ -1837,28 +1861,29 @@ xg_vm_vunmap(void *va)
 int
 xg_vm_vmap_selftest(void)
 {
-	unsigned long long pa[2];
+	unsigned long long pa[4];
 	volatile uint32_t *a, *b;
 	int rc = 0, i;
 
-	a = contigmalloc(2 * PAGE_SIZE, M_XGVM, M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+	a = contigmalloc(4 * PAGE_SIZE, M_XGVM, M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
 	if (a == NULL)
 		return (-1);
-	for (i = 0; i < 2; i++)
-		pa[i] = pmap_kextract((vm_offset_t)a + ptoa(i));
-	if (pa[0] == 0 || pa[1] == 0)
+	/* pages 2 3 0 1: two ranges of two pages */
+	for (i = 0; i < 4; i++)
+		pa[i ^ 2] = pmap_kextract((vm_offset_t)a + ptoa(i));
+	if (pa[0] == 0 || pa[1] == 0 || pa[2] == 0 || pa[3] == 0)
 		rc = -2;
-	else if ((b = xg_vm_vmap_pa(pa, 2, VM_MEMATTR_WRITE_BACK)) == NULL)
+	else if ((b = xg_vm_vmap_pa(pa, 4, VM_MEMATTR_WRITE_BACK)) == NULL)
 		rc = -3;
 	else {
 		b[0] = 0x58670001;
-		b[PAGE_SIZE / 4 + 5] = 0x58670002;
-		if (a[0] != 0x58670001 || a[PAGE_SIZE / 4 + 5] != 0x58670002)
+		b[3 * PAGE_SIZE / 4 + 5] = 0x58670002;
+		if (a[2 * PAGE_SIZE / 4] != 0x58670001 || a[PAGE_SIZE / 4 + 5] != 0x58670002)
 			rc = -4;
 		if (xg_vm_vunmap((void *)(uintptr_t)b) != 0)
 			rc = rc ? rc : -5;
 	}
-	contigfree((void *)(uintptr_t)a, 2 * PAGE_SIZE, M_XGVM);
+	contigfree((void *)(uintptr_t)a, 4 * PAGE_SIZE, M_XGVM);
 	printf("xegfx: vm: vmap selftest %d\n", rc);
 	return (rc);
 }
@@ -2063,6 +2088,7 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 		for (int j = 0; j < chunk; j++) {
 			struct xg_vm_run *r;
 			uint8_t newly_inserted = 0;
+			int error;
 
 			for (;;) {
 				bool dying;
@@ -2095,13 +2121,18 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 				xg_vm_page_init(&r->pages[0], pa[j], VM_MEMATTR_DEFAULT);
 				r->pages[0].ref_count = 1;
 				atomic_add_int(&h->refs, 1);
-				if (xg_vm_run_insert(r) == 0) {
+				if ((error = xg_vm_run_insert(r)) == 0) {
 					newly_inserted = 1;
 					new_count++;
 					break;
 				}
-				atomic_subtract_int(&h->refs, 1);	/* another hold inserted this page first: wire that one */
+				atomic_subtract_int(&h->refs, 1);
 				free(r, M_XGVM);
+				/* EBUSY: another hold inserted this page first, wire that one. Other errors would repeat. */
+				if (error != EBUSY) {
+					xg_vm_hold_put(h);
+					goto fail;
+				}
 			}
 			runs[j] = r;
 			is_new[j] = newly_inserted;
@@ -2240,21 +2271,27 @@ uma_zcache_create(const char *name, int size, uma_ctor ctor, uma_dtor dtor, uma_
 void *
 xg_vm_phys_to_kva(vm_paddr_t pa)
 {
-	struct xg_vm_run *r = xg_vm_run_find(pa);
+	struct xg_vm_run *r;
 	struct xg_vm_pmap *p, *n;
 	struct xg_vm_kmap *k;
 	vm_paddr_t page = trunc_page(pa);
 	bool from_user;
-	void *kva;
+	void *kva, *ret = NULL;
 
-	if (r != NULL && r->kva != NULL)
-		return (r->kva + (pa - r->pa));
-	from_user = (r != NULL && r->kind == XG_RUN_USER);
+	/* copy what we need under the lock: xg_vm_run_destroy frees the run and the pmap entry once it is dropped */
+	xg_vm_init();
 	mtx_lock(&xg_vm_mtx);
-	p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
+	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+	if (r != NULL && pa >= r->pa + ptoa(r->npages))
+		r = NULL;
+	from_user = (r != NULL && r->kind == XG_RUN_USER);
+	if (r != NULL && r->kva != NULL)
+		ret = r->kva + (pa - r->pa);
+	else if ((p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page)) != NULL)
+		ret = (char *)p->kva + (pa & PAGE_MASK);
 	mtx_unlock(&xg_vm_mtx);
-	if (p != NULL)
-		return ((char *)p->kva + (pa & PAGE_MASK));
+	if (ret != NULL)
+		return (ret);
 	/* Never sleep (M_WAITOK / IOKit map) when inside a critical section or atomic context */
 	if (curthread->td_critnest != 0 || xg_in_atomic()) {
 		static volatile u_int crit_logs;
@@ -2277,6 +2314,11 @@ xg_vm_phys_to_kva(vm_paddr_t pa)
 	}
 	n->pa = page;
 	n->kva = kva;
+	k->kva = (uint64_t)kva;
+	k->size = PAGE_SIZE;
+	k->kind = XG_KM_PMAP;
+	k->pa = page;
+	k->xm = NULL;		/* owned by the pmap entry */
 	mtx_lock(&xg_vm_mtx);
 	p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
 	if (p == NULL) {
@@ -2288,29 +2330,24 @@ xg_vm_phys_to_kva(vm_paddr_t pa)
 		}
 		if (still_alive && XG_VM_PMAP_PCTRIE_INSERT(&xg_vm_pmaps, n) == 0) {
 			atomic_add_int(&xg_vm_pmap_count, 1);
+			/* same hold as the pmap insert, so destroy removes both or finds neither */
+			if (XG_VM_KMAP_PCTRIE_INSERT(&xg_vm_kmaps, k) == 0)
+				k = NULL;
 			p = n;
 			n = NULL;
 		}
 	}
+	if (p != NULL)
+		ret = (char *)p->kva + (pa & PAGE_MASK);
 	mtx_unlock(&xg_vm_mtx);
-	if (n != NULL) {		/* raced with another mapper, user run destroyed, or no trie node */
+	free(k, M_XGVM);	/* NULL once recorded; without it only DMAP_TO_PHYS falls back to IOKit */
+	if (n != NULL) {	/* raced with another mapper, user run destroyed, or no trie node */
 		xg_vm_x_release(n->xm);
 		free(n, M_XGVM);
-		free(k, M_XGVM);
-		if (p != NULL)
-			return ((char *)p->kva + (pa & PAGE_MASK));
-		if (from_user)
-			return (NULL);
-		panic("xegfx: vm: no memory to record the mapping of 0x%lx", (u_long)page);
+		if (ret == NULL && !from_user)
+			panic("xegfx: vm: no memory to record the mapping of 0x%lx", (u_long)page);
 	}
-	k->kva = (uint64_t)kva;
-	k->size = PAGE_SIZE;
-	k->kind = XG_KM_PMAP;
-	k->pa = page;
-	k->xm = NULL;		/* owned by the pmap entry */
-	if (xg_vm_kmap_insert(k) != 0)
-		free(k, M_XGVM);	/* the mapping still works; only DMAP_TO_PHYS falls back to IOKit */
-	return ((char *)p->kva + (pa & PAGE_MASK));
+	return (ret);
 }
 
 vm_paddr_t

@@ -63,6 +63,8 @@ Credits
 - NullMoth Systems (nullmoth/nvidia-macos-driver, commit f9e3dd0 and bf2dee3)
   for NVMTLDriver, XeGfxAccel/XeGfxAGDC base, NMTrust, and the shader
   translator (fork of steelbrain's metal2vulkan).
+- rodgod-rr/XeGfx-intel-drivers (BSD 2-Clause) for four kernel shim fixes:
+  commits e146d108, f7d60107, e164e41e and 000fb212.
 - Khronos Vulkan-Video-Samples (NVIDIA and contributors) for the video
   bitstream parser.
 - samwu07/xegfx-thinkbook14plus-mtl for the zero-copy GGTT flip foundation

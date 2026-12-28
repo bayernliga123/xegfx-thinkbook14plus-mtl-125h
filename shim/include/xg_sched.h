@@ -18,12 +18,19 @@ void xg_sched_td_register(struct thread *td);
 /* cleans up a thread shadow before detaching or recycling it (sleepable context) */
 void xg_sched_td_cleanup(struct thread *td);
 void xg_sched_td_recycle(struct thread *td, int new_tid);
-void xg_sched_td_reset_nosleep(struct thread *td, int new_tid);
+void *xg_sched_td_reset_nosleep(struct thread *td, int new_tid);
+bool xg_sched_td_finish_recycle(struct thread *td, void *stale_ts);
+void xg_sched_td_defer_put(void *ts);
+void xg_sched_td_drain_stale(void);
+void xg_sched_td_put_task(void *ts);
+void xg_sched_td_clear_intr(struct thread *td);
 
 /* thread shadow table reclamation hooks (xg_kern.c) */
 void xg_td_detach_current(void);
+void xg_td_pin_current(void);
 void xg_td_user_enter(void);
 void xg_td_user_leave(void);
+void xg_td_diag(char *buf, unsigned long len);
 
 /* sched_pin()/sched_unpin() as critical sections: the XNU thread can neither migrate nor be preempted */
 void xg_sched_pin(void);
