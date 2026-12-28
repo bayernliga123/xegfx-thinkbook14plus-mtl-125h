@@ -21,7 +21,7 @@ Installed on the laptop on 2026-12-29. This entry covers everything since r106. 
 
 ### XeGfxIntelFB 0.9.62
 
-- The refresh rates of the built-in panel are offered once the display driver is open. 0.9.61 read the list too early, so System Settings had no rate menu. With 0.9.62, macOS lists 60 and 90 Hz for the laptop panel after a restart.
+- The refresh rates of the built-in panel are offered once the display driver is open. 0.9.61 read the list too early, so System Settings had no rate menu. With 0.9.62, the menu shows 60 and 90 Hz for the laptop panel, and switching works.
 
 ### XeGfxAccel 0.9.28
 

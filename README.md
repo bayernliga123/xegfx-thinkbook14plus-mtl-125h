@@ -37,7 +37,7 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 | Animated window, TV at 4K 60 Hz | Plain and glass windows, 1000 points: 60 fps. Blurred window, 1900 points: 59 fps. One run. r103 gave 60, 59 and 56 fps. r106 on battery: 56, 55 and 52 fps. r107: 59, 59 and 59 fps on the power adapter, 58, 59 and 58 fps on battery. |
 | Zero-copy scanout | 38,371 flips: 0 copies, 0 scanout timeouts. HDMI: 1,915 flips, 0 dropped. |
 | GPU waits on shared surfaces | 166 waits, 53 of them ended at the limit of 9.4 ms |
-| Panel refresh rate (XeGfxIntelFB 0.9.61) | 90 to 60 Hz and back, twice, on the laptop panel: no black screen, no flicker. With 0.9.62, macOS lists 60 and 90 Hz after a restart. |
+| Panel refresh rate (XeGfxIntelFB 0.9.61) | 90 to 60 Hz and back, twice, on the laptop panel: no black screen, no flicker. With 0.9.62, the rate menu in System Settings shows 60 and 90 Hz, and switching works. |
 | HDMI | Samsung TV at 3840x2160, 60 Hz (594 MHz). The picture came back after the cable was unplugged and plugged in again. |
 | Hardware encode | 6 test encodes (H.264, HEVC and AV1) gave every frame. 24 Dec: 12 of 12 tests, then more than 1,300 sessions in a row without a GPU reset. |
 | Hardware decode (24 Dec) | AV1 443 of 443 cases, VP9 1029 of 1091, H.264 781 of 792, HEVC 741 of 751. The decoder changed since then. See the [decoder notes](video/xevdec/native/README.md) for the cases that did not pass. |
@@ -49,14 +49,15 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
 | Host tests | All 45 pass (`tools/run-host-tests.sh`) |
 | Shader translator tests | 3,046 unit tests and 128 wrapper tests pass. 210 of 227 integration tests pass, see known problems |
-| Not tested | Sleep and wake with these versions, USB-C DP, battery life, HDCP, HDR. The NPU has no macOS driver. |
+| Not tested | USB-C DP, battery life, HDCP, HDR. The NPU has no macOS driver. |
 
 ### Known problems
 
 - The laptop had five kernel panics between 2026-12-24 and 2026-12-27. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all five.
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
 - A shader can read old values from a 4x depth target in a heap. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
-- XeGfxIntelFB 0.9.61 showed no rate menu for the built-in panel. With 0.9.62, macOS lists both rates, but nobody has checked the menu in System Settings yet.
+- Scrolling in Edit Widgets (Notification Center) still stutters a little with r107.
+- When the laptop goes to sleep, the picture stands still for a while before the sleep. Sleep and wake work. The macOS power log shows a wait of 5.3 seconds for the Wi-Fi driver at every sleep since 2026-12-24. That is the likely cause, not a proven one.
 - A shader can read or write the wrong bytes in an array of structs. This happens when it uses a constant index of 1 or more and the member is itself an array or a vector. Every version so far has this fault. A repair is being tested.
 - When the HDMI link is set up again, a frame that arrives at that moment is lost. The TV keeps the old picture until something on the screen changes.
 - Members of a packed struct can be read wrongly when they are not aligned to their own size. Found on 2026-12-29: 5 of 9 test kernels were wrong.

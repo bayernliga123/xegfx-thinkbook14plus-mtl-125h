@@ -39,7 +39,7 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Cửa sổ chuyển động, TV 4K 60 Hz | Cửa sổ thường và cửa sổ kính 1000 point: 60 fps. Cửa sổ mờ 1900 point: 59 fps. Đo một lượt. r103 đạt 60, 59 và 56 fps. r106 khi dùng pin: 56, 55 và 52 fps. r107: cắm sạc 59, 59 và 59 fps, dùng pin 58, 59 và 58 fps. |
 | Quét hình không sao chép | 38.371 lần lật khung: 0 lần sao chép, 0 lần quá hạn. HDMI: 1.915 lần lật, không mất khung nào. |
 | GPU chờ surface dùng chung | 166 lần chờ, 53 lần chạm giới hạn 9,4 ms |
-| Tần số màn hình trong (XeGfxIntelFB 0.9.61) | Đổi 90 sang 60 Hz rồi về, hai lần, trên tấm nền của máy: không đen màn, không nháy. Với 0.9.62, macOS nhận đủ 60 và 90 Hz sau khi khởi động lại. |
+| Tần số màn hình trong (XeGfxIntelFB 0.9.61) | Đổi 90 sang 60 Hz rồi về, hai lần, trên tấm nền của máy: không đen màn, không nháy. Với 0.9.62, menu chọn tần số trong System Settings có 60 và 90 Hz, đổi được. |
 | HDMI | TV Samsung ở 3840x2160, 60 Hz (594 MHz). Rút cáp rồi cắm lại thì có hình trở lại. |
 | Mã hóa phần cứng | 6 bài mã hóa thử (H.264, HEVC và AV1) đủ mọi khung hình. 24/12: đạt 12/12 bài, sau đó hơn 1.300 phiên liên tiếp không lần nào GPU phải reset. |
 | Giải mã phần cứng (24/12) | AV1 đạt 443/443 ca, VP9 1029/1091, H.264 781/792, HEVC 741/751. Bộ giải mã đã thay đổi kể từ đó. Các ca không đạt nằm ở [ghi chú bộ giải mã](video/xevdec/native/README.md). |
@@ -51,14 +51,15 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
 | Test không cần nạp kext | Cả 45 bài đều đạt (`tools/run-host-tests.sh`) |
 | Test bộ dịch shader | 3.046 unit test và 128 test của wrapper đều đạt. Test tích hợp đạt 210 trên 227, xem lỗi đã biết |
-| Chưa thử | Ngủ/thức với các phiên bản này, USB-C DP, thời lượng pin, HDCP, HDR. NPU không có driver macOS. |
+| Chưa thử | USB-C DP, thời lượng pin, HDCP, HDR. NPU không có driver macOS. |
 
 ### Lỗi đã biết
 
 - Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả năm.
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
 - Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
-- XeGfxIntelFB 0.9.61 không hiện menu chọn tần số cho màn hình trong. Với 0.9.62, macOS nhận đủ hai tần số, nhưng chưa ai kiểm tra menu trong System Settings.
+- Cuộn trong Sửa tiện ích (Trung tâm thông báo) vẫn hơi khựng với r107.
+- Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver Wi-Fi ở mọi lần ngủ từ 2026-12-24. Đó là nguyên nhân có khả năng nhất, chưa được chứng minh.
 - Shader có thể đọc hoặc ghi nhầm byte trong mảng struct. Lỗi xảy ra khi chỉ số là hằng số từ 1 trở lên và thành phần được dùng lại là mảng hoặc vector. Mọi phiên bản tới nay đều có lỗi này. Bản sửa đang được thử.
 - Khi đường truyền HDMI được thiết lập lại, khung hình đến đúng lúc đó bị mất. TV giữ hình cũ cho tới khi màn hình có thay đổi.
 - Thành phần của packed struct có thể bị đọc sai khi không được căn theo kích thước của chính nó. Phát hiện ngày 2026-12-29: 5 trên 9 kernel thử cho kết quả sai.
