@@ -68,6 +68,7 @@ static void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv_(void*,void*)
 static std::atomic<unsigned> hdmiShown{0};
 static void hdmiPresent(NVDisplayPipe*,IOSurface*,NVAccel*,IOService*);
 #define HDMI_SIGNAL_INTERRUPT(p) ((void)(p),hdmiSignals++)
+static void nvXeCpuFloorOnHdmi(){}
 #include "hdmi_async.inc"
 ''' + hold + r'''
 static void xfScanoutHoldSet(uint32_t d,uint32_t o,uint32_t g=0u){gXfScanoutHold={(d||o)?1u:0u,d,o,g};}
@@ -85,7 +86,7 @@ static SInt64 gCntXfClwbLines,gCntXfClwbFull,gCntXfClwbPartial,gCntXfFlips,gCntX
 static int gXfReadyUs,gXfCacheUs,gXfFlipUs,gXeFlipClwb=0,gXeWsReadyEmaUs; static uint64_t gXfLastFlip;
 static volatile uint32_t gXfPendingRebindInvalidate,gXfForceSurfProgram;
 static void nvXeGtRecordReady(int){} static void xfFlushPendingRebindInvalidate(){} static IOService*xfSwapFbLocked(IOService*){return nullptr;}
-static void xfDrainRetiredLocked(xf_u32,bool,bool=false){} static bool xfNo(int){return false;} static void xfPostLatchHousekeep(bool,SInt64,int,int){}
+static void xfDrainRetiredLocked(xf_u32,bool,bool=false){} static bool xfNo(int){return false;} static void xfPostLatchHousekeep(bool,SInt64,int,int,int,bool,uint32_t){}
 static void xfTimingAdd(volatile SInt64*t,volatile SInt64*m,uint64_t u){*t+=(SInt64)u; if((SInt64)u>*m)*m=(SInt64)u;}
 ''' + run + r'''
 alignas(8) static xf_u8 bar[0x1000000]; static NVDisplayPipe pipe_; static IOService fb_; static NVAccel acc_;

@@ -152,6 +152,8 @@ static void testSignalInterrupt(NVDisplayPipe *p) {
 }
 
 #define HDMI_SIGNAL_INTERRUPT(pipe) testSignalInterrupt(pipe)
+static int gFramesComing;
+#define HDMI_FRAME_COMES() (void)gFramesComing++
 #include "../XeGfxAccel/accel/hdmi_async.inc"
 
 static void resetHdmiState() {
@@ -956,12 +958,12 @@ static void testHdmiCopyHoldWriteGenAndForeign60Hz() {
         assert(__atomic_load_n(&h.hdmiCopySid, __ATOMIC_ACQUIRE) == 0u);
     }
 
-    // 5. Source contracts on XeGfxAccel 0.9.27
+    // 5. Source contracts on XeGfxAccel 0.9.28
     {
         const std::string accel = loadTextFile("XeGfxAccel/accel/nvrm-accel.cpp");
         const std::string glue = loadTextFile("XeGfxAccel/accel/xeflip_glue.inc");
         const std::string plist = loadTextFile("XeGfxAccel/accel/xe/Info.plist");
-        assert(accel.find("KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.27\"") != std::string::npos);
+        assert(accel.find("KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.28\"") != std::string::npos);
         assert(accel.find("HdmiCopyHoldGuard") != std::string::npos);
         assert(accel.find("nvSurfSnapshotReadyGen(hdmiCopySid, &hdmiReadyGen)") != std::string::npos);
         assert(accel.find("nvSurfVerifyReadyGen(hdmiCopySid, hdmiReadyGen)") != std::string::npos);
@@ -973,7 +975,7 @@ static void testHdmiCopyHoldWriteGenAndForeign60Hz() {
         assert(glue.find("xfScanoutOrHdmiHoldMatches(") != std::string::npos);
         assert(glue.find("xfForeignWaitEffUsEx(") != std::string::npos);
         assert(glue.find("nvaccel_hdmi_copy_raced") != std::string::npos);
-        assert(plist.find("<string>0.9.27</string>") != std::string::npos);
+        assert(plist.find("<string>0.9.28</string>") != std::string::npos);
     }
     printf("PASS: testHdmiCopyHoldWriteGenAndForeign60Hz\n");
 }

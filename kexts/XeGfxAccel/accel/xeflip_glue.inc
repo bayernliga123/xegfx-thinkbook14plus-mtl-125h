@@ -18,6 +18,7 @@ static bool xfShowShouldAbort(unsigned long long t0, unsigned int n);
 #include "xeflip_autogt.h"
 #include "xeflip_foreign_sync.h"
 #include "xeflip_pipe.h"
+#include "xeflip_lift.h"
 
 extern "C" void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg);
 static uint64_t nvAccelFlipWaitUs(IOService *fb);
@@ -426,6 +427,8 @@ static int gXeGtBoostAppliedMhz = 0;
 static bool gXeGtBoostValid = false;
 static bool gXeGtIdleArmed = false;
 static struct xf_autogt gXeGtState = {};
+static struct xf_lift gXeLift[2] = {};      // 0 the panel, 1 the second display; under gXeGtLock
+static int gXeGtLiftApplied = 0;            // part of the floor and the boost written last
 static IOLock *gXeGtLock = nullptr;
 static IOLock *gXeGtApplyLock = nullptr;
 static struct thread_call *gXeGtIdleCall = nullptr;
@@ -437,6 +440,7 @@ static int gXeCpuFloorMhz = 3000;
 static const OSSymbol *gXeSymCpuFlip = nullptr;
 static IOService *gXeCpuTopo = nullptr; // MeteorLakeTopo: up since early boot, never unloads
 static void nvXeGtScheduleApply(void);
+static inline void nvXeLiftResetLocked(void) { xf_lift_reset(&gXeLift[0]); xf_lift_reset(&gXeLift[1]); }
 #endif
 static void xfArmIdle(void);
 // switching on (0 -> 1) places the slots again: scan the GGTT for ranges that hold only scratch (xf_place). Here, in
@@ -599,6 +603,7 @@ static int nvautogt_boost_sysctl SYSCTL_HANDLER_ARGS
         if (IOLock *l = gXeGtLock) {
             IOLockLock(l);
             xf_autogt_on_idle(&gXeGtState);
+            nvXeLiftResetLocked();
             __atomic_store_n(&gXeGtTier, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&gXeGtUtilTier, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&gXeReadyEmaUs, 0, __ATOMIC_RELEASE);
@@ -631,6 +636,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_util_tier, CTLFLAG_RD | CTLFLAG_LOC
            "current GPU-accounting utilization auto_gt tier (0..3) for direct /dev/dri workloads");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_ema_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeReadyEmaUs, 0,
            "EWMA of worker ready_us driving auto_gt tier selection");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_lift_mhz, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeGtLiftApplied, 0,
+           "GT floor MHz on battery while a display misses refreshes because of the GPU (0 = none)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_ac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeOnAC, 0,
            "cached AC power state (1=AC, 0=Battery) refreshed every 5s from IOPMPowerSource");
 static IOLock *xfForeignLock(void);
@@ -754,6 +761,7 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_util_tier);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_ema_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_ac);
+    sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_lift_mhz);
     sysctl_register_oid(&sysctl__debug_nvaccel_active_frame_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_foreign_surf_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_foreign_surf_wait_max_us);
@@ -1081,7 +1089,8 @@ static IOService *xfSwapFbLocked(IOService *fb)
     gXfFb = fb;
     return old;
 }
-static inline void xfPostLatchHousekeep(bool ok, SInt64 flipNum, int slot, int flipUs)
+static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, bool missed, uint32_t frameUs);
+static inline void xfPostLatchHousekeep(bool ok, SInt64 flipNum, int slot, int flipUs, int readyUs, bool missed, uint32_t frameUs)
 {
     if (!ok) return;
     if (flipNum < 3 || flipNum == 600) ALOG("xeflip: async frame #%lld on panel (slot %d, %d us to latch, boot 0x%08x)",
@@ -1090,6 +1099,7 @@ static inline void xfPostLatchHousekeep(bool ok, SInt64 flipNum, int slot, int f
         !__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE)) xfArmIdle();
 #ifdef NMX_XEGFX
     nvXeGtPromoteAfterReady();
+    nvXeLiftFrame(0u, (uint64_t)readyUs, missed, frameUs);
 #endif
 }
 // Called after xfAsyncRun clears gXfAs.busy=0 and unlocks al: if wake rebind or shutdown deferred
@@ -1341,9 +1351,11 @@ static void xfAsyncRun(void *, void *)
             0;
 #endif
         const uint32_t frameUsNow = nvXeHeadFrameUs(4u);
+        bool missed = false;
         if (ok) {
             xfAheadLatch(&gXfAhead, curEarlyDone ? 1 : 0, nvXeUsBetween(subAbs, latchAbs), frameUsNow);
-            if (prevLatchAbs && xfMissedVblank(nvXeUsBetween(prevLatchAbs, subAbs), nvXeUsBetween(prevLatchAbs, latchAbs), frameUsNow))
+            missed = prevLatchAbs && xfMissedVblank(nvXeUsBetween(prevLatchAbs, subAbs), nvXeUsBetween(prevLatchAbs, latchAbs), frameUsNow);
+            if (missed)
                 OSAddAtomic64(1, &gCntXfMissed);
         }
         const int pipeModeEff = (xfAheadWantsEarly(&gXfAhead, gXeFlipPipe) && xfPipeReadyMarginSafeEx(readyEmaSnap, readyUsNow, frameUsNow)) ? 1 : 0;
@@ -1396,7 +1408,7 @@ static void xfAsyncRun(void *, void *)
                 _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
             }
             ((OSObject *)prevS)->release();
-            xfPostLatchHousekeep(postLatchHousekeep, flipNum, prevSlot, prevFlipUs);
+            xfPostLatchHousekeep(postLatchHousekeep, flipNum, prevSlot, prevFlipUs, readyUsNow, missed, frameUsNow);
             if (prevPipe) ((OSObject *)prevPipe)->release();
             if (prevFb) prevFb->release();
             goto again;
@@ -1423,7 +1435,7 @@ static void xfAsyncRun(void *, void *)
         if (plan.signalDroppedNext && dropPipe)
             _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(dropPipe, nullptr);
         ((OSObject *)s)->release();
-        xfPostLatchHousekeep(postLatchHousekeep, flipNum, slot, gXfFlipUs);
+        xfPostLatchHousekeep(postLatchHousekeep, flipNum, slot, gXfFlipUs, readyUsNow, missed, frameUsNow);
         if (dropS) { OSAddAtomic64(1, &gCntXfAsyncDrops); ((OSObject *)dropS)->release(); }
         if (dropPipe) ((OSObject *)dropPipe)->release();
         if (dropFb) dropFb->release();
@@ -1970,6 +1982,11 @@ static bool nvXeGtSetBoost(int mhz)
     }
     return nvXeGtCallResidentMhz(fn, mhz);
 }
+static int nvXeLiftMhzLocked(void)
+{
+    if (!gXeAutoGtBoost || __atomic_load_n(&gXeOnAC, __ATOMIC_ACQUIRE) != 0) return 0;
+    return gXeLift[0].mhz > gXeLift[1].mhz ? gXeLift[0].mhz : gXeLift[1].mhz;
+}
 // Lock hierarchy: gXeGtApplyLock -> gXeGtLock (never reverse). Serializes hardware xgGtSetMin / xgGtSetBoost
 // writes so concurrent nvXeGtOnFlip / nvXeGtIdleFire / nvXeGtOnDisplayWake never apply out-of-order floors or drop a failed write.
 static void nvXeGtSyncFloor(void)
@@ -1987,21 +2004,23 @@ static void nvXeGtSyncFloor(void)
         const int wantBoost = (rawBoost < want) ? want : rawBoost;
         const int haveBoost = gXeGtBoostAppliedMhz;
         const bool boostValid = gXeGtBoostValid;
+        const int lift = nvXeLiftMhzLocked(), haveLift = gXeGtLiftApplied;
         IOLockUnlock(l);
 
-        const bool needMin = (!valid || want != have);
-        const bool needBoost = (!boostValid || wantBoost != haveBoost);
+        const int hwMin = (want < lift) ? lift : want, hwBoost = (wantBoost < lift) ? lift : wantBoost;
+        const bool needMin = (!valid || want != have || lift != haveLift);
+        const bool needBoost = (!boostValid || wantBoost != haveBoost || lift != haveLift);
         if (!needMin && !needBoost) break;
 
         /* Order hardware writes so gt_boost is never transiently lower than gt_min:
          * raise boost BEFORE raising min; lower min BEFORE lowering boost. */
         bool minOk = true, boostOk = true;
-        if (needBoost && (!boostValid || wantBoost > haveBoost)) {
-            boostOk = nvXeGtSetBoost(wantBoost);
-            if (needMin) minOk = nvXeGtSetFloor(want);
+        if (needBoost && (!boostValid || hwBoost > (haveBoost < haveLift ? haveLift : haveBoost))) {
+            boostOk = nvXeGtSetBoost(hwBoost);
+            if (needMin) minOk = nvXeGtSetFloor(hwMin);
         } else {
-            if (needMin) minOk = nvXeGtSetFloor(want);
-            if (needBoost) boostOk = nvXeGtSetBoost(wantBoost);
+            if (needMin) minOk = nvXeGtSetFloor(hwMin);
+            if (needBoost) boostOk = nvXeGtSetBoost(hwBoost);
         }
         if (!minOk && !boostOk) break;
 
@@ -2014,14 +2033,36 @@ static void nvXeGtSyncFloor(void)
             gXeGtBoostAppliedMhz = wantBoost;
             gXeGtBoostValid = true;
         }
+        if (minOk && boostOk) gXeGtLiftApplied = lift;
+        const bool liftSame = (nvXeLiftMhzLocked() == lift);
         const int curDesiredBoost = (gXeGtBoostDesiredMhz < gXeGtDesiredMhz) ? gXeGtDesiredMhz : gXeGtBoostDesiredMhz;
         const bool minConverged = (!needMin || (minOk && gXeGtDesiredMhz == want));
         const bool boostConverged = (!needBoost || (boostOk && curDesiredBoost == wantBoost));
         IOLockUnlock(l);
-        if (minConverged && boostConverged) break;
+        if (minConverged && boostConverged && liftSame) break;
         if ((needMin && !minOk) || (needBoost && !boostOk)) break;
     }
     IOLockUnlock(al);
+}
+/* One frame reached display d (0 the panel, 1 the second one); see xeflip_lift.h. Thread context, no lock held. */
+static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, bool missed, uint32_t frameUs)
+{
+    if (!gXeAutoGtBoost) return;
+    IOLock *l = nvXeGtLock();
+    if (!l) return;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const int userMax = gXeAutoGtBattMaxMhz;   // set below the default: the user's limit, which stands
+    const int top = userMax < XF_AUTOGT_T3_BATT_MHZ ? userMax : xf_autogt_tier_mhz(3, 1, 0, gXeAutoGtHighMhz, 0, 0);
+    bool changed = false;
+    IOLockLock(l);
+    const int base = gXeGtDesiredMhz > 0 ? gXeGtDesiredMhz : XF_AUTOGT_T1_BATT_MHZ;   // what the tiers ask for now
+    if (__atomic_load_n(&gXeOnAC, __ATOMIC_ACQUIRE) != 0)
+        xf_lift_reset(&gXeLift[d]);
+    else
+        changed = xf_lift_frame(&gXeLift[d], nowNs, gpuUs > 1000000ull ? 1000000u : (unsigned)gpuUs, missed ? 1 : 0, frameUs, base, top) != 0;
+    IOLockUnlock(l);
+    if (changed) nvXeGtScheduleApply();
 }
 static void nvXeGtIdleFire(void *, void *)
 {
@@ -2057,13 +2098,14 @@ static void nvXeGtIdleFire(void *, void *)
     if (xf_autogt_effective_tier(&gXeGtState) <= 0 && gXeGtDesiredMhz == idleMhz && gXeGtAppliedValid && gXeGtAppliedMhz == idleMhz) {
         if (ns + 10000000ull >= idleNs) {
             xf_autogt_on_idle(&gXeGtState);
+            nvXeLiftResetLocked();
             __atomic_store_n(&gXeGtUtilTier, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&gXeReadyEmaUs, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&gXeWsReadyEmaUs, 0, __ATOMIC_RELEASE);
         }
         gXeGtIdleArmed = false;
         gXeGtBoostDesiredMhz = boostMhz;
-        if (!gXeGtBoostValid || gXeGtBoostAppliedMhz != boostMhz)
+        if (!gXeGtBoostValid || gXeGtBoostAppliedMhz != boostMhz || gXeGtLiftApplied != nvXeLiftMhzLocked())
             needSync = true;
     } else if (ns + 10000000ull < idleNs) {
         const uint32_t rearmMs = (uint32_t)((idleNs - ns) / 1000000ull + 10ull);
@@ -2076,6 +2118,7 @@ static void nvXeGtIdleFire(void *, void *)
         }
     } else {
         xf_autogt_on_idle(&gXeGtState);
+        nvXeLiftResetLocked();
         __atomic_store_n(&gXeGtTier, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gXeGtUtilTier, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gXeReadyEmaUs, 0, __ATOMIC_RELEASE);
@@ -2084,7 +2127,7 @@ static void nvXeGtIdleFire(void *, void *)
         gXeGtDesiredMhz = idleMhz;
         gXeGtBoostDesiredMhz = boostMhz;
         if (!gXeGtAppliedValid || gXeGtAppliedMhz != idleMhz ||
-            !gXeGtBoostValid || gXeGtBoostAppliedMhz != boostMhz)
+            !gXeGtBoostValid || gXeGtBoostAppliedMhz != boostMhz || gXeGtLiftApplied != 0)
             needSync = true;
     }
     IOLockUnlock(l);
@@ -2101,6 +2144,17 @@ static void nvXeCpuFloorOnFlip(void)
     const int mhz = gXeCpuFloorMhz;
     if (gXeCpuTopo)
         (void)gXeCpuTopo->callPlatformFunction(gXeSymCpuFlip, false, (void *)(uintptr_t)(mhz < 0 ? 0 : mhz), nullptr, nullptr, nullptr);
+}
+// MeteorLakeTopo judges one stream of frames against the panel's rate (two gaps below 14 ms), so the second display is
+// judged here, against its own rate, and its frames are reported only while it draws at that rate: three calls arm it.
+static void nvXeCpuFloorOnHdmi(void)
+{
+    static uint64_t lastNs;
+    static uint32_t prevFast;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (xfCadenceFast(&lastNs, &prevFast, nowNs, nvXeHeadFrameUs(3u)))
+        for (int i = 0; i < 3; i++) nvXeCpuFloorOnFlip();
 }
 static void nvXeGtOnFlip(uint64_t dirtyArea)
 {
@@ -2316,6 +2370,11 @@ static void nvXeGtOnUtilSample(uint64_t deltaAccNs, uint64_t deltaWallNs)
         IOLockUnlock(l);
         return;
     }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    for (struct xf_lift &f : gXeLift)
+        if (xf_lift_stale(&f, nowNs)) xf_lift_reset(&f);   /* no frames any more, whatever else the GPU does */
+    if (gXeGtLiftApplied != nvXeLiftMhzLocked()) needSync = true;
     const int prevUtilTier = gXeGtState.utilTier;
     int targetMhz = gXeGtDesiredMhz;
     const int effDelta = xf_autogt_on_util_ex(&gXeGtState, accPm, onAC ? 1 : 0, scaleActive ? 1 : 0,
@@ -2539,6 +2598,7 @@ static void nvXeGtShutdown(void)
     if (l) {
         IOLockLock(l);
         xf_autogt_on_idle(&gXeGtState);
+        nvXeLiftResetLocked();
         __atomic_store_n(&gXeGtTier, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gXeGtUtilTier, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&gXeReadyEmaUs, 0, __ATOMIC_RELEASE);
@@ -2569,6 +2629,7 @@ static void nvXeGtOnDisplaySleep(void)
     IOLockLock(l);
     stopped = (__atomic_load_n(&gXeGtStopped, __ATOMIC_ACQUIRE) != 0);
     xf_autogt_on_idle(&gXeGtState);
+    nvXeLiftResetLocked();
     __atomic_store_n(&gXeGtTier, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gXeGtUtilTier, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gXeReadyEmaUs, 0, __ATOMIC_RELEASE);
@@ -2600,6 +2661,7 @@ static void nvXeGtOnDisplayWake(void)
 
     IOLockLock(l);
     xf_autogt_on_idle(&gXeGtState);
+    nvXeLiftResetLocked();
     __atomic_store_n(&gXeGtTier, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gXeGtUtilTier, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gXeReadyEmaUs, 0, __ATOMIC_RELEASE);

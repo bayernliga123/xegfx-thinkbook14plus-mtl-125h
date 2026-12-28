@@ -5,6 +5,9 @@
 #ifndef HDMI_SIGNAL_INTERRUPT
 #define HDMI_SIGNAL_INTERRUPT(pipe) _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv((pipe), nullptr)
 #endif
+#ifndef HDMI_FRAME_COMES
+#define HDMI_FRAME_COMES() nvXeCpuFloorOnHdmi()   // the copy and the next frame need the CPU clock the panel gets
+#endif
 #ifndef HDMI_MODE_CHANGING
 #define HDMI_MODE_CHANGING() (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 || \
                               __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u)
@@ -14,6 +17,7 @@ static IOLock *hdmiLock;
 static struct thread_call *hdmiCall;
 static NVDisplayPipe *hdmiPipe;
 static IOSurface *hdmiNext;
+static uint64_t hdmiNextAbs, hdmiCurAbs;   // when the queued and the running frame were submitted
 static IOService *hdmiFb;
 static NVAccel *hdmiAccel;
 static int hdmiDrainCount;
@@ -48,6 +52,7 @@ static void hdmiRun(void *, void *)
                                __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 ||
                                HDMI_MODE_CHANGING());
         IOSurface *s = draining ? nullptr : hdmiNext;
+        hdmiCurAbs = hdmiNextAbs;
         IOSurface *dropped = draining ? hdmiNext : nullptr;
         __atomic_store_n(&hdmiNext, (IOSurface *)nullptr, __ATOMIC_RELEASE);
         if (!s) {
@@ -89,6 +94,7 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&hdmiLock)) IOLockFree(l);
         if (!hdmiLock) return false;
     }
+    HDMI_FRAME_COMES();
     IOLockLock(hdmiLock);
     if (hdmiDrainCount > 0 || __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 || HDMI_MODE_CHANGING()) {
         IOLockUnlock(hdmiLock);
@@ -110,6 +116,7 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
     }
     ((OSObject *)s)->retain();
     IOSurface *old = hdmiNext;
+    if (!old) hdmiNextAbs = mach_absolute_time();
     __atomic_store_n(&hdmiNext, s, __ATOMIC_RELEASE);
     const bool start = (hdmiPipe == nullptr);
     if (start) {

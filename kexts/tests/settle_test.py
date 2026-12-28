@@ -41,7 +41,7 @@ static int xf_pipe_on(xf_u8*,int){return 0;} static int xfPipeModeChangeStale(in
 static bool hdmiFbOnline(IOService*){return true;} static bool hdmiSubmit(...){return true;} static bool hdmiSyncEnter(NVDisplayPipe*){return true;} static void hdmiSyncLeave(){}
 #define HDMI_MODE_CHANGING() false
 static IOSurface*nvXeScaleLookup(unsigned){return nullptr;} static uint32_t nvXeRefreshHeadFrameUs(IOService*,unsigned,bool){return 16667;} static unsigned xfHdmiWaitMs(uint32_t){return 37;}
-static bool nvSurfWaitReady(unsigned,bool,unsigned){return ready_;} static bool nvAccelSurfCopyReady(IOSurface*,unsigned){return true;}
+static uint64_t nvXeUs(uint64_t){return 0;} static bool nvSurfWaitReady(unsigned,bool,unsigned){return ready_;} static bool nvAccelSurfCopyReady(IOSurface*,unsigned){return true;}
 #define NV_IOP_FMT_BGRA 0x42475241u
 #define NV_IOP_FMT_L10R 0x6c313072u
 #define NVPIPE_CNT(v) (v)++

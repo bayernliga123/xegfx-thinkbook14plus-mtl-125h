@@ -171,7 +171,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.27", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.28", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -2117,7 +2117,7 @@ public:
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
 static SInt64 gCntIopOkHead[kNvMaxFB];
-static SInt64 gHdmiDropped, gHdmiCopyUs, gHdmiActive, gHdmiBlank, gPanel1080;
+static SInt64 gHdmiMissed, gHdmiDropped, gHdmiCopyUs, gHdmiActive, gHdmiBlank, gPanel1080;
 static SInt64 gCntIopL10r;                 // login/lock frames narrowed to the existing 8-bit scanout
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
@@ -2592,6 +2592,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
 #endif
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, from10 = false;
+    uint64_t gpuWaitUs = 0;
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     static SInt32 gIopK6Logs;
@@ -2633,7 +2634,9 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
             hdmiWaitMs = xfHdmiWaitMs(hdmiFrameUs);
         }
 #endif
+        const uint64_t waitAbs = mach_absolute_time();
         if (!nvSurfWaitReady(origSid ? origSid : s->getSurfaceID(), hdmi, hdmiWaitMs) || !nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
+        gpuWaitUs = nvXeUs(waitAbs);
         const unsigned fmt = s->getPixelFormat();
         from10 = (fmt == NV_IOP_FMT_L10R);
         if (fmt != NV_IOP_FMT_BGRA && !from10) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA or l10r", s->getSurfaceID(), fmt);
@@ -2812,6 +2815,13 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         }
         if (hdmiGuard.commit() == kIOReturnSuccess) {
             OSAddAtomic64(1, &hdmiFlips);
+            static uint64_t lastAbs;   // only the second display's worker comes here
+            const uint64_t nowAbs = mach_absolute_time(), subAbs = hdmiCurAbs;
+            const uint32_t us = nvXeHeadFrameUs(3u);
+            const bool missed = lastAbs && xfMissedVblank(nvXeUsBetween(lastAbs, subAbs), nvXeUsBetween(lastAbs, nowAbs), us);
+            if (missed) OSAddAtomic64(1, &gHdmiMissed);
+            lastAbs = nowAbs;
+            nvXeLiftFrame(1u, gpuWaitUs, missed, us);
         } else {
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
@@ -2941,6 +2951,7 @@ NVACCEL_CNT(nvaccel_hdmi_copy_total_us, gHdmiCopyUs, "cumulative HDMI 1080p BGRA
 #ifdef NMX_XEGFX
 NVACCEL_CNT(nvaccel_hdmi_replaced, hdmiReplaced, "queued HDMI frames superseded before copy");
 NVACCEL_CNT(nvaccel_hdmi_irqs, hdmiIrqs, "HDMI signalTransactionInterrupt completions delivered");
+NVACCEL_CNT(nvaccel_hdmi_missed, gHdmiMissed, "refreshes the second display missed although WindowServer was drawing for it");
 NVACCEL_CNT(nvaccel_hdmi_flips, hdmiFlips, "HDMI double-buffer atomic flips committed");
 #endif
 NVACCEL_CNT(nvaccel_hdmi_dropped, gHdmiDropped, "HDMI presents skipped pending GPU completion");
@@ -3576,6 +3587,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_replaced);
     sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_irqs);
     sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_flips);
+    sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_missed);
 #endif
     sysctl_register_oid(&sysctl__debug_nvaccel_hdmi_dropped);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
