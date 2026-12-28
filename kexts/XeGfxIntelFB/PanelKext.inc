@@ -1,7 +1,7 @@
     // PanelKext.inc -- the part of XeGfxIntelFramebuffer that offers and changes the built-in panel's refresh rate; the
     // rules and the register work are in PanelRate.hpp. Included inside the class.
     // One driver mode per EDID rate that can be reached from the running one without starting the link again. macOS makes
-    // every scaled size at each of them. The list is fixed at start. Changes happen only under fModeLock.
+    // every scaled size at each of them. The list is fixed at controller open. Changes happen only under fModeLock.
     // Boot-arg xeintelfb_panel=0: nothing here runs, one mode as before. =1: also after a change that ended the last start.
     static XeGfxIntelFramebuffer *sPanel;
     struct PanelIo : EdpIo {
@@ -11,10 +11,11 @@
         void lock() { is = IOSimpleLockLockDisableInterrupt(l); }
         void unlock() { IOSimpleLockUnlockEnableInterrupt(l, is); }
     };
-    XifbPanel::Timing fRates[XifbPanel::kMaxRates] = {}, fShown[XifbPanel::kMaxRates] = {}, fPanelTiming = {};   // from the EDID; what each one looks like on the wire; what ran at start
+    XifbPanel::Timing fRates[XifbPanel::kMaxRates] = {}, fShown[XifbPanel::kMaxRates] = {}, fPanelTiming = {};   // EDID; advertised modes; what ran at start
     unsigned fRateN = 0, fRateBest = XifbPanel::kMaxRates, fRateWant = XifbPanel::kMaxRates;                     // fRateWant: macOS's choice
     uint32_t fRateMask = 0, fPanelBlank = 0, fWmClk = 0;
     int32_t fFirstExtra = 0;                                               // 0: one mode only
+    bool fPanelRatesPending = false;
     XifbPanel::Allow fAllow = {};
     bool fMsaSet = false, fPanelOff = false, fTrialDone = false;
     XifbPanel::How fTrialHow = XifbPanel::How::None;
@@ -142,29 +143,38 @@
                     linkFor(c, fRates[i].clk, h.lanes ? h.lanes : 4, h.bpp ? h.bpp : 24));
         }
     }
-    // After super::start(): the modes. The best rate first, when it can be reached and does not run.
     void panelStart() {
-        using namespace XifbPanel;
         fPanelLock = IOSimpleLockAlloc();
         fTrialCall = thread_call_allocate(trialThunk, this);
         if (!fPanelLock || !fTrialCall || !fR || !fRateN || xifbProbeOn()) return;
         sPanel = this;
         panelSysctls(true);
         if (fPanelOff || !(fRateMask & (fRateMask - 1))) { fRateMask = 0; XIFBLOG("panel: one refresh rate offered"); return; }
+        fPanelRatesPending = true;
+    }
+    // NDRV opens in enableController(). An empty list leaves the rates pending for the next open.
+    void panelOfferRates() {
+        using namespace XifbPanel;
+        if (!__atomic_load_n(&fPanelRatesPending, __ATOMIC_RELAXED)) return;
         IOItemCount n = IONDRVFramebuffer::getDisplayModeCount();
         IODisplayModeID *ids = n ? (IODisplayModeID *)IOMalloc(sizeof *ids * n) : nullptr;
         if (!ids) return;
         int32_t top = 0;
         if (IONDRVFramebuffer::getDisplayModes(ids) == kIOReturnSuccess) for (IOItemCount i = 0; i < n; i++) if (ids[i] > top) top = ids[i];
         IOFree(ids, sizeof *ids * n);
-        if (!top) return;
+        if (!top || !__atomic_exchange_n(&fPanelRatesPending, false, __ATOMIC_RELAXED)) return;
         const unsigned best = fastest(fRates, fRateN, fRateMask);
         IOLockLock(fModeLock);
         if (best != fRateWant && panelSet(best, fAllow)) fRateWant = best;
         PanelIo io(fR, fPanelLock); Hw h;
         readHw(io, h);
         const unsigned now = runningRate(fRates, fRateN, h, 0);
-        for (unsigned i = 0; i < fRateN; i++) { const Way w = wayTo(fRates, fRateN, i, h, fAllow, now); if (w.how == How::None) fRateMask &= ~(1u << i); else fShown[i] = w.t; }
+        for (unsigned i = 0; i < fRateN; i++) {
+            const Way w = wayTo(fRates, fRateN, i, h, fAllow, now);
+            if (w.how == How::None) fRateMask &= ~(1u << i);
+            // CMTG rounds to whole lines. Advertise the EDID mode, but panelSet still programs and publishes the actual timing.
+            else fShown[i] = w.how == How::StretchCmtg ? fRates[i] : w.t;
+        }
         rememberHome();
         if (now == fRateWant && (fRateMask & (fRateMask - 1))) { fRateBest = fastest(fRates, fRateN, fRateMask); fFirstExtra = top + 1; }
         IOLockUnlock(fModeLock);

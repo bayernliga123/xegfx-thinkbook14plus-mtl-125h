@@ -99,7 +99,7 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.61", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.62", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -598,7 +598,8 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                 IOFree(ids, sizeof(IODisplayModeID) * n);
             }
         }
-        if (!fNativeMode) fNativeMode = 100;
+        // A request before open (or an empty first list) must not cache the fallback.
+        if (!fNativeMode) { fNativeTried = false; return 100; }
         return fNativeMode;
     }
     IODisplayModeID probeMode() {
@@ -1183,6 +1184,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         IOReturn r = IONDRVFramebuffer::enableController();
         if (r == kIOReturnSuccess) {
             (void)nativeMode();
+            panelOfferRates();
             xifbPublishScalerInfo();
         }
         return r;
