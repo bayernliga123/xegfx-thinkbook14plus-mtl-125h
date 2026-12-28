@@ -2,7 +2,7 @@
 
 ## ThinkBook r107 — XeGfxIntelFB 0.9.62, XeGfxAccel 0.9.28, NVMTLDriver r107
 
-Packed on 2026-12-29, not installed yet. This entry covers everything since r106. XeGfx and XeGfxAGDC are unchanged.
+Installed on the laptop on 2026-12-29. This entry covers everything since r106. XeGfx and XeGfxAGDC are unchanged.
 
 ### Translator
 
@@ -21,13 +21,28 @@ Packed on 2026-12-29, not installed yet. This entry covers everything since r106
 
 ### XeGfxIntelFB 0.9.62
 
-- The refresh rates of the built-in panel are offered once the display driver is open. 0.9.61 read the list too early, so System Settings had no rate menu.
+- The refresh rates of the built-in panel are offered once the display driver is open. 0.9.61 read the list too early, so System Settings had no rate menu. With 0.9.62, macOS lists 60 and 90 Hz for the laptop panel after a restart.
 
 ### XeGfxAccel 0.9.28
 
 - Motion on the second display also holds the minimum CPU clock. Each display is judged by its own refresh rate.
 - On battery, the minimum GPU clock rises step by step while a display misses frames because of the GPU. It falls again when that does not help or is no longer needed.
 - `debug.nvaccel_hdmi_missed` counts missed refreshes on the second display.
+
+### Measured after the installation
+
+One run each, with the laptop panel at 90 Hz and a TV at 4K 60 Hz.
+
+| Window | r107, power adapter | r107, battery |
+|---|---|---|
+| Panel, plain, 400 points | 90 fps | 90 fps |
+| Panel, glass, 400 points | 89 fps | 90 fps |
+| Panel, glass, 1000 points | 87 fps | 87 fps |
+| TV, plain, 1000 points | 59 fps | 58 fps |
+| TV, glass, 1000 points | 59 fps | 59 fps |
+| TV, blurred, 1900 points | 59 fps | 58 fps |
+
+There was no GPU hang and no lost HDMI picture in the first minutes after the restart.
 
 ## ThinkBook r106 — NVMTLDriver r106
 
