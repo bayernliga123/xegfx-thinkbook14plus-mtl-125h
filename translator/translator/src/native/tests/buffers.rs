@@ -696,7 +696,48 @@ entry:
 }
 
 #[test]
-fn native_device_buffer_table_the_helper_also_writes_is_still_refused() {
+fn an_address_of_a_buffer_the_shader_writes_is_not_read_only() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %o, ptr addrspace(1) %c) {
+entry:
+  %n = load i32, ptr addrspace(1) %c, align 4
+  %t = icmp ne i32 %n, 0
+  store i32 42, ptr addrspace(1) %a, align 4
+  br i1 %t, label %l, label %j
+l:
+  br label %j
+j:
+  %p = phi ptr addrspace(1) [ %a, %entry ], [ %b, %l ]
+  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) align 4 %o, ptr addrspace(1) align 4 %p, i64 4, i1 false)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<uint>", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"array_ref<uint>", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_psb_writes_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let spv = crate::chosen_pointer_bda_retry(ll, Err("no descriptor way".into()), |ir| {
+        crate::translate_sanitized_native(ir, Stage::Kernel, &tmp)
+    });
+    let module = load_bytes(spv.expect("translate")).unwrap();
+    assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::ConvertUToPtr));
+    assert!(!module.annotations.iter().any(|a| {
+        a.class.opcode == Op::MemberDecorate
+            && a.operands.get(2) == Some(&Operand::Decoration(Decoration::NonWritable))
+    }));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn native_device_buffer_table_the_helper_also_writes_uses_addresses() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 %ArrayRef = type { ptr, i64 }
@@ -734,17 +775,20 @@ entry:
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let error = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp)
-        .err()
-        .unwrap_or_else(|| {
-            panic!(
-                "a table the helper writes into is not a proven device address, so the store read through it must not translate"
-            )
-        });
-    assert!(
-        error.contains("addresses nothing"),
-        "the refusal must name the placeholder that swallowed the store: {error}"
-    );
+    // the store of 7 must go through a real address, never into a zero placeholder
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let module = load_bytes(&spv).unwrap();
+    let defs: HashMap<_, _> = module
+        .all_inst_iter()
+        .filter_map(|i| Some((i.result_id?, i)))
+        .collect();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    assert!(module.all_inst_iter().any(|i| {
+        i.class.opcode == Op::Store
+            && def(&i.operands[1]).operands == [Operand::LiteralBit32(7)]
+            && def(&i.operands[0]).class.opcode == Op::ConvertUToPtr
+    }));
     let _ = std::fs::remove_dir_all(tmp);
 }
 
@@ -1059,7 +1103,7 @@ declare i32 @air.atomic.global.min.s.i32(ptr addrspace(1), i32, i32, i32, i1)
     let mut parsed =
         crate::native::ir::LlModule::parse_with_stage_meta(ll, Some(&metadata), Some("k"))
             .expect("parse dynamic raw helper cursor");
-    parsed
+    std::rc::Rc::make_mut(&mut parsed)
         .raw_buffer_params
         .insert(("k".to_string(), "%buffer".to_string()));
     assert!(crate::native::emit_tiers::requires_device_address_model(
@@ -1716,6 +1760,108 @@ declare ptr addrspace(1) @air.get_data_pointer_instance_acceleration_structure(p
 }
 
 #[test]
+fn native_bda_local_store_keeps_stepped_address() {
+    let local = r#"
+%struct.T = type { ptr addrspace(1), ptr addrspace(1) }
+define void @k(ptr addrspace(2) %arg, ptr addrspace(1) %out, i32 %i) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %arg, align 8
+  %s = alloca ptr addrspace(1), align 8
+  %q0 = getelementptr i8, ptr addrspace(1) %p, i64 16
+  store ptr addrspace(1) %q0, ptr %s, align 8
+  %q = load ptr addrspace(1), ptr %s, align 8
+  %v = load float, ptr addrspace(1) %q, align 4
+  store float %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !7}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"T", !"air.arg_name", !"t"}
+!4 = !{i32 0, i32 8, i32 0, !"float", !"p", !"air.indirect_argument", !6, i32 8, i32 8, i32 0, !"float", !"q", !"air.indirect_argument", !8}
+!5 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!6 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"p"}
+!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!8 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"q"}
+"#;
+    let field = r#"
+%struct.T = type { ptr addrspace(1), ptr addrspace(1) }
+%S = type { ptr addrspace(1), i32 }
+define void @k(ptr addrspace(2) %arg, ptr addrspace(1) %out, i32 %i) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %arg, align 8
+  %s = alloca %S, align 8
+  %f = getelementptr %S, ptr %s, i64 0, i32 0
+  %q0 = getelementptr float, ptr addrspace(1) %p, i32 %i
+  store ptr addrspace(1) %q0, ptr %f, align 8
+  %q = load ptr addrspace(1), ptr %f, align 8
+  %v = load float, ptr addrspace(1) %q, align 4
+  store float %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !7}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"T", !"air.arg_name", !"t"}
+!4 = !{i32 0, i32 8, i32 0, !"float", !"p", !"air.indirect_argument", !6, i32 8, i32 8, i32 0, !"float", !"q", !"air.indirect_argument", !8}
+!5 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!6 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"p"}
+!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!8 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"q"}
+"#;
+    let first = field.replace("%q0, ptr %f", "%q0, ptr %s");
+    for ll in [local, field, &first] {
+        let spv = crate::native::emit_vulkan_spirv_all_buffers_raw_bda(ll).unwrap();
+        let module = load_bytes(&spv).unwrap();
+        let store = module.all_inst_iter().find(|i| i.class.opcode == Op::Store).unwrap();
+        let address = id_ref_operand(&store.operands[1]).unwrap();
+        assert!(module.all_inst_iter().any(|i| {
+            i.result_id == Some(address) && i.class.opcode == Op::IAdd
+        }));
+    }
+}
+
+#[test]
+fn native_bda_generic_local_load_keeps_both_offsets() {
+    let ll = r#"
+%struct.T = type { ptr addrspace(1), ptr addrspace(1) }
+define void @k(ptr addrspace(2) %arg, ptr addrspace(1) %out, i32 %i) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %arg, align 8
+  %s = alloca ptr addrspace(1), align 8
+  %step = getelementptr float, ptr addrspace(1) %p, i32 %i
+  %q0 = getelementptr i8, ptr addrspace(1) %step, i64 16
+  store ptr addrspace(1) %q0, ptr %s, align 8
+  %q = load ptr, ptr %s, align 8
+  %v = load float, ptr %q, align 4
+  store float %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !7}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"T", !"air.arg_name", !"t"}
+!4 = !{i32 0, i32 8, i32 0, !"float", !"p", !"air.indirect_argument", !6, i32 8, i32 8, i32 0, !"float", !"q", !"air.indirect_argument", !8}
+!5 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!6 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"p"}
+!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!8 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"q"}
+"#;
+    let spv = crate::native::emit_vulkan_spirv_all_buffers_raw_bda(ll).unwrap();
+    let module = load_bytes(&spv).unwrap();
+    let def = |operand: &Operand| {
+        let id = id_ref_operand(operand).unwrap();
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
+    };
+    let copy = module.all_inst_iter().find(|i| {
+        i.class.opcode == Op::CopyObject && def(&i.operands[0]).class.opcode == Op::IAdd
+    }).unwrap();
+    let sum = def(&copy.operands[0]);
+    assert_eq!(def(&sum.operands[0]).class.opcode, Op::IAdd);
+    assert_eq!(def(&sum.operands[1]).class.opcode, Op::IMul);
+}
+
+#[test]
 fn native_bda_loads_device_address_from_local_aggregate() {
     let ll = r#"
 %AddressBox = type { ptr addrspace(1) }
@@ -1838,8 +1984,196 @@ entry:
     assert!(asm.contains("Binding 0"), "{asm}");
 }
 
+fn assert_direct_ray_structure(ll: &str, stage: Stage, slot: u32) {
+    use crate::reflect::{ResourceAccess, ResourceKind, SYNTHETIC_BINDING_BASE};
+
+    let (spv, reflection) = crate::translate_sanitized_native_reflected(
+        ll, stage, &std::env::temp_dir(), Default::default(),
+    ).expect("translate direct acceleration structure");
+    let metadata = crate::reflect_sanitized(ll, stage, Default::default()).unwrap();
+    for r in [&metadata, &reflection] {
+        let structure = r.binding_at(ResourceKind::AccelerationStructureShadow, slot).unwrap();
+        assert_eq!(structure.descriptor.unwrap().binding, slot);
+        let table = r.binding_at(ResourceKind::BufferAddressTable, 0).unwrap();
+        assert_eq!(table.descriptor.unwrap().binding, SYNTHETIC_BINDING_BASE);
+    }
+    let structure = reflection.binding_at(ResourceKind::AccelerationStructureShadow, slot).unwrap();
+    assert_eq!(structure.access, Some(ResourceAccess::ReadOnly));
+
+    let module = load_bytes(&spv).unwrap();
+    assert!(module.capabilities.iter().any(|i| i.operands == [Operand::Capability(Capability::Int64)]));
+    let defs = module.all_inst_iter()
+        .filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |operand: &Operand| defs[&id_ref_operand(operand).unwrap()];
+    let mut conversions = module.all_inst_iter()
+        .filter(|i| i.class.opcode == Op::ConvertUToAccelerationStructureKHR);
+    let convert = conversions.next().expect("conversion from the device address");
+    assert!(conversions.next().is_none());
+    let as_ty = convert.result_type.unwrap();
+    assert_eq!(defs[&as_ty].class.opcode, Op::TypeAccelerationStructureKHR);
+    assert!(!module.types_global_values.iter().any(|i| {
+        i.class.opcode == Op::TypePointer && i.operands == [
+            Operand::StorageClass(StorageClass::UniformConstant), Operand::IdRef(as_ty),
+        ]
+    }));
+    let init = module.all_inst_iter().find(|i| i.class.opcode == Op::RayQueryInitializeKHR).unwrap();
+    assert_eq!(id_ref_operand(&init.operands[1]), convert.result_id);
+    let address = def(&convert.operands[0]);
+    let ulong = defs[&address.result_type.unwrap()];
+    assert_eq!(ulong.class.opcode, Op::TypeInt);
+    assert_eq!(ulong.operands, [Operand::LiteralBit32(64), Operand::LiteralBit32(0)]);
+    assert_eq!(address.class.opcode, Op::Bitcast);
+    let load = def(&address.operands[0]);
+    assert_eq!(load.class.opcode, Op::Load);
+    assert!(is_unsigned_int_vector(&module, load.result_type.unwrap(), 32, 2));
+    let chain = def(&load.operands[0]);
+    assert!(matches!(chain.class.opcode, Op::AccessChain | Op::InBoundsAccessChain));
+    assert_eq!(chain.operands.len(), 3);
+    for (index, expected) in chain.operands[1..].iter().zip([0, slot]) {
+        assert_eq!(def(index).class.opcode, Op::Constant);
+        assert_eq!(def(index).operands, [Operand::LiteralBit32(expected)]);
+    }
+    let table = &chain.operands[0];
+    assert_eq!(def(table).class.opcode, Op::Variable);
+    for (decoration, value) in [(Decoration::DescriptorSet, 0), (Decoration::Binding, SYNTHETIC_BINDING_BASE)] {
+        assert!(module.annotations.iter().any(|i| i.class.opcode == Op::Decorate &&
+            i.operands == [table.clone(), Operand::Decoration(decoration), Operand::LiteralBit32(value)]));
+    }
+}
+
 #[test]
-fn native_callback_free_single_instance_triangle_query_uses_shadow_binding() {
+fn native_rt1_reads_the_instance_structure_from_slot_zero() {
+    assert_direct_ray_structure(include_str!("fixtures/ray_direct_structure.ll"), Stage::Kernel, 0);
+}
+
+#[test]
+fn native_fragment_reset_reads_the_primitive_structure_from_slot_seven() {
+    let ll = r#"
+define i32 @frag(ptr addrspace(1) %as) {
+entry:
+  %q = call ptr @air.allocate_intersection_query.triangle_data()
+  call void @air.reset_intersection_query.triangle_data(ptr %q, <3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %as, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false)
+  %more = call i1 @air.next_intersection_query.triangle_data(ptr %q)
+  %result = zext i1 %more to i32
+  ret i32 %result
+}
+declare ptr @air.allocate_intersection_query.triangle_data()
+declare void @air.reset_intersection_query.triangle_data(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
+declare i1 @air.next_intersection_query.triangle_data(ptr)
+!air.fragment = !{!0}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.primitive_acceleration_structure", !"air.location_index", i32 7, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"as"}
+"#;
+    assert_direct_ray_structure(ll, Stage::Fragment, 7);
+}
+
+#[test]
+fn native_primitive_ray_calls_have_no_mask_and_apply_the_winding() {
+    // The operand layout of a primitive structure as the Metal compiler writes it: winding, triangle cull,
+    // geometry cull, opacity cull, forced opacity. Untagged queries and intersectors have bare names.
+    let ll = r#"
+define void @k(ptr addrspace(1) %out, ptr addrspace(1) %as) {
+entry:
+  %q = call ptr @air.allocate_intersection_query()
+  call void @air.reset_intersection_query(ptr %q, <3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %as, i32 1, i32 2, i32 0, i32 1, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false)
+  %more = call i1 @air.next_intersection_query(ptr %q)
+  %front = call i1 @air.get_committed_triangle_front_facing_intersection_query(ptr %q)
+  %null = call ptr addrspace(1) @air.get_null_intersection_function_table()
+  %hit = call { i32, float, i32, i32, ptr addrspace(1) } @air.intersect(<3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %as, ptr addrspace(1) %null, ptr null, i64 0, i32 0, i32 2, i32 0, i32 1, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false)
+  %t = extractvalue { i32, float, i32, i32, ptr addrspace(1) } %hit, 1
+  %f = zext i1 %front to i32
+  %ff = uitofp i32 %f to float
+  %sum = fadd float %t, %ff
+  store float %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+declare ptr @air.allocate_intersection_query()
+declare void @air.reset_intersection_query(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
+declare i1 @air.next_intersection_query(ptr)
+declare i1 @air.get_committed_triangle_front_facing_intersection_query(ptr)
+declare ptr addrspace(1) @air.get_null_intersection_function_table()
+declare { i32, float, i32, i32, ptr addrspace(1) } @air.intersect(<3 x float>, <3 x float>, float, float, ptr addrspace(1), ptr addrspace(1), ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.primitive_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<>", !"air.arg_name", !"as"}
+"#;
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &std::env::temp_dir()).expect("translate");
+    let module = load_bytes(&spv).unwrap();
+    let constants = module.types_global_values.iter()
+        .filter(|i| i.class.opcode == Op::Constant)
+        .filter_map(|i| match i.operands.first() {
+            Some(Operand::LiteralBit32(v)) => Some((i.result_id?, *v)),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    let value = |operand: &Operand| constants.get(&id_ref_operand(operand).unwrap()).copied();
+    let masks = module.all_inst_iter()
+        .filter(|i| i.class.opcode == Op::RayQueryInitializeKHR)
+        .map(|i| value(&i.operands[3]))
+        .collect::<Vec<_>>();
+    assert_eq!(masks, [Some(255), Some(255)]);
+    let compared = module.all_inst_iter()
+        .filter(|i| i.class.opcode == Op::IEqual)
+        .filter_map(|i| Some((value(&i.operands[0])?, value(&i.operands[1])?)))
+        .collect::<Vec<_>>();
+    // Forced opacity 0, then front and back culling against the mode, then the opacity cull mode 1. The first
+    // reset is counterclockwise, so front culling is what asks for mode 2 there.
+    assert_eq!(compared, [
+        (0, 1), (0, 2), (2, 2), (2, 1), (1, 1), (1, 2),
+        (0, 1), (0, 2), (2, 1), (2, 2), (1, 1), (1, 2),
+    ]);
+    let negations = module.all_inst_iter().filter(|i| i.class.opcode == Op::LogicalNot).count();
+    assert_eq!(negations, 1);
+}
+
+#[test]
+fn native_user_instance_id_checks_the_bound_table_against_the_custom_index() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %out, ptr addrspace(1) %as) {
+entry:
+  %q = call ptr @air.allocate_intersection_query.instancing()
+  call void @air.reset_intersection_query.instancing(ptr %q, <3 x float> zeroinitializer, <3 x float> <float 0.0, float 0.0, float 1.0>, float 0.0, float 100.0, ptr addrspace(1) %as, i32 255, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false, i1 false)
+  %more = call i1 @air.next_intersection_query.instancing(ptr %q)
+  %id = call i32 @air.get_committed_user_instance_id_intersection_query.instancing(ptr %q)
+  store i32 %id, ptr addrspace(1) %out, align 4
+  ret void
+}
+declare ptr @air.allocate_intersection_query.instancing()
+declare void @air.reset_intersection_query.instancing(ptr, <3 x float>, <3 x float>, float, float, ptr addrspace(1), i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1)
+declare i1 @air.next_intersection_query.instancing(ptr)
+declare i32 @air.get_committed_user_instance_id_intersection_query.instancing(ptr)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.instance_acceleration_structure", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"acceleration_structure<instancing>", !"air.arg_name", !"as"}
+"#;
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &std::env::temp_dir()).expect("translate");
+    let module = load_bytes(&spv).unwrap();
+    let defs = module.all_inst_iter()
+        .filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |operand: &Operand| defs[&id_ref_operand(operand).unwrap()];
+    let select = module.all_inst_iter()
+        .find(|i| i.class.opcode == Op::Select && def(&i.operands[2]).class.opcode == Op::RayQueryGetIntersectionInstanceCustomIndexKHR)
+        .expect("the table entry is used only when it matches the custom index");
+    let same = def(&select.operands[0]);
+    assert_eq!(same.class.opcode, Op::IEqual);
+    assert_eq!(def(&same.operands[0]).class.opcode, Op::BitwiseAnd);
+    assert_eq!(same.operands[1], select.operands[2]);
+    assert_eq!(def(&select.operands[1]).class.opcode, Op::Load);
+}
+
+#[test]
+fn native_callback_free_single_instance_triangle_query_uses_address_table() {
     let ll = r#"
 define void @k(ptr addrspace(1) %out, ptr addrspace(1) %as, ptr addrspace(1) %table) {
 entry:
@@ -1866,8 +2200,8 @@ declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @a
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("Binding 5"), "{asm}");
-    assert!(!asm.contains("Binding 6"), "{asm}");
+    assert!(asm.contains("Binding 640"), "{asm}");
+    assert!(!asm.lines().any(|l| l.ends_with(" Binding 6")), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -2050,8 +2384,8 @@ fn native_callback_free_instance_world_space_data_uses_query_transforms() {
         let _ = std::fs::create_dir_all(&tmp);
         let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect("translate");
         let asm = disassemble(&spv).expect("disassemble");
-        assert!(asm.contains("Binding 5"), "{asm}");
-        assert!(!asm.contains("Binding 6"), "{asm}");
+        assert!(asm.contains("Binding 640"), "{asm}");
+        assert!(!asm.lines().any(|l| l.ends_with(" Binding 6")), "{asm}");
         assert!(
             asm.contains("OpRayQueryGetIntersectionWorldToObjectKHR"),
             "{asm}"
@@ -2190,8 +2524,8 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 fn native_memcpy_between_named_prefix_wrappers_lowers_both_directions() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
-%struct.Frame = type { %union.FrameUnion }
-%union.FrameUnion = type { %struct.FrameInner }
+%struct.Frame = type { %struct.FrameBody }
+%struct.FrameBody = type { %struct.FrameInner }
 %struct.FrameInner = type { <3 x float>, <3 x float>, <3 x float> }
 %struct.Geometry = type { %struct.Frame, <3 x float> }
 
@@ -2399,7 +2733,9 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
         .flat_map(|w| w.to_le_bytes())
         .collect::<Vec<_>>();
     let asm = disassemble(&out).expect("disassemble transformed");
-    assert_eq!(asm.matches("OpCopyMemory").count(), 3, "{asm}");
+    for op in ["OpLoad", "OpStore"] {
+        assert_eq!(asm.matches(op).count(), 3, "{asm}");
+    }
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     assert!(!asm.contains("llvm.memcpy"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -3779,7 +4115,8 @@ entry:
     let spv = crate::translate_native_no_retry(ll, Stage::Kernel).expect("primary translate");
     let module = load_bytes(&spv).expect("load native spv");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpIMul"), "vector stride not scaled:\n{asm}");
+    // lane 2 of record 0, then three records of four lanes: 2 + 3 * 4
+    assert!(asm.contains("OpConstant  %2  14\n"), "vector stride not scaled:\n{asm}");
     assert_eq!(
         module
             .functions
@@ -5157,68 +5494,20 @@ declare void @llvm.memcpy.p3.p3.i64(ptr addrspace(3), ptr addrspace(3), i64, i1)
             _ => None,
         })
         .expect("workgroup array element type");
-    let member_types = module
-        .types_global_values
-        .iter()
-        .find(|inst| inst.class.opcode == Op::TypeStruct && inst.result_id == Some(elem_ty))
-        .map(|inst| {
-            inst.operands
-                .iter()
-                .filter_map(id_ref_operand)
-                .collect::<Vec<_>>()
-        })
-        .expect("workgroup array element struct type");
-    assert_eq!(member_types.len(), 4, "{asm}");
-    assert!(
-        member_types.iter().all(|ty| *ty == member_types[0]),
-        "{asm}"
-    );
-    let uint_ptr = module
-        .types_global_values
-        .iter()
-        .find(|inst| {
-            inst.class.opcode == Op::TypePointer
-                && inst.operands
-                    == [
-                        Operand::StorageClass(StorageClass::Workgroup),
-                        Operand::IdRef(member_types[0]),
-                    ]
-        })
-        .and_then(|inst| inst.result_id)
-        .expect("workgroup member pointer type");
-    let constants = module
+    // the body copies words, so the variable is words: four read, four written
+    let words = module.types_global_values.iter().any(|inst| {
+        inst.class.opcode == Op::TypeInt && inst.result_id == Some(elem_ty) && inst.operands[0] == Operand::LiteralBit32(32)
+    });
+    assert!(words, "{asm}");
+    let chains = module
         .all_inst_iter()
-        .filter_map(|inst| {
-            if inst.class.opcode != Op::Constant {
-                return None;
-            }
-            match (inst.result_id, inst.operands.first()) {
-                (Some(id), Some(Operand::LiteralBit32(value))) => Some((id, *value)),
-                _ => None,
-            }
+        .filter(|inst| {
+            matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain)
+                && inst.operands.first() == Some(&Operand::IdRef(workgroup_var))
+                && inst.operands.len() == 2
         })
-        .collect::<HashMap<_, _>>();
-    let member_chains = module
-        .functions
-        .iter()
-        .flat_map(|func| &func.blocks)
-        .flat_map(|block| &block.instructions)
-        .filter_map(|inst| {
-            if !matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain)
-                || inst.result_type != Some(uint_ptr)
-                || inst.operands.first() != Some(&Operand::IdRef(workgroup_var))
-                || inst.operands.len() != 3
-            {
-                return None;
-            }
-            inst.operands
-                .get(2)
-                .and_then(id_ref_operand)
-                .and_then(|id| constants.get(&id).copied())
-        })
-        .collect::<HashSet<_>>();
-    let expected_members = [0, 1, 2, 3].into_iter().collect::<HashSet<_>>();
-    assert_eq!(member_chains, expected_members, "{asm}");
+        .count();
+    assert_eq!(chains, 8, "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     assert!(!asm.contains("llvm.memcpy"), "{asm}");
     assert!(asm.matches("OpLoad").count() >= 4, "{asm}");
@@ -6660,6 +6949,114 @@ declare i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1), ptr, i32, i32,
 }
 
 #[test]
+fn native_device_atomic_f32_preserves_bits_and_writes() {
+    let cases = [
+        (Op::AtomicStore, include_str!("fixtures/atomic_store_f32.ll")),
+        (Op::AtomicLoad, include_str!("fixtures/atomic_load_f32.ll")),
+        (Op::AtomicExchange, include_str!("fixtures/atomic_xchg_f32.ll")),
+        (
+            Op::AtomicCompareExchange,
+            include_str!("fixtures/atomic_cmpxchg_f32.ll"),
+        ),
+    ];
+    for (op, ll) in cases {
+        assert!(crate::air_intrinsics::unrecognized_air_intrinsics(ll).is_empty());
+        // Inspect the casts before optimization can fold constants or promote the expected slot.
+        let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).unwrap();
+        let defs = module
+            .all_inst_iter()
+            .filter_map(|inst| Some((inst.result_id?, inst)))
+            .collect::<HashMap<_, _>>();
+        let atomic = module.all_inst_iter().find(|i| i.class.opcode == op).unwrap();
+        let input = |inst: &Instruction, index: usize| {
+            id_ref_operand(&inst.operands[index]).unwrap()
+        };
+        let type_of = |inst: &Instruction| defs[&inst.result_type.unwrap()].class.opcode;
+        let value_indices = match op {
+            Op::AtomicLoad => 3..3,
+            Op::AtomicCompareExchange => 4..6,
+            _ => 3..4,
+        };
+        for index in value_indices {
+            let cast = defs[&input(atomic, index)];
+            assert_eq!(cast.class.opcode, Op::Bitcast);
+            assert_eq!(type_of(cast), Op::TypeInt);
+            assert_eq!(type_of(defs[&input(cast, 0)]), Op::TypeFloat);
+        }
+        if op != Op::AtomicStore {
+            assert_eq!(type_of(atomic), Op::TypeInt);
+            let old = module
+                .all_inst_iter()
+                .find(|i| i.class.opcode == Op::Bitcast && input(i, 0) == atomic.result_id.unwrap())
+                .expect("old bits converted back to float");
+            assert_eq!(type_of(old), Op::TypeFloat);
+            if op == Op::AtomicCompareExchange {
+                let compare = defs[&input(atomic, 5)];
+                let load = defs[&input(compare, 0)];
+                assert_eq!(load.class.opcode, Op::Load);
+                assert!(module.all_inst_iter().any(|i| {
+                    i.class.opcode == Op::Store
+                        && input(i, 0) == input(load, 0)
+                        && input(i, 1) == old.result_id.unwrap()
+                }));
+            }
+        }
+
+        let spv = crate::translate_sanitized_native(ll, Stage::Kernel, std::path::Path::new(""))
+            .expect("translate");
+        let translated = load_bytes(&spv).unwrap();
+        assert!(translated.all_inst_iter().any(|i| i.class.opcode == op));
+        if op != Op::AtomicLoad {
+            let asm = disassemble(&spv).unwrap();
+            assert!(!asm.contains("NonWritable"), "{asm}");
+        }
+        assert_no_pointer_bitcasts(&spv);
+    }
+}
+
+#[test]
+fn native_device_atomic_f32_into_a_buffer_of_uints_takes_the_address() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %s, i32 %g) {
+entry:
+  %i = zext i32 %g to i64
+  %f = getelementptr inbounds i32, ptr addrspace(1) %s, i64 %i
+  %old = call float @air.atomic.global.add.f32(ptr addrspace(1) %f, float 1.000000e+00, i32 0, i32 2, i1 true)
+  ret void
+}
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"s"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"g"}
+"#;
+    let translate = |ir: &str| {
+        crate::translate_sanitized_native(ir, Stage::Kernel, std::path::Path::new(""))
+    };
+    let spv = crate::chosen_pointer_bda_retry(ll, translate(ll), translate).expect("translate");
+    let module = load_bytes(&spv).unwrap();
+    assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::AtomicFAddEXT));
+    assert_no_pointer_bitcasts(&spv);
+}
+
+#[test]
+fn native_device_atomic_f32_store_add_load_share_a_slot() {
+    let ll = include_str!("fixtures/atomic_store_add_load_f32.ll");
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, std::path::Path::new(""))
+        .expect("translate");
+    let module = load_bytes(&spv).unwrap();
+    let ops = module
+        .all_inst_iter()
+        .map(|i| i.class.opcode)
+        .filter(|op| matches!(op, Op::AtomicStore | Op::AtomicFAddEXT | Op::AtomicLoad))
+        .collect::<Vec<_>>();
+    assert_eq!(ops, [Op::AtomicStore, Op::AtomicFAddEXT, Op::AtomicLoad]);
+    assert_no_pointer_bitcasts(&spv);
+}
+
+#[test]
 fn native_device_atomic_f32_add_lowers_to_ext_atomic_float() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -6986,7 +7383,7 @@ fn native_device_atomic_i64_variants_lower_through_kernel_transform() {
     for returns_void in [false, true] {
         for (callee, opcode, opname) in cases {
             assert_eq!(
-                crate::air_intrinsics::integer_atomic_rmw(callee),
+                crate::air_intrinsics::word_atomic(callee),
                 Some((opcode, 64))
             );
             let mut ll = format!(
@@ -9843,6 +10240,90 @@ entry:
     );
 }
 
+fn check_table_parameter(ty: &str, metal: &str, offset: u64) {
+    let (callee, argument) = if offset == 0 {
+        ("read", "@table".to_string())
+    } else {
+        ("forward", format!("getelementptr inbounds ([16 x {ty}], ptr addrspace(2) @table, i64 0, i64 {offset})"))
+    };
+    let ll = format!(r#"
+@table = internal addrspace(2) constant [16 x {ty}] zeroinitializer
+define void @k(ptr addrspace(1) %out, i32 %tid) {{
+entry:
+  %wide = zext i32 %tid to i64
+  %i = and i64 %wide, 7
+  %v = call fastcc {ty} @{callee}(ptr addrspace(2) {argument}, i64 %i)
+  store {ty} %v, ptr addrspace(1) %out
+  ret void
+}}
+define internal fastcc {ty} @forward(ptr addrspace(2) %p, i64 %i) {{
+entry:
+  %v = call fastcc {ty} @read(ptr addrspace(2) %p, i64 %i)
+  ret {ty} %v
+}}
+define internal fastcc {ty} @read(ptr addrspace(2) %p, i64 %i) noinline {{
+entry:
+  %q = getelementptr inbounds {ty}, ptr addrspace(2) %p, i64 %i
+  %v = load {ty}, ptr addrspace(2) %q
+  ret {ty} %v
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"{metal}", !"air.arg_name", !"out"}}
+!4 = !{{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+"#);
+    let bytes = crate::translate_native_no_retry_constructed_with_options(&ll, Stage::Kernel, whole_workgroup_options())
+        .expect("translate table parameter");
+    let module = load_bytes(&bytes).unwrap();
+    let defs = module
+        .all_inst_iter()
+        .filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let load = module.all_inst_iter().find(|i| {
+        i.class.opcode == Op::Load
+            && pointer_type_storage_class(&module, def(&i.operands[0]).result_type.unwrap())
+                == Some(StorageClass::Private)
+    }).expect("private table load");
+    let chain = def(&load.operands[0]);
+    assert_eq!(chain.class.opcode, Op::InBoundsAccessChain);
+    let [root, index] = chain.operands.as_slice() else {
+        panic!("expected a single table index: {chain:?}")
+    };
+    let array = defs[&variable_pointee_type(&module, id_ref_operand(root).unwrap()).unwrap()];
+    assert_eq!(array.class.opcode, Op::TypeArray);
+    assert_eq!(array.operands[0], Operand::IdRef(load.result_type.unwrap()));
+    assert_eq!(defs[&chain.result_type.unwrap()].operands[1], array.operands[0]);
+    if ty != "i8" {
+        assert_eq!(def(&array.operands[0]).class.opcode, Op::TypeVector);
+    }
+    let step = if offset == 0 {
+        def(index)
+    } else {
+        let sum = def(index);
+        assert_eq!(sum.class.opcode, Op::IAdd);
+        assert_eq!(def(&sum.operands[0]).operands, [Operand::LiteralBit64(offset)]);
+        def(&sum.operands[1])
+    };
+    assert_eq!(step.class.opcode, Op::BitwiseAnd);
+}
+
+#[test]
+fn native_plain_table_parameter_steps_from_element_zero() {
+    check_table_parameter("<2 x half>", "half2", 0);
+    check_table_parameter("i8", "uchar", 0);
+}
+
+#[test]
+fn native_forwarded_table_parameter_adds_the_element_offset() {
+    check_table_parameter("<2 x half>", "half2", 8);
+    check_table_parameter("<3 x i8>", "char3", 8);
+    check_table_parameter("i8", "uchar", 4);
+    check_table_parameter("<4 x half>", "half4", 4);
+}
+
 fn wide_half_load_hints(align: u32) -> usize {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -11237,9 +11718,7 @@ declare half @air.sincos.f16(half, ptr)
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
-    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect("interface transform")
+    let out = super::transform_as_translated(ll)
         .assemble()
         .iter()
         .flat_map(|w| w.to_le_bytes())
@@ -11481,7 +11960,7 @@ entry:
 }
 
 #[test]
-fn native_constant_selected_private_table_preserves_access_chain_storage() {
+fn native_constant_selected_private_table_is_not_read_as_zero() {
     let ll = r#"
 target triple = "air64-apple-macosx14.0.0"
 @first = internal unnamed_addr addrspace(2) constant [2 x <2 x i8>] [<2 x i8> zeroinitializer, <2 x i8> <i8 1, i8 2>], align 2
@@ -11536,6 +12015,12 @@ entry:
             "access-chain result must inherit its base storage class"
         );
     }
+    let first = module.debug_names.iter().find(|i| i.operands.get(1) == Some(&Operand::LiteralString("first".into())));
+    let first = first.expect("the table keeps its name").operands[0].clone();
+    assert!(
+        module.functions.iter().flat_map(|f| f.all_inst_iter()).any(|i| i.operands.contains(&first)),
+        "the value has to come from the selected table"
+    );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     let _ = std::fs::remove_dir_all(tmp);
 }
@@ -13288,6 +13773,34 @@ entry:
 }
 
 #[test]
+fn a_packed_member_of_an_ordinary_struct_is_read_at_its_own_offset() {
+    let ll = r#"
+%P = type <{ i32, float }>
+%T = type { i16, %P, i16 }
+
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %out) {
+entry:
+  %q = getelementptr %T, ptr addrspace(1) %a, i64 1, i32 1, i32 0
+  %v = load i32, ptr addrspace(1) %q, align 1
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 12, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"T", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+"#;
+    let kern = meta::parse_air_kernel_meta(ll);
+    let module = crate::native::ir::LlModule::parse_with_stage_meta(ll, kern.as_ref(), Some("k"))
+        .expect("parse typed IR");
+    // natural layout puts the member at byte 4, the packed one at byte 2
+    assert!(module.raw_buffer_params.contains(&("k".to_string(), "%a".to_string())));
+}
+
+#[test]
 fn native_packed_half3_member_does_not_fabricate_an_overlap() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -14563,4 +15076,2753 @@ declare { i32, float, i32, i32, i8 addrspace(1)*, i32, i32, <2 x float>, i1 } @a
         "field `a` (words 2, 3) must not be read\n{asm}"
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+}
+
+#[test]
+fn a_load_through_a_pointer_chosen_from_an_argument_buffer_uses_its_address() {
+    for choice in [
+        "  %p = select i1 %c, ptr addrspace(1) %x, ptr addrspace(1) %y\n",
+        "  br i1 %c, label %m, label %n\nn:\n  br label %m\nm:\n  %p = phi ptr addrspace(1) [ %x, %entry ], [ %y, %n ]\n",
+    ] {
+        let ll = format!(
+            r#"
+target triple = "spirv-unknown-vulkan1.2"
+%A = type {{ ptr addrspace(1), ptr addrspace(1) }}
+
+define void @k(ptr addrspace(1) %out, ptr addrspace(2) %a, i32 %i) {{
+entry:
+  %c = icmp eq i32 %i, 0
+  %px = getelementptr inbounds %A, ptr addrspace(2) %a, i64 0, i32 0
+  %py = getelementptr inbounds %A, ptr addrspace(2) %a, i64 0, i32 1
+  %x = load ptr addrspace(1), ptr addrspace(2) %px, align 8
+  %y = load ptr addrspace(1), ptr addrspace(2) %py, align 8
+{choice}  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}}
+"#
+        );
+        let asm = disassemble(&emit_vulkan_spirv(&ll).expect("native emit")).expect("disassemble");
+        assert!(asm.contains("PhysicalStorageBuffer"), "{asm}");
+    }
+}
+
+#[test]
+fn a_pointer_chosen_in_a_helper_keeps_the_offset_of_its_argument() {
+    // kernel: o[i] = pick(m[i], a.p + i, a.q), where pick is noinline and returns *(c ? x : y)
+    let ll = include_str!("helper_choice_offset.ll");
+    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
+    let words: Vec<Vec<&str>> = asm.lines().map(|l| l.split_whitespace().collect()).collect();
+    let long = words.iter().find(|w| w.ends_with(&["OpTypeInt", "64", "0"])).expect("64-bit type")[0];
+    let select = words.iter().find(|w| w.len() == 7 && w[2] == "OpSelect" && w[3] == long).expect("address select");
+    assert!(words.iter().any(|w| w.len() > 3 && w[0] == select[5] && w[2] == "OpIAdd"), "{asm}");
+}
+
+#[test]
+fn a_byte_step_back_from_a_device_address_is_not_shifted_as_unsigned() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%A = type { ptr addrspace(1) }
+
+define void @k(ptr addrspace(2) %a) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %a, align 8
+  %q = getelementptr i8, ptr addrspace(1) %p, i64 -2
+  call void @llvm.memset.p1.i64(ptr addrspace(1) %q, i8 0, i64 2, i1 false)
+  ret void
+}
+declare void @llvm.memset.p1.i64(ptr addrspace(1), i8, i64, i1)
+"#;
+    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).unwrap();
+    let def = |operand: &Operand| {
+        let id = id_ref_operand(operand).unwrap();
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
+    };
+    let base = module.all_inst_iter().find(|i| i.class.opcode == Op::BitwiseOr).unwrap();
+    // the address may be odd, so the fill writes bytes, at base - 2 and base - 1
+    let mut offsets = Vec::new();
+    for store in module.all_inst_iter().filter(|i| i.class.opcode == Op::Store) {
+        assert_eq!(store.operands[2..], [Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED), Operand::LiteralBit32(1)]);
+        let ptr = def(&store.operands[0]);
+        assert_eq!(ptr.class.opcode, Op::ConvertUToPtr);
+        let add = def(&ptr.operands[0]);
+        assert_eq!(add.class.opcode, Op::IAdd);
+        assert_eq!(id_ref_operand(&add.operands[0]), base.result_id);
+        let Operand::LiteralBit64(offset) = def(&add.operands[1]).operands[0] else { panic!("expected u64") };
+        offsets.push(offset as i64);
+    }
+    assert_eq!(offsets, [-2, -1]);
+}
+
+#[test]
+fn a_buffer_disabled_by_a_function_constant_is_a_null_address() {
+    let ll = include_str!("disabled_buffer_argument.ll");
+    let selected = ll.replace(
+        "  %c = icmp eq i32 %i, 77\n",
+        "  %c = icmp eq i32 %i, 77\n  %either = select i1 %c, ptr addrspace(1) %off, ptr addrspace(1) %on\n  %none = icmp eq ptr addrspace(1) %either, null\n  %flag = select i1 %none, float 1.0, float 2.0\n  store float %flag, ptr addrspace(1) %out, align 4\n",
+    );
+    assert_ne!(ll, selected);
+    for ll in [ll, &selected] {
+        let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
+        assert!(asm.contains("PhysicalStorageBuffer"), "{asm}");
+    }
+    // the comparison with null must survive: only one of the two arms has an address
+    let asm = disassemble(&emit_vulkan_spirv(&selected).expect("native emit")).expect("disassemble");
+    assert!(asm.contains("OpIEqual") && asm.matches("OpSelect").count() >= 2, "{asm}");
+}
+
+#[test]
+fn a_loaded_pointer_frozen_in_a_helper_uses_its_address() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%A = type { ptr addrspace(1) }
+
+define internal fastcc i32 @h(ptr addrspace(1) %p, i32 %i) #1 {
+entry:
+  %q = freeze ptr addrspace(1) %p
+  %c = icmp eq i32 %i, 0
+  br i1 %c, label %a, label %b
+a:
+  %v = load i32, ptr addrspace(1) %q, align 4
+  br label %b
+b:
+  %r = phi i32 [ 0, %entry ], [ %v, %a ]
+  ret i32 %r
+}
+
+define void @k(ptr addrspace(1) %out, ptr addrspace(2) %a, i32 %i) {
+entry:
+  %x = load ptr addrspace(1), ptr addrspace(2) %a, align 8
+  %v = call fastcc i32 @h(ptr addrspace(1) %x, i32 %i)
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+attributes #1 = { noinline nounwind }
+"#;
+    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
+    assert!(asm.contains("PhysicalStorageBuffer"), "{asm}");
+}
+
+#[test]
+fn native_topk_address_model_follows_the_table_load() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %cond) {
+entry:
+  %table = alloca [2 x ptr addrspace(1)], align 8
+  %slot = getelementptr [2 x ptr addrspace(1)], ptr %table, i32 0, i32 1
+  store ptr addrspace(1) %b, ptr %slot, align 8
+  %other = alloca ptr addrspace(1), align 8
+  store ptr addrspace(1) %a, ptr %other, align 8
+  %buf = load ptr addrspace(1), ptr %slot, align 8
+  br i1 %cond, label %left, label %join
+left:
+  %row = getelementptr i8, ptr addrspace(1) %buf, i64 16
+  %cell = getelementptr i32, ptr addrspace(1) %row, i64 1
+  br label %join
+join:
+  %p = phi ptr addrspace(1) [ %a, %entry ], [ %cell, %left ]
+  store i32 42, ptr addrspace(1) %p, align 4
+  ret void
+}
+"#;
+    let needs_addresses = |ll: &str| {
+        let parsed = crate::native::ir::LlModule::parse(ll).unwrap();
+        assert!(!crate::native::emit_tiers::requires_device_address_model(&parsed));
+        crate::native::emit_tiers::local_pointer_table_requires_bda(&parsed)
+    };
+    let unrelated = ll.replace("%cell, %left", "%row, %left")
+        .replace("load ptr addrspace(1), ptr %slot", "load ptr addrspace(1), ptr %other");
+    assert_eq!((needs_addresses(&unrelated), needs_addresses(ll)), (false, true));
+}
+
+// The metadata-only reflection must name the same address table as the module a pointer-table retry emits.
+fn assert_metadata_reflects_the_address_table(ll: &str, translated: &crate::reflect::ShaderReflection) {
+    let tables = |r: &crate::reflect::ShaderReflection| {
+        r.bindings
+            .iter()
+            .filter(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable)
+            .map(|b| b.descriptor.unwrap().binding)
+            .collect::<Vec<_>>()
+    };
+    let metadata = crate::reflect_sanitized(ll, Stage::Kernel, Default::default()).unwrap();
+    assert!(!tables(translated).is_empty());
+    assert_eq!(tables(&metadata), tables(translated));
+}
+
+#[test]
+fn native_topk_pointer_table() {
+    for (count, ty, slot, carry) in [(2, "float", "0", false), (2, "float", "1", false), (3, "i32", "%i", false), (2, "i32", "1", true), (3, "float", "%i", true)] {
+        let mut params = Vec::new();
+        let mut init = String::new();
+        let mut meta = String::new();
+        let mut args = Vec::new();
+        for i in 0..count {
+            params.push(format!("ptr addrspace(1) %b{i}"));
+            init += &format!("  %slot{i} = getelementptr inbounds [{count} x ptr addrspace(1)], ptr %table, i32 0, i32 {i}\n  store ptr addrspace(1) %b{i}, ptr %slot{i}, align 8\n");
+            args.push(format!("!{}", i + 3));
+            let name = if ty == "i32" { "int" } else { ty };
+            meta += &format!("!{} = !{{i32 {i}, !\"air.buffer\", !\"air.location_index\", i32 {i}, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"{name}\", !\"air.arg_name\", !\"b{i}\"}}\n", i + 3);
+        }
+        let extra = if carry { "  %prev = phi ptr addrspace(1) [ %seed, %entry ], [ %p, %merge ]\n" } else { "" };
+        let seed = if carry { "  %seed = load ptr addrspace(1), ptr %q, align 8\n" } else { "" };
+        let ptr = if carry { "%prev" } else { "%p" };
+        let op = if ty == "i32" { "add i32 %v, 1" } else { "fadd float %v, 1.000000e+00" };
+        let source = if slot == "0" { "%q" } else { "%slot" };
+        let byte_base = if slot == "0" { "%buf" } else { "%base" };
+        let ll = format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+%State = type {{ {{ ptr }} }}
+define internal void @helper(%State %s) {{
+entry:
+  %q = extractvalue %State %s, 0, 0
+{seed}  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %merge ]
+{extra}  %slot = getelementptr inbounds [{count} x ptr addrspace(1)], ptr %q, i32 0, i32 {slot}
+  %buf = load ptr addrspace(1), ptr {source}, align 8
+  %first = icmp eq i32 %i, 0
+  br i1 %first, label %bytes, label %elements
+bytes:
+  %base = load ptr addrspace(1), ptr %q, align 8
+  %pa = getelementptr inbounds i8, ptr addrspace(1) {byte_base}, i64 12
+  br label %merge
+elements:
+  %pb = getelementptr inbounds {ty}, ptr addrspace(1) %buf, i32 %i
+  br label %merge
+merge:
+  %p = phi ptr addrspace(1) [ %pa, %bytes ], [ %pb, %elements ]
+  %v = load {ty}, ptr addrspace(1) {ptr}, align 4
+  %sum = {op}
+  store {ty} %sum, ptr addrspace(1) {ptr}, align 4
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, {count}
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}}
+define void @topk({}) {{
+entry:
+  %table = alloca [{count} x ptr addrspace(1)], align 8
+{init}  %state = insertvalue %State undef, ptr %table, 0, 0
+  call void @helper(%State %state)
+  ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @topk, !1, !2}}
+!1 = !{{}}
+!2 = !{{{}}}
+{meta}"#, params.join(", "), args.join(", "));
+        let ll = ll.replace("ptr %slot0, align 8", "ptr %table, align 8");
+        let ll = if slot == "%i" {
+            ll.replace("store ptr addrspace(1) %b1,", &format!(
+                "%advanced = getelementptr {ty}, ptr addrspace(1) %b1, i32 5\n  store ptr addrspace(1) %advanced,"
+            ))
+        } else {
+            ll
+        };
+        let tmp = std::path::Path::new("");
+        let (spv, reflection) = crate::translate_sanitized_native_reflected(
+            &ll, Stage::Kernel, tmp, Default::default(),
+        ).unwrap();
+        tools::spirv_val_bytes(&spv, tmp).unwrap();
+        let table = reflection
+            .bindings
+            .iter()
+            .find(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable)
+            .map(|b| b.descriptor.unwrap().binding);
+        let module = load_bytes(&spv).unwrap();
+        let binding_id = |binding: u32| {
+            module.annotations.iter().find_map(|a| match a.operands.as_slice() {
+                [Operand::IdRef(id), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)]
+                    if *b == binding => Some(*id),
+                _ => None,
+            })
+        };
+        assert!(table.is_some(), "a pointer table goes through BufferAddressTable");
+        assert_metadata_reflects_the_address_table(&ll, &reflection);
+        let table_id = table.and_then(binding_id);
+        let buf0_id = (table_id.is_none()).then(|| binding_id(0).unwrap());
+
+        // Execute just this loop and its guarded load helper with distinct low and high address words.
+        let bases = [0x1_0000_1230u64, 0x2_0000_4560, 0x3_0000_7890];
+        let mut values = HashMap::default();
+        let mut int_widths = HashMap::default();
+        for c in &module.types_global_values {
+            if c.class.opcode == Op::TypeInt {
+                if let Some(Operand::LiteralBit32(w)) = c.operands.first() {
+                    int_widths.insert(c.result_id.unwrap(), *w);
+                }
+            }
+            let value = match (c.class.opcode, c.operands.first()) {
+                (Op::Constant, Some(Operand::LiteralBit32(n))) => u64::from(*n),
+                (Op::Constant, Some(Operand::LiteralBit64(n))) => *n,
+                (Op::ConstantFalse | Op::ConstantNull, _) => 0,
+                _ => continue,
+            };
+            values.insert(c.result_id.unwrap(), value);
+        }
+        let functions = module.functions.iter().map(|f| (f.def.as_ref().unwrap().result_id.unwrap(), f)).collect::<HashMap<_, _>>();
+        let blocks = module.functions.iter().flat_map(|f| &f.blocks).map(|b| (b.label.as_ref().unwrap().result_id.unwrap(), b)).collect::<HashMap<_, _>>();
+        let start = |id| functions[&id].blocks[0].label.as_ref().unwrap().result_id.unwrap();
+        let mut block = start(id_ref_operand(&module.entry_points[0].operands[1]).unwrap());
+        let (mut prev, mut pc) = (0, 0);
+        let mut caller = None;
+        let mut memory = HashMap::default();
+        let mut accesses = Vec::new();
+        let mut byte_stores: HashMap<u64, u8> = HashMap::default();
+        for _ in 0..500 {
+            let inst = &blocks[&block].instructions[pc];
+            pc += 1;
+            let id = |i: usize| id_ref_operand(&inst.operands[i]).unwrap();
+            let v = |i| values[&id(i)];
+            let value = match inst.class.opcode {
+                Op::Variable => 0x1000,
+                Op::AccessChain if Some(id(0)) == table_id => {
+                    assert_eq!(v(1), 0);
+                    let word = bases[v(2) as usize] >> (32 * v(3));
+                    let addr = 8 * v(2) + 4 * v(3);
+                    memory.insert(addr, word & 0xffff_ffff);
+                    addr
+                }
+                Op::AccessChain | Op::InBoundsAccessChain if Some(id(0)) == buf0_id => {
+                    assert_eq!(v(1), 0);
+                    bases[0] + if inst.operands.len() > 2 { v(2) } else { 0 }
+                }
+                Op::PtrAccessChain => v(0) + v(1),
+                Op::InBoundsAccessChain => v(0) + 8 * v(1),
+                Op::Load if v(0) >= 1 << 32 => {
+                    if buf0_id.is_none() || (v(0) & 3) == 0 {
+                        accesses.push((Op::Load, v(0)));
+                    }
+                    0
+                }
+                Op::Load => memory[&v(0)],
+                Op::Store => {
+                    if v(0) >= 1 << 32 {
+                        if buf0_id.is_some() {
+                            let addr = v(0);
+                            byte_stores.insert(addr, v(1) as u8);
+                            let base = addr & !3;
+                            if (0..4).all(|o| byte_stores.contains_key(&(base + o))) {
+                                let word = u32::from_le_bytes([
+                                    byte_stores.remove(&base).unwrap(),
+                                    byte_stores.remove(&(base + 1)).unwrap(),
+                                    byte_stores.remove(&(base + 2)).unwrap(),
+                                    byte_stores.remove(&(base + 3)).unwrap(),
+                                ]);
+                                accesses.push((Op::Store, base));
+                                assert_eq!(
+                                    u64::from(word),
+                                    if ty == "float" { 1f32.to_bits() as u64 } else { 1 }
+                                );
+                            }
+                        } else {
+                            accesses.push((Op::Store, v(0)));
+                            assert_eq!(v(1), if ty == "float" { 1f32.to_bits() as u64 } else { 1 });
+                        }
+                    } else {
+                        memory.insert(v(0), v(1));
+                    }
+                    continue;
+                }
+                Op::UConvert => match inst.result_type.and_then(|t| int_widths.get(&t).copied()) {
+                    Some(8) => v(0) & 0xff,
+                    Some(16) => v(0) & 0xffff,
+                    Some(32) => v(0) & 0xffff_ffff,
+                    _ => v(0),
+                },
+                Op::SConvert | Op::ConvertUToPtr | Op::CopyObject | Op::Bitcast => v(0),
+                Op::ShiftLeftLogical => v(0) << v(1),
+                Op::ShiftRightLogical | Op::ShiftRightArithmetic => v(0) >> v(1),
+                Op::BitwiseOr => v(0) | v(1),
+                Op::IEqual => (v(0) == v(1)) as u64,
+                Op::INotEqual => (v(0) != v(1)) as u64,
+                Op::ULessThan => (v(0) < v(1)) as u64,
+                Op::IMul => v(0) * v(1),
+                Op::IAdd => v(0) + v(1),
+                Op::FAdd => (f32::from_bits(v(0) as u32) + f32::from_bits(v(1) as u32)).to_bits() as u64,
+                Op::Phi => v((0..inst.operands.len()).step_by(2).find(|i| id(i+1) == prev).unwrap()),
+                Op::LoopMerge | Op::SelectionMerge => continue,
+                Op::Branch | Op::BranchConditional => {
+                    prev = block;
+                    block = id(if inst.class.opcode == Op::Branch { 0 } else if v(0) != 0 { 1 } else { 2 });
+                    pc = 0;
+                    continue;
+                }
+                Op::FunctionCall => {
+                    caller = Some((block, pc, inst.result_id.unwrap()));
+                    for (i, param) in functions[&id(0)].parameters.iter().enumerate() {
+                        let arg = values[&id(i+1)];
+                        values.insert(param.result_id.unwrap(), arg);
+                    }
+                    block = start(id(0));
+                    pc = 0;
+                    continue;
+                }
+                Op::ReturnValue => {
+                    let (label, next, result) = caller.take().unwrap();
+                    values.insert(result, v(0));
+                    block = label;
+                    pc = next;
+                    continue;
+                }
+                Op::Return => break,
+                op => panic!("unexpected {op:?}"),
+            };
+            values.insert(inst.result_id.unwrap(), value);
+        }
+        assert_eq!(blocks[&block].instructions[pc-1].class.opcode, Op::Return);
+        let mut expected = vec![bases[0] + 12];
+        for i in 1..count {
+            let dest = if slot == "%i" { i } else { slot.parse().unwrap() };
+            let offset = if slot == "%i" && dest == 1 { 20 } else { 0 };
+            expected.push(bases[dest] + offset + 4 * i as u64);
+        }
+        if carry {
+            expected.insert(0, bases[0]);
+            expected.pop();
+        }
+        assert_eq!(accesses, expected.into_iter().flat_map(|a| [(Op::Load, a), (Op::Store, a)]).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn native_topk_f1_addrspace2_offset_and_addrspace3_refusal() {
+    let tmp = std::path::Path::new("");
+    // Part A: constant-offset addrspace(2) pointer in [2 x ptr addrspace(1)] keeps +16 offset under BDA.
+    let ll_as2 = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %a, ptr addrspace(2) %c, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %t = alloca [2 x ptr addrspace(1)], align 8
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 1
+  %c1 = getelementptr inbounds i32, ptr addrspace(2) %c, i32 4
+  store ptr addrspace(1) %a, ptr %t, align 8
+  store ptr addrspace(2) %c1, ptr %s1, align 8
+  %si = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 %i
+  %p = load ptr addrspace(2), ptr %si, align 8
+  %v = load i32, ptr addrspace(2) %p, align 4
+  %cond = icmp eq i32 %i, 0
+  br i1 %cond, label %left, label %right
+left:
+  %b0 = load ptr addrspace(1), ptr %t, align 8
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %b0, i64 4
+  br label %join
+right:
+  %pb = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %i
+  br label %join
+join:
+  %dst = phi ptr addrspace(1) [ %pa, %left ], [ %pb, %right ]
+  store i32 %v, ptr addrspace(1) %dst, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"c"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let (spv, reflection) =
+        crate::translate_sanitized_native_reflected(ll_as2, Stage::Kernel, tmp, Default::default())
+            .expect("addrspace(2) constant-offset pointer in local table should translate");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val addrspace(2)");
+    assert_metadata_reflects_the_address_table(ll_as2, &reflection);
+    assert!(reflection
+        .bindings
+        .iter()
+        .any(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable));
+    let module = load_bytes(&spv).unwrap();
+    let const_i64_16 = module
+        .types_global_values
+        .iter()
+        .find_map(|c| match (c.class.opcode, c.operands.as_slice()) {
+            (Op::Constant, [Operand::LiteralBit64(16)]) => c.result_id,
+            _ => None,
+        })
+        .expect("expected 64-bit constant 16 for +4*4 byte offset");
+    let iadd_16 = module
+        .all_inst_iter()
+        .find_map(|i| {
+            (i.class.opcode == Op::IAdd
+                && i.operands.iter().any(|op| *op == Operand::IdRef(const_i64_16)))
+            .then(|| i.result_id.unwrap())
+        })
+        .expect("expected OpIAdd adding +16 to addrspace(2) base address");
+    assert!(
+        module.all_inst_iter().any(|i| {
+            i.class.opcode == Op::Store && i.operands.get(1) == Some(&Operand::IdRef(iadd_16))
+        }),
+        "expected OpStore of addr(%c)+16 into local slot"
+    );
+
+    // Part B: threadgroup addrspace(3) pointer stored into [2 x ptr addrspace(1)] must be refused, never 0.
+    let ll_as3 = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %a, ptr addrspace(3) %tg, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %t = alloca [2 x ptr addrspace(1)], align 8
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %t, align 8
+  store ptr addrspace(3) %tg, ptr %s1, align 8
+  %si = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 %i
+  %p = load ptr addrspace(1), ptr %si, align 8
+  %cond = icmp eq i32 %i, 0
+  br i1 %cond, label %left, label %right
+left:
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %p, i64 4
+  br label %join
+right:
+  %pb = getelementptr inbounds i32, ptr addrspace(1) %a, i32 %i
+  br label %join
+join:
+  %q = phi ptr addrspace(1) [ %pa, %left ], [ %pb, %right ]
+  %v = load i32, ptr addrspace(1) %q, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"tg"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let err = crate::translate_sanitized_native_reflected(ll_as3, Stage::Kernel, tmp, Default::default())
+        .expect_err("storing addrspace(3) pointer into BDA device-pointer table must be refused");
+    assert!(
+        err.contains("non-device pointer") || err.contains("pointer merge"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn native_topk_f2_private_inline_helper_keeps_gep_offset() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define private void @put(ptr addrspace(1) %x, ptr %s) {
+entry:
+  store ptr addrspace(1) %x, ptr %s, align 8
+  ret void
+}
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %t = alloca [2 x ptr addrspace(1)], align 8
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %t, align 8
+  %bo = getelementptr inbounds i32, ptr addrspace(1) %b, i32 5
+  call void @put(ptr addrspace(1) %bo, ptr %s1)
+  %cond = icmp eq i32 %i, 0
+  br i1 %cond, label %left, label %right
+left:
+  %p0 = load ptr addrspace(1), ptr %t, align 8
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %p0, i64 4
+  br label %join
+right:
+  %p1 = load ptr addrspace(1), ptr %s1, align 8
+  %pb = getelementptr inbounds i32, ptr addrspace(1) %p1, i32 %i
+  br label %join
+join:
+  %p = phi ptr addrspace(1) [ %pa, %left ], [ %pb, %right ]
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let tmp = std::path::Path::new("");
+    let (spv, _reflection) =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect("define private helper storing GEP-offset ptr should translate");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val private helper");
+    let module = load_bytes(&spv).unwrap();
+    let const_i64_20 = module
+        .types_global_values
+        .iter()
+        .find_map(|c| match (c.class.opcode, c.operands.as_slice()) {
+            (Op::Constant, [Operand::LiteralBit64(20)]) => c.result_id,
+            _ => None,
+        })
+        .expect("expected 64-bit constant 20 for +5*4 byte offset");
+    let iadd_20 = module
+        .all_inst_iter()
+        .find_map(|i| {
+            (i.class.opcode == Op::IAdd
+                && i.operands.iter().any(|op| *op == Operand::IdRef(const_i64_20)))
+            .then(|| i.result_id.unwrap())
+        })
+        .expect("expected OpIAdd adding +20 before storing into slot 1");
+    assert!(
+        module.all_inst_iter().any(|i| {
+            i.class.opcode == Op::Store && i.operands.get(1) == Some(&Operand::IdRef(iadd_20))
+        }),
+        "expected OpStore of addr(%b)+20 into local slot"
+    );
+}
+
+#[test]
+fn native_topk_f3_struct_wrapped_and_2d_pointer_tables() {
+    let tmp = std::path::Path::new("");
+    // Part A: struct-wrapped [2 x ptr addrspace(1)] with dynamic index load + phi.
+    let ll_struct = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%S = type { [2 x ptr addrspace(1)] }
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %s = alloca %S, align 8
+  store ptr addrspace(1) %a, ptr %s, align 8
+  %s1 = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 1
+  %bo = getelementptr inbounds i32, ptr addrspace(1) %b, i32 5
+  store ptr addrspace(1) %bo, ptr %s1, align 8
+  %cond = icmp eq i32 %i, 0
+  br i1 %cond, label %left, label %right
+left:
+  %p0 = load ptr addrspace(1), ptr %s, align 8
+  br label %join
+right:
+  %si = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 %i
+  %p1 = load ptr addrspace(1), ptr %si, align 8
+  br label %join
+join:
+  %p = phi ptr addrspace(1) [ %p0, %left ], [ %p1, %right ]
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    // Part B: 2D [2 x [2 x ptr addrspace(1)]] with two dynamic indices.
+    let ll_2d = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %t = alloca [2 x [2 x ptr addrspace(1)]], align 8
+  store ptr addrspace(1) %a, ptr %t, align 8
+  %s11 = getelementptr inbounds [2 x [2 x ptr addrspace(1)]], ptr %t, i32 0, i32 1, i32 1
+  %bo = getelementptr inbounds i32, ptr addrspace(1) %b, i32 5
+  store ptr addrspace(1) %bo, ptr %s11, align 8
+  %j = and i32 %i, 1
+  %cond = icmp eq i32 %i, 0
+  br i1 %cond, label %left, label %right
+left:
+  %p0 = load ptr addrspace(1), ptr %t, align 8
+  %pa = getelementptr inbounds i8, ptr addrspace(1) %p0, i64 4
+  br label %join
+right:
+  %sij = getelementptr inbounds [2 x [2 x ptr addrspace(1)]], ptr %t, i32 0, i32 %j, i32 %j
+  %p1 = load ptr addrspace(1), ptr %sij, align 8
+  %pb = getelementptr inbounds i32, ptr addrspace(1) %p1, i32 %i
+  br label %join
+join:
+  %p = phi ptr addrspace(1) [ %pa, %left ], [ %pb, %right ]
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    for (label, ll) in [("struct", ll_struct), ("2d", ll_2d)] {
+        let (spv, reflection) =
+            crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+                .unwrap_or_else(|e| panic!("{label} table failed: {e}"));
+        tools::spirv_val_bytes(&spv, tmp).unwrap_or_else(|e| panic!("{label} spirv-val: {e}"));
+        assert!(
+            reflection
+                .bindings
+                .iter()
+                .any(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable),
+            "{label} should use BufferAddressTable"
+        );
+        let module = load_bytes(&spv).unwrap();
+        let i64_ty = module
+            .types_global_values
+            .iter()
+            .find_map(|c| match (c.class.opcode, c.operands.as_slice()) {
+                (Op::TypeInt, [Operand::LiteralBit32(64), Operand::LiteralBit32(0)]) => c.result_id,
+                _ => None,
+            })
+            .expect("i64 type");
+        let const_20 = module
+            .types_global_values
+            .iter()
+            .find_map(|c| match (c.class.opcode, c.operands.as_slice()) {
+                (Op::Constant, [Operand::LiteralBit64(20)]) => c.result_id,
+                _ => None,
+            })
+            .expect("const 20");
+        let iadd_20 = module
+            .all_inst_iter()
+            .find_map(|i| {
+                (i.class.opcode == Op::IAdd
+                    && i.operands.iter().any(|op| *op == Operand::IdRef(const_20)))
+                .then(|| i.result_id.unwrap())
+            })
+            .unwrap_or_else(|| panic!("{label}: expected OpIAdd +20"));
+        assert!(
+            module.all_inst_iter().any(|i| {
+                i.class.opcode == Op::Store && i.operands.get(1) == Some(&Operand::IdRef(iadd_20))
+            }),
+            "{label}: expected OpStore of addr(%b)+20"
+        );
+        // Must load the 64-bit address from the dynamic slot, not emit a null 0.
+        assert!(
+            module.all_inst_iter().any(|i| {
+                i.class.opcode == Op::Load && i.result_type == Some(i64_ty)
+            }),
+            "{label}: expected OpLoad i64 from local table slot"
+        );
+    }
+}
+
+#[test]
+fn native_topk_f4_single_buffer_table_with_f32_atomic_is_refused_not_zeroed() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
+define void @k(ptr addrspace(1) %a, i32 %n) {
+entry:
+  %t = alloca [1 x ptr addrspace(1)], align 8
+  store ptr addrspace(1) %a, ptr %t, align 8
+  %b = load ptr addrspace(1), ptr %t, align 8
+  %old = tail call fast float @air.atomic.global.add.f32(ptr addrspace(1) %a, float 1.000000e+00, i32 0, i32 2, i1 true)
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %p = phi ptr addrspace(1) [ %b, %entry ], [ %np, %loop ]
+  %v = load float, ptr addrspace(1) %p, align 4
+  %sum = fadd float %v, %old
+  store float %sum, ptr addrspace(1) %p, align 4
+  %np = getelementptr inbounds float, ptr addrspace(1) %p, i32 1
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"atomic_float", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
+"#;
+    let parsed = crate::native::ir::LlModule::parse(ll).unwrap();
+    assert!(
+        !crate::native::emit_tiers::requires_device_address_model(&parsed),
+        "first-attempt address model must stay off for ordinary single-buffer local table"
+    );
+    let refl_meta =
+        crate::reflect_sanitized(ll, Stage::Kernel, Default::default()).expect("reflect");
+    assert!(
+        !refl_meta
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable),
+        "reflect_sanitized must not add BufferAddressTable for ordinary single-buffer table"
+    );
+    let tmp = std::path::Path::new("");
+    let err =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect_err("neither path translates this; it must not load zeros instead");
+    assert!(err.contains("atomic f32"), "unexpected error: {err}");
+
+    // Also verify unrelated extractvalue field does not falsely trigger local_pointer_table_requires_bda.
+    let unrelated_extract = r#"
+%Pair = type { ptr, ptr }
+define void @k(ptr addrspace(1) %a, i1 %c) {
+entry:
+  %t = alloca [2 x ptr addrspace(1)], align 8
+  %other = alloca ptr addrspace(1), align 8
+  store ptr addrspace(1) %a, ptr %other, align 8
+  %p0 = insertvalue %Pair undef, ptr %t, 0
+  %p1 = insertvalue %Pair %p0, ptr %other, 1
+  %q = extractvalue %Pair %p1, 1
+  %buf = load ptr addrspace(1), ptr %q, align 8
+  br i1 %c, label %l, label %j
+l:
+  br label %j
+j:
+  %phi = phi ptr addrspace(1) [ %a, %entry ], [ %buf, %l ]
+  store i32 1, ptr addrspace(1) %phi, align 4
+  ret void
+}
+"#;
+    let parsed_unrel = crate::native::ir::LlModule::parse(unrelated_extract).unwrap();
+    assert!(!crate::native::emit_tiers::local_pointer_table_requires_bda(&parsed_unrel));
+}
+
+#[test]
+fn native_topk_f5_no_text_match_dso_local_volatile_gep_and_comment_isolation() {
+    // Part A: dso_local internal helper + load volatile + GEP-only stores (all missed by raw substring gate).
+    let ll_valid = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%State = type { { ptr } }
+define dso_local internal void @helper(%State %s, i32 %i) {
+entry:
+  %q = extractvalue %State %s, 0, 0
+  %c = icmp eq i32 %i, 0
+  br i1 %c, label %a, label %b
+a:
+  %p0 = load volatile ptr addrspace(1), ptr %q, align 8
+  br label %join
+b:
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %q, i32 0, i32 1
+  %p1 = load volatile ptr addrspace(1), ptr %s1, align 8
+  br label %join
+join:
+  %p = phi ptr addrspace(1) [ %p0, %a ], [ %p1, %b ]
+  %v = load i32, ptr addrspace(1) %p, align 4
+  %sum = add i32 %v, 1
+  store i32 %sum, ptr addrspace(1) %p, align 4
+  ret void
+}
+define void @topk(ptr addrspace(1) %b0, ptr addrspace(1) %b1, i32 %i) {
+entry:
+  %table = alloca [2 x ptr addrspace(1)], align 8
+  %g0 = getelementptr inbounds i32, ptr addrspace(1) %b0, i32 2
+  %g1 = getelementptr inbounds i32, ptr addrspace(1) %b1, i32 3
+  store ptr addrspace(1) %g0, ptr %table, align 8
+  %slot1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %table, i32 0, i32 1
+  store ptr addrspace(1) %g1, ptr %slot1, align 8
+  %state = insertvalue %State undef, ptr %table, 0, 0
+  call void @helper(%State %state, i32 %i)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @topk, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let tmp = std::path::Path::new("");
+    let (spv, reflection) =
+        crate::translate_sanitized_native_reflected(ll_valid, Stage::Kernel, tmp, Default::default())
+            .expect("dso_local internal + load volatile + GEP-only stores must translate");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val dso_local/volatile");
+    assert!(reflection
+        .bindings
+        .iter()
+        .any(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable));
+
+    // Part B: comments matching the old 4 substrings must NOT trigger speculative inlining in LlModule::parse.
+    let ll_comment = r#"
+; [2 x ptr addrspace(1)] phi ptr addrspace(1) load ptr addrspace(1), ptr 
+define internal void @noop(ptr %x) {
+entry:
+  br label %done
+done:
+  ret void
+}
+define void @k(ptr addrspace(3) %tg) {
+entry:
+  %s = alloca ptr addrspace(3), align 8
+  store ptr addrspace(3) %tg, ptr %s, align 8
+  call void @noop(ptr %s)
+  ret void
+}
+"#;
+    let parsed = crate::native::ir::LlModule::parse(ll_comment).unwrap();
+    assert_eq!(
+        parsed.functions.len(),
+        2,
+        "comment text must not trigger speculative whole-module inlining during parse"
+    );
+}
+
+#[test]
+fn native_topk_f6_parse_does_not_inline_diamond_dag_on_first_pass() {
+    // A 16-deep diamond DAG of 2-block internal helpers would blow up exponentially (2^16) if
+    // LlModule::parse speculatively ran inline_all_internal_calls.
+    let mut ll = String::from(
+        "; [2 x ptr addrspace(1)] phi ptr addrspace(1) load ptr addrspace(1), ptr \n",
+    );
+    ll.push_str(
+        "define internal void @h16(ptr %p) {\nentry:\n  br label %done\ndone:\n  ret void\n}\n",
+    );
+    for d in (0..16).rev() {
+        let next = d + 1;
+        ll.push_str(&format!(
+            "define internal void @h{d}(ptr %p) {{\nentry:\n  call void @h{next}(ptr %p)\n  call void @h{next}(ptr %p)\n  br label %done\ndone:\n  ret void\n}}\n"
+        ));
+    }
+    ll.push_str(
+        "define void @k(ptr addrspace(1) %a) {\nentry:\n  %s = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %a, ptr %s, align 8\n  call void @h0(ptr %s)\n  ret void\n}\n",
+    );
+    let start = std::time::Instant::now();
+    let parsed = crate::native::ir::LlModule::parse(&ll).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(
+        parsed.functions.len(),
+        18,
+        "parse must not speculatively inline internal helpers"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "parse took {elapsed:?}, expected linear non-inlining parse"
+    );
+}
+
+#[test]
+fn native_topk_review_f1_byte_offset_dynamic_gep_refused() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %t = alloca [2 x ptr addrspace(1)], align 8
+  store ptr addrspace(1) %a, ptr %t, align 8
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 1
+  store ptr addrspace(1) %b, ptr %s1, align 8
+  %off = shl i32 %i, 3
+  %si = getelementptr inbounds i8, ptr %t, i32 %off
+  %p = load ptr addrspace(1), ptr %si, align 8
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b2"}
+!13 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i3"}
+"#;
+    let tmp = std::path::Path::new("");
+    assert!(
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .is_err(),
+        "byte-offset dynamic GEP into local pointer table must not compare byte offset against slot numbers"
+    );
+}
+
+#[test]
+fn native_topk_review_f2_aggregate_prefix_non_device_slot_refused() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+%S = type { [2 x ptr addrspace(1)], [2 x ptr] }
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(3) %tg, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %s = alloca %S, align 8
+  %d0 = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 0
+  %d1 = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %d0, align 8
+  store ptr addrspace(1) %b, ptr %d1, align 8
+  %di = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 %i
+  %pd = load ptr addrspace(1), ptr %di, align 8
+  %u = getelementptr inbounds %S, ptr %s, i32 0, i32 1
+  store ptr addrspace(3) %tg, ptr %u, align 8
+  %pu = load ptr addrspace(1), ptr %u, align 8
+  %v0 = load i32, ptr addrspace(1) %pd, align 4
+  %v1 = load i32, ptr addrspace(1) %pu, align 4
+  %sum = add i32 %v0, %v1
+  store i32 %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13, !14}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"t2"}
+!13 = !{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b3"}
+!14 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i4"}
+"#;
+    let tmp = std::path::Path::new("");
+    let err =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect_err("aggregate-prefix load from slot storing non-device pointer must be refused");
+    assert!(err.contains("non-device pointer"), "unexpected error: {err}");
+}
+
+#[test]
+fn native_topk_review_f2b_branch_overwrite_non_device_slot_refused() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+%S = type { [2 x ptr addrspace(1)], [2 x ptr] }
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(3) %tg, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %s = alloca %S, align 8
+  %d0 = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 0
+  %d1 = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %d0, align 8
+  store ptr addrspace(1) %b, ptr %d1, align 8
+  %di = getelementptr inbounds %S, ptr %s, i32 0, i32 0, i32 %i
+  %pd = load ptr addrspace(1), ptr %di, align 8
+  %c = icmp eq i32 %i, 0
+  br i1 %c, label %then, label %else
+then:
+  %u0a = getelementptr inbounds %S, ptr %s, i32 0, i32 1, i32 0
+  store ptr addrspace(3) %tg, ptr %u0a, align 8
+  br label %join
+else:
+  %u0b = getelementptr inbounds %S, ptr %s, i32 0, i32 1, i32 0
+  store ptr addrspace(1) %a, ptr %u0b, align 8
+  br label %join
+join:
+  %u0 = getelementptr inbounds %S, ptr %s, i32 0, i32 1, i32 0
+  %pu = load ptr addrspace(1), ptr %u0, align 8
+  %v0 = load i32, ptr addrspace(1) %pd, align 4
+  %v1 = load i32, ptr addrspace(1) %pu, align 4
+  %sum = add i32 %v0, %v1
+  store i32 %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13, !14}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"t2"}
+!13 = !{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b3"}
+!14 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i4"}
+"#;
+    let tmp = std::path::Path::new("");
+    let err =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect_err("device-pointer overwrite in sibling branch must not erase non-device taint");
+    assert!(err.contains("non-device pointer"), "unexpected error: {err}");
+}
+
+#[test]
+fn native_topk_review_f2c_memcpy_tainted_slot_refused() {
+    let tmp = std::path::Path::new("");
+    let ll_tainted = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(3) %tg, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %src = alloca [2 x ptr], align 8
+  %dst = alloca [2 x ptr addrspace(1)], align 8
+  %s0 = getelementptr inbounds [2 x ptr], ptr %src, i32 0, i32 0
+  %s1 = getelementptr inbounds [2 x ptr], ptr %src, i32 0, i32 1
+  store ptr addrspace(3) %tg, ptr %s0, align 8
+  store ptr addrspace(1) %b, ptr %s1, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 16, i1 false)
+  %di = getelementptr inbounds [2 x ptr addrspace(1)], ptr %dst, i32 0, i32 %i
+  %p = load ptr addrspace(1), ptr %di, align 8
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13, !14}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"t2"}
+!13 = !{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b3"}
+!14 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i4"}
+"#;
+    let err = crate::translate_sanitized_native_reflected(
+        ll_tainted,
+        Stage::Kernel,
+        tmp,
+        Default::default(),
+    )
+    .expect_err("memcpy from local table holding a non-device pointer must be refused");
+    assert!(err.contains("non-device pointer"), "unexpected error: {err}");
+
+    // Clean memcpy of device pointers only (real topK pattern) must still succeed.
+    let ll_clean = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %src = alloca [2 x ptr addrspace(1)], align 8
+  %dst = alloca [2 x ptr addrspace(1)], align 8
+  %s0 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %src, i32 0, i32 0
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %src, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %s0, align 8
+  store ptr addrspace(1) %b, ptr %s1, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 16, i1 false)
+  %di = getelementptr inbounds [2 x ptr addrspace(1)], ptr %dst, i32 0, i32 %i
+  %p = load ptr addrspace(1), ptr %di, align 8
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b2"}
+!13 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i3"}
+"#;
+    let (spv, _reflection) = crate::translate_sanitized_native_reflected(
+        ll_clean,
+        Stage::Kernel,
+        tmp,
+        Default::default(),
+    )
+    .expect("clean memcpy of local device-pointer table must succeed");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val clean memcpy table");
+}
+
+#[test]
+fn native_topk_review_f4_retry_off_struct_wrapped_threadgroup_select() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+%Wrap = type { ptr addrspace(3) }
+define void @k(ptr addrspace(3) %tg0, ptr addrspace(3) %tg1, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %s = alloca [2 x %Wrap], align 8
+  %s0 = getelementptr inbounds [2 x %Wrap], ptr %s, i32 0, i32 0
+  store ptr addrspace(3) %tg0, ptr %s0, align 8
+  %s1 = getelementptr inbounds [2 x %Wrap], ptr %s, i32 0, i32 1
+  store ptr addrspace(3) %tg1, ptr %s1, align 8
+  %si = getelementptr inbounds [2 x %Wrap], ptr %s, i32 0, i32 %i
+  %p = load ptr addrspace(3), ptr %si, align 8
+  %v = load i32, ptr addrspace(3) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"t0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"t1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b2"}
+!13 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i3"}
+"#;
+    let tmp = std::path::Path::new("");
+    let (spv, reflection) =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect("struct-wrapped threadgroup pointer table must translate without BDA");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val f4");
+    assert!(
+        !reflection
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable),
+        "f4 must not use BufferAddressTable"
+    );
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains("PhysicalStorageBuffer"), "{asm}");
+    let module = load_bytes(&spv).unwrap();
+    let wg_ptr_types: HashSet<Word> = module
+        .types_global_values
+        .iter()
+        .filter_map(|i| {
+            (i.class.opcode == Op::TypePointer
+                && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Workgroup)))
+            .then(|| i.result_id.unwrap())
+        })
+        .collect();
+    assert!(
+        module.all_inst_iter().any(|i| {
+            i.class.opcode == Op::Select
+                && i.result_type.is_some_and(|t| wg_ptr_types.contains(&t))
+                && i.operands.len() == 3
+                && i.operands[1] != i.operands[2]
+        }),
+        "f4 must emit OpSelect between both threadgroup pointers:\n{asm}"
+    );
+}
+
+#[test]
+fn native_topk_review_f5a_retry_off_inline_param_keeps_storage_buffer() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+define internal i32 @rd(ptr addrspace(1) %x) {
+entry:
+  %v = load i32, ptr addrspace(1) %x, align 4
+  ret i32 %v
+}
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %raw = zext i32 %i to i64
+  %c = icmp eq i32 %i, 1
+  %q = inttoptr i64 %raw to ptr addrspace(1)
+  %r = load i32, ptr addrspace(1) %q, align 4
+  %bo = getelementptr inbounds i32, ptr addrspace(1) %b, i32 5
+  %sel = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %bo
+  %v = call i32 @rd(ptr addrspace(1) %bo)
+  %s = add i32 %v, %r
+  store i32 %s, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !13}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b1"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b2"}
+!13 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i3"}
+"#;
+    let tmp = std::path::Path::new("");
+    let (spv, _) =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect("f5a must translate");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val f5a");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(
+        asm.matches("OpConvertUToPtr").count(),
+        1,
+        "only %q inttoptr should use PhysicalStorageBuffer, not @rd(%bo):\n{asm}"
+    );
+    let module = load_bytes(&spv).unwrap();
+    assert!(
+        module.annotations.iter().any(|a| matches!(
+            a.operands.as_slice(),
+            [_, Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(1)]
+        )),
+        "expected %b (binding 1) to stay descriptor-bound StorageBuffer:\n{asm}"
+    );
+}
+
+#[test]
+fn native_topk_review_f5b_retry_off_private_helper_not_inlined() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+@tg = internal addrspace(3) global [2 x i32] undef, align 4
+define private i32 @h(ptr addrspace(3) %p) {
+entry:
+  %v = load i32, ptr addrspace(3) %p, align 4
+  ret i32 %v
+}
+define void @k(ptr addrspace(1) %out, i32 %i) {
+entry:
+  %p0 = getelementptr inbounds [2 x i32], ptr addrspace(3) @tg, i32 0, i32 0
+  %p1 = getelementptr inbounds [2 x i32], ptr addrspace(3) @tg, i32 0, i32 1
+  %c = icmp eq i32 %i, 0
+  %sel = select i1 %c, ptr addrspace(3) %p0, ptr addrspace(3) %p1
+  %v = call i32 @h(ptr addrspace(3) %sel)
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b0"}
+!11 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i1"}
+"#;
+    let plan = super::super::inline::inline_pointer_select_consumers(ll, Some("k"));
+    assert!(
+        !plan.requires_relooper && plan.source == ll,
+        "define private helper must not be treated as internal when local_table_bda_on() is false"
+    );
+    let tmp = std::path::Path::new("");
+    let (spv, reflection) =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect("f5b must translate");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val f5b");
+    assert!(
+        !reflection
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::reflect::ResourceKind::BufferAddressTable),
+        "f5b must not emit BufferAddressTable"
+    );
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains("PhysicalStorageBuffer"), "{asm}");
+}
+
+/// Each of these hides a non-device pointer from a flow or offset analysis: the retry refuses the store itself.
+#[test]
+fn native_topk_retry_refuses_non_device_pointers_that_may_reach_a_table() {
+    let parse = |body: &str| {
+        let ll = format!("define void @k(ptr addrspace(3) %tg, ptr %u) {{\nentry:\n{body}\n  ret void\n}}\n");
+        let parsed = crate::native::ir::LlModule::parse(&ll).unwrap();
+        crate::native::emit_tiers::stores_non_device_pointer_in_table(&parsed)
+    };
+    assert!(parse("  store ptr addrspace(3) %tg, ptr %u, align 8"));
+    assert!(parse("  store <2 x ptr> zeroinitializer, ptr %u, align 16"));
+    assert!(parse("  store { [2 x ptr addrspace(3)] } zeroinitializer, ptr %u, align 8"));
+    assert!(!parse("  store { ptr addrspace(1), i32 } zeroinitializer, ptr %u, align 8"));
+    assert!(!parse("  store ptr addrspace(3) %tg, ptr addrspace(3) %tg, align 8"));
+    // MPS topK: the table's address and a null go into another local struct
+    let state = "  %t = alloca [2 x ptr addrspace(1)]\n  %s = alloca { ptr, i64 }\n  %f = getelementptr { ptr, i64 }, ptr %s, i32 0, i32 0\n  store ptr %t, ptr %f";
+    assert!(!parse(state));
+    assert!(parse("  %t = alloca [2 x ptr addrspace(1)]\n  store ptr addrspace(3) %tg, ptr %t"));
+    let copied = "  %s = alloca [2 x ptr]\n  %d = alloca [2 x ptr addrspace(1)]\n  store ptr addrspace(3) %tg, ptr %s\n  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 16, i1 false)";
+    assert!(parse(copied));
+}
+
+#[test]
+fn native_topk_one_index_i64_step_into_a_copied_table_is_a_slot_step() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %src = alloca [2 x ptr addrspace(1)], align 8
+  %dst = alloca [2 x ptr addrspace(1)], align 8
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %src, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %src, align 8
+  store ptr addrspace(1) %b, ptr %s1, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 16, i1 false)
+  %si = getelementptr inbounds i64, ptr %dst, i32 %i
+  %p = load ptr addrspace(1), ptr %si, align 8
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let tmp = std::path::Path::new("");
+    let (spv, _) =
+        crate::translate_sanitized_native_reflected(ll, Stage::Kernel, tmp, Default::default())
+            .expect("i64 slot step must translate");
+    tools::spirv_val_bytes(&spv, tmp).expect("spirv-val i64 slot step");
+    let asm = disassemble(&spv).unwrap();
+    assert!(asm.contains("PhysicalStorageBuffer"), "{asm}");
+}
+
+#[test]
+fn native_constant_load_before_a_bound_buffer_translates() {
+    // MPS scan_add keeps such a load in a branch that its constants never take.
+    let ll = r#"
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %ok = icmp eq i32 %i, 1000
+  br i1 %ok, label %body, label %exit
+body:
+  %p = getelementptr inbounds i32, ptr addrspace(1) %in, i64 -7
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  br label %exit
+exit:
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_const_before_buffer_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stack_array_select_loads_the_chosen_index() {
+    let ll = include_str!("../../../tests/fixtures/cls98/s1.ll");
+    let spv = crate::translate_native_no_retry(ll, Stage::Kernel).unwrap();
+    let module = load_bytes(&spv).unwrap();
+    let def = |operand: &Operand| {
+        let id = id_ref_operand(operand).unwrap();
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
+    };
+    let store = module.all_inst_iter().filter(|i| i.class.opcode == Op::Store).last().unwrap();
+    let load = def(&store.operands[1]);
+    assert_eq!(load.class.opcode, Op::Load);
+    let chain = def(&load.operands[0]);
+    assert_eq!(chain.class.opcode, Op::InBoundsAccessChain);
+    assert_eq!(def(&chain.operands[0]).operands[0], Operand::StorageClass(StorageClass::Function));
+    let index = def(&chain.operands[1]);
+    assert_eq!(index.class.opcode, Op::Select);
+    assert_eq!(def(&index.operands[1]).operands[0], Operand::LiteralBit32(0));
+    assert_eq!(def(&index.operands[2]).operands[0], Operand::LiteralBit32(1));
+}
+
+#[test]
+fn scalar_memcpy_to_local_bytes_stops_at_the_requested_length() {
+    let ll = include_str!("../../../tests/fixtures/cls98/c2.ll");
+    for len in [3u32, 4] {
+        let air = ll.replace("i64 3,", &format!("i64 {len},"));
+        let spv = crate::translate_native_no_retry(&air, Stage::Kernel).unwrap();
+        let module = load_bytes(&spv).unwrap();
+        let def = |operand: &Operand| {
+            let id = id_ref_operand(operand).unwrap();
+            module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
+        };
+        let literal = |operand: &Operand| match def(operand).operands[0] {
+            Operand::LiteralBit32(n) => n,
+            ref other => panic!("expected constant, found {other:?}"),
+        };
+        let mut bytes = Vec::new();
+        for store in module.all_inst_iter().filter(|i| i.class.opcode == Op::Store) {
+            let ptr = def(&store.operands[0]);
+            if ptr.class.opcode != Op::InBoundsAccessChain
+                || !matches!(
+                    def(&ptr.operands[0]).operands.first(),
+                    Some(Operand::StorageClass(StorageClass::Function))
+                )
+            {
+                continue;
+            }
+            assert_eq!(ptr.operands.len(), 2);
+            let narrow = def(&store.operands[1]);
+            assert_eq!(narrow.class.opcode, Op::UConvert);
+            let value = def(&narrow.operands[0]);
+            let shift = match value.class.opcode {
+                Op::Load => 0,
+                Op::ShiftRightLogical => literal(&value.operands[1]),
+                op => panic!("unexpected byte source {op:?}"),
+            };
+            bytes.push((literal(&ptr.operands[1]), shift));
+        }
+        assert_eq!(bytes, (0..len).map(|i| (2 + i, 8 * i)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn raw_buffer_memcpy_indexes_the_local_byte_array_once() {
+    let ll = include_str!("../../../tests/fixtures/cls98/c2.ll")
+        .replace("p0.p0.i64", "p0.p1.i64")
+        .replace("(ptr, ptr, i64", "(ptr, ptr addrspace(1), i64")
+        .replace("ptr %dst, ptr %src", "ptr %dst, ptr addrspace(1) %out");
+    let spv = super::super::emit_vulkan_spirv_all_buffers_raw(&ll).unwrap();
+    let module = load_bytes(&spv).unwrap();
+    let def = |operand: &Operand| {
+        let id = id_ref_operand(operand).unwrap();
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
+    };
+    let offsets = module
+        .all_inst_iter()
+        .filter(|i| i.class.opcode == Op::Store)
+        .map(|store| def(&store.operands[0]))
+        .filter(|ptr| {
+            ptr.class.opcode == Op::InBoundsAccessChain
+                && def(&ptr.operands[0]).operands.first()
+                    == Some(&Operand::StorageClass(StorageClass::Function))
+        })
+        .map(|ptr| {
+            assert_eq!(ptr.operands.len(), 2);
+            def(&ptr.operands[1]).operands[0].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(offsets, [2, 3, 4].map(Operand::LiteralBit32));
+}
+
+// The AIR is identical for cases 1, 2 and 3. Only the function constants differ.
+const TABLE_SUM: &str = include_str!("../../../tests/fixtures/pointer_table/1-sum.ll");
+
+fn table_spirv(air: &str, offsets: bool, count: u16) -> Result<Module, String> {
+    let constants = [
+        (0, vec![u8::from(offsets)]),
+        (1, vec![0]),
+        (2, count.to_le_bytes().to_vec()),
+    ];
+    // The kernel stores each row pointer back into the table and never reads it again. With that store the pass without
+    // addresses refuses the table, so it is left out here: these tests are about the offset arithmetic.
+    let air = air
+        .lines()
+        .filter(|line| !line.contains("store ptr addrspace(1) %add.ptr"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let specialized = crate::specialize_air_function_constants(&air, &constants)?;
+    let bytes = crate::translate_native_no_retry(&specialized, Stage::Kernel)?;
+    Ok(load_bytes(&bytes).unwrap())
+}
+
+fn check_table_addresses(module: &Module, offsets: bool, scale_op: Op, scale: u64) {
+    let defs = module
+        .all_inst_iter()
+        .filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |arg: &Operand| defs[&id_ref_operand(arg).unwrap()];
+    let expect = |arg: &Operand, op: Op| {
+        let inst = def(arg);
+        assert_eq!(inst.class.opcode, op, "{inst:?}");
+        inst
+    };
+    let literal = |arg: &Operand| match expect(arg, Op::Constant).operands[0] {
+        Operand::LiteralBit32(v) => u64::from(v),
+        Operand::LiteralBit64(v) => v,
+        ref other => panic!("expected integer literal, got {other:?}"),
+    };
+    let binding = |arg: &Operand| {
+        module.annotations.iter().find_map(|a| match a.operands.as_slice() {
+            [id, Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)]
+                if id == arg => Some(*b),
+            _ => None,
+        }).expect("buffer binding")
+    };
+    let lane = |arg: &Operand, n| {
+        let extract = expect(arg, Op::CompositeExtract);
+        assert_eq!(extract.operands[1], Operand::LiteralBit32(n));
+        extract.operands[0].clone()
+    };
+
+    // The private function-constant initializers legitimately load i8.
+    let mut words = 0;
+    for inst in module.all_inst_iter().filter(|i| {
+        matches!(i.class.opcode, Op::Load | Op::UConvert | Op::SConvert)
+    }) {
+        let ty = defs[&inst.result_type.unwrap()];
+        if ty.class.opcode == Op::TypeInt && ty.operands[0] == Operand::LiteralBit32(8) {
+            assert_eq!(inst.class.opcode, Op::Load, "narrowed a word to a byte");
+            let ptr = def(&inst.operands[0]);
+            assert_eq!(
+                defs[&ptr.result_type.unwrap()].operands[0],
+                Operand::StorageClass(StorageClass::Private),
+                "byte buffer read"
+            );
+        }
+        if ty.class.opcode == Op::TypeFloat && inst.class.opcode == Op::Load {
+            words += 1;
+        }
+    }
+    assert_eq!(words, 3, "one float per candidate buffer");
+
+    let sum = module.all_inst_iter().find(|i| i.class.opcode == Op::FAdd).unwrap();
+    let outer = expect(&sum.operands[0], Op::Select);
+    let inner = expect(&outer.operands[2], Op::Select);
+    let arms = [&inner.operands[2], &inner.operands[1], &outer.operands[1]];
+    for (slot, arm) in arms.into_iter().enumerate() {
+        let load = expect(arm, Op::Load);
+        assert_eq!(load.result_type, sum.result_type);
+        let chain = expect(&load.operands[0], Op::AccessChain);
+        assert_eq!(chain.operands.len(), 3);
+        assert_eq!(binding(&chain.operands[0]), 4 + slot as u32);
+        assert_eq!(literal(&chain.operands[1]), 0);
+        let address = expect(&chain.operands[2], Op::IAdd);
+        let x = expect(&address.operands[0], Op::UConvert);
+        let grid = lane(&x.operands[0], 0);
+        let (step, delta) = if offsets {
+            let adjusted = expect(&address.operands[1], Op::IAdd);
+            let dx = expect(&adjusted.operands[0], Op::UConvert);
+            (&adjusted.operands[1], Some(lane(&dx.operands[0], 1)))
+        } else {
+            (&address.operands[1], None)
+        };
+        let scaled = expect(step, scale_op);
+        assert_eq!(literal(&scaled.operands[1]), scale);
+        let extended = expect(&scaled.operands[0], Op::UConvert);
+        let row = expect(&extended.operands[0], Op::IMul);
+        let (rb, y) = if let Some(delta) = delta {
+            let adjusted = expect(&row.operands[0], Op::IAdd);
+            assert_eq!(lane(&adjusted.operands[0], 0), delta);
+            (&row.operands[1], &adjusted.operands[1])
+        } else {
+            (&row.operands[0], &row.operands[1])
+        };
+        assert_eq!(lane(y, 1), grid);
+        let rb_ptr = expect(&expect(rb, Op::Load).operands[0], Op::InBoundsAccessChain);
+        assert_eq!(binding(&rb_ptr.operands[0]), 3);
+        assert_eq!(literal(&rb_ptr.operands[1]), 2);
+        let i = expect(&rb_ptr.operands[2], Op::UConvert);
+        expect(&i.operands[0], Op::Phi);
+    }
+}
+
+#[test]
+fn table_row_offset_is_bytes() {
+    let module = table_spirv(TABLE_SUM, false, 3).unwrap();
+    check_table_addresses(&module, false, Op::ShiftRightArithmetic, 2);
+}
+
+#[test]
+fn table_offsets_preserve_float_column() {
+    for count in [3, 1] {
+        let module = table_spirv(TABLE_SUM, true, count).unwrap();
+        check_table_addresses(&module, true, Op::ShiftRightArithmetic, 2);
+    }
+}
+
+#[test]
+fn table_steps_use_air_allocation_size() {
+    for (source, op, amount) in [
+        ("i16", Op::ShiftRightArithmetic, 1),
+        ("<3 x float>", Op::IMul, 4),
+        ("{ i32, i64 }", Op::IMul, 4),
+    ] {
+        let air = TABLE_SUM.replace(
+            "getelementptr inbounds i8,",
+            &format!("getelementptr inbounds {source},"),
+        );
+        let module = table_spirv(&air, false, 3).unwrap();
+        check_table_addresses(&module, false, op, amount);
+    }
+}
+
+#[test]
+fn table_unaligned_row_is_refused() {
+    let air = TABLE_SUM.replace("%18, align 4", "%18, align 1");
+    let error = table_spirv(&air, false, 3).unwrap_err();
+    assert!(error.contains("divisible by 4 or an access aligned to 4 bytes"), "{error}");
+}
+
+#[test]
+fn table_partial_word_is_refused() {
+    let air = TABLE_SUM.replace("%15, i64 %idx.ext40", "%15, i64 -2");
+    let error = table_spirv(&air, false, 3).unwrap_err();
+    assert!(error.contains("index -2 is not a multiple of 4"), "{error}");
+}
+
+fn assert_typed_gep_refused(element: LlType, body: &str, message: &str) {
+    let ll = format!(r#"
+define float @read(ptr addrspace(1) %p, i1 %cond, i64 %i) {{
+entry:
+  {body}
+  %v = load float, ptr addrspace(1) %q, align 4
+  ret float %v
+}}
+"#);
+    let mut ir = super::super::ir::LlModule::parse(&ll).unwrap();
+    // Exercise the typed emitter even when inference would choose a raw byte buffer.
+    std::rc::Rc::make_mut(&mut ir).raw_buffer_params.clear();
+    std::rc::Rc::make_mut(&mut ir).ptr_pointees.insert(("read".into(), "%p".into()), element);
+    let error = Emitter::new(ir).emit_collecting_pointees().unwrap_err();
+    assert!(error.contains(message), "expected {message:?}, got {error}");
+}
+
+#[test]
+fn aggregate_byte_step_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Vector(Box::new(LlType::Float), 4),
+        "%q = getelementptr i8, ptr addrspace(1) %p, i64 %i",
+        "cannot step a Vector(Float, 4) buffer in Int(8) units",
+    );
+}
+
+#[test]
+fn subword_member_path_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        "%q = getelementptr [2 x i16], ptr addrspace(1) %p, i64 %i, i32 1",
+        "cannot map the Array(Int(16), 2) member path to Float slots",
+    );
+}
+
+#[test]
+fn group_c_float_to_half() {
+    check_selected_half_load("float", LlType::Float, "%a");
+}
+
+#[test]
+fn group_c_i32_to_half() {
+    check_selected_half_load("i32", LlType::Int(32), "%b");
+}
+
+fn check_selected_half_load(word: &str, ty: LlType, other: &str) {
+    let ll = format!(r#"
+define half @read(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %cond) {{
+entry:
+  %left = getelementptr {word}, ptr addrspace(1) %a, i64 1
+  %right = getelementptr {word}, ptr addrspace(1) {other}, i64 2
+  %base = select i1 %cond, ptr addrspace(1) %left, ptr addrspace(1) %right
+  %slot = getelementptr {word}, ptr addrspace(1) %base, i64 1
+  %lo = load half, ptr addrspace(1) %slot, align 2
+  %last = getelementptr i8, ptr addrspace(1) %slot, i64 3
+  %cross = load half, ptr addrspace(1) %last, align 1
+  %sum = fadd half %lo, %cross
+  ret half %sum
+}}
+"#);
+    let mut ir = super::super::ir::LlModule::parse(&ll).unwrap();
+    let input = std::rc::Rc::make_mut(&mut ir);
+    input.raw_buffer_params.clear();
+    // The cross-buffer case starts with one raw arm and one typed arm.
+    input.raw_buffer_params.insert(("read".into(), "%b".into()));
+    for name in ["%a", "%b"] {
+        input.ptr_pointees.insert(("read".into(), name.into()), ty.clone());
+    }
+    let (module, _) = Emitter::new(ir).emit_with_sidecar(None).unwrap();
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let sum = module.all_inst_iter().find(|i| i.class.opcode == Op::FAdd).unwrap();
+    let half = sum.result_type.unwrap();
+    assert_eq!(defs[&half].class.opcode, Op::TypeFloat);
+    assert_eq!(defs[&half].operands, [Operand::LiteralBit32(16)]);
+    assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == Op::BranchConditional).count(), 2);
+    for (index, operand) in sum.operands.iter().enumerate() {
+        let copy = def(operand);
+        assert_eq!(copy.class.opcode, Op::CopyObject);
+        let phi = def(&copy.operands[0]);
+        assert_eq!(phi.class.opcode, Op::Phi);
+        assert_eq!(phi.result_type, Some(half));
+        assert_eq!(phi.operands.len(), 4);
+        for (side, arm) in phi.operands.chunks_exact(2).enumerate() {
+            let value = def(&arm[0]);
+            let block = module.functions[0].blocks.iter()
+                .find(|b| b.label.as_ref().unwrap().result_id == id_ref_operand(&arm[1])).unwrap();
+            assert!(block.instructions.iter().any(|i| i.result_id == value.result_id));
+            assert_eq!(block.instructions.iter().filter(|i| i.class.opcode == Op::Load).count(), index + 1);
+            if index == 0 {
+                assert_eq!(value.class.opcode, Op::CompositeExtract);
+                assert_eq!(def(&value.operands[0]).class.opcode, Op::Bitcast);
+            } else {
+                assert_eq!(value.class.opcode, Op::Bitcast);
+                let bits = def(&value.operands[0]);
+                assert_eq!(bits.class.opcode, Op::UConvert);
+                let assembled = def(&bits.operands[0]);
+                assert_eq!(assembled.class.opcode, Op::BitwiseOr);
+                let low = def(&assembled.operands[0]);
+                assert_eq!(low.class.opcode, Op::BitwiseAnd);
+                let shifted = def(&low.operands[0]);
+                assert_eq!(shifted.class.opcode, Op::ShiftRightLogical);
+                let shift = def(&shifted.operands[1]);
+                assert_eq!(shift.class.opcode, Op::IMul);
+                let lane = def(&shift.operands[0]);
+                assert_eq!(lane.class.opcode, Op::BitwiseAnd);
+                assert_eq!(def(&lane.operands[0]).operands, [Operand::LiteralBit32([11, 15][side])]);
+                assert_eq!(def(&assembled.operands[1]).class.opcode, Op::ShiftLeftLogical);
+            }
+        }
+    }
+}
+
+#[test]
+fn group_b_partial_word_store() {
+    let ll = r#"
+define float @write(ptr addrspace(1) %p, i8 %byte) {
+entry:
+  %q = getelementptr float, ptr addrspace(1) %p, i64 1
+  %old = load float, ptr addrspace(1) %q, align 4
+  store i8 %byte, ptr addrspace(1) %q, align 1
+  ret float %old
+}
+"#;
+    for shader in [ll.to_string(), ll.replace("i8", "i16")] {
+        let mut ir = super::super::ir::LlModule::parse(&shader).unwrap();
+        let input = std::rc::Rc::make_mut(&mut ir);
+        input.raw_buffer_params.clear();
+        input.ptr_pointees.insert(("write".into(), "%p".into()), LlType::Float);
+        let (module, _) = Emitter::new(ir).emit_with_sidecar(None).unwrap();
+        let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+            .collect::<HashMap<_, _>>();
+        let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+        let store = module.all_inst_iter().find(|i| i.class.opcode == Op::Store).unwrap();
+        let stored = def(&store.operands[1]);
+        assert_eq!(stored.class.opcode, Op::Bitcast);
+        assert_eq!(defs[&stored.result_type.unwrap()].class.opcode, Op::TypeFloat);
+        let merged = def(&stored.operands[0]);
+        assert_eq!(merged.class.opcode, Op::BitwiseOr);
+        let high = def(&merged.operands[0]);
+        assert_eq!(high.class.opcode, Op::ShiftLeftLogical);
+        assert_eq!(def(&high.operands[0]).class.opcode, Op::ShiftRightLogical);
+        assert_eq!(def(&merged.operands[1]).class.opcode, Op::UConvert);
+    }
+}
+
+#[test]
+fn group_a_loop_index_width() {
+    let ll = r#"
+define i32 @walk(ptr addrspace(1) %p, i8 %base, i32 %mask, i1 %again) {
+entry:
+  %start = getelementptr i32, ptr addrspace(1) %p, i8 %base
+  %pad = and i32 %mask, 4
+  %bytes = add i32 %pad, 4
+  %step = zext i32 %bytes to i64
+  br label %loop
+loop:
+  %row = phi ptr addrspace(1) [ %start, %entry ], [ %next, %loop ]
+  %v = load i32, ptr addrspace(1) %row, align 4
+  %next = getelementptr inbounds i8, ptr addrspace(1) %row, i64 %step
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i32 %v
+}
+"#;
+    for start in ["%start", "%p"] {
+        let shader = ll.replace("[ %start,", &format!("[ {start},"));
+        let mut ir = super::super::ir::LlModule::parse(&shader).unwrap();
+        let input = std::rc::Rc::make_mut(&mut ir);
+        input.raw_buffer_params.clear();
+        input.ptr_pointees.insert(("walk".into(), "%p".into()), LlType::Int(32));
+        let (module, _) = Emitter::new(ir).emit_with_sidecar(None).unwrap();
+        assert_phi_operand_types_match(&module, &shader);
+        let blocks = &module.functions[0].blocks;
+        assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::ShiftRightArithmetic));
+        if start == "%start" {
+            let wide = blocks[0].instructions.iter().find(|i| i.class.opcode == Op::SConvert).unwrap();
+            assert!(blocks[1].instructions.iter().any(|i| i.class.opcode == Op::Phi
+                && i.operands[0] == Operand::IdRef(wide.result_id.unwrap())
+                && i.result_type == wide.result_type));
+        }
+    }
+}
+
+#[test]
+fn forward_phi_stride_mismatch_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        r#"br label %loop
+loop:
+  %cursor = phi ptr addrspace(1) [ %p, %entry ], [ %q, %loop ]
+  %q = getelementptr i8, ptr addrspace(1) %cursor, i64 4
+  br i1 %cond, label %loop, label %exit
+exit:"#,
+        "forward pointer phi reserved Int(8) indices",
+    );
+}
+
+#[test]
+fn unsupported_index_width_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        "%q = getelementptr i8, ptr addrspace(1) %p, i7 4",
+        "GEP with a nonstandard integer index is unsupported",
+    );
+}
+
+#[test]
+fn unknown_scalar_path_layout_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        "%q = getelementptr { i12, float }, ptr addrspace(1) %p, i64 %i, i32 1",
+        "GEP path in whole Float slots",
+    );
+}
+
+#[test]
+fn oversized_outer_stride_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        "%q = getelementptr [65536 x [65536 x float]], ptr addrspace(1) %p, i64 %i, i32 0, i32 0",
+        "scalar GEP stride exceeds u32",
+    );
+}
+
+#[test]
+fn oversized_nested_stride_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        "%q = getelementptr [0 x [65536 x [65536 x float]]], ptr addrspace(1) %p, i64 0, i64 %i, i32 0, i32 0",
+        "scalar GEP stride exceeds u32",
+    );
+}
+
+#[test]
+fn mismatched_selected_arm_is_refused() {
+    assert_typed_gep_refused(
+        LlType::Float,
+        r#"%a = getelementptr float, ptr addrspace(1) %p, i64 1
+  %b = getelementptr float, ptr addrspace(1) %p, i64 2
+  %pair = select i1 %cond, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %base = select i1 %cond, ptr addrspace(1) %p, ptr addrspace(1) %pair
+  %q = getelementptr i16, ptr addrspace(1) %base, i64 %i"#,
+        "has Float slots, cannot apply Int(16) indices",
+    );
+}
+
+fn assert_load_indices(module: &Module, count: usize, indices: &[u32]) {
+    let defs = module
+        .all_inst_iter()
+        .filter_map(|inst| Some((inst.result_id?, inst)))
+        .collect::<HashMap<_, _>>();
+    let mut loads = 0;
+    for load in module.all_inst_iter().filter(|i| i.class.opcode == Op::Load) {
+        let chain = defs[&id_ref_operand(&load.operands[0]).unwrap()];
+        assert!(matches!(
+            chain.class.opcode,
+            Op::InBoundsAccessChain | Op::PtrAccessChain
+        ));
+        assert_eq!(chain.operands.len(), indices.len() + 1);
+        for (operand, &index) in chain.operands[1..].iter().zip(indices) {
+            let offset = defs[&id_ref_operand(operand).unwrap()];
+            assert_eq!(offset.class.opcode, Op::Constant);
+            assert_eq!(offset.operands, [Operand::LiteralBit32(index)]);
+        }
+        loads += 1;
+    }
+    assert_eq!(loads, count);
+}
+
+#[test]
+fn private_vector_byte_step_keeps_vector_index() {
+    let ll = r#"
+@data = internal addrspace(2) constant [2 x <4 x float>] zeroinitializer, align 16
+define <4 x float> @read() {
+entry:
+  %base = getelementptr [2 x <4 x float>], ptr addrspace(2) @data, i64 0, i64 0
+  %next = getelementptr i8, ptr addrspace(2) %base, i64 16
+  %v = load <4 x float>, ptr addrspace(2) %next, align 16
+  ret <4 x float> %v
+}
+"#;
+    let module = load_bytes(&emit_vulkan_spirv(ll).unwrap()).unwrap();
+    assert_load_indices(&module, 1, &[1]);
+}
+
+#[test]
+fn remapped_array_composes_the_leaf_once() {
+    let ll = r#"
+define float @read(ptr addrspace(1) %p) {
+entry:
+  %base = getelementptr [4 x float], ptr addrspace(1) %p, i32 1, i32 1
+  %next = getelementptr [4 x float], ptr addrspace(1) %base, i32 0, i32 1
+  %v = load float, ptr addrspace(1) %next, align 4
+  ret float %v
+}
+"#;
+    let mut ir = super::super::ir::LlModule::parse(ll).unwrap();
+    let wrapper = parse_type("{ [2 x [4 x float]] }").unwrap();
+    std::rc::Rc::make_mut(&mut ir).ptr_pointees.insert(("read".into(), "%p".into()), wrapper);
+    let (module, _) = Emitter::new(ir).emit_with_sidecar(None).unwrap();
+    assert_load_indices(&module, 1, &[0, 1, 2]);
+}
+
+#[test]
+fn workgroup_float3_uses_padded_stride() {
+    let ll = r#"
+define float @read(ptr addrspace(3) %p) {
+entry:
+  %base = getelementptr float, ptr addrspace(3) %p, i32 1
+  %next = getelementptr <3 x float>, ptr addrspace(3) %base, i32 2
+  %v = load float, ptr addrspace(3) %next, align 4
+  ret float %v
+}
+"#;
+    let mut ir = super::super::ir::LlModule::parse(ll).unwrap();
+    std::rc::Rc::make_mut(&mut ir).raw_buffer_params.clear();
+    let (module, _) = Emitter::new(ir).emit_with_sidecar(None).unwrap();
+    assert_load_indices(&module, 1, &[1 + 2 * 4]);
+}
+
+#[test]
+fn inline_select_keeps_float_stride() {
+    let ll = r#"
+define float @read(ptr addrspace(1) %a, ptr addrspace(1) %b, i1 %cond) {
+entry:
+  %x = getelementptr float, ptr addrspace(1) %a, i32 1
+  %y = getelementptr float, ptr addrspace(1) %b, i32 3
+  %p = select i1 %cond, ptr addrspace(1) %x, ptr addrspace(1) %y
+  %v = call float @step(ptr addrspace(1) %p)
+  ret float %v
+}
+define internal float @step(ptr addrspace(1) %p) {
+entry:
+  %q = getelementptr i8, ptr addrspace(1) %p, i32 8
+  %v = load float, ptr addrspace(1) %q, align 4
+  ret float %v
+}
+"#;
+    let mut ir = super::super::ir::LlModule::parse(ll).unwrap();
+    std::rc::Rc::make_mut(&mut ir).raw_buffer_params.clear();
+    let (module, _) = Emitter::new(ir).emit_with_sidecar(None).unwrap();
+    assert_load_indices(&module, 2, &[2]);
+}
+
+#[test]
+fn ordinary_float_gep_matches_listing() {
+    let ll = r#"
+define float @at(ptr addrspace(1) %p, i32 %i) {
+entry:
+  %q = getelementptr inbounds float, ptr addrspace(1) %p, i32 %i
+  %v = load float, ptr addrspace(1) %q
+  ret float %v
+}
+"#;
+    let listing = disassemble(&emit_vulkan_spirv(ll).unwrap()).unwrap();
+    let expected = r#"; SPIR-V
+; Version: 1.4
+; Generator: rspirv
+; Bound: 11
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpSource Unknown 0
+OpName %1 "at"
+%2 = OpTypeFloat 32
+%3 = OpTypePointer UniformConstant %2
+%4 = OpTypeInt 32 0
+%5 = OpTypeFunction %2 %3 %4
+%1 = OpFunction %2 None %5
+%6 = OpFunctionParameter %3
+%7 = OpFunctionParameter %4
+%8 = OpLabel
+%9 = OpInBoundsAccessChain %3 %6 %7
+%10 = OpLoad %2 %9
+OpReturnValue %10
+OpFunctionEnd"#;
+    assert_eq!(
+        listing.split_whitespace().collect::<Vec<_>>(),
+        expected.split_whitespace().collect::<Vec<_>>(),
+        "{listing}"
+    );
+}
+
+#[test]
+fn raw_i1_uses_one_byte_store_and_low_bit_load() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %p, i32 %i) {
+entry:
+  %b = icmp ne i32 %i, 0
+  %a = getelementptr i8, ptr addrspace(1) %p, i32 5
+  store i1 %b, ptr addrspace(1) %a, align 1
+  %q = getelementptr i8, ptr addrspace(1) %p, i32 6
+  %v = load i1, ptr addrspace(1) %q, align 1
+  %x = zext i1 %v to i32
+  store i32 %x, ptr addrspace(1) %p, align 4
+  ret void
+}
+"#;
+    let module = load_bytes(super::super::emit_vulkan_spirv_all_buffers_raw(ll).unwrap()).unwrap();
+    let def = |operand: &Operand| {
+        let id = id_ref_operand(operand).unwrap();
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap()
+    };
+    let stores = module.all_inst_iter().filter(|i| i.class.opcode == Op::Store)
+        .filter(|store| {
+            let ptr = def(&store.operands[0]);
+            ptr.class.opcode == Op::InBoundsAccessChain
+                && def(ptr.operands.last().unwrap()).operands == [Operand::LiteralBit32(5)]
+        }).collect::<Vec<_>>();
+    assert_eq!(stores.len(), 1);
+    let byte = def(&stores[0].operands[1]);
+    assert_eq!(byte.class.opcode, Op::Select);
+    assert_eq!(def(&byte.operands[1]).operands, [Operand::LiteralBit32(1)]);
+    assert_eq!(def(&byte.operands[2]).operands, [Operand::LiteralBit32(0)]);
+    assert!(module.all_inst_iter().any(|i| {
+        i.class.opcode == Op::INotEqual
+            && def(&i.operands[0]).class.opcode == Op::BitwiseAnd
+            && def(&def(&i.operands[0]).operands[1]).operands[0] == Operand::LiteralBit32(1)
+    }));
+}
+
+#[test]
+fn byte_array_fill_repeats_the_nonzero_byte() {
+    let ll = include_str!("../../../tests/fixtures/cls98/c2.ll").replace("i8 0, i64 8", "i8 53, i64 8");
+    let spv = crate::translate_native_no_retry(&ll, Stage::Kernel).unwrap();
+    let module = load_bytes(&spv).unwrap();
+    let fill = module.types_global_values.iter().find(|i| {
+        i.class.opcode == Op::ConstantComposite && i.operands.len() == 8
+    }).unwrap();
+    assert!(fill.operands.iter().all(|b| b == &fill.operands[0]));
+    assert!(module.types_global_values.iter().any(|i| {
+        i.result_id == id_ref_operand(&fill.operands[0])
+            && i.operands == [Operand::LiteralBit32(53)]
+    }));
+    assert!(module.all_inst_iter().any(|i| {
+        i.class.opcode == Op::Store && id_ref_operand(&i.operands[1]) == fill.result_id
+    }));
+}
+
+#[test]
+fn single_index_gep_over_array_scales() {
+    let module = load_bytes(emit_vulkan_spirv(include_str!("fixtures/t901.ll")).unwrap()).unwrap();
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let store = module.all_inst_iter().filter(|i| i.class.opcode == Op::Store).last().unwrap();
+    let chain = def(&store.operands[0]);
+    let index = def(chain.operands.last().unwrap());
+    assert_eq!(index.class.opcode, Op::IMul);
+    assert_eq!(def(&index.operands[1]).operands, [Operand::LiteralBit64(4)]);
+}
+
+#[test]
+fn vector_gep_widens_before_scaling() {
+    let ll = include_str!("fixtures/t608.ll");
+    let module = load_bytes(emit_vulkan_spirv(ll).unwrap()).unwrap();
+    assert_phi_operand_types_match(&module, ll);
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let mul = module.all_inst_iter().find(|i| i.class.opcode == Op::IMul).unwrap();
+    let step = defs[&id_ref_operand(&mul.operands[0]).unwrap()];
+    assert_eq!(step.class.opcode, Op::SConvert);
+    assert_eq!(step.result_type, mul.result_type);
+    assert_eq!(defs[&mul.result_type.unwrap()].operands[0], Operand::LiteralBit32(32));
+    assert_eq!(defs[&id_ref_operand(&mul.operands[1]).unwrap()].operands, [Operand::LiteralBit32(4)]);
+}
+
+#[test]
+fn ptrtoint_orders_negative_displacements() {
+    let module = load_bytes(emit_vulkan_spirv(include_str!("fixtures/t227.ll")).unwrap()).unwrap();
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let cmp = module.all_inst_iter().find(|i| i.class.opcode == Op::ULessThan).unwrap();
+    for operand in &cmp.operands {
+        let bias = def(operand);
+        assert_eq!(bias.class.opcode, Op::BitwiseXor);
+        assert_eq!(def(&bias.operands[1]).operands, [Operand::LiteralBit64(1u64 << 63)]);
+    }
+}
+
+#[test]
+fn workgroup_half_step_uses_byte_offset() {
+    let module = load_bytes(emit_vulkan_spirv(include_str!("fixtures/t1620.ll")).unwrap()).unwrap();
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let extract = module.all_inst_iter().find(|i| i.class.opcode == Op::VectorExtractDynamic).unwrap();
+    let load = def(&def(&extract.operands[0]).operands[0]);
+    assert_eq!(load.class.opcode, Op::Load);
+    let word = def(def(&load.operands[0]).operands.last().unwrap());
+    assert_eq!(word.class.opcode, Op::UDiv);
+    assert_eq!(def(&word.operands[1]).operands, [Operand::LiteralBit32(4)]);
+    let lane = def(&extract.operands[1]);
+    assert_eq!(lane.class.opcode, Op::ShiftRightLogical);
+    let mask = def(&lane.operands[0]);
+    assert_eq!(mask.class.opcode, Op::BitwiseAnd);
+    assert_eq!(mask.operands[0], word.operands[0]);
+    assert_eq!(def(&mask.operands[1]).operands, [Operand::LiteralBit32(3)]);
+}
+
+/// Steps of any width on a threadgroup `uint` array go through one byte offset, never through a word-stride chain.
+#[test]
+fn workgroup_steps_of_other_widths_use_the_byte_offset() {
+    let ll = include_str!("fixtures/workgroup_step.ll");
+    for (ty, step) in [("half", -2), ("bfloat", -2), ("i64", -1), ("<2 x float>", 1), ("<4 x i16>", -1), ("<2 x half>", -1)] {
+        let ll = ll.replace("getelementptr half, ptr addrspace(3) %p, i64 -2", &format!("getelementptr {ty}, ptr addrspace(3) %p, i64 {step}"));
+        let module = load_bytes(emit_vulkan_spirv(&ll).unwrap()).unwrap();
+        assert!(!module.all_inst_iter().any(|i| i.class.opcode == Op::PtrAccessChain
+            && matches!(module.all_inst_iter().find(|d| d.result_id == i.result_type).unwrap().operands[0],
+                Operand::StorageClass(StorageClass::Workgroup))
+            && i.operands.len() == 2
+            && module.all_inst_iter().any(|d| d.result_id == id_ref_operand(&i.operands[1]) && d.class.opcode == Op::Constant)), "{ty}");
+    }
+}
+
+#[test]
+fn cross_buffer_phi_keeps_word_offsets() {
+    let ll = include_str!("fixtures/t1121.ll");
+    let module = load_bytes(emit_vulkan_spirv(ll).unwrap()).unwrap();
+    assert_phi_operand_types_match(&module, ll);
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let phi = module.all_inst_iter().find(|i| i.class.opcode == Op::Phi
+        && defs[&i.result_type.unwrap()].class.opcode == Op::TypeInt).unwrap();
+    assert_eq!(phi.operands.len(), 4);
+    let mut roots = HashSet::default();
+    for (arm, base) in phi.operands.chunks_exact(2).zip([3, 4]) {
+        let copy = def(&arm[0]);
+        assert_eq!(copy.class.opcode, Op::CopyObject);
+        let load = def(&copy.operands[0]);
+        assert_eq!(load.class.opcode, Op::Load);
+        let ptr = def(&load.operands[0]);
+        roots.insert(id_ref_operand(&ptr.operands[0]).unwrap());
+        let index = def(ptr.operands.last().unwrap());
+        assert_eq!(index.class.opcode, Op::IAdd);
+        assert_eq!(def(&index.operands[0]).operands, [Operand::LiteralBit32(base)]);
+    }
+    assert_eq!(roots.len(), 2);
+}
+
+#[test]
+fn local_word_array_accepts_byte_vectors_at_the_base_and_at_an_index() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x i8> @pack(<4 x i8> %v, i32 %i) {
+entry:
+  %w = alloca [4 x i32], align 4
+  %base = bitcast ptr %w to ptr
+  store <4 x i8> %v, ptr %base, align 4
+  %p = getelementptr inbounds [4 x i32], ptr %w, i32 0, i32 %i
+  store <4 x i8> %v, ptr %p, align 4
+  %r = load <4 x i8>, ptr %base, align 4
+  ret <4 x i8> %r
+}
+"#;
+    let spv = emit_vulkan_spirv(ll).expect("local word stores");
+    assert_no_pointer_bitcasts(&spv);
+    let asm = disassemble(&spv).unwrap();
+    assert_eq!(asm.matches("OpStore").count(), 2, "{asm}");
+    assert_eq!(asm.matches("OpLoad").count(), 1, "{asm}");
+    assert_eq!(asm.matches("OpBitcast").count(), 3, "{asm}");
+}
+
+#[test]
+fn local_equal_width_views_use_one_access_each_way() {
+    for (slot, view) in [
+        ("<2 x float>", "i64"),
+        ("i64", "<4 x half>"),
+        ("<2 x i16>", "float"),
+        ("<4 x i32>", "<2 x i64>"),
+        ("i16", "<2 x i8>"),
+        ("i32", "i32"),
+    ] {
+        let ll = format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+define {view} @roundtrip({view} %x) {{
+entry:
+  %p = alloca {slot}, align 16
+  store {view} %x, ptr %p, align 16
+  %y = load {view}, ptr %p, align 16
+  ret {view} %y
+}}
+"#);
+        let asm = disassemble(&emit_vulkan_spirv(&ll).unwrap()).unwrap();
+        assert_eq!(asm.matches("OpStore").count(), 1, "{asm}");
+        assert_eq!(asm.matches("OpLoad").count(), 1, "{asm}");
+        assert_eq!(asm.matches("OpBitcast").count(), if slot == view { 0 } else { 2 }, "{asm}");
+    }
+}
+
+#[test]
+fn local_padded_swap_reads_both_records_before_writing() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%KV = type { i32, i16 }
+define i32 @swap(i32 %i, i32 %j) {
+entry:
+  %a = alloca [6 x %KV], align 4
+  %x = getelementptr inbounds [6 x %KV], ptr %a, i32 0, i32 %i
+  %y = getelementptr inbounds [6 x %KV], ptr %a, i32 0, i32 %j
+  %p = bitcast ptr %x to ptr
+  %q = bitcast ptr %y to ptr
+  %u = load i64, ptr %p, align 4
+  %v = load i64, ptr %q, align 4
+  store i64 %v, ptr %p, align 4
+  store i64 %u, ptr %q, align 4
+  %k = trunc i64 %u to i32
+  ret i32 %k
+}
+"#;
+    let spv = emit_vulkan_spirv(ll).expect("padded swap");
+    let module = load_bytes(&spv).unwrap();
+    let ops = module.all_inst_iter().map(|i| i.class.opcode)
+        .filter(|op| matches!(op, Op::Load | Op::Store)).collect::<Vec<_>>();
+    assert_eq!(ops, [Op::Load, Op::Load, Op::Load, Op::Load,
+                     Op::Store, Op::Store, Op::Store, Op::Store]);
+    let asm = disassemble(&spv).unwrap();
+    for op in ["OpShiftLeftLogical", "OpBitwiseOr", "OpShiftRightLogical"] {
+        assert_eq!(asm.matches(op).count(), 2, "{asm}");
+    }
+    assert!(!asm.contains("OpTypeInt 8 "), "{asm}");
+}
+
+#[test]
+fn local_array_run_packs_two_halves_from_a_nonzero_or_dynamic_index() {
+    for index in ["1", "%i"] {
+        let ll = format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+define i32 @halves(i32 %i, i32 %x) {{
+entry:
+  %a = alloca [6 x half], align 2
+  %p = getelementptr inbounds [6 x half], ptr %a, i32 0, i32 {index}
+  store i32 %x, ptr %p, align 2
+  %r = load i32, ptr %p, align 2
+  ret i32 %r
+}}
+"#);
+        let asm = disassemble(&emit_vulkan_spirv(&ll).unwrap()).unwrap();
+        for op in ["OpLoad", "OpStore"] {
+            assert_eq!(asm.matches(op).count(), 2, "{asm}");
+        }
+        assert_eq!(asm.matches("OpBitcast").count(), 4, "{asm}");
+        assert_eq!(asm.matches("OpShiftLeftLogical").count(), 1, "{asm}");
+        assert_eq!(asm.matches("OpShiftRightLogical").count(), 1, "{asm}");
+    }
+}
+
+#[test]
+fn local_wide_copies_use_only_legal_integer_widths() {
+    for view in ["i128", "<4 x i32>", "<8 x i16>"] {
+        let ll = format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Record = type {{ i64, float, i16 }}
+define void @copy() {{
+entry:
+  %src = alloca %Record, align 8
+  %dst = alloca %Record, align 8
+  %bits = load {view}, ptr %src, align 8
+  store {view} %bits, ptr %dst, align 8
+  ret void
+}}
+"#);
+        let asm = disassemble(&emit_vulkan_spirv(&ll).unwrap()).unwrap();
+        assert!(!asm.contains("OpTypeInt 128"), "{asm}");
+        assert_eq!(asm.matches("OpLoad").count(), 3, "{asm}");
+        assert_eq!(asm.matches("OpStore").count(), 3, "{asm}");
+        assert_eq!(asm.matches("OpBitcast").count(), 2, "{asm}");
+        assert!(asm.contains("OpCompositeConstruct"), "{asm}");
+    }
+}
+
+#[test]
+fn threadgroup_padded_swap_uses_members_only_without_atomics() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%KV = type { i32, i16 }
+@t = internal addrspace(3) global [4 x %KV] zeroinitializer, align 4
+define void @swap(i64 %i, i64 %j) {
+entry:
+  %x = getelementptr inbounds [4 x %KV], ptr addrspace(3) @t, i64 0, i64 %i
+  %y = getelementptr inbounds [4 x %KV], ptr addrspace(3) @t, i64 0, i64 %j
+  %u = load i64, ptr addrspace(3) %x, align 4
+  %v = load i64, ptr addrspace(3) %y, align 4
+  store i64 %v, ptr addrspace(3) %x, align 4
+  store i64 %u, ptr addrspace(3) %y, align 4
+  ret void
+}
+"#;
+    let asm = disassemble(&emit_vulkan_spirv(ll).expect("threadgroup swap")).unwrap();
+    assert_eq!(asm.matches("OpLoad").count(), 4, "{asm}");
+    assert_eq!(asm.matches("OpStore").count(), 4, "{asm}");
+    let atomic = format!("{ll}declare i32 @air.atomic.local.load.i32(ptr addrspace(3), i32, i32, i1)\n");
+    assert!(emit_vulkan_spirv(&atomic).is_err());
+}
+
+#[test]
+fn threadgroup_word_copy_through_lane_zero_moves_every_member_byte() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Record = type { <3 x i8>, i8 }
+@t = internal addrspace(3) global [9 x %Record] zeroinitializer, align 8
+define void @copy(i64 %i, i64 %j) {
+entry:
+  %x = getelementptr inbounds [9 x %Record], ptr addrspace(3) @t, i64 0, i64 %i, i32 0, i64 0
+  %y = getelementptr inbounds [9 x %Record], ptr addrspace(3) @t, i64 0, i64 %j, i32 0, i64 0
+  %p = bitcast ptr addrspace(3) %x to ptr addrspace(3)
+  %q = bitcast ptr addrspace(3) %y to ptr addrspace(3)
+  %bits = load i64, ptr addrspace(3) %p, align 8
+  store i64 %bits, ptr addrspace(3) %q, align 8
+  ret void
+}
+"#;
+    let module = load_bytes(emit_vulkan_spirv(ll).unwrap()).unwrap();
+    let defs = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i)))
+        .collect::<HashMap<_, _>>();
+    let def = |op: &Operand| defs[&id_ref_operand(op).unwrap()];
+    let literal = |op: &Operand| match def(op).operands[0] {
+        Operand::LiteralBit32(n) => n,
+        _ => panic!("expected a constant index"),
+    };
+    for (op, shift) in [(Op::Load, Op::ShiftLeftLogical), (Op::Store, Op::ShiftRightLogical)] {
+        let paths = module.all_inst_iter().filter(|i| i.class.opcode == op)
+            .map(|i| def(&i.operands[0]).operands[1..].iter().map(literal).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, [vec![0, 0], vec![0, 1], vec![0, 2], vec![1]]);
+        let shifts = module.all_inst_iter().filter(|i| i.class.opcode == shift)
+            .map(|i| literal(&i.operands[1])).collect::<Vec<_>>();
+        assert_eq!(shifts, [8, 16, 32]);
+    }
+}
+
+#[test]
+fn threadgroup_records_swap_through_constant_expression_addresses() {
+    let ll = include_str!("../../../tests/fixtures/block-memory/tv08.ll");
+    let spv = emit_vulkan_spirv(ll).expect("constant GEP swap");
+    let asm = disassemble(&spv).unwrap();
+    assert!(asm.contains("OpShiftLeftLogical") && asm.contains("OpShiftRightLogical"), "{asm}");
+}
+
+#[test]
+fn threadgroup_words_over_halfwords_at_a_run_time_index_translate() {
+    let ll = include_str!("../../../tests/fixtures/block-memory/tv14.ll");
+    let result = crate::translate_sanitized_native_reflected(
+        ll,
+        crate::passes::Stage::Kernel,
+        &std::env::temp_dir(),
+        crate::passes::TransformOptions::default(),
+    );
+    result.expect("each word is two elements");
+}
+
+#[test]
+fn helpers_swap_records_through_thread_pointer_parameters() {
+    for ll in [
+        include_str!("../../../tests/fixtures/block-memory/pf08.ll"),
+        include_str!("../../../tests/fixtures/block-memory/pf16.ll"),
+    ] {
+        crate::translate_sanitized_native_reflected(
+            ll,
+            crate::passes::Stage::Kernel,
+            &std::env::temp_dir(),
+            crate::passes::TransformOptions::default(),
+        )
+        .expect("record swap through pointer parameters");
+    }
+}
+
+fn row_shape(global: &str, body: &str) -> Result<String, String> {
+    let ll = format!(
+        "target triple = \"spirv-unknown-vulkan1.2\"\n@t = internal addrspace(3) global {global} undef, align 16\n\
+         define {body}\n"
+    );
+    emit_vulkan_spirv(&ll).map(|spv| disassemble(&spv).unwrap())
+}
+
+#[test]
+fn threadgroup_row_overflow_carries_into_the_outer_index() {
+    // float3 rows are four floats apart; a GEP may leave out the variable's leading zero; the outer index
+    // may be a run-time one; `metal::array` is a struct with one member around the row.
+    for (global, gep) in [
+        ("[4 x <3 x float>]", "<3 x float>, ptr addrspace(3) @t, i64 0, i64 %i"),
+        ("[4 x [4 x float]]", "[4 x float], ptr addrspace(3) @t, i64 0, i64 %i"),
+        ("[4 x [4 x float]]", "[4 x [4 x float]], ptr addrspace(3) @t, i64 0, i64 %r, i64 %i"),
+        ("[4 x { [4 x float] }]", "[4 x { [4 x float] }], ptr addrspace(3) @t, i64 0, i64 0, i32 0, i64 %i"),
+    ] {
+        let asm = row_shape(
+            global,
+            &format!(
+                "float @f(i64 %r, i64 %i) {{\n  %p = getelementptr inbounds {gep}\n  \
+                 %v = load float, ptr addrspace(3) %p, align 4\n  ret float %v\n}}"
+            ),
+        )
+        .unwrap();
+        assert!(asm.contains("OpShiftRightArithmetic") && asm.contains("OpBitwiseAnd"), "{gep}\n{asm}");
+    }
+}
+
+#[test]
+fn negative_index_in_a_three_element_row_divides_signed() {
+    let asm = row_shape(
+        "[2 x [2 x [3 x float]]]",
+        "float @f(i64 %i) {\n  %p = getelementptr inbounds [2 x [2 x [3 x float]]], ptr addrspace(3) @t, \
+         i64 0, i64 1, i64 0, i64 %i\n  %v = load float, ptr addrspace(3) %p, align 4\n  ret float %v\n}",
+    )
+    .unwrap();
+    // The sum is shifted up by whole rows before the unsigned division, and the quotient shifted back.
+    assert!(asm.contains("OpUDiv") && asm.contains("OpISub"), "{asm}");
+}
+
+#[test]
+fn a_shortened_row_gep_reads_the_next_halfwords() {
+    let asm = row_shape(
+        "[4 x [4 x i16]]",
+        "i32 @f() {\n  %p = getelementptr inbounds [4 x i16], ptr addrspace(3) @t, i64 0, i64 2\n  \
+         %v = load i32, ptr addrspace(3) %p, align 2\n  ret i32 %v\n}",
+    )
+    .unwrap();
+    // Halfwords 2 and 3 of row 0; never rows 2 and 3.
+    let chains = asm.lines().filter(|line| line.contains("AccessChain")).collect::<Vec<_>>();
+    let variable = asm.lines().find(|line| line.contains("OpVariable")).unwrap();
+    let root = variable.split_whitespace().next().unwrap();
+    let zero = asm.lines().find(|line| line.contains("OpConstant ") && line.ends_with(" 0")).unwrap();
+    let zero = zero.split_whitespace().next().unwrap();
+    let from_root = chains.iter().filter(|line| line.split_whitespace().any(|word| word == root));
+    for line in from_root {
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        let at = words.iter().position(|word| *word == root).unwrap();
+        assert_eq!(words[at + 1], zero, "{asm}");
+    }
+    assert_eq!(asm.matches("OpLoad").count(), 2, "{asm}");
+}
+
+#[test]
+fn words_that_may_run_past_an_array_member_stay_refused() {
+    let result = row_shape(
+        "{ [4 x i16], i16, i16 }",
+        "i32 @f(i64 %c) {\n  %p = getelementptr inbounds { [4 x i16], i16, i16 }, ptr addrspace(3) @t, \
+         i64 0, i32 0, i64 %c\n  %v = load i32, ptr addrspace(3) %p, align 2\n  ret i32 %v\n}",
+    );
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[test]
+fn row_kernels_translate() {
+    for ll in [
+        include_str!("../../../tests/fixtures/block-memory/rw04.ll"),
+        include_str!("../../../tests/fixtures/block-memory/rw05.ll"),
+        include_str!("../../../tests/fixtures/block-memory/rw06.ll"),
+        include_str!("../../../tests/fixtures/block-memory/rw10.ll"),
+        include_str!("../../../tests/fixtures/block-memory/rw15.ll"),
+        include_str!("../../../tests/fixtures/block-memory/rw16.ll"),
+    ] {
+        crate::translate_sanitized_native_reflected(
+            ll,
+            crate::passes::Stage::Kernel,
+            &std::env::temp_dir(),
+            crate::passes::TransformOptions::default(),
+        )
+        .expect("row kernel");
+    }
+}
+
+#[test]
+fn a_threadgroup_array_is_read_and_written_as_a_wider_type() {
+    // (element, wide type, elements that one access takes)
+    for (elem, wide, count) in
+        [("i16", "i32", 2), ("i16", "<4 x i16>", 4), ("i16", "i64", 4), ("i8", "i32", 4), ("i8", "<4 x i8>", 4), ("i8", "i64", 8)]
+    {
+        for address in [
+            // the whole array, an element chosen at run time, and a constant step
+            format!("%p = getelementptr inbounds {wide}, ptr addrspace(3) @t, i64 %i"),
+            format!("%q = getelementptr inbounds [64 x {elem}], ptr addrspace(3) @t, i64 0, i64 %i\n  \
+                     %b = bitcast ptr addrspace(3) %q to ptr addrspace(3)\n  \
+                     %p = getelementptr inbounds {wide}, ptr addrspace(3) %b, i64 %j"),
+            format!("%p = getelementptr inbounds {wide}, ptr addrspace(3) @t, i64 1"),
+        ] {
+            let ll = format!(
+                "target triple = \"spirv-unknown-vulkan1.2\"\n\
+                 @t = internal addrspace(3) global [64 x {elem}] undef, align 8\n\
+                 define void @f(i64 %i, i64 %j) {{\nentry:\n  {address}\n  \
+                 %v = load {wide}, ptr addrspace(3) %p, align 4\n  \
+                 store {wide} %v, ptr addrspace(3) %p, align 4\n  ret void\n}}\n"
+            );
+            let asm = disassemble(&emit_vulkan_spirv(&ll).unwrap_or_else(|e| panic!("{elem} as {wide}: {e}\n{ll}"))).unwrap();
+            assert_eq!(asm.matches("OpLoad").count(), count, "{elem} as {wide}\n{ll}\n{asm}");
+            assert_eq!(asm.matches("OpStore").count(), count, "{elem} as {wide}\n{ll}\n{asm}");
+        }
+    }
+}
+
+/// `{ uchar3; float }` copied as one i64: the copy starts in the vector and ends in the float.
+#[test]
+fn an_access_that_runs_into_the_next_member_reads_the_buffer_by_byte() {
+    let raw = |access: &str| {
+        let ll = format!(
+            "%struct.S = type {{ <3 x i8>, float }}\n\
+             define void @k(ptr addrspace(1) %a, ptr addrspace(1) %o, i64 %i) {{\nentry:\n  \
+             %m = getelementptr inbounds %struct.S, ptr addrspace(1) %a, i64 %i, i32 0, i64 0\n  \
+             %p = bitcast ptr addrspace(1) %m to ptr addrspace(1)\n  \
+             %v = load {access}, ptr addrspace(1) %p, align 4\n  \
+             store {access} %v, ptr addrspace(1) %o, align 4\n  ret void\n}}\n"
+        );
+        let module = super::super::ir::LlModule::parse(&ll).unwrap();
+        module.raw_buffer_params.contains(&("k".to_string(), "%a".to_string()))
+    };
+    assert!(raw("i64"));
+    // these stay in the vector, whose room is four bytes
+    assert!(!raw("i8"));
+    assert!(!raw("<3 x i8>"));
+}
+
+/// Two bytes on from the start of `[2 x i8]` in `{ [2 x i8], i8 }` is member 1, not element 2 of the array.
+#[test]
+fn a_constant_step_out_of_an_array_member_names_the_next_member() {
+    let ll = r#"
+%struct.E = type { [2 x i8], i8 }
+@T = internal unnamed_addr addrspace(2) constant [2 x %struct.E] [%struct.E { [2 x i8] c"\01\02", i8 3 }, %struct.E { [2 x i8] c"\04\05", i8 6 }], align 1
+
+define void @k(ptr addrspace(1) %o, i64 %i) {
+entry:
+  %m = getelementptr inbounds [2 x %struct.E], ptr addrspace(2) @T, i64 0, i64 %i, i32 0, i64 0
+  %p = getelementptr inbounds i8, ptr addrspace(2) %m, i64 2
+  %v = load i8, ptr addrspace(2) %p, align 1
+  store i8 %v, ptr addrspace(1) %o, align 1
+  ret void
+}
+"#;
+    let text = disassemble(&emit_vulkan_spirv(ll).unwrap()).unwrap();
+    let value = |id: &str| {
+        let constant = text.lines().find(|line| line.trim_start().starts_with(&format!("{id} = OpConstant ")))?;
+        constant.split_whitespace().last()?.parse::<u32>().ok()
+    };
+    let last: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("AccessChain"))
+        .filter_map(|line| value(line.split_whitespace().last()?))
+        .collect();
+    assert!(last.contains(&1) && !last.contains(&2), "{last:?}\n{text}");
+}
+
+#[test]
+fn table_memcpy_uses_the_declared_nested_record_and_zeroes_implicit_padding() {
+    let ll = r#"
+%R = type { i8, i32, i8, [3 x i8] }
+%Row = type { [2 x %R], i8, [3 x i8] }
+@T = internal addrspace(2) constant [3 x { [2 x { i8, i32, i8 }], i8 }] zeroinitializer, align 4
+
+define void @k(ptr addrspace(1) %o, i64 %i) {
+entry:
+  %tmp = alloca %R, align 4
+  %dst = getelementptr inbounds %R, ptr %tmp, i64 0, i32 0
+  %src = getelementptr inbounds [3 x %Row], ptr addrspace(2) @T, i64 0, i64 %i, i32 0, i64 1, i32 0
+  call void @llvm.memcpy.p0.p2.i64(ptr align 4 %dst, ptr addrspace(2) align 4 %src, i64 12, i1 false)
+  %p = getelementptr inbounds %R, ptr %tmp, i64 0, i32 1
+  %v = load i32, ptr %p, align 4
+  store i32 %v, ptr addrspace(1) %o, align 4
+  ret void
+}
+declare void @llvm.memcpy.p0.p2.i64(ptr, ptr addrspace(2), i64, i1)
+"#;
+    let module = load_bytes(&emit_vulkan_spirv(ll).unwrap()).unwrap();
+    let defs: HashMap<_, _> = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i))).collect();
+    let def = |operand: &Operand| defs[&id_ref_operand(operand).unwrap()];
+    let parent = module.all_inst_iter().find(|i| {
+        i.class.opcode == Op::InBoundsAccessChain && i.operands.len() == 4
+            && pointer_type_storage_class(&module, i.result_type.unwrap()) == Some(StorageClass::Private)
+    }).unwrap();
+    let record = def(&defs[&parent.result_type.unwrap()].operands[1]);
+    assert_eq!(record.class.opcode, Op::TypeStruct);
+    assert_eq!(record.operands.len(), 3);
+    assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == Op::Store
+        && def(&i.operands[1]).class.opcode == Op::ConstantNull).count(), 3);
+}
+
+fn table_byte_ir(item: &str, step: i64, ty: &str) -> String {
+    format!(r#"
+%R = type {{ i8, i8, <3 x float>, i32 }}
+%Row = type {{ [2 x %R], i8 }}
+@T = internal addrspace(2) constant [3 x %Row] zeroinitializer, align 16
+
+define {ty} @read(i32 %row, i32 %item) {{
+entry:
+  %base = getelementptr inbounds [3 x %Row], ptr addrspace(2) @T, i32 0, i32 %row, i32 0, i32 {item}, i32 1
+  %p = getelementptr inbounds i8, ptr addrspace(2) %base, i64 {step}
+  %v = load {ty}, ptr addrspace(2) %p, align 1
+  ret {ty} %v
+}}
+"#)
+}
+
+#[test]
+fn table_byte_load_keeps_the_row_and_selects_the_containing_lane() {
+    // Base is byte 1. Skip to byte 2 of the second float, or into the next inner record.
+    for (item, step, field, lane, shift) in [
+        ("%item", 21, 2, Some(1), 16),
+        ("0", 65, 2, Some(0), 16),
+        ("0", 80, 3, None, 8),
+    ] {
+        let module = load_bytes(&emit_vulkan_spirv(&table_byte_ir(item, step, "i8")).unwrap()).unwrap();
+        let defs: HashMap<_, _> = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i))).collect();
+        let def = |operand: &Operand| defs[&id_ref_operand(operand).unwrap()];
+        let param = |i: usize| module.functions[0].parameters[i].result_id.unwrap();
+        let constant = |op: &Operand, n| assert_eq!(def(op).operands, [Operand::LiteralBit32(n)]);
+        let shr = module.all_inst_iter().find(|i| i.class.opcode == Op::ShiftRightLogical).unwrap();
+        constant(&shr.operands[1], shift);
+        let bits = def(&shr.operands[0]);
+        let load = if lane.is_some() { def(&bits.operands[0]) } else { bits };
+        assert_eq!(load.class.opcode, Op::Load);
+        let chain = def(&load.operands[0]);
+        assert_eq!(chain.class.opcode, Op::InBoundsAccessChain);
+        let path = &chain.operands[1..];
+        assert_eq!(id_ref_operand(&path[0]), Some(param(0)));
+        constant(&path[1], 0);
+        if item == "%item" {
+            assert_eq!(id_ref_operand(&path[2]), Some(param(1)));
+        } else {
+            constant(&path[2], 1);
+        }
+        constant(&path[3], field);
+        if let Some(lane) = lane {
+            constant(&path[4], lane);
+        }
+    }
+}
+
+#[test]
+fn table_byte_load_returns_zero_for_padding() {
+    for step in [1, 28, 46] {
+        let module = load_bytes(&emit_vulkan_spirv(&table_byte_ir("%item", step, "i8")).unwrap()).unwrap();
+        assert_load_indices(&module, 0, &[]);
+        let defs: HashMap<_, _> = module.all_inst_iter().filter_map(|i| Some((i.result_id?, i))).collect();
+        let ret = module.all_inst_iter().find(|i| i.class.opcode == Op::ReturnValue).unwrap();
+        let mut value = defs[&id_ref_operand(&ret.operands[0]).unwrap()];
+        while value.class.opcode == Op::CopyObject {
+            value = defs[&id_ref_operand(&value.operands[0]).unwrap()];
+        }
+        assert_eq!(value.class.opcode, Op::ConstantNull);
+    }
+}
+
+#[test]
+fn table_byte_load_refuses_split_lanes_and_steps_out_of_the_record() {
+    for (item, step, ty) in [("%item", 18, "i16"), ("%item", 47, "i8"), ("0", 111, "i8")] {
+        assert!(emit_vulkan_spirv(&table_byte_ir(item, step, ty)).is_err());
+    }
+}
+
+#[test]
+fn records_copied_from_a_constant_byte_buffer_into_a_variable() {
+    for (name, ll) in [
+        ("ulong members", include_str!("../../../tests/fixtures/record-copy/wide_members.ll")),
+        ("the variable named by its first leaf", include_str!("../../../tests/fixtures/record-copy/first_leaf_address.ll")),
+        ("an element of an array inside it", include_str!("../../../tests/fixtures/record-copy/nested_element.ll")),
+    ] {
+        let bytes = crate::translate_sanitized_native(ll, Stage::Kernel, std::path::Path::new(""));
+        assert!(bytes.is_ok(), "{name}: {:?}", bytes.err());
+    }
+}
+
+/// `gep i16, ptr %vectors, 2` is byte 4. A step of whole vectors from there is not `vectors[2 + i]`.
+#[test]
+fn a_step_of_vectors_behind_a_scalar_step_is_not_composed() {
+    let ll = r#"
+target triple = "air64_v28-apple-macosx26.0.0"
+define void @k(ptr addrspace(1) %o, ptr addrspace(2) %c) {
+  %s = alloca [8 x <2 x i32>], align 8
+  store <2 x i32> <i32 100, i32 101>, ptr %s, align 8
+  %cv = load i32, ptr addrspace(2) %c, align 4
+  %i = zext i32 %cv to i64
+  %at = getelementptr inbounds i16, ptr %s, i64 2
+  %g = getelementptr inbounds [8 x <2 x i32>], ptr %at, i64 0, i64 %i
+  %v = load i16, ptr %g, align 4
+  %w = zext i16 %v to i32
+  store i32 %w, ptr addrspace(1) %o, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_step_of_vectors_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    if let Ok(spv) = crate::translate_sanitized_native(ll, crate::passes::Stage::Kernel, &tmp) {
+        let asm = crate::disassemble(&spv).unwrap();
+        // 2 + 4 * i in an array of i16 names the same bytes; 2 + i in the array of vectors does not
+        let word = |l: &str, n: usize| l.split_whitespace().nth(n).unwrap_or("").to_string();
+        let vectors: Vec<_> = asm.lines().filter(|l| l.contains("OpTypeVector")).map(|l| word(l, 0)).collect();
+        let array_of_vectors = asm.lines().any(|l| l.contains("OpTypeArray") && vectors.contains(&word(l, 3)));
+        assert!(!array_of_vectors || !asm.contains("OpIAdd"), "{asm}");
+    }
 }

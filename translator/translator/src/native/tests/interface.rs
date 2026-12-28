@@ -349,7 +349,7 @@ attributes #0 = { nounwind }
 }
 
 #[test]
-fn native_fragment_stencil_return_is_lowered_to_a_per_bit_discard() {
+fn native_fragment_stencil_return_is_exported() {
     let ll = r#"
 source_filename = "synth_stencil"
 target datalayout = "e-p:64:64:64"
@@ -379,14 +379,11 @@ attributes #0 = { nounwind }
     let out = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
     let asm = disassemble(&out).expect("disassemble transformed");
     let _ = std::fs::remove_dir_all(&tmp);
-    // NVIDIA GPUs cannot export stencil: the value is kept, the shader discards unless (value & the pushed bit), and the
-    // driver replays the draw per write-mask bit (native::stencil_export). No stencil-export capability may remain.
-    assert!(!asm.contains("FragStencilRefEXT"), "{asm}");
-    assert!(!asm.contains("StencilExportEXT"), "{asm}");
-    assert!(!asm.contains("StencilRefReplacingEXT"), "{asm}");
-    assert!(asm.contains("Offset 160"), "the stencil bit is pushed at offset 160: {asm}");
-    assert!(asm.contains("PushConstant"), "{asm}");
-    assert!(asm.contains("OpKill"), "{asm}");
+    // The value must reach the stencil test: a replay of the draw per bit fails the depth test it has just written.
+    assert!(asm.contains("BuiltIn FragStencilRefEXT"), "{asm}");
+    assert!(asm.contains("Capability StencilExportEXT"), "{asm}");
+    assert!(asm.contains("StencilRefReplacingEXT"), "{asm}");
+    assert!(!asm.contains("Offset 160"), "{asm}");
 }
 
 #[test]
@@ -2880,5 +2877,90 @@ define TYPE @fragment_byte(TYPE %payload) {
                 tools::spirv_val_bytes(&spv, tmp).expect("Vulkan SPIR-V validation");
             }
         }
+    }
+}
+
+#[test]
+fn shader_logging_calls_are_dropped_and_the_kernel_runs() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64"
+target triple = "air64-apple-macosx14.0.0"
+
+%"struct.metal::os_log" = type { ptr addrspace(2), ptr addrspace(2) }
+@.str = private unnamed_addr addrspace(2) constant [3 x i8] c"%u\00", align 1
+@_ZL6logger = internal addrspace(2) global %"struct.metal::os_log" { ptr addrspace(2) @.str, ptr addrspace(2) @.str }, align 8
+
+define void @probe(ptr addrspace(1) %out) local_unnamed_addr #0 {
+entry:
+  store i32 97, ptr addrspace(1) %out, align 4
+  %f = uitofp i32 97 to float
+  %d = fpext float %f to double
+  tail call void (ptr addrspace(2), i64, ...) @_log(ptr addrspace(2) noundef @_ZL6logger, i64 noundef 4, i32 noundef 97, double %d)
+  ret void
+}
+
+define internal void @_log(ptr addrspace(2) noundef %format, i64 noundef %0, ...) unnamed_addr #0 {
+entry:
+  %1 = alloca ptr, align 8
+  call void @llvm.va_start.p0(ptr nonnull %1)
+  %2 = load ptr, ptr %1, align 8
+  call void @air.os_log(ptr addrspace(2) %format, ptr addrspace(2) %format, i32 1, ptr addrspace(2) %format, ptr %2, i64 %0)
+  call void @llvm.va_end.p0(ptr nonnull %1)
+  ret void
+}
+
+declare void @air.os_log(ptr addrspace(2), ptr addrspace(2), i32, ptr addrspace(2), ptr, i64)
+declare void @llvm.va_start.p0(ptr)
+declare void @llvm.va_end.p0(ptr)
+
+attributes #0 = { nounwind }
+
+!air.kernel = !{!0}
+!0 = !{ptr @probe, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_shader_logging_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let out = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&out).expect("disassemble");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(asm.lines().any(|l| l.contains("OpConstant ") && l.ends_with(" 97")) && asm.contains("OpStore"), "{asm}");
+}
+
+#[test]
+fn requested_threadgroup_size_and_stage_in_region_come_from_the_dispatch_block() {
+    let ll = r#"
+target datalayout = "e-p:64:64:64"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @k(ptr addrspace(1) %out, <3 x i32> %requested, i32 %origin, i32 %size) {
+  %a = extractelement <3 x i32> %requested, i64 2
+  %b = add i32 %a, %origin
+  %c = add i32 %b, %size
+  store i32 %c, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.dispatch_threads_per_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"requested"}
+!5 = !{i32 2, !"air.stage_in_grid_origin", !"air.arg_type_name", !"uint", !"air.arg_name", !"origin"}
+!6 = !{i32 3, !"air.stage_in_grid_size", !"air.arg_type_name", !"uint", !"air.arg_name", !"size"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_stage_region_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let out = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&out).expect("disassemble");
+    let _ = std::fs::remove_dir_all(&tmp);
+    // words 14 (requested size z), 15 (origin x) and 18 (size x) of the pushed block
+    for word in [14, 15, 18] {
+        let id = asm.lines().find(|l| l.contains("= OpConstant ") && l.ends_with(&format!(" {word}")));
+        let id = id.and_then(|l| l.split(' ').next()).unwrap_or_else(|| panic!("no constant {word}: {asm}"));
+        assert!(asm.lines().any(|l| l.contains("OpAccessChain") && l.ends_with(&format!(" {id}"))), "{word}: {asm}");
     }
 }

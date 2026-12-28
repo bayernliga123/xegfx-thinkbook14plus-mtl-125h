@@ -1,10 +1,14 @@
 use crate::fxhash::{HashMap, HashSet};
-use super::lex::split_top_level;
+use super::lex::{direct_call, next_name, split_top_level};
+
+// Charge copied lines across the whole retry, including calls exposed by earlier splices.
+const INLINE_BUDGET: usize = 100_000;
 
 pub(super) fn inline_direct_function_pointer_consumers(
     san_ll: &str,
     direct_functions: &HashSet<String>,
 ) -> String {
+    let mut budget = INLINE_BUDGET;
     let mut source = san_ll.to_string();
     loop {
         let Some(items) = parse_items(&source) else {
@@ -39,7 +43,7 @@ pub(super) fn inline_direct_function_pointer_consumers(
             return source;
         };
         let targets = crate::fxhash::set_from([consumer]);
-        let Some(inlined) = try_inline(&source, Some((&targets, &function, None))) else {
+        let Some(inlined) = try_inline_budgeted(&source, &mut budget, Some((&targets, &function, None))) else {
             return source;
         };
         if inlined == source {
@@ -56,7 +60,58 @@ pub(super) fn inline_direct_function_pointer_consumers(
 /// not cross a helper call (lib.rs needs_helper_inline): inlining keeps the program's meaning, and the alternative is a
 /// refused pipeline.
 pub(super) fn inline_all_internal_calls_ungated(san_ll: &str) -> Option<String> {
-    try_inline(san_ll, None).filter(|out| out != san_ll)
+    // Nothing outside the module calls a `linkonce_odr` helper (a C++ inline member) either.
+    // The retries of a refused module ask for the same text again and again.
+    let pass = if crate::local_table_bda_on() { "inline_ungated_bda" } else { "inline_ungated" };
+    super::ir::parse_cache::rewrite_pass(pass, san_ll, |ll| {
+        let own = ll.replace("\ndefine linkonce_odr ", "\ndefine internal ");
+        called_helpers_internal(&own)
+            .and_then(|all| try_inline(&all, None).filter(|out| *out != all))
+            .or_else(|| try_inline(&own, None).filter(|out| *out != own))
+    })
+}
+
+/// The module with every helper of plain linkage made internal: a function that something here calls, and that nothing
+/// names in another way (an entry point and a visible function stand in the metadata, a table entry in an operand).
+fn called_helpers_internal(ll: &str) -> Option<String> {
+    let mut helpers = HashSet::<&str>::default();
+    let mut called = HashSet::<&str>::default();
+    let mut named = HashSet::<&str>::default();
+    for line in ll.lines() {
+        let define = line.starts_with("define ");
+        let callee = (!define && line.contains("call ")).then(|| direct_call(line)).flatten().map(|call| call.callee.as_ptr());
+        let mut from = 0;
+        while let Some((start, end)) = next_name(line, from) {
+            let name = &line[start..end];
+            if !name.starts_with('@') {
+            } else if define && !line[..start].contains('@') {
+                let other = |word: &str| matches!(word, "internal" | "private" | "weak" | "weak_odr" | "linkonce" | "available_externally");
+                if !line[..start].split_whitespace().any(other) {
+                    helpers.insert(name);
+                }
+            } else if callee == Some(name.as_ptr()) {
+                called.insert(name);
+            } else {
+                named.insert(name);
+            }
+            from = end;
+        }
+    }
+    helpers.retain(|name| called.contains(name) && !named.contains(name));
+    if helpers.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(ll.len() + helpers.len() * 9);
+    for line in ll.split_inclusive('\n') {
+        let helper = line.strip_prefix("define ").filter(|rest| {
+            rest.find('@').is_some_and(|at| helpers.iter().any(|name| rest[at..].strip_prefix(name).is_some_and(|tail| tail.starts_with('('))))
+        });
+        match helper {
+            Some(rest) => out.extend(["define internal ", rest]),
+            None => out.push_str(line),
+        }
+    }
+    Some(out)
 }
 
 pub(super) fn inline_all_internal_calls(san_ll: &str) -> Option<String> {
@@ -96,20 +151,29 @@ pub(super) fn inline_nonrecursive_internal_calls(san_ll: &str) -> String {
     }
 }
 
-pub(super) struct PointerConsumerInlining {
-    pub(super) source: String,
+pub(super) struct PointerConsumerInlining<'a> {
+    pub(super) source: std::borrow::Cow<'a, str>,
     pub(super) requires_relooper: bool,
 }
 
-pub(super) fn inline_pointer_select_consumers(
-    san_ll: &str,
+pub(super) fn inline_pointer_select_consumers<'a>(
+    san_ll: &'a str,
     entry_name: Option<&str>,
-) -> PointerConsumerInlining {
+) -> PointerConsumerInlining<'a> {
+    use std::borrow::Cow;
+    let unchanged = PointerConsumerInlining {
+        source: Cow::Borrowed(san_ll),
+        requires_relooper: false,
+    };
+    // Opaque pointers use ptr, older typed pointers end in a star.
+    if !san_ll.match_indices("select ").any(|(at, _)| {
+        let tail = san_ll[at..].split('\n').next().unwrap();
+        tail.contains("ptr") || tail.contains('*')
+    }) {
+        return unchanged;
+    }
     let Some(items) = parse_items(san_ll) else {
-        return PointerConsumerInlining {
-            source: san_ll.to_string(),
-            requires_relooper: false,
-        };
+        return unchanged;
     };
     let eligible_callees = items
         .iter()
@@ -146,6 +210,9 @@ pub(super) fn inline_pointer_select_consumers(
                 .flatten()
             })
             .collect::<HashSet<_>>();
+        if pointer_selects.is_empty() {
+            continue;
+        }
         for call in function
             .body
             .iter()
@@ -161,14 +228,15 @@ pub(super) fn inline_pointer_select_consumers(
             }
         }
     }
-    let mut source = san_ll.to_string();
+    let mut budget = INLINE_BUDGET;
+    let mut source = Cow::Borrowed(san_ll);
     let mut changed = false;
     for (selected, consumer) in selected_consumers {
         let targets = crate::fxhash::set_from([consumer]);
-        if let Some(inlined) = try_inline(&source, Some((&targets, selected.as_str(), entry_name)))
+        if let Some(inlined) = try_inline_budgeted(&source, &mut budget, Some((&targets, selected.as_str(), entry_name)))
         {
-            changed |= inlined != source;
-            source = inlined;
+            changed |= inlined != source.as_ref();
+            source = Cow::Owned(inlined);
         }
     }
     PointerConsumerInlining {
@@ -183,11 +251,12 @@ pub(super) fn inline_cursor_call_sites(
 ) -> Option<String> {
     let mut ordered = sites.iter().collect::<Vec<_>>();
     ordered.sort();
+    let mut budget = INLINE_BUDGET;
     let mut source = san_ll.to_string();
     let mut changed = false;
     for (callee, argument) in ordered {
         let targets = crate::fxhash::set_from([format!("@{}", callee.trim_start_matches('@'))]);
-        if let Some(inlined) = try_inline(&source, Some((&targets, argument.as_str(), None))) {
+        if let Some(inlined) = try_inline_budgeted(&source, &mut budget, Some((&targets, argument.as_str(), None))) {
             changed |= inlined != source;
             source = inlined;
         }
@@ -211,10 +280,12 @@ struct DefSig {
     internal: bool,
     ret_ty: String,
     params: Vec<String>,
+    copies_argument: bool,
     static_initializer: bool,
 }
 
 fn parse_items(san_ll: &str) -> Option<Vec<Item>> {
+    let san_ll = &*super::canonical::canonical(san_ll);
     let lines: Vec<&str> = san_ll.lines().collect();
     let mut items: Vec<Item> = Vec::new();
     let mut raw_start = 0;
@@ -274,7 +345,9 @@ fn parse_def_header(header: &str) -> Option<DefSig> {
     // shader as external definitions, though nothing outside the module calls them. A descriptor-backed pointer (a texture
     // unit's state in the GL uniform block) passed to one cannot cross the call, so they must be splice-able like internal
     // helpers ("byte cursor cannot cross the call"; Stellaris's system view).
-    let internal = pre_words.contains(&"internal") || name.starts_with("@gld.");
+    let internal = pre_words.contains(&"internal")
+        || (crate::local_table_bda_on() && pre_words.contains(&"private"))
+        || name.starts_with("@gld.");
     let ret_ty = ret_type_from_pre(pre).unwrap_or_default();
     let close = matching_paren(rest, paren)?;
     let params_str = &rest[paren + 1..close];
@@ -286,6 +359,7 @@ fn parse_def_header(header: &str) -> Option<DefSig> {
         internal,
         ret_ty,
         params,
+        copies_argument: params_str.contains("byval("),
         static_initializer,
     })
 }
@@ -365,35 +439,16 @@ fn parse_call(line: &str) -> Option<CallSite> {
     if !contains_bytes(line.as_bytes(), b"call ") {
         return None;
     }
-    let trimmed = line.trim();
-    let (result, rhs) = match trimmed.find(" = ") {
-        Some(eq) if trimmed[..eq].trim().starts_with('%') => (
-            Some(trimmed[..eq].trim().to_string()),
-            trimmed[eq + 3..].trim(),
-        ),
-        _ => (None, trimmed),
-    };
-    let rhs = strip_leading_word(rhs, &["tail", "musttail", "notail"]);
-    let rhs = rhs.trim_start();
-    let after_call = rhs.strip_prefix("call ")?;
-    let at = after_call.find('@')?;
-    if after_call[..at].contains('(') {
+    let call = direct_call(line)?;
+    // the type of a function with open arguments, or operand bundles
+    if call.head.contains('(') || call.tail.contains('[') {
         return None;
     }
-    let paren = after_call[at..].find('(')? + at;
-    let callee = after_call[at..paren].trim().to_string();
-    if callee.len() < 2 || callee.contains(char::is_whitespace) {
-        return None;
-    }
-    let close = matching_paren(after_call, paren)?;
-    let args_str = &after_call[paren + 1..close];
-    let ret_ty = ret_type_from_call_prefix(&after_call[..at]);
-    let args = parse_call_args(args_str)?;
     Some(CallSite {
-        result,
-        callee,
-        ret_ty,
-        args,
+        result: call.result.map(str::to_string),
+        callee: call.callee.to_string(),
+        ret_ty: ret_type_from_call_prefix(call.head),
+        args: parse_call_args(call.args)?,
     })
 }
 
@@ -447,7 +502,8 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for chunk in split_top_level(s, ',') {
         let chunk = chunk.trim();
-        if chunk == "..." {
+        // a `byval` argument is a copy, which nothing here makes
+        if chunk == "..." || chunk.contains("byval(") {
             return None;
         }
         out.push(arg_value_token(chunk)?);
@@ -458,22 +514,13 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
 fn arg_value_token(chunk: &str) -> Option<String> {
     let toks = super::lex::split_top_level_whitespace(chunk);
     let last = *toks.last()?;
-    if last.starts_with('%') {
-        return Some(last.to_string());
+    if last.starts_with('(') {
+        // A constant expression: `getelementptr inbounds (...)`, `splat (...)`.
+        const EXPRESSIONS: [&str; 6] = ["getelementptr", "bitcast", "inttoptr", "ptrtoint", "addrspacecast", "splat"];
+        let start = toks.iter().position(|tok| EXPRESSIONS.contains(tok))?;
+        return Some(toks[start..].join(" "));
     }
     Some(last.to_string())
-}
-
-fn strip_leading_word<'a>(s: &'a str, words: &[&str]) -> &'a str {
-    let t = s.trim_start();
-    for w in words {
-        if let Some(rest) = t.strip_prefix(w) {
-            if rest.starts_with(char::is_whitespace) {
-                return rest;
-            }
-        }
-    }
-    s
 }
 
 fn is_name_char(c: char) -> bool {
@@ -489,39 +536,20 @@ fn rename_line(
         return rewritten;
     }
 
-    let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c == '%' {
-            let start = i;
-            i += 1;
-            let name_start = i;
-            while i < bytes.len() && is_name_char(bytes[i] as char) {
-                i += 1;
-            }
-            let name = &line[start..i];
-            let bare = &line[name_start..i];
-            if preceded_by_label_keyword(&out) {
-                if let Some(rep) = label_map.get(bare) {
-                    out.push('%');
-                    out.push_str(rep);
-                } else if let Some(rep) = value_map.get(name) {
-                    out.push_str(rep);
-                } else {
-                    out.push_str(name);
-                }
-            } else if let Some(rep) = value_map.get(name) {
-                out.push_str(rep);
-            } else {
-                out.push_str(name);
-            }
-            continue;
+    let mut from = 0;
+    while let Some((start, end)) = next_name(line, from) {
+        out.push_str(&line[from..start]);
+        from = end;
+        let name = &line[start..end];
+        let block = (name.starts_with('%') && preceded_by_label_keyword(&out)).then(|| label_map.get(&name[1..])).flatten();
+        match (block, value_map.get(name)) {
+            (Some(block), _) => out.extend(["%", block]),
+            (None, Some(value)) => out.push_str(value),
+            (None, None) => out.push_str(name),
         }
-        out.push(c);
-        i += 1;
     }
+    out.push_str(&line[from..]);
 
     let out = rename_bare_label_refs(&out, label_map);
     rename_phi_pred_labels(&out, label_map)
@@ -531,6 +559,10 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
     if label_map.is_empty() || !is_phi_line(line) {
         return line.to_string();
     }
+    replace_phi_preds(line, |label| label_map.get(label).map(String::as_str))
+}
+
+fn replace_phi_preds<'a>(line: &str, replacement: impl Fn(&str) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     loop {
@@ -540,7 +572,13 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
         };
         out.push_str(&rest[..=open]);
         let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
+        // a value can have brackets of its own: `[ getelementptr ([3 x i32], ptr @t, i64 0, i64 2), %a ]`
+        let mut depth = 0;
+        let close = after.find(|c| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            depth < 0
+        });
+        let Some(close) = close else {
             out.push_str(after);
             break;
         };
@@ -550,7 +588,7 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
             let val = parts[0].trim();
             let lbl = parts[1].trim();
             let lbl_bare = lbl.strip_prefix('%').unwrap_or(lbl);
-            match label_map.get(lbl_bare) {
+            match replacement(lbl_bare) {
                 Some(rep) => out.push_str(&format!(" {val}, %{rep} ")),
                 None => out.push_str(inner),
             }
@@ -673,6 +711,15 @@ fn try_inline(
     san_ll: &str,
     targets: Option<(&HashSet<String>, &str, Option<&str>)>,
 ) -> Option<String> {
+    let mut budget = INLINE_BUDGET;
+    try_inline_budgeted(san_ll, &mut budget, targets)
+}
+
+pub(super) fn try_inline_budgeted(
+    san_ll: &str,
+    budget: &mut usize,
+    targets: Option<(&HashSet<String>, &str, Option<&str>)>,
+) -> Option<String> {
     let items = parse_items(san_ll)?;
 
     let mut internal: HashMap<String, (DefSig, Vec<String>)> = HashMap::default();
@@ -684,7 +731,7 @@ fn try_inline(
             if sig.internal
                 && targets.is_none_or(|(targets, _selected, _entry)| targets.contains(&sig.name))
             {
-                if sig.params.iter().any(|p| p.is_empty()) {
+                if sig.copies_argument || sig.params.iter().any(|p| p.is_empty()) {
                     continue;
                 }
                 internal.insert(sig.name.clone(), (sig, f.body.clone()));
@@ -736,7 +783,8 @@ fn try_inline(
                 let new_body = if targets.is_some() && selected_pointer.is_none() {
                     f.body
                 } else {
-                    inline_body_to_fixpoint(f.body, &internal, &mut counter, selected_pointer)?
+                    let caller = parse_def_header(&f.header).map_or(Vec::new(), |signature| signature.params);
+                    inline_body_to_fixpoint(f.body, &caller, &internal, &mut counter, selected_pointer, budget)?
                 };
                 out_items.push(Item::Func(FuncBlock {
                     header: f.header,
@@ -1012,20 +1060,23 @@ fn internal_callgraph_has_cycle(internal: &HashMap<String, (DefSig, Vec<String>)
 
 fn inline_body_to_fixpoint(
     mut body: Vec<String>,
+    caller: &[String],
     internal: &HashMap<String, (DefSig, Vec<String>)>,
     counter: &mut usize,
     selected_pointer: Option<&str>,
+    budget: &mut usize,
 ) -> Option<Vec<String>> {
-    let mut budget = 100_000usize;
+    let mut done = 0;
     loop {
-        let Some(idx) = find_inlinable_call(&body, internal, selected_pointer) else {
+        let Some(idx) = find_inlinable_call(&body[done..], internal, selected_pointer) else {
             return Some(body);
         };
-        body = inline_one(body, idx, internal, counter, selected_pointer.is_some())?;
-        budget -= 1;
-        if budget == 0 {
-            return None;
+        let idx = done + idx;
+        // No call above this one is left to inline. A selected pointer can still turn up there, as the renamed result.
+        if selected_pointer.is_none() {
+            done = idx;
         }
+        body = inline_one(body, idx, caller, internal, counter, selected_pointer.is_some(), budget)?;
     }
 }
 
@@ -1048,14 +1099,17 @@ fn find_inlinable_call(
 }
 
 fn inline_one(
-    body: Vec<String>,
+    mut body: Vec<String>,
     idx: usize,
+    caller: &[String],
     internal: &HashMap<String, (DefSig, Vec<String>)>,
     counter: &mut usize,
     preserve_caller_cfg: bool,
+    budget: &mut usize,
 ) -> Option<Vec<String>> {
     let call = parse_call(&body[idx])?;
     let (sig, callee_body) = internal.get(&call.callee)?;
+    *budget = budget.checked_sub(callee_body.len().max(1))?;
     if sig.params.len() != call.args.len() {
         return None;
     }
@@ -1066,10 +1120,16 @@ fn inline_one(
     let k = *counter;
     *counter += 1;
     let prefix = format!(".inl{k}");
-    let entry_label = format!("{prefix}.entry");
-    let cont_label = format!("{prefix}.cont");
-
     let (local_values, local_labels) = collect_callee_locals(callee_body)?;
+    // the callee can have blocks of these names
+    let own = |name: &str| {
+        let mut name = name.to_string();
+        while local_labels.contains(&name) {
+            name.push('.');
+        }
+        format!("{prefix}.{name}")
+    };
+    let (entry_label, cont_label) = (own("entry"), own("cont"));
 
     let mut value_map: HashMap<String, String> = HashMap::default();
     for (p, a) in sig.params.iter().zip(call.args.iter()) {
@@ -1144,28 +1204,21 @@ fn inline_one(
         renamed.push(rename_line(line, &value_map, &label_map));
     }
 
-    let bcall_label = enclosing_block_label(&body[..idx]);
+    let bcall_label = enclosing_block_label(&body[..idx]).or_else(|| implicit_entry_block_id(caller, &body));
     // The call's block ends in the continuation block now, so every edge it had leaves from there: phis naming it as a
     // predecessor are relabelled wherever they are, including loop headers above the call (a loop whose body was a
     // call kept its back-edge value under the old label, the emitter dropped it, and the loop never advanced: Blender
     // Eevee's light loop hung the GPU). The call's own block keeps its label for the lines before the call.
-    let before: Vec<String> = body[..idx]
-        .iter()
-        .map(|l| relabel_phi_preds(l, bcall_label.as_deref(), &cont_label))
-        .collect();
-    let after: Vec<String> = body[idx + 1..].to_vec();
-
-    let mut after_relabeled: Vec<String> = after
-        .iter()
-        .map(|l| relabel_phi_preds(l, bcall_label.as_deref(), &cont_label))
-        .collect();
-
-    let mut new_body: Vec<String> = Vec::with_capacity(body.len() + renamed.len() + 4);
-    new_body.extend(before);
-    let call_indent = leading_ws(&body[idx]);
-    new_body.push(format!("{call_indent}br label %{entry_target}"));
-    new_body.extend(renamed);
-    new_body.push(format!("{cont_label}:"));
+    if let Some(label) = bcall_label.as_deref() {
+        for line in body.iter_mut().filter(|line| line.contains(label) && is_phi_line(line)) {
+            *line = relabel_phi_preds(line, Some(label), &cont_label);
+        }
+    }
+    let call_indent = leading_ws(&body[idx]).to_string();
+    let mut inlined: Vec<String> = Vec::with_capacity(renamed.len() + 3);
+    inlined.push(format!("{call_indent}br label %{entry_target}"));
+    inlined.extend(renamed);
+    inlined.push(format!("{cont_label}:"));
     if let Some(result) = &call.result {
         let non_void: Vec<&(String, String)> =
             returns.iter().filter(|(v, _)| !v.is_empty()).collect();
@@ -1173,11 +1226,8 @@ fn inline_one(
             return None;
         }
         if non_void.len() == 1 {
-            let mut return_value = HashMap::default();
-            return_value.insert(result.clone(), non_void[0].0.clone());
-            for line in &mut after_relabeled {
-                *line = rename_line(line, &return_value, &HashMap::default());
-            }
+            // A use can stand above the call: the text order of blocks is not their order in the program.
+            rename_value(&mut body, result, &non_void[0].0);
         } else {
             let ret_ty = if !call.ret_ty.is_empty() {
                 call.ret_ty.clone()
@@ -1191,19 +1241,26 @@ fn inline_one(
                 .iter()
                 .map(|(v, blk)| format!("[ {v}, %{blk} ]"))
                 .collect();
-            new_body.push(format!(
+            inlined.push(format!(
                 "{call_indent}{result} = phi {ret_ty} {}",
                 arms.join(", ")
             ));
         }
     }
-    new_body.extend(after_relabeled);
+    body.splice(idx..=idx, inlined);
+    Some(body)
+}
 
-    Some(new_body)
+/// `rename_line` for one value over a whole body; a line that does not name it stays as it is.
+fn rename_value(body: &mut [String], from: &str, to: &str) {
+    let map = crate::fxhash::map_from([(from.to_string(), to.to_string())]);
+    for line in body.iter_mut().filter(|line| line.contains(from)) {
+        *line = rename_line(line, &map, &HashMap::default());
+    }
 }
 
 fn inline_single_block_leaf(
-    body: Vec<String>,
+    mut body: Vec<String>,
     idx: usize,
     call: &CallSite,
     sig: &DefSig,
@@ -1240,21 +1297,14 @@ fn inline_single_block_leaf(
         replacement.push(rename_line(line, &value_map, &HashMap::default()));
     }
     let returned = returned?;
-    let mut after = body[idx + 1..].to_vec();
     if let Some(result) = &call.result {
         if returned.is_empty() {
             return None;
         }
-        let result_map = crate::fxhash::map_from([(result.clone(), returned)]);
-        for line in &mut after {
-            *line = rename_line(line, &result_map, &HashMap::default());
-        }
+        rename_value(&mut body, result, &returned);
     }
-    let mut new_body = Vec::with_capacity(body.len() + replacement.len());
-    new_body.extend_from_slice(&body[..idx]);
-    new_body.extend(replacement);
-    new_body.extend(after);
-    Some(new_body)
+    body.splice(idx..=idx, replacement);
+    Some(body)
 }
 
 fn is_single_block_leaf(body: &[String]) -> bool {
@@ -1286,12 +1336,11 @@ enum RetKind {
 }
 
 fn parse_ret(line: &str) -> Option<RetKind> {
-    let t = line.trim();
-    let rest = t.strip_prefix("ret")?;
+    let rest = line.trim_start().strip_prefix("ret")?;
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let rest = rest.trim();
+    let rest = super::lex::instruction_without_attachments(rest).trim();
     if rest == "void" {
         return Some(RetKind::Void);
     }
@@ -1299,7 +1348,7 @@ fn parse_ret(line: &str) -> Option<RetKind> {
     if toks.len() < 2 {
         return None;
     }
-    let val = (*toks.last()?).to_string();
+    let val = arg_value_token(rest)?;
     let ty = toks[..toks.len() - 1].join(" ");
     Some(RetKind::Value(ty, val))
 }
@@ -1308,7 +1357,7 @@ fn leading_ws(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
-fn block_label_id(line: &str) -> Option<&str> {
+pub(super) fn block_label_id(line: &str) -> Option<&str> {
     let rest = line.trim_start();
     let colon = rest.find(':')?;
     let ident = &rest[..colon];
@@ -1388,44 +1437,14 @@ fn enclosing_block_label(before: &[String]) -> Option<String> {
     None
 }
 
-fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
+pub(crate) fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
     let Some(bcall) = bcall else {
         return line.to_string();
     };
     if !is_phi_line(line) {
         return line.to_string();
     }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    loop {
-        let Some(open) = rest.find('[') else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..=open]);
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            out.push_str(after);
-            break;
-        };
-        let inner = &after[..close];
-        let parts = split_top_level(inner, ',');
-        if parts.len() == 2 {
-            let val = parts[0].trim();
-            let lbl = parts[1].trim();
-            let lbl_bare = lbl.strip_prefix('%').unwrap_or(lbl);
-            if lbl_bare == bcall {
-                out.push_str(&format!(" {val}, %{cont} "));
-            } else {
-                out.push_str(inner);
-            }
-        } else {
-            out.push_str(inner);
-        }
-        out.push(']');
-        rest = &after[close + 1..];
-    }
-    out
+    replace_phi_preds(line, |label| (label == bcall).then_some(cont))
 }
 
 fn is_phi_line(line: &str) -> bool {
@@ -1445,6 +1464,47 @@ mod tests {
         let source = "%x.inl2.value = add i32 1, 2\n.inl17.block:\n  ret void\n";
         assert_eq!(next_inline_ordinal(source), 18);
         assert_eq!(next_inline_ordinal("define void @f() { ret void }\n"), 0);
+    }
+
+    #[test]
+    fn a_split_block_with_a_quoted_name_keeps_its_phi_values() {
+        let quoted = r#"%"f$_0.exit" = type { i32 }
+define internal i32 @h(i32 %a) {
+entry:
+  %z = icmp eq i32 %a, 0
+  br i1 %z, label %yes, label %no
+yes:
+  ret i32 7
+no:
+  ret i32 %a
+}
+define void @k(ptr addrspace(1) %b, i32 %n) {
+entry:
+  br label %"f$_0.exit"
+
+"f$_0.exit":                                      ; preds = %"f$_0.exit", %entry
+  %i = phi i32 [ 0, %entry ], [ %next, %"f$_0.exit" ]
+  %v = call i32 @h(i32 %i)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %"f$_0.exit", label %done
+
+done:
+  %last = phi i32 [ %v, %"f$_0.exit" ]
+  %o = getelementptr inbounds %"f$_0.exit", ptr addrspace(1) %b, i64 0, i32 0
+  store i32 %last, ptr addrspace(1) %o, align 4
+  ret void
+}
+"#;
+        let plain = quoted.replace("label %\"f$_0.exit\"", "label %f.x24._0.exit").replace("%\"f$_0.exit\" ]", "%f.x24._0.exit ]")
+            .replace("preds = %\"f$_0.exit\"", "preds = %f.x24._0.exit")
+            .replace("\n\"f$_0.exit\":", "\nf.x24._0.exit:");
+        assert_eq!(super::super::canonical::canonical(quoted), plain);
+        assert!(matches!(super::super::canonical::canonical(&plain), std::borrow::Cow::Borrowed(_)));
+        let out = try_inline(quoted, None).unwrap();
+        let end = out.lines().find_map(|l| block_label_id(l).filter(|l| l.ends_with(".cont"))).unwrap();
+        assert!(out.contains(&format!("[ 0, %entry ], [ %next, %{end} ]")), "{out}");
+        assert!(out.contains(&format!("%last = phi i32 [ %v, %{end} ]")), "{out}");
     }
 
     #[test]
@@ -1509,6 +1569,128 @@ define i32 @main(i32 %0, ptr %fp) {
 }
 ";
         assert_eq!(inline_nonrecursive_internal_calls(src), src);
+    }
+
+    #[test]
+    fn a_result_used_above_the_call_and_a_constant_expression_argument() {
+        let ll = "define void @k(i1 %c) {
+entry:
+  br i1 %c, label %call, label %end
+use:
+  %b = add i32 %r, 1
+  ret void
+call:
+  %r = call i32 @h(ptr addrspace(2) noundef getelementptr inbounds ([4 x i32], ptr addrspace(2) @t, i64 0, i64 2), i32 7)
+  br label %use
+end:
+  ret void
+}
+define internal i32 @h(ptr addrspace(2) %p, i32 %n) {
+entry:
+  %v = load i32, ptr addrspace(2) %p, align 4
+  %s = add i32 %v, %n
+  ret i32 %s
+}
+";
+        let out = inline_all_internal_calls_ungated(ll).unwrap();
+        assert!(out.contains("%b = add i32 %.inl0.s, 1"), "{out}");
+        assert!(out.contains("load i32, ptr addrspace(2) getelementptr inbounds ([4 x i32], ptr addrspace(2) @t, i64 0, i64 2), align 4"), "{out}");
+    }
+
+    #[test]
+    fn a_call_in_an_entry_block_without_a_label_moves_the_edges_of_that_block() {
+        let ll = "define void @k(i32 %0, i1 %1) {
+  %3 = call i32 @h(i32 %0)
+  br i1 %1, label %4, label %5
+4:
+  br label %5
+5:
+  %6 = phi i32 [ 1, %2 ], [ 2, %4 ]
+  ret void
+}
+define internal i32 @h(i32 %0) {
+  %2 = add i32 %0, 1
+  ret i32 %2
+}
+";
+        let out = inline_all_internal_calls_ungated(ll).unwrap();
+        assert!(out.contains("%6 = phi i32 [ 1, %.inl0.cont ], [ 2, %4 ]"), "{out}");
+    }
+
+    #[test]
+    fn linkonce_helper_inlined_for_a_retry() {
+        let ll = "\
+define void @k(ptr addrspace(1) %o) {
+  call void @m(ptr addrspace(1) %o)
+  ret void
+}
+define linkonce_odr void @m(ptr addrspace(1) %p) comdat align 2 {
+  store i32 1, ptr addrspace(1) %p, align 4
+  ret void
+}
+";
+        let out = inline_all_internal_calls_ungated(ll).unwrap();
+        assert!(!out.contains("call ") && !out.contains("@m("), "{out}");
+    }
+
+    #[test]
+    fn a_called_helper_of_plain_linkage_is_inlined_for_a_retry() {
+        let ll = "\
+define void @k(ptr addrspace(1) %o) {
+  call void @m(ptr addrspace(1) %o)
+  call void @\"ns::n\"(ptr addrspace(1) %o)
+  call void @seen(ptr addrspace(1) %o)
+  call void @odr(ptr addrspace(1) %o)
+  ret void
+}
+define void @m(ptr addrspace(1) %p) #0 {
+  store i32 1, ptr addrspace(1) %p, align 4
+  ret void
+}
+define dso_local void @\"ns::n\"(ptr addrspace(1) %p) {
+  store i32 2, ptr addrspace(1) %p, align 4
+  ret void
+}
+define void @seen(ptr addrspace(1) %p) {
+  store i32 3, ptr addrspace(1) %p, align 4
+  ret void
+}
+define weak void @odr(ptr addrspace(1) %p) {
+  store i32 4, ptr addrspace(1) %p, align 4
+  ret void
+}
+!air.visible = !{!0}
+!0 = !{ptr @seen, !1, !1}
+!1 = !{}
+";
+        let out = inline_all_internal_calls_ungated(ll).unwrap();
+        for i in 1..5 {
+            assert_eq!(out.matches(&format!("store i32 {i},")).count(), 1, "{out}");
+        }
+        assert!(!out.contains("@m(") && !out.contains("ns::n"), "{out}");
+        assert!(out.contains("call void @seen(") && out.contains("define void @seen("), "{out}");
+        assert!(out.contains("call void @odr(") && out.contains("define weak void @odr("), "{out}");
+    }
+
+    #[test]
+    fn a_helper_is_read_by_whole_tokens() {
+        let run = |types: &str, params: &str, args: &str, body: &str| {
+            try_inline(&format!("{types}define internal i32 @f({params}) {{\n{body}}}\ndefine i32 @k(ptr %B, i32 %n) {{\n  %r = call i32 @f({args})\n  ret i32 %r\n}}\n"), None)
+        };
+        // a type with the name of a parameter
+        let out = run("%A = type { i32, i32 }\n", "ptr %A", "ptr %B", "  %p = getelementptr %A, ptr %A, i64 0, i32 1\n  %v = load i32, ptr %p\n  ret i32 %v\n").unwrap();
+        assert!(out.contains("getelementptr %type.A, ptr %B, i64 0, i32 1"), "{out}");
+        // names in quotes, a note behind the result
+        let out = run("", "i32 %\"x.y\"", "i32 5", "  %\"x = call i32 @f(i32 1)\" = add i32 %x.y, 1\n  ret i32 %\"x = call i32 @f(i32 1)\" ; or 99\n").unwrap();
+        assert!(out.contains(" = add i32 5, 1\n") && !out.contains("99") && !out.contains("@f("), "{out}");
+        assert!(out.lines().any(|line| line.starts_with("  ret i32 %.inl0.x.x20..x3d..x20.call")), "{out}");
+        let out = run("", "i32 %x", "i32 %n", "  %v = add i32 %x, 1\n  ret i32 %v, !dbg !5\n").unwrap();
+        assert!(out.contains("  ret i32 %.inl0.v\n"), "{out}");
+        // a block of the helper called like the one behind the call
+        let out = run("", "i1 %c", "i1 true", "  br i1 %c, label %cont, label %b\ncont:\n  ret i32 1\nb:\n  ret i32 2\n").unwrap();
+        assert!(out.contains("\n.inl0.cont:\n") && out.contains("\n.inl0.cont.:\n  %r = phi i32 [ 1, %.inl0.cont ], [ 2, %.inl0.b ]\n"), "{out}");
+        // the callee may write to its copy of the argument
+        assert!(run("", "ptr byval(i32) %p", "ptr byval(i32) %B", "  store i32 9, ptr %p\n  ret i32 1\n").is_none());
     }
 
     #[test]
@@ -1917,6 +2099,14 @@ loop:
     }
 
     #[test]
+    fn a_table_element_in_a_phi_does_not_hide_the_predecessor() {
+        let arm = |label: &str| format!("  %p = phi ptr addrspace(2) [ %b, %entry ], [ getelementptr inbounds ([3 x [4 x i32]], ptr addrspace(2) @t, i64 0, i64 2), %{label} ]");
+        assert_eq!(relabel_phi_preds(&arm("if.else"), Some("if.else"), ".inl0.cont"), arm(".inl0.cont"));
+        let labels = HashMap::from_iter([("if.else".to_string(), "x".to_string())]);
+        assert_eq!(rename_phi_pred_labels(&arm("if.else"), &labels), arm("x"));
+    }
+
+    #[test]
     fn caller_phi_pred_before_call_value_relabeled_to_cont() {
         let src = "\
 define internal i32 @helper(i32 %0) {
@@ -2130,12 +2320,18 @@ mod b52_equiv_tests {
 /// its MTLShaderFragmentImpl object and reads it in `main`) reach the sample call as the buffer address it is. None when
 /// nothing changes. Only used to retry a module that failed as written.
 pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
+    let pass = if crate::local_table_bda_on() { "inline_forward_bda" } else { "inline_forward" };
+    super::ir::parse_cache::rewrite_pass(pass, san_ll, inline_and_forward_object_fields_afresh)
+}
+
+fn inline_and_forward_object_fields_afresh(san_ll: &str) -> Option<String> {
     let inlined = try_inline(san_ll, None).unwrap_or_else(|| san_ll.to_string());
     let mut items = parse_items(&inlined)?;
     let named_types = inlined.lines().filter_map(|line| {
         let (name, definition) = line.split_once(" = type ")?;
         Some((name.to_string(), super::parse::parse_type(definition).ok()?))
     }).collect::<HashMap<_, _>>();
+    crate::layout::check_type_expansion(&named_types).ok()?;
     let mut changed = inlined != san_ll;
     for item in &mut items {
         let Item::Func(f) = item else { continue };
@@ -3081,7 +3277,256 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
             }
         }
     }
-    let mut flow: Option<Option<(Vec<usize>, Vec<Option<(usize, usize)>>)>> = None;
+    let mut flow: Option<Option<(Vec<usize>, Vec<Vec<usize>>, Vec<Option<(usize, usize)>>)>> = None;
+    // Shared reaching-store analysis covering BOTH entry-block and non-entry stores so dynamic stores,
+    // direct alloca clobbers, differing index-width GEPs, bitcasted memcpy/memset/calls, and loops
+    // cannot slip past the entry-block fast path.
+    let (reach_positions, reach_successors): (Vec<usize>, Vec<Vec<usize>>) =
+        if first_label == f.body.len() {
+            (vec![0; f.body.len()], vec![Vec::new()])
+        } else {
+            match flow.get_or_insert_with(|| local_field_flow(f)).as_ref() {
+                Some((positions, successors, _)) => (positions.clone(), successors.clone()),
+                None => return false,
+            }
+        };
+    #[derive(Clone, PartialEq, Eq)]
+    enum InlinePtrTrack<'a> {
+        Exact(&'a str, Vec<u32>),
+        Unknown(Vec<&'a str>),
+    }
+    impl<'a> InlinePtrTrack<'a> {
+        fn roots(&self) -> Vec<&'a str> {
+            match self {
+                Self::Exact(root, _) => vec![*root],
+                Self::Unknown(roots) => roots.clone(),
+            }
+        }
+    }
+    fn parse_inline_gep_slot(indices: &str) -> Option<Vec<u32>> {
+        let mut nums = Vec::new();
+        for part in indices.split(',') {
+            let part = part.trim();
+            if part.starts_with('!') {
+                break;
+            }
+            let mut words = part.split_whitespace();
+            let ty = words.next()?;
+            let val = words.next()?;
+            if words.next().is_some() || !ty.starts_with('i') {
+                return None;
+            }
+            nums.push(val.parse::<u32>().ok()?);
+        }
+        if nums.first() != Some(&0) {
+            return None;
+        }
+        Some(nums[1..].to_vec())
+    }
+    let mut ptr_track: HashMap<&str, InlinePtrTrack<'_>> = allocas
+        .iter()
+        .map(|a| (a.as_str(), InlinePtrTrack::Exact(a.as_str(), Vec::new())))
+        .collect();
+    let mut ptr_changed = true;
+    while ptr_changed {
+        ptr_changed = false;
+        for &t in &trimmed {
+            let Some((name, rest)) = t.split_once(" = ") else { continue };
+            let derived = if let Some(gep) = rest
+                .strip_prefix("getelementptr inbounds ")
+                .or_else(|| rest.strip_prefix("getelementptr "))
+            {
+                let Some(pos) = gep.find(", ptr %") else { continue };
+                let after = &gep[pos + 6..];
+                let (base, idx) = after
+                    .split_once(',')
+                    .map(|(b, i)| (b.trim(), i.trim()))
+                    .unwrap_or((after.trim(), ""));
+                ptr_track.get(base).map(|base_track| match base_track {
+                    InlinePtrTrack::Exact(root, base_slot) => {
+                        if let Some(extra) = parse_inline_gep_slot(idx) {
+                            let mut slot = base_slot.clone();
+                            slot.extend(extra);
+                            InlinePtrTrack::Exact(*root, slot)
+                        } else {
+                            InlinePtrTrack::Unknown(vec![*root])
+                        }
+                    }
+                    InlinePtrTrack::Unknown(roots) => InlinePtrTrack::Unknown(roots.clone()),
+                })
+            } else if let Some(cast) = rest
+                .strip_prefix("bitcast ptr ")
+                .or_else(|| rest.strip_prefix("addrspacecast ptr "))
+            {
+                cast.split_whitespace()
+                    .next()
+                    .and_then(|base| ptr_track.get(base).cloned())
+            } else if rest.starts_with("phi ") || rest.starts_with("select ") {
+                let mut roots: Vec<&str> = Vec::new();
+                for_each_simple_mention(rest, |tok| {
+                    if let Some(track) = ptr_track.get(tok) {
+                        for r in track.roots() {
+                            if !roots.contains(&r) {
+                                roots.push(r);
+                            }
+                        }
+                    }
+                });
+                // a set: two pointers that swap in a loop would hand each other the other order for ever
+                roots.sort_unstable();
+                (!roots.is_empty()).then_some(InlinePtrTrack::Unknown(roots))
+            } else {
+                None
+            };
+            if let Some(track) = derived {
+                if ptr_track.get(name) != Some(&track) {
+                    ptr_track.insert(name, track);
+                    ptr_changed = true;
+                }
+            }
+        }
+    }
+    let non_simple_tracked: Vec<&str> = ptr_track
+        .keys()
+        .copied()
+        .filter(|name| !is_simple_mention_name(name))
+        .collect();
+    let collect_mentioned_roots = |text: &str, out: &mut Vec<_>| {
+        for_each_simple_mention(text, |tok| {
+            if let Some(track) = ptr_track.get(tok) {
+                for r in track.roots() {
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                }
+            }
+        });
+        for &name in &non_simple_tracked {
+            if mentions(text, name) {
+                if let Some(track) = ptr_track.get(name) {
+                    for r in track.roots() {
+                        if !out.contains(&r) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut reach_escaped: Vec<&str> = Vec::new();
+    for &t in &trimmed {
+        if let Some(stored) = t.strip_prefix("store ") {
+            if let Some((value, addr)) = stored.rsplit_once(", ptr ") {
+                let addr = addr.split(',').next().unwrap_or("").trim();
+                if field_of.get(addr).is_some_and(|(b, _)| write_only.contains(b)) {
+                    continue;
+                }
+                collect_mentioned_roots(value, &mut reach_escaped);
+            }
+        } else if (t.contains("call ") || t.contains("invoke "))
+            && !is_local_lifetime_call(t)
+            && !t.contains("@llvm.memcpy.")
+            && !t.contains("@llvm.memmove.")
+            && !t.contains("@llvm.memset.")
+        {
+            collect_mentioned_roots(t, &mut reach_escaped);
+        } else if t.contains("ptrtoint ") {
+            collect_mentioned_roots(t, &mut reach_escaped);
+        }
+    }
+    let mut block_events: Vec<
+        Vec<crate::slot_reaching::SlotEvent<&str, (super::ir::LlType, String)>>,
+    > = vec![Vec::new(); reach_successors.len()];
+    for (i, &t) in trimmed.iter().enumerate() {
+        let events = &mut block_events[reach_positions[i]];
+        if let Some(stored) = t.strip_prefix("store ") {
+            let Some((value, addr)) = stored.rsplit_once(", ptr ") else { continue };
+            let addr = addr.split(',').next().unwrap_or("").trim();
+            match ptr_track.get(addr) {
+                Some(InlinePtrTrack::Exact(root, slot)) => {
+                    let value_trim = value.trim();
+                    let stored_ty = super::parse::parse_type_prefix(value_trim).ok();
+                    let addrspace = value_trim
+                        .split_once(") ")
+                        .and_then(|(ty, v)| ty.starts_with("ptr addrspace(").then_some(v));
+                    let ptr_val = addrspace
+                        .or_else(|| value_trim.strip_prefix("ptr "))
+                        .map(str::trim)
+                        .filter(|v| v.starts_with('%') || v.starts_with('@'));
+                    if let (Some(ty @ super::ir::LlType::Ptr(_)), Some(v)) = (stored_ty, ptr_val) {
+                        events.push(crate::slot_reaching::SlotEvent::Store {
+                            root: *root,
+                            slot: slot.clone(),
+                            value: (ty, v.to_string()),
+                        });
+                    } else {
+                        events.push(crate::slot_reaching::SlotEvent::ClobberSlot {
+                            root: *root,
+                            slot: slot.clone(),
+                        });
+                    }
+                }
+                Some(InlinePtrTrack::Unknown(roots)) => {
+                    for &root in roots {
+                        events.push(crate::slot_reaching::SlotEvent::UnknownWrite { root });
+                    }
+                }
+                None => {
+                    if !addr.starts_with('@') {
+                        for &root in &reach_escaped {
+                            events.push(crate::slot_reaching::SlotEvent::UnknownWrite { root });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((_, rest)) = t.split_once(" = ") {
+            if let Some(load_rest) = rest.strip_prefix("load ") {
+                if load_rest.starts_with("ptr") {
+                    if let Some(pos) = load_rest.find(", ptr ") {
+                        let addr = load_rest[pos + 6..].split(',').next().unwrap_or("").trim();
+                        if field_of.contains_key(addr) {
+                            if let Some(InlinePtrTrack::Exact(root, slot)) = ptr_track.get(addr) {
+                                events.push(crate::slot_reaching::SlotEvent::Load {
+                                    id: i,
+                                    root: *root,
+                                    slot: slot.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if (t.contains("call ") || t.contains("invoke ") || t.contains("atomicrmw ") || t.contains("cmpxchg "))
+            && !is_local_lifetime_call(t)
+        {
+            let is_mem_intrinsic = t.contains("@llvm.memcpy.")
+                || t.contains("@llvm.memmove.")
+                || t.contains("@llvm.memset.");
+            let target_slice = if is_mem_intrinsic {
+                t.find('(')
+                    .map(|open| t[open + 1..].split(',').next().unwrap_or(""))
+                    .unwrap_or(t)
+            } else {
+                t
+            };
+            let mut roots = Vec::new();
+            collect_mentioned_roots(target_slice, &mut roots);
+            if !roots.is_empty() {
+                for root in roots {
+                    events.push(crate::slot_reaching::SlotEvent::UnknownWrite { root });
+                }
+            } else if is_mem_intrinsic {
+                for &root in &reach_escaped {
+                    events.push(crate::slot_reaching::SlotEvent::UnknownWrite { root });
+                }
+            }
+        }
+    }
+    let reaching = crate::slot_reaching::analyze_slot_reaching(&reach_successors, &block_events, |_, _| false);
     // stores of pointers into fields: key -> (value, line)
     let mut stores: HashMap<(String, String), Vec<(String, usize)>> = HashMap::default();
     let mut any_store: HashMap<(String, String), usize> = HashMap::default();
@@ -3125,6 +3570,17 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
         if *at >= i {
             continue;
         }
+        let Ok(load_ty) = super::parse::parse_type(&rest[..pos]) else {
+            continue;
+        };
+        if reaching.loads.get(&i)
+            != Some(&crate::slot_reaching::SlotLoadResult::Unique((
+                load_ty,
+                value.clone(),
+            )))
+        {
+            continue;
+        }
         if *at >= first_label && (nonentry_unsafe.contains(&key.0)
             || field_paths.get(addr).and_then(|path| canonical_stores.get(path)) != Some(&1)
             // A memory slot can reinterpret pointer address spaces. Replacing
@@ -3135,7 +3591,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
                 matches!(stored, super::ir::LlType::Ptr(_))
                     && super::parse::parse_type(&rest[..pos]).ok() == Some(stored)
             })
-            || !flow.get_or_insert_with(|| local_field_flow(f)).as_ref().is_some_and(|(positions, dominance)| {
+            || !flow.get_or_insert_with(|| local_field_flow(f)).as_ref().is_some_and(|(positions, _, dominance)| {
                 let from = positions[*at]; let to = positions[i];
                 dominance[from].is_some() && dominance[to].is_some()
                     && (from == to || crate::dominators::dominates_interval(dominance, from, to))
@@ -3192,12 +3648,14 @@ fn pointer_field_type(source: &str, path: &[i64], named: &HashMap<String, super:
     matches!(ty, LlType::Ptr(_))
 }
 
-fn local_field_flow(f: &FuncBlock) -> Option<(Vec<usize>, Vec<Option<(usize, usize)>>)> {
+fn local_field_flow(
+    f: &FuncBlock,
+) -> Option<(Vec<usize>, Vec<Vec<usize>>, Vec<Option<(usize, usize)>>)> {
     if f.body.iter().any(|line| super::lex::strip_comment(line).trim().ends_with(':')
         && block_label_id(line).is_none())
     { return None; }
     let lines = f.body.iter().map(String::as_str).collect::<Vec<_>>();
-    let blocks = super::cfg::split_source_body_blocks(&lines, "%m2v.field.entry".to_string(), &HashMap::default(), false).ok()?;
+    let blocks = super::cfg::split_source_body_blocks(&lines, "%m2v.field.entry", &HashMap::default(), false).ok()?;
     if blocks.iter().any(|block| block.typed.is_none()) { return None; }
     let names = blocks.iter().enumerate().map(|(index, block)| (block.name.clone(), index)).collect::<HashMap<_, _>>();
     let successors = blocks.iter().map(|block| {
@@ -3211,7 +3669,7 @@ fn local_field_flow(f: &FuncBlock) -> Option<(Vec<usize>, Vec<Option<(usize, usi
         if let Some(label) = block_label_id(line) { current = *names.get(&format!("%{label}"))?; }
         Some(current)
     }).collect::<Option<Vec<_>>>()?;
-    Some((positions, dominance))
+    Some((positions, successors, dominance))
 }
 
 fn is_local_lifetime_call(line: &str) -> bool {
@@ -3226,7 +3684,7 @@ fn is_mention_tail_byte(b: u8) -> bool {
 }
 
 #[inline]
-fn is_simple_mention_name(name: &str) -> bool {
+pub(super) fn is_simple_mention_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() > 1 && bytes[0] == b'%' && bytes[1..].iter().all(|&b| is_mention_tail_byte(b))
 }
@@ -3234,7 +3692,7 @@ fn is_simple_mention_name(name: &str) -> bool {
 /// Visits every maximal `%[A-Za-z0-9._]+` token in `text`.
 /// For any `name` with `is_simple_mention_name(name)`, `mentions(text, name)` holds iff
 /// this visits a slice equal to `name`.
-fn for_each_simple_mention<'a>(text: &'a str, mut visit: impl FnMut(&'a str)) {
+pub(super) fn for_each_simple_mention<'a>(text: &'a str, mut visit: impl FnMut(&'a str)) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while let Some(rel) = bytes[i..].iter().position(|&b| b == b'%') {
@@ -3265,7 +3723,15 @@ fn mentions(text: &str, name: &str) -> bool {
 }
 
 pub(crate) fn forward_builder_pointer_fields(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    if !contains_bytes(san_ll.as_bytes(), b"insertvalue") || !contains_bytes(san_ll.as_bytes(), b"extractvalue") {
+    let (mut insert, mut extract) = (false, false);
+    for (at, _) in san_ll.match_indices("value") {
+        insert |= san_ll[..at].ends_with("insert");
+        extract |= san_ll[..at].ends_with("extract");
+        if insert && extract {
+            break;
+        }
+    }
+    if !insert || !extract {
         return std::borrow::Cow::Borrowed(san_ll);
     }
     let Some(mut items) = parse_items(san_ll) else {
@@ -3374,16 +3840,16 @@ fn builder_pointer_fields(f: &FuncBlock) -> Option<(String, Vec<(Vec<String>, us
     let mut cur = ret?;
     let mut seen: Vec<Vec<String>> = Vec::new();
     let mut fields = Vec::new();
-    while let Some((agg, path, val)) = chain.get(&cur) {
-        if !seen.contains(path) {
+    while let Some((agg, path, val)) = chain.remove(&cur) {
+        if !seen.contains(&path) {
             seen.push(path.clone());
-            if let Some(pos) = sig.params.iter().position(|p| p == val) {
-                if param_is_pointer(&f.header, val) {
-                    fields.push((path.clone(), pos));
+            if let Some(pos) = sig.params.iter().position(|p| p == &val) {
+                if param_is_pointer(&f.header, &val) {
+                    fields.push((path, pos));
                 }
             }
         }
-        cur = agg.clone();
+        cur = agg;
     }
     if cur != "poison" && cur != "undef" {
         return None;
@@ -3632,21 +4098,29 @@ entry:
     }
 
     #[test]
-    fn large_multi_alloca_ir_canonicalizes_and_forwards_identically_under_50ms() {
+    fn large_multi_alloca_ir_canonicalizes_and_forwards_identically_in_linear_time() {
+        // eight times the input: linear work takes about 8 times as long, quadratic work 64 times. The best of
+        // three runs, so that a busy machine does not decide the result
+        let best = |allocas| (0..3).map(|_| canonicalize_and_forward_synthetic(allocas)).min().unwrap();
+        let (small, large) = (best(75), best(600));
+        eprintln!("canonicalize+forward: {small:?} for 75 allocas, {large:?} for 600");
+        assert!(large < small * 24, "work grows faster than the input: {small:?} for 75 allocas, {large:?} for 600");
+    }
+
+    fn canonicalize_and_forward_synthetic(allocas: usize) -> std::time::Duration {
         // Synthetic large multi-alloca IR modeled after MPSNDArray::EncodeDWConv:
-        // 300 local allocas, 600 derived GEPs, and ~3,300 body instructions.
-        const N_ALLOCAS: usize = 150;
+        // two local allocas and three derived GEPs per step.
         const FILLER_PER_ALLOCA: usize = 12;
         let mut ir = String::with_capacity(256 * 1024);
         ir.push_str("%Wrap = type { ptr addrspace(1) }\n");
         ir.push_str("%Outer = type { i32, %Wrap }\n");
         ir.push_str("%Sink = type { ptr }\n");
         ir.push_str("define void @dwconv_synth(ptr addrspace(1) %buf) {\nentry:\n");
-        for i in 0..N_ALLOCAS {
+        for i in 0..allocas {
             ir.push_str(&format!("  %a{i} = alloca %Outer, align 8\n"));
             ir.push_str(&format!("  %s{i} = alloca %Sink, align 8\n"));
         }
-        for i in 0..N_ALLOCAS {
+        for i in 0..allocas {
             // Two differently spelled addresses for the same pointer field:
             // `%g{i}` points to the `%Wrap` wrapper (pointer-access-only -> canonicalizes to `0, 1, 0`),
             // `%c{i}` points directly to the inner pointer (`0, 1, 0`).
@@ -3691,7 +4165,7 @@ entry:
 
         // Verify exact canonicalization and forwarding on boundary & prefix-overlapping indices
         // (e.g. %g1 vs %g10 vs %g100).
-        for i in [0, 1, 10, 100, N_ALLOCAS - 1] {
+        for i in [0, 1, 10, allocas / 2, allocas - 1] {
             let want_g = format!("  %g{i} = getelementptr inbounds %Outer, ptr %a{i}, i64 0, i32 1, i32 0");
             let want_c = format!("  %c{i} = getelementptr inbounds %Outer, ptr %a{i}, i64 0, i32 1, i32 0");
             let want_use = format!("  %v{i} = load i32, ptr addrspace(1) %buf, align 4");
@@ -3701,10 +4175,6 @@ entry:
             assert!(out.contains(&want_use), "missing forwarded load for {i}");
             assert!(!out.contains(&dead_load), "forwarded load should be removed for {i}");
         }
-        assert!(
-            elapsed.as_millis() < 50,
-            "O(N) canonicalize+forward took {:?} (expected < 50 ms)",
-            elapsed
-        );
+        elapsed
     }
 }

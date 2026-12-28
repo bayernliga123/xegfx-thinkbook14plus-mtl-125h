@@ -36,7 +36,7 @@ pub(in crate::passes) fn resolve_image_value(ctx: &Ctx, value: Word) -> Word {
                 let Some(Operand::IdRef(pointer)) = inst.operands.first() else {
                     return current;
                 };
-                let Some(stored) = single_stored_value(ctx, *pointer) else {
+                let Some(stored) = single_stored_value(ctx, current, *pointer) else {
                     return current;
                 };
                 current = stored;
@@ -101,29 +101,110 @@ pub(in crate::passes) fn value_inst(ctx: &Ctx, value: Word) -> Option<&Instructi
         .find(|inst| inst.result_id == Some(value))
 }
 
-pub(in crate::passes) fn single_stored_value(ctx: &Ctx, pointer: Word) -> Option<Word> {
-    let mut found = None;
-    for inst in ctx
-        .module
-        .functions
-        .iter()
-        .flat_map(|function| function.blocks.iter())
-        .flat_map(|block| block.instructions.iter())
-    {
-        if inst.class.opcode != Op::Store {
-            continue;
+pub(in crate::passes) fn single_stored_value(
+    ctx: &Ctx,
+    load_id: Word,
+    pointer: Word,
+) -> Option<Word> {
+    // Nothing is stored into a descriptor. A big shader asks this for each of its texture calls.
+    if value_inst(ctx, pointer).is_some_and(|inst| {
+        inst.class.opcode == Op::Variable
+            && inst.operands.first() == Some(&Operand::StorageClass(StorageClass::UniformConstant))
+    }) {
+        return None;
+    }
+    let (func_idx, func) = ctx.module.functions.iter().enumerate().find(|(_, function)| {
+        function
+            .blocks
+            .iter()
+            .any(|block| block.instructions.iter().any(|inst| inst.result_id == Some(load_id)))
+    })?;
+
+    let mut exact_paths: HashMap<Word, (Word, Vec<u32>)> = HashMap::default();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            let Some(result) = inst.result_id else {
+                continue;
+            };
+            match inst.class.opcode {
+                Op::AccessChain | Op::InBoundsAccessChain => {
+                    let Some(Operand::IdRef(base)) = inst.operands.first() else {
+                        continue;
+                    };
+                    let (root, mut slot) = exact_paths
+                        .get(base)
+                        .cloned()
+                        .unwrap_or((*base, Vec::new()));
+                    let Some(indices) = inst.operands[1..]
+                        .iter()
+                        .map(|op| crate::passes::access::access_index_u32(ctx, op))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    slot.extend(indices);
+                    exact_paths.insert(result, (root, slot));
+                }
+                Op::CopyObject | Op::Bitcast => {
+                    if let Some(Operand::IdRef(src)) = inst.operands.first() {
+                        if let Some(path) = exact_paths.get(src).cloned() {
+                            exact_paths.insert(result, path);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        if inst.operands.first() != Some(&Operand::IdRef(pointer)) {
-            continue;
-        }
-        let Some(Operand::IdRef(value)) = inst.operands.get(1) else {
-            return None;
-        };
-        if found.replace(*value).is_some() {
+    }
+
+    let (root, slot) = if let Some(path) = exact_paths.get(&pointer).cloned() {
+        path
+    } else if func.blocks.iter().any(|block| {
+        block.instructions.iter().any(|inst| {
+            inst.result_id == Some(pointer)
+                && matches!(
+                    inst.class.opcode,
+                    Op::AccessChain
+                        | Op::InBoundsAccessChain
+                        | Op::PtrAccessChain
+                        | Op::InBoundsPtrAccessChain
+                        | Op::Phi
+                        | Op::Select
+                        | Op::FunctionCall
+                        | Op::Load
+                )
+        })
+    }) {
+        // Dynamic/aliased/non-constant pointer derivation: cannot prove a unique reaching store.
+        return None;
+    } else {
+        (pointer, Vec::new())
+    };
+
+    // Reject if any other function in the module mentions `root` (could mutate a Private global).
+    for (other_idx, other) in ctx.module.functions.iter().enumerate() {
+        if other_idx != func_idx
+            && crate::slot_reaching::spirv_function_mentions_word(other, root)
+        {
             return None;
         }
     }
-    found
+
+    let mut queries = HashMap::default();
+    queries.insert(
+        load_id,
+        crate::slot_reaching::SpirvSlotQuery::Const { root, slot },
+    );
+    let analysis = crate::slot_reaching::analyze_spirv_function_slots(
+        func,
+        |op| crate::passes::access::access_index_u32(ctx, op),
+        |_ptr, value, exact| exact.map(|k| (k.clone(), value)),
+        &queries,
+    );
+    match analysis.loads.get(&(load_id as usize)).copied() {
+        Some(crate::slot_reaching::SlotLoadResult::Unique(value)) => Some(value),
+        _ => None,
+    }
 }
 
 pub(in crate::passes) fn single_loaded_value(ctx: &Ctx, pointer: Word) -> Option<Word> {
@@ -182,6 +263,7 @@ pub(in crate::passes) fn intrinsic_texture_shape(name: &str) -> Option<(Dim, boo
         ("buffer_1d", Dim::DimBuffer, false),
         ("1d_array", Dim::Dim1D, true),
         ("2d_ms_array", Dim::Dim2D, true),
+        ("2d_ms", Dim::Dim2D, false),
         ("2d_array", Dim::Dim2D, true),
         ("buffer", Dim::DimBuffer, false),
         ("cube", Dim::DimCube, false),
@@ -192,7 +274,7 @@ pub(in crate::passes) fn intrinsic_texture_shape(name: &str) -> Option<(Dim, boo
         let Some(rest) = token.strip_prefix(candidate) else {
             continue;
         };
-        if rest.is_empty() || rest.starts_with('_') {
+        if rest.is_empty() || (rest == "_grad" && name.starts_with("air.sample_")) {
             return Some((dim, arrayed));
         }
     }
@@ -800,6 +882,7 @@ mod tests {
             ("air.get_height_texture_cube", (Dim::DimCube, false)),
             ("air.get_depth_texture_3d", (Dim::Dim3D, false)),
             ("air.get_array_size_texture_2d_array", (Dim::Dim2D, true)),
+            ("air.get_array_size_depth_2d_array", (Dim::Dim2D, true)),
             (
                 "air.get_num_mip_levels_texture_cube_array",
                 (Dim::DimCube, true),

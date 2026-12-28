@@ -118,6 +118,8 @@ pub struct FragMeta {
     pub unmodelled_input_params: Vec<(u32, String)>,
     pub unmodelled_stage_attributes: Vec<String>,
     pub early_fragment_tests: bool,
+    /// A buffer, texture or argument-buffer member has `[[raster_order_group(n)]]`.
+    pub raster_order_groups: bool,
     pub implicit_imageblock_attachments: Vec<ImplicitImageblockAttachment>,
     pub varying_types: HashMap<u32, String>,
     pub varying_names: HashMap<u32, String>,
@@ -369,6 +371,7 @@ impl VertMeta {
             VertRole::InstanceId => Some(base),
             VertRole::AmplificationId => Some(base + 1),
             VertRole::AmplificationCount => Some(base + 2),
+            VertRole::BaseInstance => Some(base + 3),
             _ => None,
         }
     }
@@ -434,6 +437,9 @@ pub enum KernRole {
         lanes: u32,
     },
     ThreadPositionInGrid,
+    /// [[grid_origin]] / [[grid_size]]: the stage-in region of the dispatch.
+    StageInGridOrigin,
+    StageInGridSize,
     StageInput(u32),
     VariantAbsentTexture,
     Other,
@@ -448,6 +454,8 @@ pub struct KernMeta {
     pub unmodelled_stage_attributes: Vec<String>,
     pub max_work_group_size: Option<u32>,
     pub function_constant_buffer_locations: HashMap<u32, u32>,
+    /// Buffer arguments whose function constant is false: Metal passes none, so their address is null.
+    pub disabled_buffer_params: crate::fxhash::HashSet<u32>,
     pub buffer_layouts: HashMap<u32, AirType>,
     pub imageblock_layouts: HashMap<u32, AirType>,
     pub implicit_imageblock_attachments: Vec<ImplicitImageblockAttachment>,
@@ -549,6 +557,8 @@ impl KernRole {
             | Self::ThreadIndexInThreadgroup
             | Self::ExecutionGroup { .. }
             | Self::ThreadPositionInGrid
+            | Self::StageInGridOrigin
+            | Self::StageInGridSize
             | Self::VariantAbsentTexture
             | Self::Other => None,
         }
@@ -612,11 +622,20 @@ pub fn parse_air_kernel_meta(ll: &str) -> Option<KernMeta> {
 }
 
 pub fn parse_air_kernel_meta_with(ll: &str, promote_fc_buffers: bool) -> Option<KernMeta> {
-    let nodes = collect_nodes(ll);
-    let entry = entry_name_from_nodes(ll, "kernel", &nodes);
-    parse_air_kernel_meta_with_nodes(ll, promote_fc_buffers, &nodes, entry.as_deref())
+    parse_air_kernel_meta_with_entry(ll, promote_fc_buffers).0
 }
 
+pub(crate) fn parse_air_kernel_meta_with_entry(
+    ll: &str,
+    promote_fc_buffers: bool,
+) -> (Option<KernMeta>, Option<String>) {
+    let nodes = collect_nodes(ll);
+    let entry = entry_name_from_nodes(ll, "kernel", &nodes);
+    let kern = parse_air_kernel_meta_with_nodes(ll, promote_fc_buffers, &nodes, entry.as_deref());
+    (kern, entry)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_air_kernel_meta_variants(
     ll: &str,
 ) -> (Option<KernMeta>, Option<KernMeta>, Option<String>) {
@@ -656,6 +675,7 @@ fn parse_air_kernel_meta_with_nodes(
     let mut unmodelled_input_params: Vec<(u32, String)> = vec![];
     let mut aliased_implicit_imageblock_params: Vec<u32> = vec![];
     let mut function_constant_buffer_locations = HashMap::default();
+    let mut disabled_buffer_params = crate::fxhash::HashSet::default();
     let mut buffer_layouts = HashMap::default();
     let mut imageblock_layouts = HashMap::default();
     let mut buffer_address_spaces = HashMap::default();
@@ -680,6 +700,11 @@ fn parse_air_kernel_meta_with_nodes(
             && primary_role(&strs) == Some("buffer")
         {
             function_constant_buffer_locations.insert(idx, resource_location(node, idx));
+        }
+        if let [gate, role, ..] = strs.as_slice() {
+            if gate == "function_constant_disabled" && matches!(role.as_str(), "buffer" | "indirect_buffer") {
+                disabled_buffer_params.insert(idx);
+            }
         }
         let Some(mut first) = fc_promoted_role(&strs, promote_fc_buffers) else {
             continue;
@@ -739,7 +764,7 @@ fn parse_air_kernel_meta_with_nodes(
                 KernRole::Texture(loc)
             }
             "instance_acceleration_structure" | "primitive_acceleration_structure"
-                if ll.contains("_intersection_query.") || ll.contains("@air.intersect.") =>
+                if ll.contains("_intersection_query") || ll.contains("@air.intersect") =>
             {
                 KernRole::AccelerationStructureShadow(resource_location(node, idx))
             }
@@ -748,7 +773,7 @@ fn parse_air_kernel_meta_with_nodes(
             }
             "primitive_acceleration_structure" => {
                 let binding = resource_location(node, idx);
-                if ll.contains("@air.intersect.") {
+                if ll.contains("@air.intersect") {
                     KernRole::PrimitiveAccelerationStructureShadow(binding)
                 } else {
                     KernRole::PrimitiveAccelerationStructure(binding)
@@ -778,6 +803,8 @@ fn parse_air_kernel_meta_with_nodes(
             "threadgroup_position_in_grid" => KernRole::ThreadgroupPositionInGrid,
             "thread_index_in_threadgroup" => KernRole::ThreadIndexInThreadgroup,
             "thread_position_in_grid" => KernRole::ThreadPositionInGrid,
+            "stage_in_grid_origin" => KernRole::StageInGridOrigin,
+            "stage_in_grid_size" => KernRole::StageInGridSize,
             "stage_in" => {
                 if let Some(name) = arg_type_name(node) {
                     stage_input_type_names.insert(idx, name);
@@ -794,19 +821,21 @@ fn parse_air_kernel_meta_with_nodes(
         roles.push((idx, role));
     }
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
-    let embedded_textures = if body_uses_texture_intrinsic(ll) {
+    let uses_texture = body_uses_texture_intrinsic(ll);
+    let embedded_textures = if uses_texture {
         detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations)
     } else {
         vec![]
     };
+    // the last one of an `array<sampler, N>`: those of the argument buffers come after it
     let top_level_sampler_locations = roles
         .iter()
-        .filter_map(|(_, role)| match role {
-            KernRole::Sampler(location) => Some(*location),
+        .filter_map(|(idx, role)| match role {
+            KernRole::Sampler(location) => Some(location + declared_descriptor_counts.get(idx).map_or(0, |count| count - 1)),
             _ => None,
         })
         .collect::<Vec<_>>();
-    let embedded_samplers = if body_uses_texture_intrinsic(ll) {
+    let embedded_samplers = if uses_texture {
         detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
     } else {
         vec![]
@@ -842,6 +871,7 @@ fn parse_air_kernel_meta_with_nodes(
         unmodelled_stage_attributes,
         max_work_group_size,
         function_constant_buffer_locations,
+        disabled_buffer_params,
         buffer_layouts,
         imageblock_layouts,
         implicit_imageblock_attachments,
@@ -884,6 +914,9 @@ pub fn implicit_imageblock_texture_format(name: &str) -> Result<Option<TextureFo
 }
 
 fn detect_implicit_imageblock_attachments(ll: &str) -> Option<Vec<ImplicitImageblockAttachment>> {
+    if !ll.contains(".implicit_imageblock.") {
+        return Some(Vec::new());
+    }
     let mut attachments =
         std::collections::BTreeMap::<(u32, u32, TextureFormat), ImplicitImageblockAttachment>::new(
         );
@@ -949,14 +982,14 @@ fn queried_acceleration_structure_role(ll: &str, role: &str) -> bool {
     matches!(
         role,
         "instance_acceleration_structure" | "primitive_acceleration_structure"
-    ) && (ll.contains("_intersection_query.") || ll.contains("@air.intersect."))
+    ) && (ll.contains("_intersection_query") || ll.contains("@air.intersect"))
 }
 
 fn body_uses_acceleration_structure_shadow(ll: &str) -> bool {
     ll.contains("@air.get_instance_count_instance_acceleration_structure")
         || ll.contains("@air.get_primitive_acceleration_structure_instance_acceleration_structure")
         || ll.lines().any(|line| {
-            let Some(start) = line.find("@air.intersect.") else {
+            let Some(start) = line.find("@air.intersect") else {
                 return false;
             };
             let Some(end) = line[start + 1..].find('(') else {
@@ -1793,6 +1826,8 @@ pub const AIR_SYSTEM_VALUE_ROLES: &[&str] = &[
     "render_target_array_index",
     "sample_id",
     "sample_mask_in",
+    "stage_in_grid_origin",
+    "stage_in_grid_size",
     "thread_index_in_threadgroup",
     "thread_position_in_grid",
     "thread_position_in_threadgroup",
@@ -1875,6 +1910,8 @@ pub const KERNEL_INPUT_ROLES: &[&str] = &[
     "primitive_acceleration_structure",
     "sampler",
     "stage_in",
+    "stage_in_grid_origin",
+    "stage_in_grid_size",
     "texture",
     "thread_index_in_threadgroup",
     "thread_position_in_grid",
@@ -1986,6 +2023,32 @@ fn vertex_output_kind(role: &str) -> Option<VertexOutputKind> {
         .iter()
         .find(|(name, _)| *name == role)
         .map(|(_, kind)| *kind)
+}
+
+/// Colour attachments and imageblocks have the attribute too, but their order comes from elsewhere.
+fn has_raster_order_groups(nodes: &HashMap<u32, String>, in_ref: u32) -> bool {
+    const MARKER: &str = "!\"air.raster_order_group\"";
+    if !nodes.values().any(|node| node.contains(MARKER)) {
+        return false;
+    }
+    let mut pending = nodes.get(&in_ref).map(|inputs| refs_in(inputs)).unwrap_or_default();
+    pending.retain(|argument| {
+        nodes.get(argument).is_some_and(|node| {
+            !node.contains("!\"air.arg_unused\"")
+                && !matches!(primary_role(&role_strings(node)), Some("render_target" | "imageblock_data"))
+        })
+    });
+    let mut seen = crate::fxhash::HashSet::default();
+    while let Some(id) = pending.pop() {
+        let Some(node) = nodes.get(&id).filter(|_| seen.insert(id)) else {
+            continue;
+        };
+        if node.contains(MARKER) {
+            return true;
+        }
+        pending.extend(refs_in(node));
+    }
+    false
 }
 
 fn parse_air_fragment_meta_with_nodes(
@@ -2290,19 +2353,22 @@ fn parse_air_fragment_meta_with_nodes(
             _ => None,
         })
         .collect::<Vec<_>>();
+    // the last one of an `array<sampler, N>`: those of the argument buffers come after it
     let top_level_sampler_locations = roles
         .iter()
-        .filter_map(|(_, role)| match role {
-            FragRole::Sampler(location) => Some(*location),
+        .filter_map(|(idx, role)| match role {
+            FragRole::Sampler(location) => Some(location + declared_descriptor_counts.get(idx).map_or(0, |count| count - 1)),
             _ => None,
         })
         .collect::<Vec<_>>();
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
+    let uses_texture = body_uses_texture_intrinsic(ll);
     Some(FragMeta {
         input_type_names,
         roles,
         unmodelled_stage_attributes,
         early_fragment_tests,
+        raster_order_groups: has_raster_order_groups(nodes, in_ref),
         unmodelled_input_params,
         implicit_imageblock_attachments: detect_implicit_imageblock_attachments(ll)?,
         varying_types,
@@ -2329,12 +2395,12 @@ fn parse_air_fragment_meta_with_nodes(
         texture_type_names,
         declared_descriptor_counts,
         color_input_type_names,
-        embedded_textures: if body_uses_texture_intrinsic(ll) {
+        embedded_textures: if uses_texture {
             detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations)
         } else {
             Vec::new()
         },
-        embedded_samplers: if body_uses_texture_intrinsic(ll) {
+        embedded_samplers: if uses_texture {
             detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
         } else {
             Vec::new()
@@ -2388,6 +2454,10 @@ fn parse_air_vertex_meta_with_nodes(
         };
         match i32_after_marker(node, "air.patch_control_point") {
             Some(count) => Some((domain, count)),
+            // [[patch(quad)]] without a count: the function reads no control points, a draw may have any number of them
+            None if !refs_in(nodes.get(&in_ref)?).iter().any(|argument| {
+                nodes.get(argument).is_some_and(|node| node.contains("!\"air.patch_control_point_input\""))
+            }) => Some((domain, 0)),
             None => {
                 undecoded_patch_shape =
                     Some("air.patch states no air.patch_control_point count".to_string());
@@ -2628,14 +2698,16 @@ fn parse_air_vertex_meta_with_nodes(
             _ => None,
         })
         .collect::<Vec<_>>();
+    // the last one of an `array<sampler, N>`: those of the argument buffers come after it
     let top_level_sampler_locations = roles
         .iter()
-        .filter_map(|(_, role)| match role {
-            VertRole::Sampler(location) => Some(*location),
+        .filter_map(|(idx, role)| match role {
+            VertRole::Sampler(location) => Some(location + declared_descriptor_counts.get(idx).map_or(0, |count| count - 1)),
             _ => None,
         })
         .collect::<Vec<_>>();
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
+    let uses_texture = body_uses_texture_intrinsic(ll);
     Some(VertMeta {
         roles,
         unmodelled_input_params,
@@ -2659,12 +2731,12 @@ fn parse_air_vertex_meta_with_nodes(
         buffer_accesses,
         texture_type_names,
         declared_descriptor_counts,
-        embedded_textures: if body_uses_texture_intrinsic(ll) {
+        embedded_textures: if uses_texture {
             detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations)
         } else {
             Vec::new()
         },
-        embedded_samplers: if body_uses_texture_intrinsic(ll) {
+        embedded_samplers: if uses_texture {
             detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
         } else {
             Vec::new()

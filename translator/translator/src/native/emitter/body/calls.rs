@@ -60,45 +60,6 @@ impl Emitter {
         Ok(true)
     }
 
-    pub(in crate::native::emitter) fn emit_visible_function_table_placeholder_call(
-        &mut self,
-        call: &LlCall,
-        name: &str,
-        instructions: &mut Vec<Instruction>,
-    ) -> Result<bool, String> {
-        if call.callee == "air.get_size_visible_function_table" {
-            self.validate_call_args(call, instructions)?;
-            let result_ty = self.resolve_type(&call.ret)?;
-            if !matches!(result_ty, LlType::Int(_)) {
-                return Err(format!(
-                    "native emitter: visible function table size returned {result_ty:?}"
-                ));
-            }
-            let zero = self.const_null(&result_ty)?;
-            let result_type = self.type_id(&result_ty)?;
-            let result = self.result_id(name, &result_ty)?;
-            instructions.push(Self::inst(
-                Op::CopyObject,
-                Some(result_type),
-                Some(result),
-                vec![Operand::IdRef(zero)],
-            ));
-            return Ok(true);
-        }
-        if call.callee == "air.get_function_pointer_visible_function_table" {
-            self.validate_call_args(call, instructions)?;
-            let result_ty = self.resolve_type(&call.ret)?;
-            let LlType::Ptr(addrspace) = result_ty else {
-                return Err(format!(
-                    "native emitter: visible function table pointer returned {result_ty:?}"
-                ));
-            };
-            self.define_unmodeled_byte_pointer_value(name, addrspace)?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     pub(in crate::native::emitter) fn emit_imageblock_data_call(
         &mut self,
         call: &LlCall,
@@ -429,9 +390,31 @@ impl Emitter {
         if let Some(callee_params) = callee_params {
             let args = self.function_call_args_for_params(call, &callee_params)?;
             for (index, arg, (param_name, param_ty)) in args {
+                // A table cursor has no pointer ID. Splice the helper before validating its uses.
+                if let (LlValue::Local(name), LlType::Ptr(2)) = (&arg.value, &arg.ty) {
+                    if self.table_elements.contains_key(name)
+                        || self.selected_access_trees.get(name).is_some_and(SelectedAccessTree::is_table)
+                    {
+                        self.cursor_call_sites.insert((call.callee.clone(), name.clone()));
+                        return Err(format!("native emitter: table cursor {name} cannot cross call to @{}", call.callee));
+                    }
+                }
                 let _ = self.value_id_in(&arg.value, &arg.ty, instructions)?;
                 if !matches!(self.resolve_type(&param_ty)?, LlType::Ptr(_)) {
                     continue;
+                }
+                // The helper reads this parameter as the words of a buffer. A program table is a typed variable: word 4
+                // would be element 4 of its first member. `helper_table_retry` reads the table in the caller.
+                if param_ty == LlType::Ptr(2)
+                    && self.ir.raw_buffer_params.contains(&(call.callee.clone(), param_name.clone()))
+                    && self.pointer_storage_for(&arg.value, 2)? == StorageClass::Private
+                    && !matches!(&arg.value, LlValue::Local(name)
+                        if self.raw_offsets.contains_key(name) || self.unmodeled_pointers.contains(name))
+                {
+                    return Err(format!(
+                        "native emitter: a constant table given to the buffer parameter {param_name} of @{} violates its access-chain contract",
+                        call.callee
+                    ));
                 }
                 let Some(pointee) = self.pointer_pointee_for_value(&arg.value)? else {
                     continue;
@@ -613,8 +596,7 @@ impl Emitter {
                 &call.callee,
                 &param_name,
                 &param_ty,
-                &arg,
-                instructions,
+                &arg
             )? {
                 ids.push(id);
                 continue;
@@ -677,6 +659,12 @@ impl Emitter {
                 (&arg.value, self.resolve_type(&param_ty)?)
             {
                 if self.unmodeled_pointers.contains(arg_name)
+                    && !self.raw_offsets.contains_key(arg_name)
+                    && self.ir.param_is_dereferenced(&call.callee, &param_name)
+                {
+                    self.refuse_placeholder_access(arg_name)?;
+                }
+                if self.unmodeled_pointers.contains(arg_name)
                     && self
                         .raw_offsets
                         .get(arg_name)
@@ -708,7 +696,6 @@ impl Emitter {
         param_name: &str,
         param_ty: &LlType,
         arg: &TypedValue,
-        instructions: &mut Vec<Instruction>,
     ) -> Result<Option<Word>, String> {
         if !self.bda_device_pointers
             || !matches!(self.resolve_type(param_ty)?, LlType::Ptr(0))
@@ -730,10 +717,10 @@ impl Emitter {
         {
             return Ok(None);
         }
-        let (low, high) = self.emit_direct_buffer_address_payload(arg_name, instructions)?;
-        let address = self.combine_pointer_payload_words(low, high, instructions)?;
-        self.pointer_payload_words
-            .insert(arg_name.to_string(), (low, high));
+        let (low, high) = self.direct_buffer_payload(arg_name)?;
+        let mut code = Vec::new();
+        let address = self.combine_pointer_payload_words(low, high, &mut code)?;
+        self.entry_address_instructions.append(&mut code);
         self.bda_direct_addresses
             .insert(arg_name.to_string(), address);
         Ok(Some(address))
@@ -1071,7 +1058,8 @@ impl Emitter {
         if storage != StorageClass::Workgroup {
             return Ok(None);
         }
-        let raw_ty = raw_workgroup_array_type();
+        let raw_ty = self.byte_param_type(callee, param_name, 3)
+            .unwrap_or_else(raw_workgroup_array_type);
         if let Some(raw) = &raw {
             if raw.unmodelable {
                 return Err("native emitter: unmodelable workgroup helper cursor".into());

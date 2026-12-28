@@ -13,7 +13,7 @@ pub(in crate::passes) fn bind_kernel_grid_push_constant_once(
     ctx.new_globals.push(type_inst(
         Op::TypeStruct,
         block_ty,
-        (0..12).map(|_| Operand::IdRef(uint_ty)).collect(),
+        (0..crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS).map(|_| Operand::IdRef(uint_ty)).collect(),
     ));
     ctx.module.annotations.push(Instruction::new(
         Op::Decorate,
@@ -24,7 +24,7 @@ pub(in crate::passes) fn bind_kernel_grid_push_constant_once(
             Operand::Decoration(Decoration::Block),
         ],
     ));
-    for member in 0..12 {
+    for member in 0..crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS {
         ctx.module.annotations.push(Instruction::new(
             Op::MemberDecorate,
             None,
@@ -93,6 +93,7 @@ pub(in crate::passes) fn load_kernel_dispatch_component(
     let lane = match member {
         0..=2 => member,
         9..=11 => member - 9,
+        18..=20 => member - 18,
         _ => return value,
     };
     let flag_bit = ctx.const_uint(0x8000_0000);
@@ -109,7 +110,7 @@ pub(in crate::passes) fn load_kernel_dispatch_component(
     instructions.push(Instruction::new(Op::Load, Some(v3u), Some(nw), vec![Operand::IdRef(nw_var)]));
     let groups = ctx.module.fresh_id();
     instructions.push(Instruction::new(Op::CompositeExtract, Some(uint_ty), Some(groups), vec![Operand::IdRef(nw), Operand::LiteralBit32(lane)]));
-    let from_gpu = if member <= 2 {
+    let from_gpu = if !(9..=11).contains(&member) {
         let size = ctx.module.fresh_id();
         instructions.push(Instruction::new(Op::BitwiseAnd, Some(uint_ty), Some(size), vec![Operand::IdRef(value), Operand::IdRef(low_mask)]));
         let threads = ctx.module.fresh_id();
@@ -157,7 +158,7 @@ pub(in crate::passes) fn materialize_kernel_dispatch_field(
     out_ty: Word,
     lanes: u32,
 ) -> Result<Word, String> {
-    if !(1..=3).contains(&lanes) || first_member > 9 {
+    if !(1..=3).contains(&lanes) || first_member + lanes > crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS {
         return Err(format!(
             "kernel dispatch field has unsupported member {first_member} and lane count {lanes}"
         ));

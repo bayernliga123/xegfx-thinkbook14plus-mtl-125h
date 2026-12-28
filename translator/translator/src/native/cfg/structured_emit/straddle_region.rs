@@ -480,6 +480,9 @@ fn regional_candidate(
         }
     }
 
+    if exits.iter().any(|(_, target)| *target == entry_from) && !only_leads_to(&blocks, entry_from, entry_to) {
+        return Err(format!("construct-tree:straddle-reentry-skips-code block={}", blocks[entry_from].name));
+    }
     let mut successors = Vec::with_capacity(ordered.len());
     for &global in &ordered {
         let mut block_successors_local = Vec::new();
@@ -1211,6 +1214,35 @@ fn collect_exit_payload_slots(
     Ok(slots)
 }
 
+/// An edge back to `from` may go straight to `to` only when `from` does nothing but hand its phis to
+/// those of `to`: a test or a value there has to run again.
+fn only_leads_to(blocks: &[BodyBlock], from: usize, to: usize) -> bool {
+    let carrier = blocks[from].typed.as_ref().expect("checked by the caller");
+    if !matches!(carrier.terminator, tir::TirTerminator::Br(_)) || !carrier.insts.iter().all(|inst| inst.is_phi()) {
+        return false;
+    }
+    let handed = carrier.insts.iter().filter_map(|inst| inst.result.as_deref()).collect::<HashSet<_>>();
+    blocks.iter().enumerate().all(|(index, block)| {
+        let carrier = block.typed.as_ref().expect("checked by the caller");
+        !terminator_uses(carrier).iter().any(|name| handed.contains(name.as_str()))
+            && carrier.insts.iter().all(|inst| {
+                let mut kept = true;
+                match &inst.phi_incoming() {
+                    Some((_, incoming)) => {
+                        for (value, predecessor) in incoming {
+                            let mut names = Vec::new();
+                            collect_value_locals(value, &mut names);
+                            kept &= (index == to && *predecessor == blocks[from].name)
+                                || !names.iter().any(|name| handed.contains(name.as_str()));
+                        }
+                    }
+                    None => inst.visit_uses(|name| kept &= !handed.contains(name)),
+                }
+                kept
+            })
+    })
+}
+
 fn reentry_initial_value(
     value: &LlValue,
     exit_index: usize,
@@ -1303,6 +1335,17 @@ fn rewrite_entry_and_exit_phis(
     Ok(())
 }
 
+pub(super) fn candidate_keeping_convergence(
+    blocks: &[BodyBlock],
+    candidate: Vec<BodyBlock>,
+) -> Result<Option<Vec<BodyBlock>>, String> {
+    if keeps_convergence(blocks, &candidate, &HashMap::default()) {
+        Ok(Some(candidate))
+    } else {
+        Err("construct-tree:region-divides-convergent-call".to_string())
+    }
+}
+
 pub(in crate::native) fn renest_straddle_loop_merge(
     blocks: &[BodyBlock],
     reject_reason: Option<&str>,
@@ -1315,7 +1358,7 @@ pub(in crate::native) fn renest_straddle_loop_merge(
             .ok_or_else(|| "construct-tree:straddle-witness-decline".to_string())?,
         true,
     )
-    .map(Some)
+    .and_then(|candidate| candidate_keeping_convergence(blocks, candidate))
 }
 
 pub(in crate::native) fn renest_loop_exit_sibling(
@@ -1329,7 +1372,7 @@ pub(in crate::native) fn renest_loop_exit_sibling(
             .ok_or_else(|| "construct-tree:loop-exit-sibling-witness-decline".to_string())?,
         false,
     )
-    .map(Some)
+    .and_then(|candidate| candidate_keeping_convergence(blocks, candidate))
 }
 
 #[cfg(test)]
@@ -1471,6 +1514,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_region_goes_back_to_the_loop_test_before_it() {
+        let phi = "%i = phi i32 [ 0, %entry ], [ %next, %lmerge ]";
+        let around = |outer: &[&str]| {
+            let source = vec![
+                bb("%entry", &["br label %outer"]),
+                bb("%outer", outer),
+                bb("%owner", &["%j = phi i32 [ %i, %outer ]", "br label %loop"]),
+                bb("%loop", &["br i1 %c1, label %loop, label %lmerge"]),
+                bb("%lmerge", &["%next = add i32 %j, 1", "br i1 %c2, label %outer, label %out"]),
+                bb("%out", &["br label %done"]),
+                bb("%done", &["ret void"]),
+            ];
+            let forest = analyze(&source);
+            let body = forest.loop_for_header("%loop").expect("inner loop").body.clone();
+            let witness = build_witness(&source, &forest, &body, "%lmerge", "%owner", "%lmerge").expect("one entry, two exits");
+            regional_candidate(witness, true).map(|_| ())
+        };
+        let skipped = Err("construct-tree:straddle-reentry-skips-code block=%outer".to_string());
+        assert_eq!(around(&[phi, "%more = icmp ult i32 %i, %n", "br i1 %more, label %owner, label %done"]), skipped, "the loop test");
+        assert_eq!(around(&[phi, "%twice = add i32 %i, %i", "br label %owner"]), skipped, "code");
+        assert_eq!(around(&[phi, "br label %owner"]), Ok(()), "nothing to run again");
     }
 
     #[test]

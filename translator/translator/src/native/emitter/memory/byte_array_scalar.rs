@@ -15,6 +15,37 @@ impl Emitter {
             return Ok(());
         }
         match ty {
+            LlType::Bool => {
+                let byte = if raw.device_addr_base.is_some() {
+                    let raw_byte = self.emit_raw_byte_array_byte_load(raw, extra_byte, instructions)?;
+                    let u32_ty = self.type_id(&LlType::Int(32))?;
+                    let widened = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::UConvert,
+                        Some(u32_ty),
+                        Some(widened),
+                        vec![Operand::IdRef(raw_byte)],
+                    ));
+                    widened
+                } else {
+                    self.emit_raw_byte_load_as_u32(raw, extra_byte, instructions)?
+                };
+                let low = self.fresh();
+                let one = self.const_uint(1)?;
+                let zero = self.const_uint(0)?;
+                instructions.push(Self::inst(
+                    Op::BitwiseAnd,
+                    Some(self.type_id(&LlType::Int(32))?),
+                    Some(low),
+                    vec![Operand::IdRef(byte), Operand::IdRef(one)],
+                ));
+                instructions.push(Self::inst(
+                    Op::INotEqual,
+                    Some(self.type_id(&LlType::Bool)?),
+                    Some(result),
+                    vec![Operand::IdRef(low), Operand::IdRef(zero)],
+                ));
+            }
             LlType::Float => {
                 let word = self.emit_raw_word_load_for_access(
                     raw,
@@ -235,16 +266,22 @@ impl Emitter {
         extra_byte: u64,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        let Some(_len) = self.raw_byte_array_root_len(raw) else {
+        let byte_storage = raw.device_addr_base.is_some() || self.raw_byte_array_root_len(raw).is_some();
+        if !byte_storage && nonstandard_scalar_int_bits(ty).is_none() {
             return Ok(false);
-        };
+        }
+        let word_storage = !byte_storage;
+        if word_storage && self.pointer_pointees.get(&raw.root) != Some(&raw_buffer_block_type()) {
+            return Ok(false);
+        }
         let (bits, needs_bitcast) = match ty {
             LlType::Int(bits) => (*bits, false),
+            LlType::BFloat => (16, false),
             LlType::Float => (32, true),
             LlType::Half => (16, true),
             _ => return Ok(false),
         };
-        if bits % 8 != 0 {
+        if bits % 8 != 0 || bits > 64 {
             return Ok(false);
         }
         let byte_count = bits / 8;
@@ -257,11 +294,15 @@ impl Emitter {
         let assembled_result = if needs_bitcast { self.fresh() } else { result };
         let mut acc = None;
         for byte in 0..byte_count {
-            let loaded = self.emit_raw_byte_array_byte_load(
-                raw,
-                extra_byte + u64::from(byte),
-                instructions,
-            )?;
+            let offset = extra_byte + u64::from(byte);
+            let loaded = if word_storage {
+                // An iN carrier can be wider than the bytes owned by this load.
+                let id = self.fresh();
+                self.emit_raw_scalar_load(id, &LlType::Int(8), raw, offset, None, instructions)?;
+                id
+            } else {
+                self.emit_raw_byte_array_byte_load(raw, offset, instructions)?
+            };
             let widened = if bits == 8 {
                 loaded
             } else {
@@ -332,7 +373,15 @@ impl Emitter {
         &self,
         raw: &RawBufferOffset,
     ) -> Option<u32> {
-        let LlType::Array(elem, len) = self.pointer_pointees.get(&raw.root)? else {
+        if raw.device_addr_base.is_some() {
+            return None;
+        }
+        let root = self.pointer_pointees.get(&raw.root)?;
+        let array = match root {
+            LlType::Struct(fields) if fields.len() == 1 && matches!(raw.addrspace, 1 | 2) => &fields[0],
+            _ => root,
+        };
+        let LlType::Array(elem, len) = array else {
             return None;
         };
         (elem.as_ref() == &LlType::Int(8)).then_some(*len)
@@ -350,7 +399,7 @@ impl Emitter {
         self.value_id(&value, &LlType::Ptr(raw.addrspace))
     }
 
-    pub(in crate::native::emitter) fn emit_raw_byte_array_byte_load(
+    fn raw_byte_pointer(
         &mut self,
         raw: &RawBufferOffset,
         extra_byte: u64,
@@ -361,12 +410,35 @@ impl Emitter {
         let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
         let byte_ptr = self.fresh();
+        let mut indices = vec![Operand::IdRef(root_id)];
+        if matches!(self.pointer_pointees.get(&raw.root), Some(LlType::Struct(_))) {
+            indices.push(Operand::IdRef(self.const_uint(0)?));
+        }
+        indices.push(Operand::IdRef(byte_index));
         instructions.push(Self::inst(
             Op::InBoundsAccessChain,
             Some(byte_ptr_ty),
             Some(byte_ptr),
-            vec![Operand::IdRef(root_id), Operand::IdRef(byte_index)],
+            indices,
         ));
+        Ok(byte_ptr)
+    }
+
+    pub(in crate::native::emitter) fn emit_raw_byte_array_byte_load(
+        &mut self,
+        raw: &RawBufferOffset,
+        extra_byte: u64,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Word, String> {
+        if raw.device_addr_base.is_some() {
+            let mut at = raw.clone();
+            at.const_off = at.const_off.checked_add(extra_byte as i64)
+                .ok_or("native emitter: device byte load offset overflow")?;
+            let byte = self.fresh();
+            self.emit_device_addr_load(byte, &LlType::Int(8), &at, instructions)?;
+            return Ok(byte);
+        }
+        let byte_ptr = self.raw_byte_pointer(raw, extra_byte, instructions)?;
         let byte_ty = self.type_id(&LlType::Int(8))?;
         let loaded = self.fresh();
         instructions.push(Self::inst(
@@ -384,13 +456,15 @@ impl Emitter {
         value: Word,
         raw: &RawBufferOffset,
         extra_byte: u64,
+        copy_len: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if self.raw_byte_array_root_len(raw).is_none() {
+        if raw.device_addr_base.is_none() && self.raw_byte_array_root_len(raw).is_none() {
             return Ok(false);
         }
         let (bits, word) = match ty {
-            LlType::Int(bits) if bits % 8 == 0 && *bits > 0 => (*bits, value),
+            LlType::Int(bits) if bits % 8 == 0 && *bits > 0 && *bits <= 64 => (*bits, value),
+            LlType::BFloat => (16, value),
             LlType::Float => {
                 let word_ty = self.type_id(&LlType::Int(32))?;
                 let word = self.fresh();
@@ -415,12 +489,13 @@ impl Emitter {
             }
             _ => return Ok(false),
         };
+        let count = copy_len.unwrap_or(u64::from(bits / 8));
+        if count > u64::from(bits / 8) {
+            return Ok(false);
+        }
         let int_ty = self.type_id(&LlType::Int(bits))?;
         let byte_ty = self.type_id(&LlType::Int(8))?;
-        let root_id = self.raw_root_value_id(raw)?;
-        let storage = self.raw_access_storage(raw)?;
-        let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
-        for byte in 0..bits / 8 {
+        for byte in 0..count as u32 {
             let shifted = if byte == 0 {
                 word
             } else {
@@ -446,15 +521,15 @@ impl Emitter {
                 ));
                 narrowed
             };
-            let byte_index =
-                self.emit_raw_byte_index(raw, extra_byte + u64::from(byte), instructions)?;
-            let byte_ptr = self.fresh();
-            instructions.push(Self::inst(
-                Op::InBoundsAccessChain,
-                Some(byte_ptr_ty),
-                Some(byte_ptr),
-                vec![Operand::IdRef(root_id), Operand::IdRef(byte_index)],
-            ));
+            let offset = extra_byte + u64::from(byte);
+            if raw.device_addr_base.is_some() {
+                let mut at = raw.clone();
+                at.const_off = at.const_off.checked_add(offset as i64)
+                    .ok_or("native emitter: device byte store offset overflow")?;
+                self.emit_device_addr_store(&LlType::Int(8), byte_value, &at, instructions)?;
+                continue;
+            }
+            let byte_ptr = self.raw_byte_pointer(raw, offset, instructions)?;
             instructions.push(Self::inst(
                 Op::Store,
                 None,
@@ -473,14 +548,7 @@ impl Emitter {
     ) -> Result<Word, String> {
         let uint_ty = self.type_id(&LlType::Int(32))?;
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
-        let word_index = self.fresh();
-        let word_divisor = self.const_uint(4)?;
-        instructions.push(Self::inst(
-            Op::UDiv,
-            Some(uint_ty),
-            Some(word_index),
-            vec![Operand::IdRef(byte_index), Operand::IdRef(word_divisor)],
-        ));
+        let word_index = self.emit_raw_word_from_bytes(raw, byte_index, instructions)?;
         let word = self.emit_raw_word_load_at_index(raw, word_index, instructions)?;
 
         let byte_lane = self.fresh();
@@ -559,12 +627,28 @@ impl Emitter {
             ],
         ));
 
+        // The selected address may end in the last word. Advance only when lane + 1 carries.
+        // A packed member may also end there.
+        let word_step = if self.emit_sidecar.all_device_buffers_raw
+            || self.is_packed_root(&raw.root)
+        {
+            let carry = self.fresh();
+            instructions.push(Self::inst(
+                Op::ShiftRightLogical,
+                Some(uint_ty),
+                Some(carry),
+                vec![Operand::IdRef(next_lane_unmasked), Operand::IdRef(self.const_uint(2)?)],
+            ));
+            carry
+        } else {
+            one
+        };
         let next_word_index = self.fresh();
         instructions.push(Self::inst(
             Op::IAdd,
             Some(uint_ty),
             Some(next_word_index),
-            vec![Operand::IdRef(word_index), Operand::IdRef(one)],
+            vec![Operand::IdRef(word_index), Operand::IdRef(word_step)],
         ));
         let next_word = self.emit_raw_word_load_at_index(raw, next_word_index, instructions)?;
         let high_byte_next_word = self.fresh();

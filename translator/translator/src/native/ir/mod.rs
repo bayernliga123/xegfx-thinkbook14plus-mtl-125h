@@ -5,7 +5,10 @@ use super::parse::{
 use crate::fxhash::{HashMap, HashSet};
 use crate::meta::{self, AirScalar, AirType, KernRole};
 
+use std::rc::Rc;
+
 mod alloca;
+mod member_copies;
 mod metadata_pointees;
 mod ordinary_inline;
 mod parse;
@@ -26,7 +29,18 @@ pub(crate) enum LlType {
     Vector(Box<LlType>, u32),
     Array(Box<LlType>, u32),
     Struct(Vec<LlType>),
+    PackedStruct(Vec<LlType>),
     Named(String),
+}
+
+impl LlType {
+    pub(super) fn with_struct_fields(&self, fields: Vec<LlType>) -> Self {
+        match self {
+            Self::PackedStruct(_) => Self::PackedStruct(fields),
+            Self::Struct(_) => Self::Struct(fields),
+            _ => unreachable!("expected a struct"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,6 +157,7 @@ pub(super) struct LlDeclaration {
 pub(super) struct LlGlobal {
     pub(super) name: String,
     pub(super) addrspace: u32,
+    pub(super) is_constant: bool,
     pub(super) ty: LlType,
     pub(super) initializer: Option<TypedValue>,
 }
@@ -177,12 +192,19 @@ pub(super) struct LlModule {
     pub(super) metadata_data_buffer_params: HashSet<(String, String)>,
     /// The entry carries kernel metadata, so which parameters are buffers is known (metadata_data_buffer_params).
     pub(super) has_kernel_metadata: bool,
+    pub(super) fragment: bool,
     pub(super) metadata_primitive_buffer_pointees: HashMap<(String, String), LlType>,
     pub(super) metadata_fc_buffer_locations: HashMap<(String, String), u32>,
+    /// Entry buffer arguments a function constant turned off.
+    pub(super) metadata_disabled_buffer_params: HashSet<(String, String)>,
     pub(super) raw_buffer_params: HashSet<(String, String)>,
     // Raw params some function addresses with byte GEPs (propagated along calls). Their offsets are bytes, so they must
     // never get a concrete vector view: MetalFX unified_pass_tile carries byte offsets into a half4 tile through phis.
     pub(super) byte_addressed_raw_params: HashSet<(String, String)>,
+    // Unlike a byte offset into a word array, these roots need actual byte storage.
+    pub(super) byte_storage_roots: HashSet<(String, String)>,
+    // Roots addressed by byte offset because a packed struct would be misplaced by typed accesses.
+    pub(super) packed_roots: HashSet<(String, String)>,
     pub(super) call_connected_raw_params: HashSet<(String, String)>,
     pub(super) param_connected_raw_params: HashSet<(String, String)>,
 }
@@ -573,7 +595,7 @@ fn infer_imageblock_cell_scale(
             .iter()
             .filter_map(|inst| inst.result.as_deref().map(|result| (result, *inst)))
             .collect::<HashMap<_, _>>();
-        let tile = TileCoordinates { defs: &defs, insts: &insts, statics, threads_per_threadgroup };
+        let tile = TileCoordinates { defs: &defs, insts: &insts, statics, threads_per_threadgroup, scales: Default::default() };
         for coordinate in function
             .carrier_insts()
             .filter_map(|inst| inst.alias_call())
@@ -605,7 +627,7 @@ fn infer_imageblock_lane_scales(
             .iter()
             .filter_map(|inst| inst.result.as_deref().map(|result| (result, *inst)))
             .collect::<HashMap<_, _>>();
-        let tile = TileCoordinates { defs: &defs, insts: &insts, statics, threads_per_threadgroup };
+        let tile = TileCoordinates { defs: &defs, insts: &insts, statics, threads_per_threadgroup, scales: Default::default() };
         for coordinate in function
             .carrier_insts()
             .filter_map(|inst| inst.alias_call())
@@ -633,9 +655,27 @@ struct TileCoordinates<'a, 'b> {
     insts: &'b [&'a crate::native::tir::TirInst],
     statics: &'b HashMap<String, meta::StaticIntValue>,
     threads_per_threadgroup: Option<&'b str>,
+    scales: std::cell::RefCell<HashMap<(&'a str, Option<u64>, u32), Option<u32>>>,
 }
 
 impl TileCoordinates<'_, '_> {
+    // Shared phi arms can reach the same coordinate at different remaining depths.
+    fn cached_scale(&self, name: &str, lane: Option<u64>, depth: u32) -> Option<u32> {
+        let Some((&name, _)) = self.defs.get_key_value(name) else {
+            return (depth != 0).then_some(1);
+        };
+        let key = (name, lane, depth);
+        if let Some(&value) = self.scales.borrow().get(&key) {
+            return value;
+        }
+        let value = match lane {
+            Some(lane) => self.lane_scale(name, lane, depth),
+            None => self.scale(name, depth),
+        };
+        self.scales.borrow_mut().insert(key, value);
+        value
+    }
+
     fn scale(&self, name: &str, depth: u32) -> Option<u32> {
         if depth == 0 {
             return None;
@@ -648,7 +688,7 @@ impl TileCoordinates<'_, '_> {
         }
         use crate::native::tir::TirOpcode;
         let operand_scale = |operand: &crate::native::tir::TirOperand| match operand {
-            crate::native::tir::TirOperand::Value { name, .. } => self.scale(name, depth - 1),
+            crate::native::tir::TirOperand::Value { name, .. } => self.cached_scale(name, None, depth - 1),
             crate::native::tir::TirOperand::Const { .. } => Some(0),
             crate::native::tir::TirOperand::Unresolved => None,
         };
@@ -679,7 +719,7 @@ impl TileCoordinates<'_, '_> {
             _ => {
                 let mut scale = Some(0);
                 inst.visit_uses(|use_name| {
-                    scale = match (scale, self.scale(use_name, depth - 1)) {
+                    scale = match (scale, self.cached_scale(use_name, None, depth - 1)) {
                         (Some(0), Some(1)) | (Some(1), Some(1)) => Some(1),
                         (Some(0), Some(0)) => Some(0),
                         _ => None,
@@ -755,7 +795,7 @@ impl TileCoordinates<'_, '_> {
             return Some(0);
         }
         let operand_lane = |operand: &TirOperand| match operand {
-            TirOperand::Value { name, .. } => self.lane_scale(name, lane, depth - 1),
+            TirOperand::Value { name, .. } => self.cached_scale(name, Some(lane), depth - 1),
             TirOperand::Const { .. } => Some(0),
             TirOperand::Unresolved => None,
         };
@@ -790,7 +830,7 @@ impl TileCoordinates<'_, '_> {
                 };
                 if constant_uniform_int(index)? == lane {
                     match element {
-                        TirOperand::Value { name, .. } => self.scale(name, depth - 1),
+                        TirOperand::Value { name, .. } => self.cached_scale(name, None, depth - 1),
                         TirOperand::Const { .. } => Some(0),
                         TirOperand::Unresolved => None,
                     }
@@ -1088,7 +1128,7 @@ fn infer_imageblock_nonzero_byte_field(
 mod imageblock_reachability_tests {
     use super::*;
 
-    fn module(entry_calls_helper: bool) -> LlModule {
+    fn module(entry_calls_helper: bool) -> Rc<LlModule> {
         let call = if entry_calls_helper {
             "  call void @helper()\n"
         } else {
@@ -1222,6 +1262,8 @@ fn is_ignored_global(line: &str) -> bool {
         || t.starts_with("@llvm.global_dtors")
         || t.starts_with("@llvm.used")
         || t.starts_with("@llvm.compiler.used")
+        // the loader's import lists; no shader code can name them
+        || t.starts_with("@air.dyld_")
 }
 
 fn typed_value_u64(value: &TypedValue) -> Option<u64> {
@@ -1245,7 +1287,7 @@ mod layout_abi_tests {
     use super::*;
     use crate::meta::{AirMember, AirScalar, AirType};
 
-    fn module() -> LlModule {
+    fn module() -> Rc<LlModule> {
         LlModule::parse("define void @k() {\nentry:\n  ret void\n}\n")
             .expect("minimal module parses")
     }
@@ -1526,7 +1568,7 @@ mod layout_abi_tests {
 mod resolve_known_type_tests {
     use super::*;
 
-    fn module_with_types(air: &str) -> LlModule {
+    fn module_with_types(air: &str) -> Rc<LlModule> {
         LlModule::parse(air).expect("fixture parses")
     }
 
@@ -1565,9 +1607,7 @@ mod raw_buffer_inference_tests {
     use super::*;
 
     fn params(air: &str) -> HashSet<(String, String)> {
-        LlModule::parse(air)
-            .expect("fixture parses")
-            .raw_buffer_params
+        Rc::unwrap_or_clone(LlModule::parse(air).expect("fixture parses")).raw_buffer_params
     }
 
     #[test]
@@ -1752,6 +1792,41 @@ mod raw_buffer_inference_tests {
     }
 
     #[test]
+    fn member_pointer_argument_keeps_the_workgroup_record_typed() {
+        let air = |member: &str| {
+            format!(
+                concat!(
+                    "%struct.A = type {{ i32 }}\n",
+                    "%struct.W = type {{ %struct.A }}\n",
+                    "define void @entry(ptr addrspace(3) %t) {{\n",
+                    "entry:\n",
+                    "  %m = getelementptr inbounds %struct.W, ptr addrspace(3) %t, i64 0, i32 0\n",
+                    "  %s = getelementptr inbounds %struct.W, ptr addrspace(3) %t, i64 0, i32 0, i32 0\n",
+                    "  store i32 1, ptr addrspace(3) %s\n",
+                    "  call void @h(ptr addrspace(3) %m)\n",
+                    "  ret void\n",
+                    "}}\n",
+                    "define void @h(ptr addrspace(3) %p) {{\n",
+                    "entry:\n",
+                    "  %v = getelementptr {member}, ptr addrspace(3) %p, i64 0, i32 0\n",
+                    "  store i32 2, ptr addrspace(3) %v\n",
+                    "  ret void\n",
+                    "}}\n",
+                ),
+                member = member
+            )
+        };
+        let raw = |text: &str| {
+            let module = LlModule::parse(text).expect("fixture parses");
+            module
+                .call_connected_raw_params
+                .contains(&("entry".to_string(), "%t".to_string()))
+        };
+        assert!(!raw(&air("%struct.A")));
+        assert!(raw(&air("<2 x i32>")));
+    }
+
+    #[test]
     fn call_connected_workgroup_reinterpretation_selects_raw_words() {
         let air = concat!(
             "define void @entry(ptr addrspace(3) %scratch) {\n",
@@ -1844,7 +1919,7 @@ mod raw_buffer_inference_tests {
 mod pointee_inference_tests {
     use super::*;
 
-    fn parsed(air: &str) -> LlModule {
+    fn parsed(air: &str) -> Rc<LlModule> {
         LlModule::parse(air).expect("fixture parses")
     }
 

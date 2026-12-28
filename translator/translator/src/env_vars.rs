@@ -253,8 +253,13 @@ pub fn repro_dir() -> Option<OsString> {
     std::env::var_os("METAL2VULKAN_REPRO_DIR")
 }
 
+#[cfg(any(debug_assertions, feature = "diag-dump"))]
 pub fn retry_dump() -> Option<OsString> {
     std::env::var_os("METAL2VULKAN_RETRY_DUMP")
+}
+#[cfg(not(any(debug_assertions, feature = "diag-dump")))]
+pub fn retry_dump() -> Option<OsString> {
+    None
 }
 
 #[cfg(any(debug_assertions, feature = "diag-dump"))]

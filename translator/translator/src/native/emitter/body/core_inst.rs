@@ -21,6 +21,11 @@ impl Emitter {
             return self.bind_inline_parameter(name, argument, instructions);
         }
         if let Some(name) = &inst.result {
+            if let Some(global) = inst.sub_ptrtoint_global() {
+                if let Some([lhs]) = self.tir_inst_typed_operands(inst).as_deref() {
+                    return self.emit_table_difference(name.clone(), &lhs.value, global, instructions);
+                }
+            }
             if let Some((op, kind)) = binary_op_dispatch(&inst.opcode) {
                 if let Some(operands) = self.tir_inst_typed_operands(inst) {
                     if let [lhs, rhs] = operands.as_slice() {
@@ -188,6 +193,9 @@ impl Emitter {
                     }
                 }
             } else if inst.opcode == "getelementptr" {
+                if self.local_padding.contains_key(name) {
+                    return Ok(());
+                }
                 if let (Some(source_ty), Some(ops)) =
                     (inst.gep_source_ty(), self.tir_inst_typed_operands(inst))
                 {
@@ -199,7 +207,17 @@ impl Emitter {
                             indices: ops[1..].to_vec(),
                         };
                         let name = name.clone();
-                        self.emit_gep_result(&name, &gep, instructions)?;
+                        self.emit_gep_result(&name, &gep, instructions).inspect_err(|_| {
+                            // Replay the original strides only when the use agrees with the GEP leaf.
+                            if matches!(gep.base.ty, LlType::Ptr(1 | 2))
+                                && matches!(&gep.base.value, LlValue::Local(p) if self.selected_pointers.contains_key(p))
+                            {
+                                self.raw_selected_load_required = self.resolve_type(&gep.source_ty)
+                                    .and_then(|ty| gep_pointee(&ty, &gep.indices))
+                                    .is_ok_and(|leaf| self.tir_use_pointees.get(&name)
+                                        .is_some_and(|ty| types_compatible(ty, &leaf) && !self.ir.type_contains_pointer(ty)));
+                            }
+                        })?;
                         return Ok(());
                     }
                 }
@@ -208,7 +226,7 @@ impl Emitter {
                     (self.tir_inst_typed_operands(inst), inst.result_ty.as_ref())
                 {
                     if let [ptr] = operands.as_slice() {
-                        let result_ty = self.resolve_type(result_ty)?;
+                        let result_ty = self.local_memory_type(ptr, result_ty)?;
                         let load = LlLoad {
                             ptr: ptr.clone(),
                             result_ty: result_ty.clone(),
@@ -335,6 +353,9 @@ impl Emitter {
                 if let Some(call) = &inst.call() {
                     let (name, mut call) = (name.clone(), (**call).clone());
                     self.apply_tir_inst_call_args(inst, &name, &mut call);
+                    if inst.fast_math() {
+                        self.emit_sidecar.fast_callees.insert(call.callee.clone());
+                    }
                     return self.emit_value_call_resolved(name, call, instructions);
                 }
                 if let Some(err) = &inst.value_call_error() {
@@ -437,21 +458,41 @@ impl Emitter {
         Ok(true)
     }
 
+    /// A packed struct is accessed through this root, so no typed pointer can stand for it.
+    pub(in crate::native::emitter) fn is_packed_root(&self, name: &str) -> bool {
+        self.ir.packed_roots.iter().any(|(_, root)| root == name)
+    }
+
     fn bind_inline_parameter(
         &mut self,
         name: &str,
-        argument: TypedValue,
+        mut argument: TypedValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        self.lower_raw_constant_gep(&mut argument.value, instructions)?;
         let resolved_ty = self.resolve_type(&argument.ty)?;
+        if matches!(
+            &argument.value,
+            LlValue::Int(_) | LlValue::Hex(_) | LlValue::Zero | LlValue::SignedInt(0..)
+        ) || matches!(&argument.value, LlValue::Local(source) if self.zext_values.contains(source))
+        {
+            self.zext_values.insert(name.to_string());
+        }
         if let LlValue::Local(source) = &argument.value {
             if let Some(pointer_values) = self.aggregate_pointer_values.get(source).cloned() {
                 self.aggregate_pointer_values
                     .insert(name.to_string(), pointer_values);
             }
+            if let Some(addr) = self.symbolic_buffer_addresses.get(source).cloned() {
+                self.symbolic_buffer_addresses
+                    .insert(name.to_string(), addr);
+            }
         }
         if let (LlType::Ptr(_), LlValue::Local(source)) = (&resolved_ty, &argument.value) {
             if let Some(selected) = self.selected_pointers.get(source).cloned() {
+                if let Some(pointee) = self.pointer_pointees.get(source).cloned() {
+                    self.pointer_pointees.insert(name.to_string(), pointee);
+                }
                 self.selected_pointers.insert(name.to_string(), selected);
                 self.direct_param_values.insert(name.to_string());
                 self.param_values.insert(name.to_string());
@@ -476,13 +517,26 @@ impl Emitter {
             }
         }
         let inline_raw = match (&argument.value, &resolved_ty) {
-            (LlValue::Local(source), LlType::Ptr(addrspace)) => self
+            (LlValue::Local(source) | LlValue::Global(source), LlType::Ptr(addrspace)) => self
                 .raw_offsets
                 .get(source)
                 .cloned()
+                .map(|mut raw| {
+                    if crate::local_table_bda_on()
+                        && self.bda_device_pointers
+                        && raw.device_addr_base.is_none()
+                    {
+                        if let Some(&base) = self.bda_direct_addresses.get(&raw.root) {
+                            raw.device_addr_base = Some(base);
+                        }
+                    }
+                    raw
+                })
                 .filter(|raw| {
                     !raw.unmodelable
-                        && ((self.is_raw_buffer_param(name) && matches!(raw.addrspace, 1 | 2))
+                        && ((self.is_raw_buffer_param(name) && matches!(raw.addrspace, 1..=3))
+                            // There is no typed pointer to pass, whatever the helper does with it.
+                            || self.is_packed_root(&raw.root)
                             || (self.bda_device_pointers && raw.device_addr_base.is_some()))
                 })
                 .or_else(|| {
@@ -502,7 +556,7 @@ impl Emitter {
             self.pointer_storage
                 .get(&raw.root)
                 .copied()
-                .unwrap_or(StorageClass::StorageBuffer)
+                .unwrap_or(if raw.addrspace == 3 { StorageClass::Workgroup } else { StorageClass::StorageBuffer })
         });
         let pointer_facts = if let LlType::Ptr(addrspace) = resolved_ty {
             let storage = self.pointer_storage_for(&argument.value, addrspace)?;
@@ -524,11 +578,12 @@ impl Emitter {
         let argument_id = if let Some(address) = bda_argument_address {
             address
         } else if let Some(raw) = inline_raw.as_ref() {
-            self.value_id_in(
-                &LlValue::Local(raw.root.clone()),
-                &argument.ty,
-                instructions,
-            )?
+            let root = if raw.root.starts_with('@') {
+                LlValue::Global(raw.root.clone())
+            } else {
+                LlValue::Local(raw.root.clone())
+            };
+            self.value_id_in(&root, &argument.ty, instructions)?
         } else {
             self.value_id_in(&argument.value, &argument.ty, instructions)?
         };
@@ -551,11 +606,12 @@ impl Emitter {
         if let Some((addrspace, storage, pointee, nullness)) = pointer_facts {
             if self.bda_device_pointers {
                 if let LlValue::Local(source) = &argument.value {
-                    let address = self.bda_direct_addresses.get(source).copied().or_else(|| {
-                        self.raw_offsets.get(source).and_then(|raw| {
-                            raw.device_addr_base
-                                .or_else(|| self.bda_direct_addresses.get(&raw.root).copied())
-                        })
+                    // bda_argument_address includes the offset of the argument; the address of its root does not
+                    let address = self.bda_direct_addresses.get(source).copied().or(bda_argument_address).or_else(|| {
+                        self.raw_offsets
+                            .get(source)
+                            .filter(|raw| raw.const_off == 0 && raw.dyn_terms.is_empty())
+                            .and_then(|raw| self.bda_direct_addresses.get(&raw.root).copied())
                     });
                     if let Some(address) = address {
                         self.bda_direct_addresses.insert(name.to_string(), address);
@@ -596,15 +652,26 @@ impl Emitter {
             if let Some(nullness) = nullness {
                 self.record_pointer_nullness(name.to_string(), nullness);
             }
-            if let Some(mut raw) = inline_raw
-                .filter(|raw| self.is_raw_buffer_param(name) || raw.device_addr_base.is_some())
-            {
-                raw.root = name.to_string();
+            if let Some(mut raw) = inline_raw.filter(|raw| {
+                self.is_raw_buffer_param(name)
+                    || raw.device_addr_base.is_some()
+                    || self.is_packed_root(&raw.root)
+            }) {
+                // A packed root keeps its name, so that a helper inside this one finds it too.
+                if !self.is_packed_root(&raw.root) {
+                    if raw.addrspace == 3 {
+                        if let Some(pointee) = self.pointer_pointees.get(&raw.root).cloned() {
+                            self.pointer_pointees.insert(name.to_string(), pointee);
+                        }
+                    }
+                    raw.root = name.to_string();
+                }
                 self.raw_offsets.insert(name.to_string(), raw);
                 if let Some(storage) = inline_raw_storage {
                     self.pointer_storage.insert(name.to_string(), storage);
                 }
-            } else if self.is_raw_buffer_param(name) {
+            } else if self.is_raw_buffer_param(name) && (addrspace, storage) != (2, StorageClass::Private) {
+                // A program table is a typed variable, not the words of a buffer: its row keeps its provenance.
                 self.raw_offsets.insert(
                     name.to_string(),
                     RawBufferOffset::root(name.to_string(), addrspace),
@@ -629,9 +696,19 @@ impl Emitter {
             .transpose()?
             .filter(|candidate| self.local_alloca_storage_compatible(&pointee, candidate))
             .unwrap_or_else(|| pointee.clone());
+        let effective_pointee = if self.raw_offsets.contains_key(&name) {
+            self.byte_storage_type(&pointee)?
+        } else {
+            effective_pointee
+        };
         let storage_pointee = function_storage_local_type(&effective_pointee);
         let ptr_type = self.ptr_type_id(StorageClass::Function, &storage_pointee)?;
         let result = self.result_id(&name, &LlType::Ptr(0))?;
+        self.reserve_variable_address(result, &pointee);
+        // A byte GEP can change the storage to i8 without changing the declared element boundaries.
+        if let Some((elem, _, _)) = Self::memcpy_array_layout(&pointee) {
+            self.local_array_elements.insert(result, (name.clone(), elem.clone()));
+        }
         instructions.push(Self::inst(
             Op::Variable,
             Some(ptr_type),
@@ -742,7 +819,13 @@ impl Emitter {
         name: String,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.symbolic_buffer_address_for_value(&object.value).is_some() {
+            return Err(format!(
+                "native emitter: insertvalue ({name}) cannot read a symbolic buffer address placeholder without a device address"
+            ));
+        }
         let result_ty = self.resolve_type(&composite.ty)?;
+        let object_ty = self.resolve_type(&object.ty)?;
         let result = self.result_id(&name, &result_ty)?;
         let mut pointer_values = match &composite.value {
             LlValue::Local(composite_name) => self
@@ -753,11 +836,15 @@ impl Emitter {
             _ => HashMap::default(),
         };
         pointer_values.retain(|path, _| !path.starts_with(indices));
-        if matches!(object.ty, LlType::Ptr(_)) {
+        if matches!(object_ty, LlType::Ptr(_)) {
             pointer_values.insert(indices.to_vec(), object.clone());
         }
         if let LlValue::Local(object_name) = &object.value {
             if let Some(nested) = self.aggregate_pointer_values.get(object_name) {
+                // Two inserts of the same subarray double the explicit sidecar paths.
+                if pointer_values.len() + nested.len() > 4096 {
+                    return Err("native emitter: excessive aggregate pointer paths".into());
+                }
                 for (path, pointer) in nested {
                     let mut aggregate_path = indices.to_vec();
                     aggregate_path.extend(path);
@@ -781,6 +868,7 @@ impl Emitter {
             self.aggregate_pointer_values
                 .insert(name.clone(), pointer_values);
         }
+        let mut object_address = None;
         if self.bda_device_pointers {
             let mut addresses = match &composite.value {
                 LlValue::Local(composite_name) => self
@@ -791,10 +879,50 @@ impl Emitter {
                 _ => HashMap::default(),
             };
             addresses.retain(|path, _| !path.starts_with(indices));
-            if let LlValue::Local(object_name) = &object.value {
-                if let Some(address) = self.bda_direct_addresses.get(object_name).copied() {
-                    addresses.insert(indices.to_vec(), address);
+            if matches!(object_ty, LlType::Ptr(_)) {
+                match &object.value {
+                    LlValue::Local(object_name) => {
+                        if self.pointer_phi_values.contains(object_name)
+                            && !self.raw_offsets.contains_key(object_name)
+                            && !self.bda_direct_addresses.contains_key(object_name)
+                        {
+                            if let Some(incoming) = self.tir_phi_incomings.get(object_name).cloned()
+                            {
+                                self.reserve_bda_address_phi(object_name, &incoming, &object_ty)?;
+                            }
+                        }
+                        object_address =
+                            self.materialize_named_device_address(object_name, instructions)?;
+                        if object_address.is_none()
+                            && self.bda_phi_value_is_addressable(&object.value)
+                        {
+                            return Err(format!(
+                                "native emitter: cannot materialize device address for {object_name}"
+                            ));
+                        }
+                    }
+                    LlValue::Zero | LlValue::Undef | LlValue::Global(_) => {}
+                    LlValue::Gep(gep) if matches!(gep.base.value, LlValue::Global(_)) => {}
+                    LlValue::IntToPtr { source, .. }
+                        if matches!(object_ty, LlType::Ptr(1 | 2))
+                            && self.resolve_type(&source.ty)? == LlType::Int(64) =>
+                    {
+                        self.used_device_address = true;
+                        object_address =
+                            Some(self.value_id_in(&source.value, &source.ty, instructions)?);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "native emitter: cannot materialize device address for pointer inserted into {name}"
+                        ));
+                    }
                 }
+            }
+            if let Some(address) = object_address {
+                self.bda_address_values.insert(address);
+                addresses.insert(indices.to_vec(), address);
+            }
+            if let LlValue::Local(object_name) = &object.value {
                 if let Some(nested) = self.bda_aggregate_addresses.get(object_name) {
                     for (path, address) in nested {
                         let mut aggregate_path = indices.to_vec();
@@ -808,19 +936,8 @@ impl Emitter {
             }
         }
         let result_type = self.type_id(&result_ty)?;
-        let object_id = if matches!(object.ty, LlType::Ptr(_)) {
-            if self.bda_device_pointers {
-                match &object.value {
-                    LlValue::Local(object_name) => self
-                        .bda_direct_addresses
-                        .get(object_name)
-                        .copied()
-                        .unwrap_or(self.const_signed_int(64, 0)?),
-                    _ => self.const_signed_int(64, 0)?,
-                }
-            } else {
-                self.const_signed_int(64, 0)?
-            }
+        let object_id = if matches!(object_ty, LlType::Ptr(_)) {
+            object_address.unwrap_or(self.const_signed_int(64, 0)?)
         } else {
             self.value_id_in(&object.value, &object.ty, instructions)?
         };
@@ -846,6 +963,11 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let result_ty = extract_value_type(&self.resolve_type(&composite.ty)?, indices)?;
+        if nonstandard_scalar_int_bits(&result_ty).is_some() {
+            return Err(format!(
+                "native emitter: extractvalue of {result_ty:?} is unsupported"
+            ));
+        }
         if matches!(result_ty, LlType::Ptr(_)) {
             if let LlValue::Local(composite_name) = &composite.value {
                 if let Some(pointer) = self
@@ -988,6 +1110,11 @@ impl Emitter {
         line: &str,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.symbolic_buffer_address_for_value(&idx.value).is_some() {
+            return Err(format!(
+                "native emitter: extractelement ({name}) cannot read a symbolic buffer address placeholder without a device address"
+            ));
+        }
         let LlType::Vector(elem, lanes) = self.resolve_type(&vector.ty)? else {
             if let Some(elem) = self.one_lane_vector_elem(&vector.ty)? {
                 if const_index(Some(&idx)).is_some_and(|idx| idx != 0) {
@@ -1055,6 +1182,13 @@ impl Emitter {
         line: &str,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.symbolic_buffer_address_for_value(&object.value).is_some()
+            || self.symbolic_buffer_address_for_value(&idx.value).is_some()
+        {
+            return Err(format!(
+                "native emitter: insertelement ({name}) cannot read a symbolic buffer address placeholder without a device address"
+            ));
+        }
         let result_ty = self.resolve_type(&composite.ty)?;
         let result_type = self.type_id(&result_ty)?;
         let result = self.result_id(&name, &result_ty)?;
@@ -1276,6 +1410,9 @@ impl Emitter {
             return Ok(());
         }
         let src_ty = self.resolve_type(&src.ty)?;
+        if nonstandard_scalar_int_bits(&src_ty).is_some() {
+            return Err(format!("native emitter: inttoptr from {src_ty:?} is unsupported"));
+        }
         let LlType::Int(_) = src_ty else {
             return Err(format!(
                 "native emitter: inttoptr source is not integer: {src_ty:?}"
@@ -1287,10 +1424,34 @@ impl Emitter {
             ));
         };
         let src_id = self.value_id(&src.value, &src.ty)?;
-        if self.bda_device_pointers && addrspace == 1 {
+        // An integer made into a texture is its gpuResourceID, however it was chosen (a load at a selected address,
+        // a `phi` or `select` of two loads): the low word names the heap slot.
+        if addrspace == 1
+            && src_ty == LlType::Int(64)
+            && crate::reflect::bindless_fixed_fields_on()
+            && self.argument_texture_names.contains(&name)
+        {
+            let u32_ty = self.type_id(&LlType::Int(32))?;
+            let mask = self.const_uint(crate::reflect::BINDLESS_HEAP_SLOTS - 1)?;
+            let (low, slot) = (self.fresh(), self.fresh());
+            _instructions.push(Self::inst(Op::UConvert, Some(u32_ty), Some(low), vec![Operand::IdRef(src_id)]));
+            _instructions.push(Self::inst(
+                Op::BitwiseAnd,
+                Some(u32_ty),
+                Some(slot),
+                vec![Operand::IdRef(low), Operand::IdRef(mask)],
+            ));
+            let id = self.result_id(&name, &LlType::Ptr(1))?;
+            self.emit_sidecar
+                .device_handle_heap_loads
+                .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: false });
+            self.pointer_storage.insert(name, StorageClass::Private);
+            return Ok(());
+        }
+        if self.bda_device_pointers && (addrspace == 1 || (addrspace == 2 && crate::all_bda_on())) {
             self.used_device_address = true;
             self.emit_device_address_nullness(&name, src_id, _instructions)?;
-            let mut dev = RawBufferOffset::root(format!(".bda_inttoptr_{src_id}"), 1);
+            let mut dev = RawBufferOffset::root(format!(".bda_inttoptr_{src_id}"), addrspace);
             dev.device_addr_base = Some(src_id);
             self.raw_offsets.insert(name.clone(), dev);
             self.pointer_storage
@@ -1300,7 +1461,7 @@ impl Emitter {
         }
         if let LlValue::Local(src_name) = &src.value {
             if let Some(base) = self.symbolic_buffer_addresses.get(src_name).cloned() {
-                if base.addrspace == addrspace {
+                if !base.unmodelable && base.addrspace == addrspace {
                     if !self.root_is_word_addressable(&base.root) {
                         return Err(format!(
                             "native emitter: buffer address round trip through `{name}` on the \
@@ -1379,6 +1540,49 @@ impl Emitter {
         Ok(address)
     }
 
+    pub(in crate::native::emitter) fn reserve_variable_address(&mut self, id: Word, ty: &LlType) {
+        let Ok((size, _)) = self.raw_type_size_align(ty) else { return };
+        let base = self.next_variable_base;
+        let Some(span) = size.max(1).checked_next_multiple_of(16) else { return };
+        let Some(next) = base.checked_add(span) else { return };
+        self.variable_bases.insert(id, base as i64);
+        self.next_variable_base = next;
+    }
+
+    // Use the AIR indices before the access chain is flattened or retyped for storage.
+    pub(in crate::native::emitter) fn variable_address<'a>(
+        &'a self,
+        mut value: &'a LlValue,
+    ) -> Option<RawBufferOffset> {
+        let mut steps = Vec::new();
+        let mut seen = HashSet::default();
+        let mut raw = loop {
+            let gep = match value {
+                LlValue::Gep(gep) => gep.as_ref(),
+                LlValue::Local(name) if self.forward_geps.contains_key(name) => {
+                    if !seen.insert(name) {
+                        return None;
+                    }
+                    self.forward_geps.get(name)?
+                }
+                LlValue::Local(name) | LlValue::Global(name) => {
+                    break self.raw_offsets.get(name).cloned()
+                        .unwrap_or_else(|| RawBufferOffset::root(name.clone(), 0));
+                }
+                _ => return None,
+            };
+            steps.push(gep);
+            value = &gep.base.value;
+        };
+        let (root, _) = self.values.get(&raw.root).or_else(|| self.global_values.get(&raw.root))?;
+        let base = *self.variable_bases.get(root)?;
+        for gep in steps.into_iter().rev() {
+            raw = self.apply_raw_gep(raw, &gep.source_ty, &gep.indices).ok()?;
+        }
+        raw.const_off = base.wrapping_add(raw.const_off);
+        (!raw.unmodelable).then_some(raw)
+    }
+
     pub(in crate::native::emitter) fn emit_ptrtoint_resolved(
         &mut self,
         src: TypedValue,
@@ -1392,6 +1596,9 @@ impl Emitter {
                 "native emitter: ptrtoint source is not pointer: {src_ty:?}"
             ));
         };
+        if nonstandard_scalar_int_bits(&dst_ty).is_some() {
+            return Err(format!("native emitter: ptrtoint to {dst_ty:?} is unsupported"));
+        }
         let LlType::Int(_) = dst_ty else {
             return Err(format!(
                 "native emitter: ptrtoint destination is not integer: {dst_ty:?}"
@@ -1449,30 +1656,116 @@ impl Emitter {
                 ));
             }
         }
-        if let LlValue::Local(src_name) = &src.value {
-            if let Some(base) = self.symbolic_buffer_address_for_pointer(src_name) {
-                self.symbolic_buffer_addresses.insert(name.clone(), base);
+        // A constant table has no address: only a difference within the table can use the integer (by the index).
+        if let (LlValue::Local(src_name), LlType::Int(64)) = (&src.value, &dst_ty) {
+            if let Some(element) = self.table_elements.get(src_name).cloned() {
+                // an inttoptr would drop the placeholder below and read zero
+                if self.tir_other_uses.contains(&name) {
+                    return Err(format!("native emitter: ptrtoint {name} of a constant table has no address"));
+                }
+                let result = self.result_id(&name, &dst_ty)?;
+                let zero = self.const_null(&dst_ty)?;
+                instructions.push(Self::inst(
+                    Op::CopyObject,
+                    Some(self.type_id(&dst_ty)?),
+                    Some(result),
+                    vec![Operand::IdRef(zero)],
+                ));
+                self.table_ptrtoints.insert(name.clone(), element);
+                self.unresolved_ptrtoints.insert(name, (result, None));
+                return Ok(());
             }
         }
-        let _ = self.value_id(&src.value, &src.ty)?;
-        let zero = self.const_null(&dst_ty)?;
+        // the chosen-pointer fallback: every buffer pointer has its address, and nothing stands in for one
+        if crate::all_bda_on() {
+            if let (LlType::Ptr(1 | 2), LlValue::Local(src_name)) = (&src_ty, &src.value) {
+                let address = self
+                    .materialize_named_device_address(src_name, instructions)?
+                    .filter(|_| dst_ty == LlType::Int(64))
+                    .ok_or_else(|| {
+                        format!("native emitter: ptrtoint ({name}) of {src_name} has no device address")
+                    })?;
+                let result_type = self.type_id(&dst_ty)?;
+                let result = self.result_id(&name, &dst_ty)?;
+                instructions.push(Self::inst(
+                    Op::CopyObject,
+                    Some(result_type),
+                    Some(result),
+                    vec![Operand::IdRef(address)],
+                ));
+                return Ok(());
+            }
+        }
         let result = self.result_id(&name, &dst_ty)?;
+        let mut op = Op::CopyObject;
+        let address = if matches!(src.value, LlValue::Zero) {
+            self.const_null(&dst_ty)?
+        } else if let Some(raw) = self.variable_address(&src.value).or_else(|| self.element_address(&src.value)) {
+            // a difference with a pointer that has no address of its own (a phi) is taken between offsets
+            if let LlValue::Local(source) | LlValue::Global(source) = &src.value {
+                if let Some(base) = self.symbolic_buffer_address_for_pointer(source) {
+                    self.symbolic_buffer_addresses.insert(name.clone(), base);
+                }
+            }
+            self.materialize_symbolic_byte_offset(&raw, &dst_ty, instructions)?
+        } else if let Some(address) = match &src.value {
+            LlValue::Local(source) if self.bda_device_pointers
+                && !self.raw_offsets.get(source).is_some_and(|raw| raw.unmodelable) => {
+                self.materialize_named_device_address(source, instructions)?
+            }
+            _ => None,
+        } {
+            if dst_ty != LlType::Int(64) {
+                op = Op::UConvert;
+            }
+            address
+        } else {
+            let mut nullness = None;
+            if let LlValue::Local(source) | LlValue::Global(source) = &src.value {
+                if !self.raw_offsets.contains_key(source) {
+                    self.value_id(&src.value, &src.ty)?;
+                }
+                nullness = self.pointer_nullness.get(source).copied();
+                if let Some(base) = self.symbolic_buffer_address_for_pointer(source) {
+                    if nullness.is_none() && !base.unmodelable {
+                        let nonnull = self.const_bool(false)?;
+                        nullness = self.pointer_nullness.get(&base.root).copied().filter(|&id| id == nonnull);
+                    }
+                    self.symbolic_buffer_addresses.insert(name.clone(), base);
+                }
+            }
+            self.unresolved_ptrtoints.insert(name, (result, nullness));
+            self.const_null(&dst_ty)?
+        };
         instructions.push(Self::inst(
-            Op::CopyObject,
+            op,
             Some(self.type_id(&dst_ty)?),
             Some(result),
-            vec![Operand::IdRef(zero)],
+            vec![Operand::IdRef(address)],
         ));
         Ok(())
     }
 
     pub(in crate::native::emitter) fn emit_store_resolved(
         &mut self,
-        object: TypedValue,
-        ptr: TypedValue,
+        mut object: TypedValue,
+        mut ptr: TypedValue,
         align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if object.ty == LlType::Int(128) {
+            object.ty = self.local_memory_type(&ptr, &object.ty)?;
+            if typed_value_is_zero(&object) {
+                object.value = LlValue::Zero;
+            }
+        }
+        if matches!(&ptr.value, LlValue::Local(name) if self.table_arrays.stores.contains(name)) {
+            return Ok(()); // every load of the array names its tables directly
+        }
+        if matches!(&ptr.value, LlValue::Local(name) if self.table_elements.contains_key(name)) {
+            return Err("native emitter: store through a constant table cursor".into());
+        }
+        self.lower_raw_constant_gep(&mut ptr.value, instructions)?;
         let b78_hint = b78_air_access_hint(&ptr.ty, align, &object.ty);
         let b78_start = instructions.len();
         let emitted = self.emit_store_resolved_b78_inner(object, ptr, align, instructions);
@@ -1489,7 +1782,32 @@ impl Emitter {
         align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        if let LlValue::Local(ptr_name) = &ptr.value {
+        if let Some(sym) = self.symbolic_buffer_address_for_value(&object.value).cloned() {
+            let object_ty = self.resolve_type(&object.ty)?;
+            if object_ty == LlType::Int(64)
+                && !sym.unmodelable
+                && sym.const_off == 0
+                && sym.dyn_terms.is_empty()
+                && self.ir.has_kernel_metadata
+                && self.data_buffer_params.contains(&sym.root)
+                && self.direct_param_indices.contains_key(&sym.root)
+            {
+                if let LlValue::Local(ptr_name) | LlValue::Global(ptr_name) = &ptr.value {
+                    if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+                        let (low, high) =
+                            self.emit_direct_buffer_address_payload(&sym.root, instructions)?;
+                        let addr = self.combine_pointer_payload_words(low, high, instructions)?;
+                        self.emit_raw_store(&LlType::Int(64), addr, &raw, align, instructions)?;
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(format!(
+                "native emitter: store cannot write symbolic buffer address placeholder `{}` without a device address",
+                sym.root
+            ));
+        }
+        if let LlValue::Local(ptr_name) | LlValue::Global(ptr_name) = &ptr.value {
             if let Some(padding) = self.workgroup_padding_byte_pointers.get(ptr_name).cloned() {
                 let object_ty = self.resolve_type(&object.ty)?;
                 let (store_size, _) = self.raw_type_size_align(&object_ty)?;
@@ -1541,12 +1859,8 @@ impl Emitter {
             if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
                 if matches!(object.ty, LlType::Ptr(_)) {
                     if let LlValue::Local(obj_name) = &object.value {
-                        if !self.pointer_payload_words.contains_key(obj_name)
-                            && self.direct_param_indices.contains_key(obj_name)
-                        {
-                            let payload =
-                                self.emit_direct_buffer_address_payload(obj_name, instructions)?;
-                            self.pointer_payload_words.insert(obj_name.clone(), payload);
+                        if self.direct_param_indices.contains_key(obj_name) {
+                            self.direct_buffer_payload(obj_name)?;
                         }
                         if let Some((low, high)) = self.pointer_payload_words.get(obj_name).copied()
                         {
@@ -1589,6 +1903,7 @@ impl Emitter {
                     &object.ty,
                     object_id,
                     &selected,
+                    align,
                     instructions,
                 )?;
                 return Ok(());
@@ -1605,11 +1920,28 @@ impl Emitter {
             self.emit_raw_store(&object.ty, object_id, &raw, align, instructions)?;
             return Ok(());
         }
+        let resolved_object_ty = self.resolve_type(&object.ty)?;
+        if contains_nonstandard_int(&resolved_object_ty) {
+            if nonstandard_scalar_int_bits(&resolved_object_ty).is_some() && self.is_typed_local(&ptr)? {
+                if let Some(pointee) = self.pointer_pointee_for_value(&ptr.value)? {
+                    if self.emit_leading_byte_reinterpret_store(
+                        &object, &ptr, &resolved_object_ty, &pointee, instructions,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(format!(
+                "native emitter: {resolved_object_ty:?} store requires byte-addressable storage"
+            ));
+        }
         if self.emit_vector_root_store(&ptr, &object, instructions)? {
             return Ok(());
         }
         if let LlValue::Local(name) = &ptr.value {
-            if self.unmodeled_pointers.contains(name) {
+            if self.unmodeled_pointers.contains(name)
+                && self.local_pointer_placeholder(name).is_none()
+            {
                 return Err(format!(
                     "native emitter: store through {name}, an unmodeled pointer placeholder that                      addresses nothing; the write would be lost"
                 ));
@@ -1618,10 +1950,24 @@ impl Emitter {
         if let Some(pointee) = self.pointer_pointee_for_value(&ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;
             let object_ty = self.resolve_type(&object.ty)?;
-            if self.bda_device_pointers && pointee == LlType::Int(64) && object_ty == LlType::Ptr(1)
+            if self.bda_device_pointers
+                && pointee == LlType::Int(64)
+                && (object_ty == LlType::Ptr(1)
+                    || (crate::local_table_bda_on() && object_ty == LlType::Ptr(2)))
             {
                 if let LlValue::Local(object_name) = &object.value {
-                    let address = if let Some(address) =
+                    let address = if crate::local_table_bda_on() {
+                        if let Some(address) =
+                            self.materialize_named_device_address(object_name, instructions)?
+                        {
+                            Some(address)
+                        } else if self.direct_param_indices.contains_key(object_name) {
+                            let (low, high) = self.direct_buffer_payload(object_name)?;
+                            Some(self.combine_pointer_payload_words(low, high, instructions)?)
+                        } else {
+                            None
+                        }
+                    } else if let Some(address) =
                         self.bda_direct_addresses.get(object_name).copied()
                     {
                         Some(address)
@@ -1630,10 +1976,7 @@ impl Emitter {
                             .map(|_| self.materialize_device_address(&raw, instructions))
                             .transpose()?
                     } else if self.direct_param_indices.contains_key(object_name) {
-                        let (low, high) =
-                            self.emit_direct_buffer_address_payload(object_name, instructions)?;
-                        self.pointer_payload_words
-                            .insert(object_name.clone(), (low, high));
+                        let (low, high) = self.direct_buffer_payload(object_name)?;
                         Some(self.combine_pointer_payload_words(low, high, instructions)?)
                     } else {
                         None
@@ -1683,20 +2026,67 @@ impl Emitter {
 
     pub(in crate::native::emitter) fn emit_void_call_body(
         &mut self,
-        call: LlCall,
+        mut call: LlCall,
         line: &str,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        if self.emit_zero_memset(&call, instructions)? {
+        if call.callee.starts_with("llvm.mem") {
+            for arg in &mut call.args {
+                self.lower_raw_constant_gep(&mut arg.value, instructions)?;
+                // The copy paths below take named pointers only.
+                if let LlValue::Gep(gep) = &arg.value {
+                    let name = format!("%air.constgep.mem.{}", self.fresh());
+                    self.emit_gep_result(&name, gep, instructions)?;
+                    arg.value = LlValue::Local(name);
+                }
+            }
+        }
+        for arg in &call.args {
+            if self.symbolic_buffer_address_for_value(&arg.value).is_some() {
+                return Err(format!(
+                    "native emitter: call @{} cannot pass a symbolic buffer address placeholder without a device address",
+                    call.callee
+                ));
+            }
+        }
+        if self.emit_raw_copy(&call, instructions)? {
             return Ok(());
         }
-        if self.emit_raw_memcpy(&call, instructions)? {
-            return Ok(());
+        if call.callee.starts_with("llvm.memmove.") || call.callee.starts_with("llvm.memset.") {
+            if self.emit_memset_or_memmove(&call, instructions)? {
+                return Ok(());
+            }
+            let reason = if call.callee.starts_with("llvm.memmove.") {
+                "memmove, expected a bounded device copy or overlapping whole elements in one local array"
+            } else {
+                "memset, expected a constant fill byte and a supported destination range"
+            };
+            return Err(format!("native emitter: unsupported {reason} (nonvolatile only): {}", call.callee));
+        }
+        // The typed fallbacks below see only a placeholder behind a byte-addressed pointer.
+        if !self.ir.packed_roots.is_empty()
+            && call.callee.starts_with("llvm.memcpy.")
+            && call.args.iter().take(2).any(|arg| {
+                matches!(&arg.value, LlValue::Local(name) | LlValue::Global(name)
+                    if self.raw_offsets.get(name).is_some_and(|raw| self.is_packed_root(&raw.root)))
+            })
+        {
+            return Err(format!(
+                "native emitter: memcpy between a packed struct in byte storage and typed storage is not covered yet: {}",
+                call.callee
+            ));
+        }
+        // The copies below go member by member, which loses what lies under the padding of a union's first member.
+        if call.callee.starts_with("llvm.memcpy.") {
+            for arg in call.args.iter().take(2) {
+                if let Some(pointee) = self.pointer_pointee_for_value(&arg.value)? {
+                    if self.touches_padded_union(arg, &self.resolve_type(&pointee)?)? {
+                        return Err("native emitter: a copy of a union loses the padding of its first member".into());
+                    }
+                }
+            }
         }
         if self.emit_typed_memcpy(&call, instructions)? {
-            return Ok(());
-        }
-        if self.drop_unmodeled_memcpy(&call) {
             return Ok(());
         }
         let result_ty = self.resolve_type(&call.ret)?;
@@ -1715,9 +2105,7 @@ impl Emitter {
             .callee
             .strip_suffix(crate::linked_functions::UNRESOLVED_VISIBLE_SUFFIX)
         {
-            return Err(format!(
-                "native emitter: visible function {symbol:?} is called on a live path but no linked function supplies it"
-            ));
+            return Err(crate::linked_functions::no_function_for(symbol));
         }
         let callee = *self
             .function_ids
@@ -1742,28 +2130,47 @@ impl Emitter {
         call: LlCall,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        for arg in &call.args {
+            if self.symbolic_buffer_address_for_value(&arg.value).is_some() {
+                return Err(format!(
+                    "native emitter: call @{} ({name}) cannot pass a symbolic buffer address placeholder without a device address",
+                    call.callee
+                ));
+            }
+        }
+        if nonstandard_scalar_int_bits(&call.ret).is_some()
+            && !is_llvm_int_helper(&call.callee)
+            && !self.ir.functions.iter().any(|f| f.name == call.callee)
+        {
+            return Err(format!("native emitter: unsupported {:?} result from {}", call.ret, call.callee));
+        }
         if self.emit_mtl_force_not_checked_load_call(&call, &name, instructions)? {
             return Ok(());
         }
-        if self.emit_visible_function_table_placeholder_call(&call, &name, instructions)? {
+        if matches!(
+            call.callee.as_str(),
+            "air.get_function_pointer_visible_function_table"
+                | "air.get_size_visible_function_table"
+                | "air.is_null_visible_function_table"
+        ) {
+            return Err(format!("native emitter: unlinked Metal visible function table call @{}", call.callee));
+        }
+        if let Some(bits) = crate::native::parse::umul_overflow_width(&call.callee) {
+            return self.emit_umul_overflow(&call, bits, &name, instructions);
+        }
+        if self.emit_llvm_int_helper_by_lane(&call, &name, instructions)? {
             return Ok(());
         }
-        if self.emit_llvm_fshl_call(&call, &name, instructions)? {
+        if self.emit_llvm_funnel_shift_call(&call, &name, instructions)? {
             return Ok(());
         }
-        if self.emit_llvm_cttz_i32_call(&call, &name, instructions)? {
+        if self.emit_llvm_count_zeros_call(&call, &name, instructions)? {
             return Ok(());
         }
-        if self.emit_llvm_ctpop_call(&call, &name, instructions)? {
-            return Ok(());
-        }
-        if self.emit_llvm_bitreverse_call(&call, &name, instructions)? {
+        if self.emit_llvm_bits_call(&call, &name, instructions)? {
             return Ok(());
         }
         if self.emit_llvm_abs_call(&call, &name, instructions)? {
-            return Ok(());
-        }
-        if self.emit_llvm_usub_sat_call(&call, &name, instructions)? {
             return Ok(());
         }
         if self.emit_air_saturating_add_sub_call(&call, &name, instructions)? {
@@ -1789,9 +2196,7 @@ impl Emitter {
             .callee
             .strip_suffix(crate::linked_functions::UNRESOLVED_VISIBLE_SUFFIX)
         {
-            return Err(format!(
-                "native emitter: visible function {symbol:?} is called on a live path but no linked function supplies it"
-            ));
+            return Err(crate::linked_functions::no_function_for(symbol));
         }
         let callee = *self
             .function_ids
@@ -1838,8 +2243,16 @@ impl Emitter {
     ) -> Result<(), String> {
         let dst_ty = self.convert_dst_type(&name, dst_text)?;
         let src_ty = self.resolve_type(&src.ty)?;
+        if let Some(sym) = self.symbolic_buffer_address_for_value(&src.value).cloned() {
+            if src_ty != dst_ty {
+                return Err(format!(
+                    "native emitter: bitcast ({name}) cannot reinterpret a symbolic buffer address placeholder without a device address"
+                ));
+            }
+            self.symbolic_buffer_addresses.insert(name.clone(), sym);
+        }
         if matches!((&src_ty, &dst_ty), (LlType::Ptr(_), LlType::Ptr(_))) {
-            if let LlValue::Local(src_name) = &src.value {
+            if let LlValue::Local(src_name) | LlValue::Global(src_name) = &src.value {
                 if let Some(padding) = self.workgroup_padding_byte_pointers.get(src_name).cloned() {
                     self.workgroup_padding_byte_pointers
                         .insert(name.clone(), padding);
@@ -1934,6 +2347,19 @@ impl Emitter {
             }
         }
         let aggregate_result = self.result_id(&name, &dst_ty)?;
+        if matches!((&src_ty, &dst_ty), (LlType::Int(_), LlType::Vector(..)) | (LlType::Vector(..), LlType::Int(_)))
+            && (nonstandard_scalar_int_bits(&src_ty).is_some()
+                || nonstandard_scalar_int_bits(&dst_ty).is_some())
+        {
+            // A three-lane vector has no fourth lane to supply the carrier padding.
+            let bytes = self.emit_value_to_bytes(src_id, &src_ty, instructions)?;
+            return self.emit_value_from_bytes(aggregate_result, &dst_ty, &bytes, instructions);
+        }
+        if matches!((&src_ty, &dst_ty), (LlType::Vector(_, a), LlType::Vector(_, b)) if a != b && *a.max(b) > 4) {
+            // A vector of more than four lanes is an array here, which OpBitcast does not take.
+            let bytes = self.emit_value_to_bytes(src_id, &src_ty, instructions)?;
+            return self.emit_value_from_bytes(aggregate_result, &dst_ty, &bytes, instructions);
+        }
         if self.emit_i8_array_integer_bitcast(
             src_id,
             &src_ty,
@@ -1943,9 +2369,14 @@ impl Emitter {
         )? {
             return Ok(());
         }
+        if src_ty != dst_ty && (nonstandard_scalar_int_bits(&src_ty).is_some()
+            || nonstandard_scalar_int_bits(&dst_ty).is_some()) {
+            return Err(format!("native emitter: unsupported bitcast {src_ty:?} to {dst_ty:?}"));
+        }
         let result = match (&src_ty, &dst_ty) {
             (LlType::Int(32), LlType::Vector(elem, 4)) if **elem == LlType::Int(8) => {
-                self.emit_i32_to_v4i8(src_id, instructions)?
+                // A phi may already name this value: build it under that id.
+                self.emit_i32_to_v4i8(src_id, aggregate_result, instructions)?
             }
             (a, b) if a == b && !self.values.contains_key(&name) => src_id,
             (a, b) if a == b => {
@@ -2029,6 +2460,9 @@ impl Emitter {
             }
         };
         if matches!(dst_ty, LlType::Ptr(_)) {
+            if let Some(&address) = self.bda_pointer_addresses.get(&src_id) {
+                self.bda_pointer_addresses.insert(result, address);
+            }
             if let LlValue::Local(src_name) = &src.value {
                 if let Some(storage) = self.pointer_storage.get(src_name).copied() {
                     self.pointer_storage.insert(name.clone(), storage);
@@ -2046,6 +2480,9 @@ impl Emitter {
                     self.gep_provenance.insert(name.clone(), provenance);
                 }
                 if self.unmodeled_pointers.contains(src_name) {
+                    if let Some(input) = self.local_pointer_placeholder(src_name) {
+                        self.emit_sidecar.local_pointer_origins.push((result, input));
+                    }
                     self.unmodeled_pointers.insert(name.clone());
                 }
                 if self.byte_view_pointers.contains(src_name) {
@@ -2063,10 +2500,14 @@ impl Emitter {
     pub(in crate::native::emitter) fn emit_load_resolved(
         &mut self,
         name: String,
-        load: LlLoad,
+        mut load: LlLoad,
         result_ty: LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.table_arrays.loads.contains_key(&name) {
+            return self.emit_table_array_load(&name, instructions);
+        }
+        self.lower_raw_constant_gep(&mut load.ptr.value, instructions)?;
         let constant = matches!(load.ptr.ty, LlType::Ptr(2));
         let saved = std::mem::replace(&mut self.constant_space_load, constant);
         let b78_hint = b78_air_access_hint(&load.ptr.ty, load.align, &result_ty);
@@ -2110,7 +2551,39 @@ impl Emitter {
                 eprintln!("[load] {name} id={result} ty={result_ty:?} ptr={p} branch={branch}");
             }
         }
-        if let LlValue::Local(ptr_name) = &load.ptr.value {
+        if let LlValue::Local(ptr) = &load.ptr.value {
+            if let Some(byte) = self.table_bytes.get(ptr).cloned() {
+                return self.emit_table_byte_load(result, &result_ty, byte, instructions);
+            }
+        }
+        if let (true, LlType::Int(bits @ (32 | 64)), LlValue::Local(ptr_name)) =
+            (crate::record_words_on(), &result_ty, &load.ptr.value)
+        {
+            let plain = !self.raw_offsets.contains_key(ptr_name)
+                && !self.selected_pointers.contains_key(ptr_name)
+                && !self.selected_load_pointers.contains_key(ptr_name)
+                && !self.selected_access_trees.contains_key(ptr_name);
+            // The type the address was computed for: a bitcast has renamed the pointee, not the object.
+            let addressed = match self.gep_provenance.get(ptr_name) {
+                Some(gep) => Some(gep_pointee(&gep.source_ty, &gep.indices)?),
+                None => self.pointer_pointee_for_value(&load.ptr.value)?,
+            };
+            if plain
+                && addressed.as_ref() != Some(&result_ty)
+                && self.emit_record_as_integer(
+                    result,
+                    *bits,
+                    &TypedValue { ty: load.ptr.ty.clone(), value: load.ptr.value.clone() },
+                    instructions,
+                )?
+            {
+                return Ok(());
+            }
+        }
+        if let LlValue::Local(ptr_name) | LlValue::Global(ptr_name) = &load.ptr.value {
+            if let Some(element) = self.table_elements.get(ptr_name).cloned() {
+                return self.emit_table_load(result, &result_ty, &element, instructions);
+            }
             if let Some(tree) = self.selected_access_trees.get(ptr_name).cloned() {
                 self.emit_selected_access_tree_load(
                     result,
@@ -2137,6 +2610,7 @@ impl Emitter {
                     &result_ty,
                     &selected,
                     load.align,
+                    &mut HashMap::default(),
                     instructions,
                 )?;
                 return Ok(());
@@ -2332,10 +2806,26 @@ impl Emitter {
                 self.emit_raw_load(result, &result_ty, &raw, load.align, instructions)?;
                 return Ok(());
             }
-            if self.unmodeled_pointers.contains(ptr_name) {
+            // Keep direct accesses visible until the inlined slot stores have been resolved.
+            if self.unmodeled_pointers.contains(ptr_name)
+                && self.local_pointer_placeholder(ptr_name).is_none()
+            {
+                self.refuse_placeholder_access(ptr_name)?;
+                let pointer = self.values.get(ptr_name).map(|&(id, _)| id);
                 if let LlType::Ptr(addrspace) = result_ty {
                     self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
+                    if let (Some(pointer), Some(&(loaded, _))) = (pointer, self.values.get(&name)) {
+                        self.emit_sidecar.lost_pointer_links.push((loaded, pointer));
+                    }
                 } else {
+                    self.emit_sidecar.lost_pointer_reads.extend(pointer);
+                    // The zero below is not what the program reads. With a local table of device
+                    // pointers, fail so that the pointer-table retry can carry the real addresses.
+                    if crate::native::emit_tiers::zero_load_needs_table_retry(&self.ir) {
+                        return Err(format!(
+                            "native emitter: load through {ptr_name}, an unmodeled pointer placeholder from a local device-pointer table"
+                        ));
+                    }
                     let zero = self.const_null(&result_ty)?;
                     instructions.push(Self::inst(
                         Op::CopyObject,
@@ -2343,9 +2833,28 @@ impl Emitter {
                         Some(result),
                         vec![Operand::IdRef(zero)],
                     ));
+                    // `passes` refuses the module if the zero is used
+                    if let Some(&(pointer, _)) = self.values.get(ptr_name) {
+                        self.emit_sidecar.placeholder_loads.push((result, pointer));
+                    }
                 }
                 return Ok(());
             }
+        }
+        if contains_nonstandard_int(&result_ty) {
+            if nonstandard_scalar_int_bits(&result_ty).is_some() && self.is_typed_local(&load.ptr)? {
+                if let Some(pointee) = self.pointer_pointee_for_value(&load.ptr.value)? {
+                    let ptr = self.value_id_in(&load.ptr.value, &load.ptr.ty, instructions)?;
+                    if self.emit_leading_byte_reinterpret_load(
+                        result, &pointee, &result_ty, &load.ptr, ptr, instructions,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(format!(
+                "native emitter: {result_ty:?} load requires byte-addressable storage"
+            ));
         }
         if self.emit_pointer_from_local_dynamic_field_load(
             &name,
@@ -2368,6 +2877,13 @@ impl Emitter {
             )? {
                 return Ok(());
             }
+        }
+        if !self.bda_device_pointers
+            && self.local_slot_reaching.is_ambiguous_non_deferred(&name)
+        {
+            return Err(format!(
+                "native emitter: local pointer slot for {name} has no unique reaching store"
+            ));
         }
         if self.emit_vector_root_load(result, &result_ty, &load.ptr, instructions)? {
             return Ok(());
@@ -2418,6 +2934,11 @@ impl Emitter {
         if let Some(pointee) = self.pointer_pointee_for_value(&load.ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;
             if !types_compatible(&pointee, &result_ty) {
+                if self.emit_local_leaf_access(
+                    &load.ptr, &pointee, &result_ty, LocalAccess::Load(result), instructions,
+                )? {
+                    return Ok(());
+                }
                 if self.emit_i32_pair_struct_to_i64_load(
                     result,
                     &pointee,
@@ -2668,7 +3189,7 @@ fn b78_air_access_hint(ptr: &LlType, align: Option<u64>, value: &LlType) -> Opti
         return None;
     }
     let claim = align
-        .filter(|a| a.is_power_of_two() && *a >= 2)
+        .filter(|a| a.is_power_of_two())
         .map(|a| a.min(16) as u32);
     Some(match (claim, b78_store_bytes(value)) {
         (Some(c), Some(b)) => (c, b),

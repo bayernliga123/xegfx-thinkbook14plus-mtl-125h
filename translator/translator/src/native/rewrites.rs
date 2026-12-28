@@ -1195,13 +1195,23 @@ pub(crate) fn construct_cfg_functions_module(
             &remaining,
         )
     } else {
-        (
-            relooper::rewrite_to_relooper(module, relooper::default_max_relooper_blocks()),
-            Vec::new(),
+        let every_function = module
+            .functions
+            .iter()
+            .filter_map(|function| function.def.as_ref()?.result_id)
+            .collect::<HashSet<_>>();
+        relooper::rewrite_selected_to_relooper(
+            module,
+            relooper::default_max_relooper_blocks(),
+            &every_function,
         )
     };
     let changed = relooped || !nested.is_empty();
-    if !changed {
+    let divides_convergent = declines.iter().any(|decline| {
+        decline.reason == relooper::DIVIDES_CONVERGENT
+            && decline.function.is_some_and(|id| remaining.contains(&id))
+    });
+    if !changed || divides_convergent {
         return Err(format!(
             "native emitter: selected CFG function cannot be constructed{}",
             construction_decline_detail(&declines)

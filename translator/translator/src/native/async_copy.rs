@@ -13,6 +13,9 @@ struct AsyncCopyCall {
 }
 
 pub(crate) fn lower_simdgroup_async_copy(san_ll: &str) -> std::borrow::Cow<'_, str> {
+    if !san_ll.contains("air.simdgroup_async_copy_2d") {
+        return std::borrow::Cow::Borrowed(san_ll);
+    }
     let has_copy_call = san_ll.lines().any(|line| {
         let trimmed = line.trim_start();
         trimmed.contains("air.simdgroup_async_copy_2d") && trimmed.contains("call")
@@ -77,13 +80,6 @@ pub(crate) fn lower_simdgroup_async_copy(san_ll: &str) -> std::borrow::Cow<'_, s
             .push_str("\ndeclare void @air.wg.barrier(i32, i32)\n");
     }
     std::borrow::Cow::Owned(out.text)
-}
-
-pub(crate) fn lower_simdgroup_async_copy_owned(san_ll: String) -> String {
-    match lower_simdgroup_async_copy(&san_ll) {
-        std::borrow::Cow::Borrowed(_) => san_ll,
-        std::borrow::Cow::Owned(lowered) => lowered,
-    }
 }
 
 fn emit_copy_call(out: &mut LineBuffer, indent: &str, call: &AsyncCopyCall, fresh: &mut u64) {

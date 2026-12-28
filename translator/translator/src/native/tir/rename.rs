@@ -204,7 +204,8 @@ fn rename_inst(inst: &mut TirInst, map: &Map) {
                 rename_typed_value(false_value, map);
             }
         }
-        TirInstData::Plain | TirInstData::Alloca(_) | TirInstData::Aggregate(_) => {}
+        TirInstData::Plain | TirInstData::SubPtrToIntGlobal(_)
+        | TirInstData::Alloca(_) | TirInstData::Aggregate(_) => {}
     }
 }
 

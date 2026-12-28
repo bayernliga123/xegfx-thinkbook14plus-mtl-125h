@@ -1309,7 +1309,7 @@ pub(in crate::passes) fn rewrite_raw_byte_pointer_wide_loads(ctx: &mut Ctx, entr
         result_pointee: Word,
         base_is_byte_block: bool,
         storage: StorageClass,
-        index_is_byte_offset: bool,
+        stride_bytes: u32,
     }
 
     let mut plans = Vec::new();
@@ -1373,6 +1373,22 @@ pub(in crate::passes) fn rewrite_raw_byte_pointer_wide_loads(ctx: &mut Ctx, entr
             if walk_into_type(ctx, base_pointee, &inst.operands[1..]).is_some() {
                 continue;
             }
+            let component_bytes = component_bits / RAW_BYTE_POINTER_ELEMENT_BITS;
+            let stride_bytes = if inst.class.opcode == Op::PtrAccessChain {
+                1
+            } else if lanes == 1 {
+                component_bytes
+            } else {
+                let Some((size, _)) = crate::layout::vector_size_align(
+                    u64::from(component_bytes),
+                    lanes,
+                    ctx.air_data_layout.as_ref(),
+                ) else {
+                    continue;
+                };
+                let Ok(stride) = u32::try_from(size) else { continue };
+                stride
+            };
             plans.push(Plan {
                 bi,
                 ii,
@@ -1388,7 +1404,7 @@ pub(in crate::passes) fn rewrite_raw_byte_pointer_wide_loads(ctx: &mut Ctx, entr
                 result_pointee,
                 base_is_byte_block,
                 storage,
-                index_is_byte_offset: inst.class.opcode == Op::PtrAccessChain,
+                stride_bytes,
             });
         }
     }
@@ -1489,13 +1505,10 @@ pub(in crate::passes) fn rewrite_raw_byte_pointer_wide_loads(ctx: &mut Ctx, entr
                 (plan.base, plan.base_ptr_ty)
             };
             let component_bytes = plan.component_bits / RAW_BYTE_POINTER_ELEMENT_BITS;
-            let base_offset = if plan.index_is_byte_offset {
+            let stride_bytes = plan.stride_bytes;
+            let base_offset = if stride_bytes == 1 {
                 plan.index
             } else {
-                let stride_bytes = plan
-                    .lanes
-                    .checked_mul(component_bytes)
-                    .expect("SPIR-V vector lane count times component bytes fits u32");
                 if let Some(offset) =
                     const_u32(ctx, plan.index).and_then(|index| index.checked_mul(stride_bytes))
                 {
@@ -1643,12 +1656,11 @@ pub(in crate::passes) fn rewrite_scalar_slot_array_overindex(
             if sc_b != sc_r || direct_scalar_width(ctx, base_pointee) != Some(SLOT_BITS) {
                 continue;
             }
-            let const_n = const_u32(ctx, *idx);
-            if let Some(n) = const_n {
-                if (n + 1) * ELEM_BITS > SLOT_BITS {
-                    continue;
-                }
+            let index = const_i64_value(ctx, *idx);
+            if index.is_some_and(|n| n >= u64::from(SLOT_BITS / ELEM_BITS)) {
+                continue;
             }
+            let const_n = index.map(|n| n as u32);
             if walk_into_type(ctx, base_pointee, &inst.operands[1..]).is_some() {
                 continue;
             }
@@ -2017,7 +2029,7 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
     #[derive(Clone)]
     enum SibIdx {
         Const(u32),
-        DynAdd(Word, u32),
+        Offset(Word, u32),
     }
     #[derive(Clone)]
     enum Kind {
@@ -2123,17 +2135,8 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
                     let Operand::IdRef(elem) = &indices[0] else {
                         continue;
                     };
-                    if let Some(c) = const_u32(ctx, *elem) {
-                        for j in 1..k as u32 {
-                            siblings.push(SibIdx::Const(c + j));
-                        }
-                    } else {
-                        for j in 1..k as u32 {
-                            siblings.push(SibIdx::DynAdd(*elem, j));
-                        }
-                    }
-                    if !ok || siblings.len() != k - 1 {
-                        continue;
+                    for j in 1..k as u32 {
+                        siblings.push(SibIdx::Offset(*elem, j));
                     }
                     plans.push(Plan {
                         bi,
@@ -2175,7 +2178,10 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
                             continue;
                         };
                         for j in 1..k as u32 {
-                            let m = i + j;
+                            let Some(m) = i.checked_add(j) else {
+                                ok = false;
+                                break;
+                            };
                             let Some(Operand::IdRef(mty)) = pdef.operands.get(m as usize) else {
                                 ok = false;
                                 break;
@@ -2185,7 +2191,7 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
                                 break;
                             }
                             match member_offset.get(&(parent_ty, m)) {
-                                Some(&off) if off == base_off + j * slot_bytes => {}
+                                Some(&off) if off.checked_sub(base_off) == Some(j * slot_bytes) => {}
                                 _ => {
                                     ok = false;
                                     break;
@@ -2208,14 +2214,8 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
                         }
                         match last {
                             Operand::IdRef(last_id) => {
-                                if let Some(c) = const_u32(ctx, *last_id) {
-                                    for j in 1..k as u32 {
-                                        siblings.push(SibIdx::Const(c + j));
-                                    }
-                                } else {
-                                    for j in 1..k as u32 {
-                                        siblings.push(SibIdx::DynAdd(*last_id, j));
-                                    }
+                                for j in 1..k as u32 {
+                                    siblings.push(SibIdx::Offset(*last_id, j));
                                 }
                             }
                             _ => continue,
@@ -2254,7 +2254,7 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
 
     let uint_ty = ctx.ty_uint();
     let mut replacement: HashMap<(usize, usize), Vec<Instruction>> = HashMap::default();
-    for plan in &plans {
+    'plans: for plan in &plans {
         let pt = plan.pointee_ty;
         let rt = plan.result_ty;
         let mut seq: Vec<Instruction> = Vec::new();
@@ -2323,16 +2323,12 @@ pub(in crate::passes) fn rewrite_reinterpret_scalar_loads(ctx: &mut Ctx, entry_i
                     let j = (idx + 1) as u32;
                     let last_op = match sib {
                         SibIdx::Const(c) => Operand::IdRef(ctx.const_uint(*c)),
-                        SibIdx::DynAdd(base_val, add) => {
-                            let cadd = ctx.const_uint(*add);
-                            let s = ctx.module.fresh_id();
-                            seq.push(Instruction::new(
-                                Op::IAdd,
-                                Some(uint_ty),
-                                Some(s),
-                                vec![Operand::IdRef(*base_val), Operand::IdRef(cadd)],
-                            ));
-                            Operand::IdRef(s)
+                        SibIdx::Offset(base_val, add) => {
+                            let Some(&ty) = value_types.get(base_val) else { continue 'plans };
+                            let step = ctx.const_int_of(ty, i64::from(*add));
+                            let Some(index) = compose_access_index(ctx, *base_val, step, &mut seq)
+                            else { continue 'plans };
+                            Operand::IdRef(index)
                         }
                     };
                     let pid = ctx.module.fresh_id();

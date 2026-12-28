@@ -1,12 +1,93 @@
 use super::*;
 
 impl Emitter {
+    /// A constant-expression GEP into byte storage has no typed pointer to stand for it, so give
+    /// it a name and a raw offset like a GEP instruction.
+    pub(in crate::native::emitter) fn lower_raw_constant_gep(
+        &mut self,
+        value: &mut LlValue,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let LlValue::Gep(gep) = value else {
+            return Ok(());
+        };
+        let mut gep = gep.as_ref().clone();
+        self.lower_raw_constant_gep(&mut gep.base.value, instructions)?;
+        let (LlValue::Local(base) | LlValue::Global(base)) = &gep.base.value else {
+            return Ok(());
+        };
+        if !self.raw_offsets.contains_key(base) {
+            return Ok(());
+        }
+        let name = format!("%air.constgep.raw.{}", self.fresh());
+        self.emit_gep_result(&name, &gep, instructions)?;
+        *value = LlValue::Local(name);
+        Ok(())
+    }
+
+    /// Packed members are read as words, with no typed access chain to hang their byte offset on;
+    /// report it for the pointer itself, like a typed GEP does.
+    fn record_packed_access_offset(&mut self, name: &str) {
+        let Some(raw) = self.raw_offsets.get(name) else {
+            return;
+        };
+        if !matches!(raw.addrspace, 1 | 2)
+            || !raw.dyn_terms.is_empty()
+            || raw.const_off < 0
+            || !self.is_packed_root(&raw.root)
+        {
+            return;
+        }
+        if let (Some(&(id, _)), Some(&(root, _))) =
+            (self.values.get(name), self.values.get(&raw.root))
+        {
+            self.emit_sidecar
+                .buffer_access_offsets
+                .push(crate::emit_sidecar::BufferAccessOffset {
+                    id,
+                    root,
+                    byte_offset: raw.const_off as u64,
+                });
+        }
+    }
+
+    // Equal field sizes and alignments preserve every following offset, including array strides.
+    fn table_layout_matches(&self, view: &LlType, declared: &LlType) -> Result<bool, String> {
+        if view == declared {
+            return Ok(true);
+        }
+        match (view, declared) {
+            (LlType::Array(a, n), LlType::Array(b, m)) if n == m => self.table_layout_matches(a, b),
+            (LlType::Struct(a), LlType::Struct(b)) | (LlType::PackedStruct(a), LlType::PackedStruct(b)) => {
+                let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                if short.len() != long.len()
+                    && !matches!(&long[short.len()..], [LlType::Array(elem, _)] if **elem == LlType::Int(8))
+                {
+                    return Ok(false);
+                }
+                for (x, y) in short.iter().zip(long) {
+                    if !self.table_layout_matches(x, y)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(self.raw_type_size_align(view)? == self.raw_type_size_align(declared)?)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(in crate::native::emitter) fn emit_gep_result(
         &mut self,
         name: &str,
         gep: &LlGep,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<Word>, String> {
+        if let Some(full) = self.gep_from_variable_type(gep)? {
+            return self.emit_gep_result(name, &full, instructions);
+        }
+        if let Some(member) = self.gep_from_record_bytes(gep)? {
+            return self.emit_gep_result(name, &member, instructions);
+        }
         let addrspace = match self.resolve_type(&gep.base.ty)? {
             LlType::Ptr(addrspace) => addrspace,
             other => {
@@ -15,8 +96,37 @@ impl Emitter {
                 ))
             }
         };
-        let parsed_source_ty = self.resolve_type(&gep.source_ty)?;
+        if gep.indices.iter().any(|index| nonstandard_scalar_int_bits(&index.ty).is_some()) {
+            return Err("native emitter: GEP with a nonstandard integer index is unsupported".into());
+        }
+        if gep
+            .indices
+            .iter()
+            .any(|index| self.symbolic_buffer_address_for_value(&index.value).is_some())
+        {
+            return Err(format!(
+                "native emitter: getelementptr ({name}) cannot use a symbolic buffer address placeholder as an index without a device address"
+            ));
+        }
+        let mut parsed_source_ty = self.resolve_type(&gep.source_ty)?;
+        if addrspace == 2 && parsed_source_ty == LlType::Int(8) && gep.indices.len() == 1
+            && self.pointer_phi_incoming_values.contains(name)
+        {
+            if let Some(base) = self.table_byte_base(&gep.base.value, instructions)? {
+                self.emit_table_gep(name, base, &parsed_source_ty, &gep.indices, instructions)?;
+                return Ok(None);
+            }
+        }
+        if matches!(addrspace, 0 | 3) && matches!(gep.base.value, LlValue::Gep(_))
+            && self.steps_out_of_member(&gep.base.value, &parsed_source_ty, &gep.indices)
+        {
+            return Err(format!("native emitter: GEP {name} steps out of a struct member"));
+        }
         if let LlValue::Local(base_name) = &gep.base.value {
+            if let Some(element) = self.table_elements.get(base_name).cloned() {
+                self.emit_table_gep(name, element, &parsed_source_ty, &gep.indices, instructions)?;
+                return Ok(None);
+            }
             if self.pointer_phi_values.contains(base_name)
                 && !self.raw_offsets.contains_key(base_name)
             {
@@ -38,6 +148,12 @@ impl Emitter {
                 .map(|ty| self.resolve_type(ty))
                 .transpose()?
         };
+        if let (2, LlValue::Global(_), Some(declared)) = (addrspace, &gep.base.value, &base_pointee) {
+            // A later memcpy can rebuild a chain ending at any ancestor of this leaf.
+            if *declared != parsed_source_ty && self.table_layout_matches(&parsed_source_ty, declared)? {
+                parsed_source_ty = declared.clone();
+            }
+        }
         if self.null_rooted_pointer_values.contains(name)
             && matches!(&gep.base.value, LlValue::Local(base) if self.null_rooted_pointer_values.contains(base))
         {
@@ -75,7 +191,7 @@ impl Emitter {
                 let direct = if deferred.is_none()
                     && self.pointer_storage_for(&gep.base.value, addrspace).ok()
                         == Some(StorageClass::Workgroup)
-                    && matches!(base_pointee, Some(LlType::Struct(_)))
+                    && matches!(base_pointee, Some(LlType::Struct(_) | LlType::PackedStruct(_)))
                 {
                     Some((
                         base_pointee.clone().expect("matched struct pointee"),
@@ -116,7 +232,7 @@ impl Emitter {
                 }
             }
         }
-        if let LlValue::Local(base_name) = &gep.base.value {
+        if let LlValue::Local(base_name) | LlValue::Global(base_name) = &gep.base.value {
             if let Some(raw_base) = self.raw_offsets.get(base_name).cloned() {
                 let base_storage = self.pointer_storage_for(&gep.base.value, addrspace)?;
                 let raw = self.apply_raw_gep(raw_base, &parsed_source_ty, &gep.indices)?;
@@ -144,7 +260,9 @@ impl Emitter {
                 if !matches!(pointee, LlType::Ptr(_)) {
                     if let Some(raw) =
                         self.raw_offsets.get(name).cloned().filter(|raw| {
-                            self.bda_device_pointers && raw.device_addr_base.is_some()
+                            self.bda_device_pointers
+                                && !raw.unmodelable
+                                && raw.device_addr_base.is_some()
                         })
                     {
                         let result = self.result_id(name, &LlType::Ptr(addrspace))?;
@@ -157,6 +275,8 @@ impl Emitter {
                             Some(result),
                             vec![Operand::IdRef(address)],
                         ));
+                        self.bda_address_values.insert(address);
+                        self.bda_pointer_addresses.insert(result, address);
                         self.pointer_storage
                             .insert(name.to_string(), StorageClass::PhysicalStorageBuffer);
                         self.pointer_pointees
@@ -166,23 +286,62 @@ impl Emitter {
                         self.define_unmodeled_pointer_value(name, addrspace, &pointee)?;
                     }
                 }
+                self.record_packed_access_offset(name);
                 return Ok(self.values.get(name).map(|(id, _)| *id));
             }
-            if self.unmodeled_pointers.contains(base_name) {
-                let recoverable_field_base = self.values.get(base_name).is_some_and(|(id, _)| {
-                    self.emit_sidecar
-                        .local_pointer_field_loads
-                        .iter()
-                        .any(|fact| fact.id == *id)
-                });
-                if !recoverable_field_base {
-                    let pointee = gep_pointee(&parsed_source_ty, &gep.indices)?;
-                    if matches!(pointee, LlType::Ptr(_)) {
-                        self.define_unmodeled_byte_pointer_value(name, addrspace)?;
-                    } else {
-                        self.define_unmodeled_pointer_value(name, addrspace, &pointee)?;
-                    }
-                    return Ok(self.values.get(name).map(|(id, _)| *id));
+            let raw_tree = self.emit_sidecar.all_device_buffers_raw
+                && self.selected_access_trees.get(base_name).is_some_and(SelectedAccessTree::has_raw_arms);
+            if self.table_bytes.contains_key(base_name) {
+                return Err(format!("native emitter: GEP {name} steps from a partial table member"));
+            }
+            let neighbour = match self.gep_provenance.get(base_name) {
+                Some(prev) => self.neighbour_member_gep(prev, &parsed_source_ty, &gep.indices)?,
+                None => None,
+            };
+            if let Some(Neighbour::Byte(byte)) = neighbour {
+                if !self.tir_direct_load_pointers.contains(name) {
+                    return Err(format!("native emitter: table byte pointer {name} escapes a load"));
+                }
+                self.table_bytes.insert(name.to_string(), byte);
+                return Ok(None);
+            }
+            if !raw_tree && neighbour.is_none() && self.steps_out_of_member(&gep.base.value, &parsed_source_ty, &gep.indices) {
+                self.raw_selected_load_required = matches!(addrspace, 1 | 2);
+                return Err(format!("native emitter: GEP {name} steps out of a struct member"));
+            }
+            if self.unmodeled_pointers.contains(base_name)
+                && self.local_pointer_placeholder(base_name).is_none()
+            {
+                let pointee = gep_pointee(&parsed_source_ty, &gep.indices)?;
+                if matches!(pointee, LlType::Ptr(_)) {
+                    self.define_unmodeled_byte_pointer_value(name, addrspace)?;
+                } else {
+                    self.define_unmodeled_pointer_value(name, addrspace, &pointee)?;
+                }
+                if let (Some(&(result, _)), Some(&(base, _))) = (self.values.get(name), self.values.get(base_name)) {
+                    self.emit_sidecar.lost_pointer_links.push((result, base));
+                }
+                return Ok(self.values.get(name).map(|(id, _)| *id));
+            }
+            // Normalize before dispatch, including table results with no single provenance root.
+            // AIR constant space also holds private globals with their own byte views.
+            if matches!(addrspace, 1 | 2)
+                && !(self.emit_sidecar.all_device_buffers_raw
+                    && self.selected_access_trees.get(base_name).is_some_and(SelectedAccessTree::has_raw_arms))
+                && (!self.direct_param_indices.contains_key(base_name)
+                    || (gep.indices.len() == 1
+                        && (is_copy_memory_aggregate(&parsed_source_ty)
+                            || matches!(&parsed_source_ty, LlType::Vector(elem, _)
+                                if Some(elem.as_ref()) == base_pointee.as_ref()))
+                        && base_pointee.as_ref().is_some_and(is_scalar_storage_type)))
+                && self.pointer_storage.get(base_name).is_none_or(|storage| {
+                    matches!(storage, StorageClass::StorageBuffer | StorageClass::UniformConstant)
+                })
+            {
+                if let Some(normalized) =
+                    self.typed_buffer_gep(name, base_name, gep, &parsed_source_ty, instructions)?
+                {
+                    return self.emit_gep_result(name, &normalized, instructions);
                 }
             }
             if let Some(selected) = self.selected_pointers.get(base_name).cloned() {
@@ -231,11 +390,21 @@ impl Emitter {
                 }
             }
         }
+        if let Some(indexed) = self.array_element_gep(name, gep, &parsed_source_ty, instructions)? {
+            return self.emit_gep_result(name, &indexed, instructions);
+        }
+        if let Some(scaled) = self.wide_step_gep(name, gep, &parsed_source_ty, instructions)? {
+            let result = self.emit_gep_result(name, &scaled, instructions)?;
+            if gep_pointee(&scaled.source_ty, &scaled.indices)? == LlType::Int(8) {
+                self.byte_view_pointers.insert(name.to_string());
+            }
+            return Ok(result);
+        }
         let parsed_base = self.value_id_in(&gep.base.value, &gep.base.ty, instructions)?;
         let base_storage = self.pointer_storage_for(&gep.base.value, addrspace)?;
         let base_points_to_aggregate = base_pointee
             .as_ref()
-            .is_some_and(|ty| matches!(ty, LlType::Array(_, _) | LlType::Struct(_)));
+            .is_some_and(|ty| matches!(ty, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_)));
         let base_is_param = match &gep.base.value {
             LlValue::Local(name) => self.param_values.contains(name),
             _ => false,
@@ -250,17 +419,24 @@ impl Emitter {
         } else {
             None
         };
-        let composed_root_indices = if let Some((prev, _)) = &composed {
+        let composed_root_indices = if let Some((prev, logical)) = &composed {
             if let Some(root_indices) = prev.root_indices.clone() {
                 let mut combined = root_indices;
-                if let Some(first) = gep.indices.first() {
+                if prev.indices.len() > 1 && prev.source_ty == parsed_source_ty {
+                    // Array and zero-wrapper composition already scaled the object step into the leaf.
+                    if combined.last() != prev.indices.last() {
+                        return Err(format!("native emitter: cannot rebase mixed GEP {name} onto a remapped leaf"));
+                    }
+                    combined.pop();
+                    combined.extend_from_slice(&logical[prev.indices.len() - 1..]);
+                } else if let Some(first) = gep.indices.first() {
                     if let Some(last) = combined.last_mut() {
                         *last = self.combine_gep_indices(last, first, instructions)?;
                     } else {
                         combined.push(first.clone());
                     }
+                    combined.extend(gep.indices.iter().skip(1).cloned());
                 }
-                combined.extend(gep.indices.iter().skip(1).cloned());
                 Some(combined)
             } else {
                 None
@@ -419,19 +595,56 @@ impl Emitter {
         )? {
             return Ok(None);
         }
+        // A composed GEP starts again at its root: when the root has the type the indices walk, that is the base type,
+        // not the inner one the last pointer had.
+        let root_pointee = if was_composed && indices.len() > 1 {
+            let global = self
+                .global_values
+                .iter()
+                .find(|(_, (id, _))| *id == base)
+                .map(|(global, _)| LlValue::Global(global.clone()));
+            match global {
+                Some(global) => self
+                    .pointer_pointee_for_value(&global)?
+                    .map(|ty| self.resolve_type(&ty))
+                    .transpose()?
+                    .filter(|ty| types_compatible(ty, &source_ty)),
+                None => None,
+            }
+        } else {
+            None
+        };
         if self.emit_workgroup_scalar_aggregate_gep(
             name,
             addrspace,
             base,
             base_storage,
-            base_pointee.as_ref(),
+            root_pointee.as_ref().or(base_pointee.as_ref()),
             base_is_param,
-            provenance.as_ref(),
+            // A composed GEP already carries the offsets of its provenance.
+            if was_composed { None } else { provenance.as_ref() },
             &source_ty,
             &indices,
             instructions,
         )? {
             return Ok(None);
+        }
+        // A threadgroup variable is indexed by its own elements. No path above could turn this scalar step into them,
+        // and the first-member repair of the access chain would accept it as an element index, reaching other bytes.
+        if base_storage == StorageClass::Workgroup
+            && !base_is_param
+            && indices.len() == 1
+            && const_index(indices.first()) != Some(0)
+            && is_scalar_storage_type(&source_ty)
+        {
+            if let Some(LlType::Array(elem, _)) = base_pointee.as_ref() {
+                let elem = self.resolve_type(elem)?;
+                if elem != source_ty && first_scalar_access_path(&elem).is_some_and(|(first, _)| first == source_ty) {
+                    return Err(format!(
+                        "native emitter: threadgroup {source_ty:?} offset into an array of {elem:?} is not covered yet"
+                    ));
+                }
+            }
         }
         let entry_metadata_indices = if base_is_param {
             base_pointee.as_ref().map_or(Ok(None), |base_pointee| {
@@ -448,7 +661,7 @@ impl Emitter {
             gep_pointee(&source_ty, &indices)?
         };
         let source_points_to_aggregate =
-            matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_));
+            matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_));
         if base_is_param
             && source_points_to_aggregate
             && type_contains_pointer(&source_ty)
@@ -497,15 +710,22 @@ impl Emitter {
             );
             return Ok(Some(result));
         }
-        if let Some(raw) = self.byte_array_reinterpret_raw_gep(
-            &gep.base.value,
-            base,
-            addrspace,
-            base_storage,
-            base_pointee.as_ref(),
-            &source_ty,
-            &indices,
-        )? {
+        let step_ty = self.resolve_type(&gep.source_ty)?;
+        // A composed GEP's indices start at `base`: the place its own base names must not add its offset again.
+        let named_base = if was_composed { &LlValue::Undef } else { &gep.base.value };
+        let raw = match self.workgroup_word_array_raw_gep(&gep.base.value, base_storage, &step_ty, &gep.indices)? {
+            Some(raw) => Some(raw),
+            None => self.byte_array_reinterpret_raw_gep(
+                named_base,
+                base,
+                addrspace,
+                base_storage,
+                base_pointee.as_ref(),
+                &source_ty,
+                &indices,
+            )?,
+        };
+        if let Some(raw) = raw {
             let result = self.result_id(name, &LlType::Ptr(addrspace))?;
             self.emit_private_zero_pointer_value_at(
                 result,
@@ -664,8 +884,8 @@ impl Emitter {
             }
         }
         let pointee_points_to_aggregate =
-            matches!(pointee, LlType::Array(_, _) | LlType::Struct(_));
-        let struct_base_stride = matches!(base_pointee.as_ref(), Some(LlType::Struct(_)));
+            matches!(pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_));
+        let struct_base_stride = matches!(base_pointee.as_ref(), Some(LlType::Struct(_) | LlType::PackedStruct(_)));
         let array_base_stride = matches!(base_pointee.as_ref(), Some(LlType::Array(_, _)))
             && base_pointee
                 .as_ref()
@@ -687,7 +907,8 @@ impl Emitter {
             base_is_param,
             base_points_to_aggregate,
             base_is_pointer_phi,
-        });
+        // composed onto a walked array, the first index is an element number of the variable itself
+        }) && !(was_composed && provenance.as_ref().is_some_and(|prev| self.indexes_array_elements(prev)));
         let incompatible_aggregate_base = base_pointee.as_ref().is_some_and(|base_ty| {
             base_points_to_aggregate && !types_compatible(base_ty, &source_ty)
         });
@@ -720,9 +941,13 @@ impl Emitter {
         } else {
             None
         };
+        // An argument that is a place in a variable starts again at that variable: its first index is no element number.
+        // Nor is it one when the GEP already names the whole array (`gep_from_variable_type` put its index back).
         let workgroup_param_array_backing = base_is_param
             && base_storage == StorageClass::Workgroup
             && indices.len() >= 2
+            && root_pointee.is_none()
+            && !base_pointee.as_ref().is_some_and(|base_ty| types_compatible(base_ty, &source_ty))
             && !matches!(&gep.base.value,
                 LlValue::Local(base_name) if self.is_raw_buffer_param(base_name));
         let logical_indices = entry_metadata_indices.as_ref().unwrap_or(&indices);
@@ -730,14 +955,33 @@ impl Emitter {
             logical_indices.clone()
         } else if let Some(indices) = reinterpreted_workgroup_indices {
             indices
-        } else if let Some(indices) = composed_root_indices.clone() {
-            indices
-        } else if let Some(indices) = member0_array_element_root_indices.clone() {
-            indices
+        } else if let Some(indices) = composed_root_indices.clone().or_else(|| member0_array_element_root_indices.clone()) {
+            self.carry_root_indices(base, access_storage, indices, instructions)?
         } else if keep_incompatible_root_index || workgroup_param_array_backing {
             logical_indices.clone()
         } else {
-            gep_spirv_indices(logical_indices)?
+            // `byte_locals` reads the variable as an array of integers when one of these refuses, `arena` a table.
+            if matches!(base_storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
+                // Copies of a table's row name its padding this way too: any bytes will do there.
+                let overrun = super::super::functions::constant_overrun(&self.ir, &source_ty, logical_indices)
+                    .filter(|_| base_storage != StorageClass::Private || !self.names_padding(&source_ty, logical_indices));
+                if let Some((at, len)) = overrun {
+                    return Err(format!("native emitter: constant index {at} is {} {len}", crate::MEMBER_WALK));
+                }
+                if let Some(base_ty) = base_pointee.as_ref().filter(|base_ty| incompatible_aggregate_base && !was_composed
+                    && !base_is_param && !type_contains_pointer(base_ty))
+                {
+                    if !self.names_the_same_byte(base_ty, &source_ty, logical_indices) {
+                        return Err(format!("native emitter: GEP {name} over {source_ty:?} names another place in {base_ty:?}"));
+                    }
+                }
+            }
+            let walked = if entry_metadata_indices.is_some() { base_pointee.as_ref() } else { None };
+            let walked = walked.unwrap_or(&source_ty).clone();
+            let logical = logical_indices.clone();
+            let memory = matches!(access_storage,
+                StorageClass::Function | StorageClass::Private | StorageClass::Workgroup);
+            gep_spirv_indices(&self.carry_inner_index_overflow(&walked, &logical, memory, instructions)?)?
         };
         let mut ops = vec![Operand::IdRef(base)];
         for idx in &access_indices {
@@ -834,6 +1078,84 @@ impl Emitter {
             },
         );
         Ok(Some(result))
+    }
+
+    fn typed_buffer_gep(
+        &mut self,
+        name: &str,
+        base: &str,
+        gep: &LlGep,
+        source: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<LlGep>, String> {
+        let Some(element) = self.pointer_pointees.get(base) else {
+            return Ok(None);
+        };
+        let element = self.resolve_type(element)?;
+        if &element == source || type_contains_pointer(source) || type_contains_pointer(&element) {
+            return Ok(None);
+        }
+        if !is_scalar_storage_type(&element) {
+            if gep.indices.len() == 1
+                && const_index(gep.indices.first()) != Some(0)
+                && !is_zero_wrapper_source(&element)
+                && !aggregate_member0_wraps_source(&element, source)
+                && !aggregate_member0_array_element_wraps_source(&element, source)
+                && self.raw_type_size_align(&element)?.0 != self.raw_type_size_align(source)?.0
+            {
+                return Err(format!(
+                    "native emitter: GEP {name} cannot step a {element:?} buffer in {source:?} units"
+                ));
+            }
+            return Ok(None);
+        }
+        if matches!(source, LlType::Array(..))
+            && self.gep_provenance.get(base).is_some_and(|prev| {
+                &prev.source_ty == source && prev.indices.len() == 2
+            })
+        {
+            return Ok(None);
+        }
+        let [index] = gep.indices.as_slice() else {
+            let leaf = gep_pointee(source, &gep.indices)?;
+            if !types_compatible(&leaf, &element)
+                && self.raw_type_size_align(&leaf)?.0 != self.raw_type_size_align(&element)?.0
+            {
+                return Err(format!(
+                    "native emitter: GEP {name} cannot map the {source:?} member path to {element:?} slots"
+                ));
+            }
+            return Ok(None);
+        };
+        if element == LlType::Int(8)
+            && is_byte_view_scalar_or_vector_source(source)
+            && !self.selected_pointers.contains_key(base)
+            && !self.selected_load_pointers.contains_key(base)
+            && !self.selected_access_trees.contains_key(base)
+            && !self.dynamic_pointer_tables.contains_key(base)
+        {
+            return Ok(None);
+        }
+        let stride = self.raw_type_size_align(source)?.0;
+        let unit = self.raw_type_size_align(&element)?.0;
+        if stride == unit {
+            return Ok(None);
+        }
+        if let Some(reserved) = self.gep_provenance.get(name) {
+            let leaf = gep_pointee(&reserved.source_ty, &reserved.indices)?;
+            if self.raw_type_size_align(&leaf)?.0 != unit {
+                return Err(format!(
+                    "native emitter: forward pointer phi reserved {leaf:?} indices for GEP {name} on {element:?}"
+                ));
+            }
+        }
+        let index = self.buffer_element_index(name, index, stride, unit, instructions)?;
+        Ok(Some(LlGep {
+            source_ty: element,
+            indices: vec![index],
+            base: gep.base.clone(),
+            inbounds: gep.inbounds,
+        }))
     }
 
     pub(in crate::native::emitter) fn emit_byte_view_scalar_gep(
@@ -1144,7 +1466,7 @@ impl Emitter {
             return Ok(false);
         };
         let struct_ty = self.resolve_type(base_pointee)?;
-        let LlType::Struct(fields) = &struct_ty else {
+        let (LlType::Struct(fields) | LlType::PackedStruct(fields)) = &struct_ty else {
             return Ok(false);
         };
         let Some(byte_offset) = const_index(indices.first()) else {
@@ -1152,7 +1474,9 @@ impl Emitter {
         };
         let mut matching_member = None;
         for (member_index, _) in fields.iter().enumerate() {
-            let (offset, member_ty) = self.raw_struct_member(fields, member_index as u64)?;
+            let (offset, member_ty) = self.raw_struct_member_layout(
+                fields, member_index as u64, matches!(struct_ty, LlType::PackedStruct(_)),
+            )?;
             if offset == byte_offset as u64 {
                 matching_member = Some((member_index as u32, member_ty));
                 break;
@@ -1223,7 +1547,7 @@ impl Emitter {
         let mut current = self.resolve_type(source)?;
         for index in indices {
             current = match current {
-                LlType::Struct(fields) => {
+                LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                     let Some(index) = const_index(Some(index)) else {
                         return Ok(None);
                     };
@@ -1237,6 +1561,35 @@ impl Emitter {
             };
         }
         Ok(Some(current))
+    }
+
+    /// A step from an address in a threadgroup array of words. The address holds the offsets of the pointer, so the
+    /// indices have to be those of this step alone, not the ones composed from the root.
+    fn workgroup_word_array_raw_gep(
+        &self,
+        base_value: &LlValue,
+        base_storage: StorageClass,
+        source_ty: &LlType,
+        indices: &[TypedValue],
+    ) -> Result<Option<RawBufferOffset>, String> {
+        if base_storage == StorageClass::Workgroup
+            && !matches!(source_ty, LlType::Int(32) | LlType::Float | LlType::Array(..)
+                | LlType::Struct(_) | LlType::PackedStruct(_))
+            && indices.len() == 1
+        {
+            // A step that is not one word long needs the array-relative byte offset.
+            let (LlValue::Local(name) | LlValue::Global(name)) = base_value else {
+                return Ok(None);
+            };
+            if let Some(raw) = self.symbolic_buffer_address_for_pointer(name) {
+                if matches!(self.pointer_pointees.get(&raw.root),
+                    Some(LlType::Array(elem, _)) if elem.as_ref() == &LlType::Int(32))
+                {
+                    return self.apply_raw_gep(raw, source_ty, indices).map(Some);
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub(in crate::native::emitter) fn byte_array_reinterpret_raw_gep(
@@ -1280,7 +1633,7 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<Word>, String> {
         if base_storage != StorageClass::Private
-            || !matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_))
+            || !matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_))
         {
             return Ok(None);
         }
@@ -1454,7 +1807,7 @@ impl Emitter {
                     offset %= u64::from(elem_units);
                     ty = elem;
                 }
-                LlType::Struct(fields) => {
+                LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                     let mut cursor = 0u64;
                     let mut selected = None;
                     for (field_index, field) in fields.iter().enumerate() {
@@ -1507,6 +1860,9 @@ impl Emitter {
             return None;
         }
         let (id, _) = self.values.get(name)?;
+        if !self.names_an_i8_array(|name| self.values.get(name).is_some_and(|(named, _)| named == id)) {
+            return None;
+        }
         self.values
             .iter()
             .find_map(|(candidate, (candidate_id, _))| {
@@ -1526,6 +1882,11 @@ impl Emitter {
         if !self.pointer_pointees.has_i8_array() {
             return None;
         }
+        if !self.names_an_i8_array(|name| {
+            [&self.values, &self.global_values].iter().any(|values| values.get(name).is_some_and(|(named, _)| *named == id))
+        }) {
+            return None;
+        }
         self.values
             .iter()
             .chain(self.global_values.iter())
@@ -1537,6 +1898,11 @@ impl Emitter {
                         .is_some_and(is_i8_array_type))
                 .then(|| candidate.clone())
             })
+    }
+
+    /// Few pointers name a byte array, and most searches for one in all values of the function find none.
+    fn names_an_i8_array(&self, wanted: impl Fn(&String) -> bool) -> bool {
+        self.pointer_pointees.i8_arrays.iter().any(wanted)
     }
 
     pub(in crate::native::emitter) fn byte_array_reinterpret_raw_pointer(
@@ -1656,6 +2022,46 @@ impl Emitter {
         Ok(true)
     }
 
+    /// `carry_inner_index_overflow` for indices that start at the variable `root` itself, without a pointer index.
+    fn carry_root_indices(
+        &mut self, root: Word, storage: StorageClass, indices: Vec<TypedValue>, instructions: &mut Vec<Instruction>,
+    ) -> Result<Vec<TypedValue>, String> {
+        if !matches!(storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
+            return Ok(indices);
+        }
+        let name = self.global_values.iter().chain(&self.values).find(|(_, (id, _))| *id == root).map(|(name, _)| name.clone());
+        let Some(ty) = name.and_then(|name| self.pointer_pointees.get(&name).cloned()) else { return Ok(indices) };
+        let mut path = vec![TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) }];
+        path.extend(indices);
+        let mut path = self.carry_inner_index_overflow(&ty, &path, true, instructions)?;
+        Ok(path.split_off(1))
+    }
+
+    /// Whether the byte an index path of `source` reaches belongs to no member. A run-time row is taken as row 0.
+    fn names_padding(&self, source: &LlType, indices: &[TypedValue]) -> bool {
+        let Ok(raw) = self.apply_raw_gep(RawBufferOffset::root(String::new(), 0), source, indices) else { return false };
+        let (Ok(at), Ok((size, _))) = (u64::try_from(raw.const_off), self.raw_type_size_align(source)) else { return false };
+        let mut members = Vec::new();
+        !raw.unmodelable && at < size
+            && self.collect_range_leaves(source, 0, at, at + 1, &mut Vec::new(), &mut members, true) == Ok(true)
+            && members.is_empty()
+    }
+
+    /// Whether an index path of `source` reaches the same byte when it is walked through the type the variable has.
+    fn names_the_same_byte(&self, have: &LlType, source: &LlType, indices: &[TypedValue]) -> bool {
+        let at = |ty: &LlType, indices: &[TypedValue]| {
+            let raw = self.apply_raw_gep(RawBufferOffset::root(String::new(), 0), ty, indices).ok()?;
+            (!raw.unmodelable).then_some((raw.const_off, raw.dyn_terms))
+        };
+        // a zero at the end only spells the first member of what is reached
+        let zeros = indices.iter().rev().take_while(|index| const_index(Some(index)) == Some(0)).count();
+        if zeros == indices.len() {
+            return true;
+        }
+        let want = at(source, indices);
+        want.is_some() && (0..=zeros).find_map(|n| at(have, &indices[..indices.len() - n])) == want
+    }
+
     pub(in crate::native::emitter) fn reinterpreted_workgroup_aggregate_indices(
         &mut self,
         base_ty: &LlType,
@@ -1751,7 +2157,7 @@ impl Emitter {
         if base_storage != StorageClass::Workgroup || base_is_param || indices.is_empty() {
             return Ok(false);
         }
-        if !matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_)) {
+        if !matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_)) {
             return Ok(false);
         }
         let Some(base_pointee) = base_pointee else {
@@ -1897,8 +2303,10 @@ impl Emitter {
                 return Ok(None);
             };
             match cur {
-                LlType::Struct(fields) => {
-                    let (member_offset, member_ty) = self.raw_struct_member(&fields, index)?;
+                LlType::Struct(ref fields) | LlType::PackedStruct(ref fields) => {
+                    let (member_offset, member_ty) = self.raw_struct_member_layout(
+                        fields, index, matches!(cur, LlType::PackedStruct(_)),
+                    )?;
                     offset += member_offset;
                     cur = member_ty;
                 }
@@ -1949,7 +2357,10 @@ impl Emitter {
             return Ok(false);
         }
 
-        let scaled = self.scale_gep_index(&indices[0], *lanes, name, instructions)?;
+        // A three-lane AIR vector normally occupies four scalar slots.
+        let stride = self.raw_type_size_align(source_ty)?.0;
+        let unit = self.raw_type_size_align(elem)?.0;
+        let scaled = self.buffer_element_index(name, &indices[0], stride, unit, instructions)?;
         let (access_base, access_indices, root) =
             if let Some(prev) = provenance.filter(|prev| types_compatible(&prev.source_ty, elem)) {
                 let mut combined = prev.indices.clone();

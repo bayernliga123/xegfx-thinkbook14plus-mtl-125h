@@ -49,6 +49,16 @@ pub(in crate::passes) fn allocate_static_sampler_binding(
     (layout.samplers.start..layout.samplers.end).find(|binding| !occupied.contains(binding))
 }
 
+/// The sampler added to `read()` a cube takes the last free slot: the driver keeps a nearest sampler
+/// that sees every mip level there, and no Metal sampler index reaches it.
+pub(in crate::passes) fn allocate_read_sampler_binding(
+    module: &Module,
+    layout: DescriptorLayout,
+) -> Option<u32> {
+    let occupied = crate::spirv_module::descriptor_bindings_in_set(module, layout.set);
+    (layout.samplers.start..layout.samplers.end).rfind(|binding| !occupied.contains(binding))
+}
+
 pub(in crate::passes) fn allocate_default_texture_binding(
     module: &Module,
     layout: DescriptorLayout,
@@ -214,7 +224,7 @@ pub(in crate::passes) fn validate_descriptor_binding_classes_with_ray_table(
         definitions: &HashMap<Word, &Instruction>,
         ty: Word,
         storage: Option<StorageClass>,
-    ) -> Option<DescriptorClass> {
+    ) -> Option<(DescriptorClass, bool)> {
         let definition = definitions.get(&ty)?;
         match definition.class.opcode {
             Op::TypePointer => {
@@ -230,35 +240,40 @@ pub(in crate::passes) fn validate_descriptor_binding_classes_with_ray_table(
                 let Operand::IdRef(element) = definition.operands.first()? else {
                     return None;
                 };
-                classify(definitions, *element, storage)
+                let (class, _) = classify(definitions, *element, storage)?;
+                Some((class, true))
             }
-            Op::TypeSampler => Some(DescriptorClass::Sampler),
-            Op::TypeSampledImage => Some(DescriptorClass::CombinedImageSampler),
+            Op::TypeSampler => Some((DescriptorClass::Sampler, false)),
+            Op::TypeSampledImage => Some((DescriptorClass::CombinedImageSampler, false)),
             Op::TypeImage => {
                 let dimension = definition.operands.get(1);
                 let storage = definition.operands.get(5) == Some(&Operand::LiteralBit32(2));
-                if dimension == Some(&Operand::Dim(spirv::Dim::DimSubpassData)) {
-                    Some(DescriptorClass::InputAttachment)
+                let class = if dimension == Some(&Operand::Dim(spirv::Dim::DimSubpassData)) {
+                    DescriptorClass::InputAttachment
                 } else if dimension == Some(&Operand::Dim(spirv::Dim::DimBuffer)) && storage {
-                    Some(DescriptorClass::StorageTexelBuffer)
+                    DescriptorClass::StorageTexelBuffer
                 } else if dimension == Some(&Operand::Dim(spirv::Dim::DimBuffer)) {
-                    Some(DescriptorClass::UniformTexelBuffer)
+                    DescriptorClass::UniformTexelBuffer
                 } else if storage {
-                    Some(DescriptorClass::StorageImage)
+                    DescriptorClass::StorageImage
                 } else {
-                    Some(DescriptorClass::SampledImage)
-                }
+                    DescriptorClass::SampledImage
+                };
+                Some((class, false))
             }
-            Op::TypeAccelerationStructureKHR => Some(DescriptorClass::AccelerationStructure),
+            Op::TypeAccelerationStructureKHR => Some((DescriptorClass::AccelerationStructure, false)),
             _ if storage == Some(StorageClass::StorageBuffer) => {
-                Some(DescriptorClass::StorageBuffer)
+                Some((DescriptorClass::StorageBuffer, false))
             }
-            _ if storage == Some(StorageClass::Uniform) => Some(DescriptorClass::UniformBuffer),
+            _ if storage == Some(StorageClass::Uniform) => {
+                Some((DescriptorClass::UniformBuffer, false))
+            }
             _ => None,
         }
     }
 
-    let mut occupied = std::collections::BTreeMap::<(u32, u32), (Word, DescriptorClass)>::new();
+    let mut occupied =
+        std::collections::BTreeMap::<(u32, u32), (Word, DescriptorClass, bool)>::new();
     for variable in module
         .types_global_values
         .iter()
@@ -274,7 +289,7 @@ pub(in crate::passes) fn validate_descriptor_binding_classes_with_ray_table(
             .get(&id)
             .copied()
             .ok_or_else(|| format!("descriptor variable {} has no descriptor set", label(id)))?;
-        let class = variable
+        let (class, is_array) = variable
             .result_type
             .and_then(|ty| classify(&definitions, ty, None))
             .ok_or_else(|| {
@@ -317,11 +332,19 @@ pub(in crate::passes) fn validate_descriptor_binding_classes_with_ray_table(
                 label(id)
             ));
         }
-        if let Some((previous, previous_class)) = occupied.insert((set, binding), (id, class)) {
-            if previous_class != class {
+        if let Some((previous, previous_class, previous_array)) =
+            occupied.insert((set, binding), (id, class, is_array))
+        {
+            // The driver backs binding 480 as an array whose first element is texture slot 0, so one
+            // storage image there may be declared alone and as an array. Texel buffers have no such copy.
+            let aliased = class == DescriptorClass::StorageImage;
+            if previous_class != class || (previous_array != is_array && !aliased) {
                 return Err(format!(
-                    "descriptor set {set} binding {binding} is shared by {} ({previous_class:?}) and {} ({class:?})",
-                    label(previous), label(id)
+                    "descriptor set {set} binding {binding} is shared by {} ({previous_class:?}{}) and {} ({class:?}{})",
+                    label(previous),
+                    if previous_array { " array" } else { "" },
+                    label(id),
+                    if is_array { " array" } else { "" },
                 ));
             }
         }
@@ -456,6 +479,84 @@ mod tests {
             let error = validate_descriptor_binding_classes(&module, layout)
                 .expect_err("image and texel-buffer descriptors cannot alias");
             assert!(error.contains("is shared by"), "{error}");
+        }
+    }
+
+    #[test]
+    fn descriptor_collision_oracle_lets_only_images_share_scalar_and_array() {
+        for dim in [spirv::Dim::DimBuffer, spirv::Dim::Dim2D] {
+            let mut module = Module::new();
+            image_variable(&mut module, 1, dim, true);
+            let scalar = 102;
+            let image = 202;
+            let uint_ty = 402;
+            let len_id = 502;
+            let array_ty = 602;
+            let pointer = 302;
+            module.types_global_values.push(type_inst(
+                Op::TypeFloat,
+                scalar,
+                vec![Operand::LiteralBit32(32)],
+            ));
+            module.types_global_values.push(type_inst(
+                Op::TypeImage,
+                image,
+                vec![
+                    Operand::IdRef(scalar),
+                    Operand::Dim(dim),
+                    Operand::LiteralBit32(0),
+                    Operand::LiteralBit32(0),
+                    Operand::LiteralBit32(0),
+                    Operand::LiteralBit32(2),
+                    Operand::ImageFormat(spirv::ImageFormat::Unknown),
+                ],
+            ));
+            module.types_global_values.push(type_inst(
+                Op::TypeInt,
+                uint_ty,
+                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+            ));
+            module.types_global_values.push(Instruction::new(
+                Op::Constant,
+                Some(uint_ty),
+                Some(len_id),
+                vec![Operand::LiteralBit32(6)],
+            ));
+            module.types_global_values.push(type_inst(
+                Op::TypeArray,
+                array_ty,
+                vec![Operand::IdRef(image), Operand::IdRef(len_id)],
+            ));
+            module.types_global_values.push(type_inst(
+                Op::TypePointer,
+                pointer,
+                vec![
+                    Operand::StorageClass(StorageClass::UniformConstant),
+                    Operand::IdRef(array_ty),
+                ],
+            ));
+            module.types_global_values.push(Instruction::new(
+                Op::Variable,
+                Some(pointer),
+                Some(2),
+                vec![Operand::StorageClass(StorageClass::UniformConstant)],
+            ));
+            let layout = DescriptorLayout::default();
+            let binding = layout.storage_textures.start;
+            decorate_binding(&mut module, 1, layout.set, binding);
+            decorate_binding(&mut module, 2, layout.set, binding);
+
+            let result = validate_descriptor_binding_classes(&module, layout);
+            if dim == spirv::Dim::Dim2D {
+                result.expect("one storage image, alone and as an array");
+                continue;
+            }
+            let error = result
+                .expect_err("scalar and array descriptors cannot share binding 480");
+            assert!(
+                error.contains("is shared by") && error.contains("array"),
+                "{error}"
+            );
         }
     }
 }

@@ -68,6 +68,11 @@ pub(in crate::native) fn structured_plan_inner6(
 pub(in crate::native) fn structured_plan_construct_tree(
     blocks: &[BodyBlock],
 ) -> Option<StructuredPlan> {
+    structured_plan_construct_tree_any(blocks)
+        .filter(|plan| keeps_convergence(blocks, &plan.blocks, &plan.loop_merges))
+}
+
+fn structured_plan_construct_tree_any(blocks: &[BodyBlock]) -> Option<StructuredPlan> {
     let _plan_cache = super::plan_cache::Scope::enter();
     if let Some(plan) =
         structured_plan_inner7(blocks, false, false, false, true, false, false, true)

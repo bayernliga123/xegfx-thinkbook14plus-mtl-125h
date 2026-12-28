@@ -1,5 +1,24 @@
 use super::*;
 
+fn binary_int_op_name(op: Op) -> &'static str {
+    match op {
+        Op::IAdd => "add",
+        Op::ISub => "sub",
+        Op::IMul => "mul",
+        Op::UDiv => "udiv",
+        Op::UMod => "urem",
+        Op::SDiv => "sdiv",
+        Op::SRem => "srem",
+        Op::ShiftLeftLogical => "shl",
+        Op::ShiftRightLogical => "lshr",
+        Op::ShiftRightArithmetic => "ashr",
+        Op::BitwiseAnd => "and",
+        Op::BitwiseOr => "or",
+        Op::BitwiseXor => "xor",
+        _ => "integer arithmetic",
+    }
+}
+
 impl Emitter {
     pub(in crate::native::emitter) fn emit_binary_float_op_resolved(
         &mut self,
@@ -108,8 +127,50 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let result_ty = self.resolve_type(&lhs.ty)?;
-        if op == Op::IAdd {
-            self.extend_symbolic_buffer_address(&name, &lhs, &rhs);
+        if op == Op::ISub && [&lhs.value, &rhs.value].into_iter().any(|v| {
+            matches!(v, LlValue::Local(local) if self.table_ptrtoints.contains_key(local))
+        }) {
+            return self.emit_table_difference(name, &lhs.value, &rhs.value, instructions);
+        }
+        let lhs_sym = self.symbolic_buffer_address_for_value(&lhs.value).cloned();
+        let rhs_sym = self.symbolic_buffer_address_for_value(&rhs.value).cloned();
+        match (op, lhs_sym, rhs_sym) {
+            (_, None, None) => {}
+            (Op::IAdd, Some(_), None) | (Op::IAdd, None, Some(_)) => {
+                self.extend_symbolic_buffer_address(&name, &lhs, &rhs);
+            }
+            (Op::ISub, Some(lhs_raw), Some(rhs_raw)) => {
+                if !lhs_raw.unmodelable
+                    && !rhs_raw.unmodelable
+                    && lhs_raw.root == rhs_raw.root
+                    && lhs_raw.addrspace == rhs_raw.addrspace
+                {
+                    let result_type = self.type_id(&result_ty)?;
+                    let result = self.result_id(&name, &result_ty)?;
+                    let lhs_id =
+                        self.materialize_symbolic_byte_offset(&lhs_raw, &result_ty, instructions)?;
+                    let rhs_id =
+                        self.materialize_symbolic_byte_offset(&rhs_raw, &result_ty, instructions)?;
+                    instructions.push(Self::inst(
+                        Op::ISub,
+                        Some(result_type),
+                        Some(result),
+                        vec![Operand::IdRef(lhs_id), Operand::IdRef(rhs_id)],
+                    ));
+                    self.record_int_alignment(&name, &result_ty, 1);
+                    return Ok(());
+                }
+                return Err(format!(
+                    "native emitter: sub ({name}) of symbolic buffer addresses from different or unmodelable buffers (`{}` vs `{}`) is unsupported without device addresses",
+                    lhs_raw.root, rhs_raw.root
+                ));
+            }
+            (op, _, _) => {
+                return Err(format!(
+                    "native emitter: {} ({name}) cannot read a symbolic buffer address placeholder without a device address",
+                    binary_int_op_name(op)
+                ));
+            }
         }
         let int_alignment = match op {
             Op::IAdd | Op::ISub => add_int_alignment(
@@ -191,6 +252,11 @@ impl Emitter {
         let lhs_id = self.value_id_in(&lhs.value, &lhs.ty, instructions)?;
         let rhs_id = self.value_id_in(&rhs.value, &rhs.ty, instructions)?;
         if let Some(bits) = nonstandard_scalar_int_bits(&result_ty) {
+            let lhs_id = if op == Op::ShiftRightArithmetic {
+                self.signed_operand(lhs_id, &result_ty, instructions)?
+            } else {
+                lhs_id
+            };
             let tmp = self.fresh();
             instructions.push(Self::inst(
                 op,
@@ -227,10 +293,21 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let result_ty = self.resolve_type(&lhs.ty)?;
+        if self.symbolic_buffer_address_for_value(&lhs.value).is_some()
+            || self.symbolic_buffer_address_for_value(&rhs.value).is_some()
+        {
+            return Err(format!(
+                "native emitter: {} ({name}) cannot read a symbolic buffer address placeholder without a device address",
+                binary_int_op_name(op)
+            ));
+        }
         if !is_integer_type(&result_ty) {
             return Err(format!(
                 "native emitter: {op:?} currently supports scalar/vector integer types, got {result_ty:?}"
             ));
+        }
+        if nonstandard_scalar_int_bits(&result_ty).is_some() {
+            return Err(format!("native emitter: {op:?} on {result_ty:?} is unsupported"));
         }
         let signed_type = self.signed_int_type_id(&result_ty)?;
         let canonical_type = self.type_id(&result_ty)?;

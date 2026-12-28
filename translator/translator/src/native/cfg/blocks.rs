@@ -52,19 +52,19 @@ pub(in crate::native) fn split_body_blocks<S: AsRef<str>>(
 
 pub(in crate::native) fn split_source_body_blocks(
     lines: &[&str],
-    entry_name: String,
+    entry_name: &str,
     named_types: &HashMap<String, LlType>,
     air_fast_math_enable: bool,
 ) -> Result<Vec<BodyBlock>, String> {
     use std::borrow::Cow;
 
     let mut blocks = Vec::new();
-    let mut cur_name = entry_name;
+    let mut cur_name = Cow::Borrowed(entry_name);
     let mut cur_lines: Vec<Cow<'_, str>> = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        let raw = lines[index];
-        let trimmed = strip_comment(raw).trim();
+        let raw = lines[index].trim();
+        let trimmed = strip_comment(raw).trim_end();
         if trimmed.is_empty() {
             index += 1;
             continue;
@@ -79,12 +79,12 @@ pub(in crate::native) fn split_source_body_blocks(
                 )
                 .map(Into::into);
                 blocks.push(BodyBlock {
-                    name: cur_name,
+                    name: cur_name.into_owned(),
                     role: BlockRole::Normal,
                     typed,
                 });
             }
-            cur_name = format!("%{label}");
+            cur_name = Cow::Owned(format!("%{label}"));
             cur_lines.clear();
             index += 1;
             continue;
@@ -106,7 +106,7 @@ pub(in crate::native) fn split_source_body_blocks(
     )
     .map(Into::into);
     blocks.push(BodyBlock {
-        name: cur_name,
+        name: cur_name.into_owned(),
         role: BlockRole::Normal,
         typed,
     });
@@ -2006,7 +2006,9 @@ fn normalize_one_switch_bypass_merge(
             };
             let merge_name = &blocks[merge_idx].name;
             let intermediate_exit = unconditional_branch_target(Some(&blocks[inter_idx]));
-            if intermediate_exit.as_deref() != Some(merge_name.as_str()) {
+            if intermediate_exit.as_deref() != Some(merge_name.as_str())
+                || !only_hands_phis_to(blocks, &blocks[inter_idx], merge_name)
+            {
                 continue;
             }
             candidate_match = Some((
@@ -2036,6 +2038,44 @@ fn normalize_one_switch_bypass_merge(
         }
     }
     false
+}
+
+/// Whether a block can also run on edges that bypass it: it computes nothing, and each of its phis is read by one phi of `merge` only.
+fn only_hands_phis_to(blocks: &[BodyBlock], block: &BodyBlock, merge: &str) -> bool {
+    let Some(typed) = &block.typed else {
+        return false;
+    };
+    let mut readers: HashMap<&str, usize> = HashMap::default();
+    for inst in &typed.insts {
+        match &inst.result {
+            Some(result) if inst.is_phi() => {
+                readers.insert(result, 0);
+            }
+            _ if inst
+                .void_call_line()
+                .as_deref()
+                .is_some_and(crate::native::parse::is_ignored_call_line) => {}
+            _ => return false,
+        }
+    }
+    let mut only_merge_phis = true;
+    for reader in blocks {
+        let Some(typed) = &reader.typed else {
+            return false;
+        };
+        for inst in &typed.insts {
+            inst.visit_uses(|name| {
+                if let Some(count) = readers.get_mut(name) {
+                    *count += 1;
+                    only_merge_phis &= inst.is_phi() && reader.name == merge;
+                }
+            });
+        }
+        only_merge_phis &= !super::structured_emit::terminator_uses(typed)
+            .iter()
+            .any(|name| readers.contains_key(name.as_str()));
+    }
+    only_merge_phis && readers.values().all(|&count| count == 1)
 }
 
 fn rewrite_switch_bypass_merge(

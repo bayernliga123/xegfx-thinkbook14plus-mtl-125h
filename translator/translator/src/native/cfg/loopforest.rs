@@ -1,4 +1,4 @@
-use super::blocks::{block_successors, visit_block_successors};
+use super::blocks::visit_block_successors;
 use super::graph::{Cfg, Dominators};
 use super::BodyBlock;
 use crate::fxhash::{HashMap, HashSet};
@@ -648,11 +648,14 @@ fn selection_merges_from_pidom(
         if loop_headers.contains(b.name.as_str()) {
             continue;
         }
-        let distinct: HashSet<String> = block_successors(b)
-            .into_iter()
-            .filter(|successor| block_names.contains(successor.as_str()))
-            .collect();
-        if distinct.len() < 2 {
+        let mut first: Option<&str> = None;
+        let mut has_two_distinct = false;
+        visit_block_successors(b, |successor| {
+            if block_names.contains(successor) {
+                has_two_distinct |= *first.get_or_insert(successor) != successor;
+            }
+        });
+        if !has_two_distinct {
             continue;
         }
         if let Some(merge) = pidom.get(&b.name) {

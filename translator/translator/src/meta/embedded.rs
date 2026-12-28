@@ -27,6 +27,7 @@ pub struct EmbeddedTexture {
     pub argument_index: u32,
     pub dim: Dim,
     pub arrayed: bool,
+    pub multisampled: bool,
     pub comp: ImageComp,
     pub storage_format: Option<TextureFormat>,
     pub array_length: Option<u32>,
@@ -109,11 +110,10 @@ pub(super) fn detect_embedded_samplers(
 }
 
 pub(super) fn body_uses_texture_intrinsic(ll: &str) -> bool {
-    ll.contains("@air.sample_")
-        || ll.contains("@air.gather_")
-        || ll.contains("@air.read_texture")
-        || ll.contains("@air.write_texture")
-        || ll.contains("@air.write_imageblock_slice_to_texture")
+    ll.lines()
+        .filter(|line| line.contains("air."))
+        .flat_map(crate::air_intrinsics::direct_callees)
+        .any(|name| crate::air_intrinsics::needs_texture_image(&name))
 }
 
 pub(super) fn detect_embedded_textures(
@@ -139,12 +139,14 @@ pub(super) fn detect_embedded_textures(
                 argument_index: member.argument_index(tex_node),
                 dim: shape.dimension.to_spirv_dim(),
                 arrayed: shape.arrayed,
+                multisampled: shape.multisampled,
                 comp: shape.component.to_image_comp(),
                 storage_format: shape.storage_format,
                 array_length: shape.array_length,
                 synthetic_texture_index: next_k,
             });
-            next_k += 1;
+            // a written array takes a slot for each element; a read one goes through the heap
+            next_k += shape.array_length.filter(|_| shape.storage_format.is_some()).unwrap_or(1).max(1);
         }
     }
     out
@@ -384,6 +386,16 @@ fn collect_argument_members(
 mod tests {
     use super::*;
     use crate::meta::TextureFormat;
+
+    #[test]
+    fn depth_read_alone_needs_an_image() {
+        assert!(body_uses_texture_intrinsic(
+            "%r = call { float, i8 } @air.read_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) %s, ...)"
+        ));
+        assert!(!body_uses_texture_intrinsic(
+            "declare float @air.read_depth_2d.f32(...)\n%r = call i1 @air.is_null_texture_2d(ptr addrspace(1) %t)"
+        ));
+    }
 
     #[test]
     fn embedded_texture_use_gate_includes_sampling_and_gathering() {

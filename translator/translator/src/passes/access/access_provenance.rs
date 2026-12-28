@@ -15,10 +15,306 @@ pub(in crate::passes) struct LocalPointerFieldKey {
     pub(in crate::passes) indices: Vec<u32>,
 }
 
-pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, entry_idx: usize) {
+pub(in crate::passes) fn analyze_sidecar_local_pointer_slots(
+    ctx: &Ctx,
+    entry_idx: usize,
+    queries: &HashMap<Word, crate::slot_reaching::SpirvSlotQuery>,
+) -> crate::slot_reaching::SlotReachingAnalysis<Word> {
+    analyze_sidecar_local_pointer_slots_with_reemit(ctx, entry_idx, queries, |_| false)
+}
+
+fn analyze_sidecar_local_pointer_slots_with_reemit(
+    ctx: &Ctx,
+    entry_idx: usize,
+    queries: &HashMap<Word, crate::slot_reaching::SpirvSlotQuery>,
+    can_reemit_load: impl Fn(Word) -> bool,
+) -> crate::slot_reaching::SlotReachingAnalysis<Word> {
     let store_markers = local_pointer_field_store_markers(ctx);
     let store_sources = local_pointer_field_store_sources(ctx);
     let store_keys = local_pointer_field_store_keys(ctx);
+    crate::slot_reaching::analyze_spirv_function_slots_with_reemit(
+        &ctx.module.functions[entry_idx],
+        |operand| access_index_u32(ctx, operand),
+        |_ptr, value, exact| {
+            let (root, indices) = exact?;
+            let direct_key = LocalPointerFieldKey {
+                root: *root,
+                indices: indices.clone(),
+            };
+            if let Some(source) =
+                keyed_store_source(&store_sources, &store_markers, value, &direct_key)
+            {
+                return Some(((direct_key.root, direct_key.indices), *source));
+            }
+            if indices.is_empty() {
+                if let Some(key) = store_keys.get(&value).filter(|key| key.root == *root) {
+                    if let Some(source) =
+                        keyed_store_source(&store_sources, &store_markers, value, key)
+                    {
+                        return Some(((key.root, key.indices.clone()), *source));
+                    }
+                }
+            }
+            None
+        },
+        queries,
+        can_reemit_load,
+    )
+}
+
+fn plain_load_pointer(inst: &Instruction) -> Option<Word> {
+    if inst.class.opcode != Op::Load || inst.result_type.is_none() {
+        return None;
+    }
+    match inst.operands.as_slice() {
+        [Operand::IdRef(ptr)] => Some(*ptr),
+        [Operand::IdRef(ptr), Operand::MemoryAccess(access), Operand::LiteralBit32(_)]
+            if *access == spirv::MemoryAccess::ALIGNED =>
+        {
+            Some(*ptr)
+        }
+        _ => None,
+    }
+}
+
+fn unwritten_global_variables(ctx: &Ctx) -> HashSet<Word> {
+    let mut globals: HashMap<Word, Option<StorageClass>> = HashMap::default();
+    for inst in ctx
+        .module
+        .types_global_values
+        .iter()
+        .chain(ctx.new_globals.iter())
+    {
+        if inst.class.opcode == Op::Variable {
+            if let Some(id) = inst.result_id {
+                let storage = match inst.operands.first() {
+                    Some(Operand::StorageClass(sc)) => Some(*sc),
+                    _ => None,
+                };
+                if storage != Some(StorageClass::Function) {
+                    globals.insert(id, storage);
+                }
+            }
+        }
+    }
+    if globals.is_empty() {
+        return HashSet::default();
+    }
+
+    let mut written: HashSet<Word> = HashSet::default();
+    for func in &ctx.module.functions {
+        let mut derived: HashMap<Word, Vec<Word>> = HashMap::default();
+        for &g in globals.keys() {
+            derived.insert(g, vec![g]);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in &func.blocks {
+                for inst in &block.instructions {
+                    let Some(result) = inst.result_id else {
+                        continue;
+                    };
+                    let mut roots = Vec::new();
+                    let mut collect = |id: Word| {
+                        if let Some(src_roots) = derived.get(&id) {
+                            for &r in src_roots {
+                                if !roots.contains(&r) {
+                                    roots.push(r);
+                                }
+                            }
+                        }
+                    };
+                    match inst.class.opcode {
+                        Op::AccessChain
+                        | Op::InBoundsAccessChain
+                        | Op::PtrAccessChain
+                        | Op::InBoundsPtrAccessChain
+                        | Op::CopyObject
+                        | Op::Bitcast => {
+                            if let Some(Operand::IdRef(base)) = inst.operands.first() {
+                                collect(*base);
+                            }
+                        }
+                        Op::Select => {
+                            for idx in [1usize, 2usize] {
+                                if let Some(Operand::IdRef(arm)) = inst.operands.get(idx) {
+                                    collect(*arm);
+                                }
+                            }
+                        }
+                        Op::Phi => {
+                            let mut idx = 0usize;
+                            while idx < inst.operands.len() {
+                                if let Some(Operand::IdRef(val)) = inst.operands.get(idx) {
+                                    collect(*val);
+                                }
+                                idx += 2;
+                            }
+                        }
+                        _ => continue,
+                    }
+                    if !roots.is_empty() {
+                        roots.sort_unstable();
+                        if derived.get(&result) != Some(&roots) {
+                            derived.insert(result, roots);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if matches!(
+                    inst.class.opcode,
+                    Op::Load
+                        | Op::AccessChain
+                        | Op::InBoundsAccessChain
+                        | Op::PtrAccessChain
+                        | Op::InBoundsPtrAccessChain
+                        | Op::CopyObject
+                        | Op::Bitcast
+                        | Op::Select
+                        | Op::Phi
+                ) {
+                    continue;
+                }
+                for op in &inst.operands {
+                    if let Operand::IdRef(id) = op {
+                        if let Some(roots) = derived.get(id) {
+                            for &root in roots {
+                                written.insert(root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    globals
+        .into_iter()
+        .filter_map(|(id, storage)| {
+            // UniformConstant bindings are read-only descriptor handles in SPIR-V.
+            (storage == Some(StorageClass::UniformConstant) || !written.contains(&id))
+                .then_some(id)
+        })
+        .collect()
+}
+
+fn reemittable_unwritten_global_loads(
+    ctx: &Ctx,
+    entry_idx: usize,
+) -> HashMap<Word, Instruction> {
+    let unwritten = unwritten_global_variables(ctx);
+    if unwritten.is_empty() {
+        return HashMap::default();
+    }
+    let mut loads = HashMap::default();
+    for block in &ctx.module.functions[entry_idx].blocks {
+        for inst in &block.instructions {
+            let Some(result) = inst.result_id else {
+                continue;
+            };
+            if let Some(ptr) = plain_load_pointer(inst) {
+                if unwritten.contains(&ptr) {
+                    loads.insert(result, inst.clone());
+                }
+            }
+        }
+    }
+    loads
+}
+
+fn copy_reemitted_handle_metadata(ctx: &mut Ctx, source: Word, reloaded: Word) {
+    if let Some(dims) = ctx.image_dims.get(&source).copied() {
+        ctx.image_dims.insert(reloaded, dims);
+    }
+    if let Some(comp) = ctx.image_comp.get(&source).copied() {
+        ctx.image_comp.insert(reloaded, comp);
+    }
+    if ctx.image_multisampled.contains(&source) {
+        ctx.image_multisampled.insert(reloaded);
+    }
+    if ctx.image_storage.contains(&source) {
+        ctx.image_storage.insert(reloaded);
+    }
+    if ctx.image_write_only.contains(&source) {
+        ctx.image_write_only.insert(reloaded);
+    }
+    if let Some(slot) = ctx.heap_image_slots.get(&source).copied() {
+        ctx.heap_image_slots.insert(reloaded, slot);
+    }
+    if ctx.null_image_values.contains(&source) {
+        ctx.null_image_values.insert(reloaded);
+    }
+    if let Some(state) = ctx.runtime_storage_image_values.get(&source).copied() {
+        ctx.runtime_storage_image_values.insert(reloaded, state);
+    }
+    if ctx.read_sampler_values.contains(&source) {
+        ctx.read_sampler_values.insert(reloaded);
+    }
+    if ctx.variant_absent_texture_values.contains(&source) {
+        ctx.variant_absent_texture_values.insert(reloaded);
+    }
+    if let Some(state) = ctx.sampler_states.get(&source).copied() {
+        ctx.sampler_states.insert(reloaded, state);
+    }
+    if ctx.specialized_runtime_sampler_values.contains(&source) {
+        ctx.specialized_runtime_sampler_values.insert(reloaded);
+    }
+    if ctx.ambiguous_sampler_states.contains(&source) {
+        ctx.ambiguous_sampler_states.insert(reloaded);
+    }
+}
+
+/// A texture chosen at run time has no recorded shape, and the call lowering reads one without a shape as a sampled 2D
+/// float image. Give the choice the facts its arms share. A choice between one image and itself is that image.
+pub(in crate::passes) fn describe_selected_images(ctx: &mut Ctx, entry_idx: usize) {
+    let selects = ctx.module.functions[entry_idx].blocks.iter().flat_map(|block| &block.instructions)
+        .filter_map(|inst| match (inst.class.opcode, inst.result_id, inst.operands.as_slice()) {
+            (Op::Select, Some(result), [_, Operand::IdRef(yes), Operand::IdRef(no)]) => Some((result, *yes, *no)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut same = HashMap::<Word, Word>::default();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(result, yes, no) in &selects {
+            if same.contains_key(&result) || ctx.image_dims.contains_key(&result) {
+                continue;
+            }
+            let [yes, no] = [yes, no].map(|arm| same.get(&arm).copied().unwrap_or(arm));
+            let facts = |id: Word| Some((
+                ctx.image_dims.get(&id).copied()?, ctx.image_comp.get(&id).copied()?,
+                ctx.image_multisampled.contains(&id), ctx.image_storage.contains(&id),
+            ));
+            let Some((dims, comp, multisampled, storage)) = facts(yes) else { continue };
+            if yes == no {
+                same.insert(result, yes);
+            } else if !storage && facts(no) == Some((dims, comp, multisampled, storage)) {
+                ctx.image_dims.insert(result, dims);
+                ctx.image_comp.insert(result, comp);
+                if multisampled {
+                    ctx.image_multisampled.insert(result);
+                }
+            } else {
+                continue;
+            }
+            changed = true;
+        }
+    }
+    for &(result, ..) in &selects {
+        if let Some(&image) = same.get(&result) {
+            replace_id_in_function(&mut ctx.module.functions[entry_idx], result, image);
+        }
+    }
+}
+
+pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, entry_idx: usize) {
+    let store_markers = local_pointer_field_store_markers(ctx);
     let load_markers = local_pointer_field_load_markers(ctx);
     if store_markers.is_empty() || load_markers.is_empty() {
         return;
@@ -26,32 +322,16 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
     let type_defs = combined_type_defs(ctx, &HashMap::default());
 
     let mut access_keys: HashMap<Word, LocalPointerFieldKey> = HashMap::default();
-    let mut stored_fields: HashMap<LocalPointerFieldKey, Word> = HashMap::default();
-    for blk in &ctx.module.functions[entry_idx].blocks {
-        for inst in &blk.instructions {
+    let mut def_sites: HashMap<Word, (usize, usize)> = HashMap::default();
+    for (block_idx, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
+        for (inst_idx, inst) in blk.instructions.iter().enumerate() {
+            if let Some(result) = inst.result_id {
+                def_sites.insert(result, (block_idx, inst_idx));
+            }
             if let Some((result, key)) = local_pointer_field_access_key(ctx, &access_keys, inst) {
                 access_keys.insert(result, key);
             }
-            if inst.class.opcode != Op::Store {
-                continue;
-            }
-            let (Some(Operand::IdRef(ptr)), Some(Operand::IdRef(value))) =
-                (inst.operands.first(), inst.operands.get(1))
-            else {
-                continue;
-            };
-            let key = access_keys.get(ptr).or_else(|| store_keys.get(value));
-            let (Some(key), Some(source)) = (
-                key,
-                key.and_then(|key| keyed_store_source(&store_sources, &store_markers, *value, key)),
-            ) else {
-                continue;
-            };
-            stored_fields.insert(key.clone(), *source);
         }
-    }
-    if stored_fields.is_empty() {
-        return;
     }
 
     let value_types = function_value_types(ctx, entry_idx);
@@ -71,7 +351,8 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
             })
     };
 
-    let mut replacements = Vec::new();
+    let mut load_queries: HashMap<Word, crate::slot_reaching::SpirvSlotQuery> = HashMap::default();
+    let mut candidates = Vec::new();
     for blk in &ctx.module.functions[entry_idx].blocks {
         for inst in &blk.instructions {
             if !matches!(inst.class.opcode, Op::Load | Op::CopyObject | Op::Undef) {
@@ -107,15 +388,76 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
             } else {
                 marker_key.clone()
             };
-            let Some(source) = stored_fields.get(&key).copied() else {
-                continue;
-            };
-            if !is_handle(source) {
-                continue;
-            }
-            replacements.push((result, source));
+            load_queries.insert(
+                result,
+                crate::slot_reaching::SpirvSlotQuery::Const {
+                    root: key.root,
+                    slot: key.indices,
+                },
+            );
+            candidates.push(result);
         }
     }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let dominance =
+        crate::passes::spirv_cfg::BlockDominance::of(&ctx.module.functions[entry_idx].blocks);
+    let reemittable_loads = reemittable_unwritten_global_loads(ctx, entry_idx);
+    let analysis = analyze_sidecar_local_pointer_slots_with_reemit(
+        ctx,
+        entry_idx,
+        &load_queries,
+        |source| reemittable_loads.contains_key(&source),
+    );
+    let mut replacements = Vec::new();
+    let mut insertions: HashMap<(usize, usize), Instruction> = HashMap::default();
+    let mut reloaded_from: HashSet<Word> = HashSet::default();
+    for result in candidates {
+        let Some(crate::slot_reaching::SlotLoadResult::Unique(source)) =
+            analysis.loads.get(&(result as usize)).copied()
+        else {
+            continue;
+        };
+        if source == result || !is_handle(source) {
+            continue;
+        }
+        let Some(&use_site) = def_sites.get(&result) else {
+            continue;
+        };
+        let source_dominates = match def_sites.get(&source) {
+            Some(&(def_block, def_inst)) => {
+                if def_block == use_site.0 {
+                    def_inst < use_site.1
+                } else {
+                    dominance.dominates(def_block, use_site.0)
+                }
+            }
+            None => true,
+        };
+        if source_dominates {
+            replacements.push((result, source));
+        } else if let Some(load_inst) = reemittable_loads.get(&source) {
+            let reloaded = ctx.module.fresh_id();
+            let mut cloned = load_inst.clone();
+            cloned.result_id = Some(reloaded);
+            copy_reemitted_handle_metadata(ctx, source, reloaded);
+            insertions.insert(use_site, cloned);
+            reloaded_from.insert(result);
+            replacements.push((result, reloaded));
+        }
+    }
+    // A stored value can itself be a load that is replaced here (two slots swapped in a helper): name the value at the
+    // end of the chain, because the load in between keeps only its placeholder. Loads that name each other stay.
+    let direct: HashMap<Word, Word> = replacements.iter().copied().collect();
+    replacements.retain_mut(|(_, source)| {
+        for _ in 0..direct.len() {
+            let Some(next) = direct.get(source) else { return true };
+            *source = *next;
+        }
+        !direct.contains_key(source)
+    });
     // A load through the address that a replaced load produced (a texture or sampler read out of an element
     // of a by-value array whose element address a helper took from a local object) names that address as its
     // root. The address is an access chain with constant indices, and the resource passes recognise an array
@@ -136,12 +478,38 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
             fact.indices = indices;
         }
     }
+    if !reloaded_from.is_empty() {
+        ctx.emit_sidecar
+            .local_pointer_field_loads
+            .retain(|fact| !reloaded_from.contains(&fact.id));
+    }
     if !replacements.is_empty() {
-        let replacement_map = replacements.iter().copied().collect();
+        let replacement_map: HashMap<Word, Word> = replacements.iter().copied().collect();
+        // The fact says which slot this load reads. Renamed to the stored value, it would claim that the value itself
+        // was read from that slot, and the next run of this pass would replace it with the slot's earlier content.
+        ctx.emit_sidecar
+            .local_pointer_field_loads
+            .retain(|fact| !replacement_map.contains_key(&fact.id));
         ctx.emit_sidecar.remap_ids(&replacement_map);
         let func = &mut ctx.module.functions[entry_idx];
         for (from, to) in replacements {
             replace_id_in_function(func, from, to);
+        }
+        if !insertions.is_empty() {
+            for (block_idx, block) in func.blocks.iter_mut().enumerate() {
+                if !insertions.keys().any(|&(b, _)| b == block_idx) {
+                    continue;
+                }
+                let old = std::mem::take(&mut block.instructions);
+                let mut rebuilt = Vec::with_capacity(old.len() + 1);
+                for (inst_idx, inst) in old.into_iter().enumerate() {
+                    if let Some(reloaded) = insertions.remove(&(block_idx, inst_idx)) {
+                        rebuilt.push(reloaded);
+                    }
+                    rebuilt.push(inst);
+                }
+                block.instructions = rebuilt;
+            }
         }
     }
 }
@@ -225,7 +593,6 @@ pub(in crate::passes) fn recover_inlined_local_dynamic_pointer_fields(
 ) -> Result<(), String> {
     let mut facts = ctx.emit_sidecar.local_pointer_dynamic_field_loads.clone();
     let store_markers = local_pointer_field_store_markers(ctx);
-    let store_sources = local_pointer_field_store_sources(ctx);
     let store_keys = local_pointer_field_store_keys(ctx);
     let local_table_roots = store_keys
         .values()
@@ -236,7 +603,13 @@ pub(in crate::passes) fn recover_inlined_local_dynamic_pointer_fields(
     }
 
     let mut access_keys = HashMap::<Word, LocalPointerFieldKey>::default();
-    let mut stored_fields = HashMap::<LocalPointerFieldKey, Word>::default();
+    let mut store_depths = HashMap::<Word, HashSet<usize>>::default();
+    for fact in &ctx.emit_sidecar.local_pointer_field_stores {
+        store_depths
+            .entry(fact.root)
+            .or_default()
+            .insert(fact.indices.len());
+    }
     for inst in ctx.module.functions[entry_idx]
         .blocks
         .iter()
@@ -245,22 +618,16 @@ pub(in crate::passes) fn recover_inlined_local_dynamic_pointer_fields(
         if let Some((result, key)) = local_pointer_field_access_key(ctx, &access_keys, inst) {
             access_keys.insert(result, key);
         }
-        if inst.class.opcode != Op::Store {
-            continue;
+        if inst.class.opcode == Op::Store {
+            if let Some(Operand::IdRef(ptr)) = inst.operands.first() {
+                if let Some(key) = access_keys.get(ptr) {
+                    store_depths
+                        .entry(key.root)
+                        .or_default()
+                        .insert(key.indices.len());
+                }
+            }
         }
-        let (Some(Operand::IdRef(ptr)), Some(Operand::IdRef(value))) =
-            (inst.operands.first(), inst.operands.get(1))
-        else {
-            continue;
-        };
-        let key = access_keys.get(ptr).or_else(|| store_keys.get(value));
-        let (Some(key), Some(source)) = (
-            key,
-            key.and_then(|key| keyed_store_source(&store_sources, &store_markers, *value, key)),
-        ) else {
-            continue;
-        };
-        stored_fields.insert(key.clone(), *source);
     }
 
     let defs = ctx.module.functions[entry_idx]
@@ -340,10 +707,10 @@ pub(in crate::passes) fn recover_inlined_local_dynamic_pointer_fields(
         return Ok(());
     }
 
-    let mut replacements = HashMap::<Word, Vec<Instruction>>::default();
-    let mut pointer_roots = Vec::<(StorageClass, Word)>::new();
-    for fact in facts {
-        if replacements.contains_key(&fact.id) {
+    let mut load_queries = HashMap::<Word, crate::slot_reaching::SpirvSlotQuery>::default();
+    let mut query_shapes = HashMap::<Word, (usize, u32)>::default();
+    for fact in &facts {
+        if load_queries.contains_key(&fact.id) {
             continue;
         }
         let root = access_keys
@@ -353,7 +720,77 @@ pub(in crate::passes) fn recover_inlined_local_dynamic_pointer_fields(
                 root: fact.root,
                 indices: Vec::new(),
             });
-        let mut entries = dynamic_pointer_field_entries(&root, &fact, &stored_fields);
+        let direct_depth = root.indices.len() + fact.prefix.len() + 1 + fact.suffix.len();
+        let stepped_depth = root.indices.len() + fact.suffix.len();
+        let is_ptr_step = defs
+            .get(&fact.id)
+            .filter(|inst| inst.class.opcode == Op::Load)
+            .and_then(|inst| match inst.operands.first() {
+                Some(Operand::IdRef(ptr)) => defs.get(ptr),
+                _ => None,
+            })
+            .is_some_and(|access| {
+                matches!(
+                    access.class.opcode,
+                    Op::PtrAccessChain | Op::InBoundsPtrAccessChain
+                )
+            });
+        let use_stepped = fact.prefix.is_empty()
+            && !root.indices.is_empty()
+            && (is_ptr_step
+                || store_depths.get(&root.root).is_some_and(|depths| {
+                    depths.contains(&stepped_depth) && !depths.contains(&direct_depth)
+                }));
+        let (pattern, dyn_pos, base_offset) = if use_stepped {
+            let dyn_pos = root.indices.len() - 1;
+            let base_offset = root.indices[dyn_pos];
+            let mut pattern: Vec<Option<u32>> =
+                root.indices[..dyn_pos].iter().copied().map(Some).collect();
+            pattern.push(None);
+            pattern.extend(fact.suffix.iter().copied().map(Some));
+            (pattern, dyn_pos, base_offset)
+        } else {
+            let dyn_pos = root.indices.len() + fact.prefix.len();
+            let mut pattern: Vec<Option<u32>> =
+                root.indices.iter().copied().map(Some).collect();
+            pattern.extend(fact.prefix.iter().copied().map(Some));
+            pattern.push(None);
+            pattern.extend(fact.suffix.iter().copied().map(Some));
+            (pattern, dyn_pos, 0)
+        };
+        load_queries.insert(
+            fact.id,
+            crate::slot_reaching::SpirvSlotQuery::Dynamic {
+                root: root.root,
+                pattern,
+            },
+        );
+        query_shapes.insert(fact.id, (dyn_pos, base_offset));
+    }
+    let analysis = analyze_sidecar_local_pointer_slots(ctx, entry_idx, &load_queries);
+
+    let mut replacements = HashMap::<Word, Vec<Instruction>>::default();
+    let mut pointer_roots = Vec::<(StorageClass, Word)>::new();
+    for fact in facts {
+        if replacements.contains_key(&fact.id) {
+            continue;
+        }
+        let Some((dyn_pos, base_offset)) = query_shapes.get(&fact.id).copied() else {
+            continue;
+        };
+        let Some(crate::slot_reaching::DynamicLoadResult::Unique(slot_entries)) =
+            analysis.dynamic_loads.get(&(fact.id as usize))
+        else {
+            continue;
+        };
+        let mut entries = slot_entries
+            .iter()
+            .filter_map(|(slot, source)| {
+                let candidate = *slot.get(dyn_pos)?;
+                let entry = candidate.checked_sub(base_offset)?;
+                Some((entry, *source))
+            })
+            .collect::<Vec<_>>();
         entries.sort_unstable_by_key(|(index, _)| *index);
         entries.dedup_by_key(|(index, _)| *index);
         let Some((_, first)) = entries.first().copied() else {
@@ -530,6 +967,29 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
         }
     }
 
+    let mut load_queries = HashMap::<Word, crate::slot_reaching::SpirvSlotQuery>::default();
+    for block in &ctx.module.functions[entry_idx].blocks {
+        for inst in &block.instructions {
+            if inst.class.opcode != Op::Load {
+                continue;
+            }
+            let (Some(result), Some(Operand::IdRef(ptr))) = (inst.result_id, inst.operands.first())
+            else {
+                continue;
+            };
+            if let Some(key) = access_keys.get(ptr) {
+                load_queries.insert(
+                    result,
+                    crate::slot_reaching::SpirvSlotQuery::Const {
+                        root: key.root,
+                        slot: key.indices.clone(),
+                    },
+                );
+            }
+        }
+    }
+    let analysis = analyze_sidecar_local_pointer_slots(ctx, entry_idx, &load_queries);
+
     let mut replacements = Vec::<(Word, Word)>::new();
     for (block_index, block) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
         for (instruction_index, inst) in block.instructions.iter().enumerate() {
@@ -551,6 +1011,11 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
             };
             if (block_index == store_block && instruction_index <= store_instruction)
                 || (block_index != store_block && store_block != 0)
+            {
+                continue;
+            }
+            if analysis.loads.get(&(result as usize))
+                != Some(&crate::slot_reaching::SlotLoadResult::Unique(source))
             {
                 continue;
             }
@@ -606,45 +1071,6 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
         entry_idx,
         retired_load_pointers.into_iter().chain(local_table_roots),
     );
-}
-
-fn dynamic_pointer_field_entries(
-    root: &LocalPointerFieldKey,
-    fact: &crate::emit_sidecar::LocalPointerDynamicFieldLoad,
-    stored_fields: &HashMap<LocalPointerFieldKey, Word>,
-) -> Vec<(u32, Word)> {
-    let mut entries = Vec::new();
-    for (key, source) in stored_fields {
-        if key.root != root.root {
-            continue;
-        }
-
-        if key.indices.starts_with(&root.indices) {
-            let relative = &key.indices[root.indices.len()..];
-            if relative.len() == fact.prefix.len() + 1 + fact.suffix.len()
-                && relative.starts_with(&fact.prefix)
-                && relative[fact.prefix.len() + 1..] == fact.suffix
-            {
-                entries.push((relative[fact.prefix.len()], *source));
-                continue;
-            }
-        }
-
-        if fact.prefix.is_empty() && !root.indices.is_empty() {
-            let dynamic_position = root.indices.len() - 1;
-            if key.indices.len() == root.indices.len() + fact.suffix.len()
-                && key.indices[..dynamic_position] == root.indices[..dynamic_position]
-                && key.indices[root.indices.len()..] == fact.suffix
-            {
-                let base = root.indices[dynamic_position];
-                let candidate = key.indices[dynamic_position];
-                if let Some(entry) = candidate.checked_sub(base) {
-                    entries.push((entry, *source));
-                }
-            }
-        }
-    }
-    entries
 }
 
 fn local_pointer_field_store_sources(
@@ -828,6 +1254,11 @@ pub(in crate::passes) fn compose_derived_access_chains(ctx: &mut Ctx, entry_idx:
                                     if let Some(slot) = indices.last_mut() {
                                         *slot = composed;
                                     }
+                                    if composed != last && prev.op != Op::PtrAccessChain {
+                                        if let Some(&root_type) = value_types.get(&prev.root) {
+                                            carry_row_overflow(ctx, root_type, &mut indices, &mut pre);
+                                        }
+                                    }
                                     let mut ops = vec![Operand::IdRef(prev.root)];
                                     ops.extend(indices.iter().copied().map(Operand::IdRef));
                                     inst = Instruction::new(
@@ -854,6 +1285,97 @@ pub(in crate::passes) fn compose_derived_access_chains(ctx: &mut Ctx, entry_idx:
             new_insts.push(inst);
         }
         ctx.module.functions[entry_idx].blocks[bi].instructions = new_insts;
+    }
+}
+
+/// `p = &g[1][0]; p[i]` walks the whole variable in Metal, SPIR-V keeps the last index inside its row: move whole rows to
+/// the index of the array around it. Only the last index was changed, so an outer one is looked at only when it was too.
+pub(in crate::passes) fn carry_row_overflow(ctx: &mut Ctx, root_type: Word, indices: &mut [Word], pre: &mut Vec<Instruction>) {
+    let Some((storage, pointee)) = type_def_of(ctx, root_type).and_then(|def| match def.operands.as_slice() {
+        [Operand::StorageClass(storage), Operand::IdRef(pointee)] => Some((*storage, *pointee)),
+        _ => None,
+    }) else {
+        return;
+    };
+    if !matches!(storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
+        return;
+    }
+    // containers[i] is what indices[i] selects from
+    let mut containers = vec![pointee];
+    for &index in &indices[..indices.len() - 1] {
+        let Some(next) = walk_into_type(ctx, *containers.last().expect("has the root"), &[Operand::IdRef(index)]) else { return };
+        containers.push(next);
+    }
+    let length = |ctx: &Ctx, ty: Word| {
+        let def = type_def_of(ctx, ty)?;
+        match (def.class.opcode, def.operands.get(1)?) {
+            (Op::TypeArray, Operand::IdRef(len)) => const_u32(ctx, *len),
+            (Op::TypeVector, Operand::LiteralBit32(lanes)) => Some(if *lanes == 3 { 4 } else { *lanes }),
+            _ => None,
+        }
+    };
+    let wrapper = |ctx: &Ctx, ty: Word| type_def_of(ctx, ty)
+        .is_some_and(|def| def.class.opcode == Op::TypeStruct && def.operands.len() == 1);
+    // the type of indices[inner]; an index made here is not in the module yet
+    let mut made = None;
+    let mut inner = indices.len() - 1;
+    while inner > 0 {
+        let mut outer = inner - 1;
+        while outer > 0 && wrapper(ctx, containers[outer]) {
+            outer -= 1;
+        }
+        let around = indices[outer];
+        let (Some(row), Some(_), Some(ty), Some(have)) = (
+            length(ctx, containers[inner]).filter(|row| *row > 0),
+            array_element_type(ctx, containers[outer]),
+            made.or_else(|| value_result_type(ctx, indices[inner])),
+            value_result_type(ctx, around),
+        ) else {
+            return;
+        };
+        let row = i64::from(row);
+        let mut op = |ctx: &mut Ctx, op: Op, ty: Word, a: Word, b: Option<Word>| {
+            let result = ctx.module.fresh_id();
+            let operands = [Some(a), b].into_iter().flatten().map(Operand::IdRef).collect();
+            pre.push(Instruction::new(op, Some(ty), Some(result), operands));
+            result
+        };
+        let at = indices[inner];
+        let whole = if let Some(at) = signed_access_index(ctx, at) {
+            if (0..row).contains(&at) {
+                return;
+            }
+            indices[inner] = ctx.const_int_of(ty, at.rem_euclid(row));
+            ctx.const_int_of(ty, at.div_euclid(row))
+        } else if row & (row - 1) == 0 {
+            let (shift, mask) = (ctx.const_int_of(ty, i64::from(row.trailing_zeros())), ctx.const_int_of(ty, row - 1));
+            indices[inner] = op(ctx, Op::BitwiseAnd, ty, at, Some(mask));
+            op(ctx, Op::ShiftRightArithmetic, ty, at, Some(shift))
+        } else {
+            // A step back makes the index negative: divide it shifted up by whole rows.
+            let bias = (1 << 30) / row;
+            let (up, row, bias) = (ctx.const_int_of(ty, bias * row), ctx.const_int_of(ty, row), ctx.const_int_of(ty, bias));
+            let shifted = op(ctx, Op::IAdd, ty, at, Some(up));
+            indices[inner] = op(ctx, Op::UMod, ty, shifted, Some(row));
+            let whole = op(ctx, Op::UDiv, ty, shifted, Some(row));
+            op(ctx, Op::ISub, ty, whole, Some(bias))
+        };
+        made = Some(ty);
+        indices[outer] = match signed_access_index(ctx, around) {
+            Some(0) => whole,
+            Some(around) => {
+                let around = ctx.const_int_of(ty, around);
+                op(ctx, Op::IAdd, ty, whole, Some(around))
+            }
+            None => {
+                made = Some(have);
+                let same_width = direct_scalar_width(ctx, have) == direct_scalar_width(ctx, ty);
+                let convert = if same_width { Op::Bitcast } else { Op::SConvert };
+                let whole = if have == ty { whole } else { op(ctx, convert, have, whole, None) };
+                op(ctx, Op::IAdd, have, around, Some(whole))
+            }
+        };
+        inner = outer;
     }
 }
 
@@ -1089,16 +1611,19 @@ pub(in crate::passes) fn compose_access_index(
     if const_i64_value(ctx, offset) == Some(0) {
         return Some(base_index);
     }
-    match (
-        const_i64_value(ctx, base_index),
-        const_i64_value(ctx, offset),
-    ) {
-        (Some(a), Some(b)) => return Some(const_int_like(ctx, base_index, a + b)),
-        (_, Some(0)) => return Some(base_index),
-        _ => {}
-    }
     let base_ty = value_result_type(ctx, base_index)?;
     let offset_ty = value_result_type(ctx, offset)?;
+    if let (Some(a), Some(b)) = (
+        signed_access_index(ctx, base_index),
+        signed_access_index(ctx, offset),
+    ) {
+        let ty = if direct_scalar_width(ctx, base_ty)? >= direct_scalar_width(ctx, offset_ty)? {
+            base_ty
+        } else {
+            offset_ty
+        };
+        return Some(ctx.const_int_of(ty, a.wrapping_add(b)));
+    }
     if base_ty != offset_ty {
         return None;
     }

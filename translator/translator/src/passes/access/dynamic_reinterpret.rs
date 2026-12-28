@@ -1036,8 +1036,15 @@ pub(in crate::passes) fn rewrite_dynamic_struct_index_vector_reinterpret(
         let (component_ty, lanes) =
             vector_components(ctx, view.result_pointee).ok_or("vector view lost its shape")?;
         let elem_ptr_ty = elem_ptr_ty[&(view.sc, view.elem_ty)];
+        let bits = direct_scalar_width(ctx, component_ty).ok_or("missing vector component width")?;
+        let stride = crate::layout::vector_stride_in_scalars(
+            u64::from(bits.div_ceil(8)),
+            lanes,
+            ctx.air_data_layout.as_ref(),
+        )
+        .ok_or("vector stride does not fit whole scalar slots")?;
         let lane_base = ctx.module.fresh_id();
-        let lane_factor = ctx.const_int_of(view.index_ty, i64::from(lanes));
+        let lane_factor = ctx.const_int_of(view.index_ty, i64::from(stride));
         out.push(Instruction::new(
             Op::IMul,
             Some(view.index_ty),

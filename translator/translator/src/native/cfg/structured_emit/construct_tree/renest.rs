@@ -45,7 +45,7 @@ fn cross_case_state_type(ty: &LlType) -> bool {
         LlType::Vector(element, _) | LlType::Array(element, _) => {
             pointer_free_composite_component(element)
         }
-        LlType::Struct(fields) => fields.iter().all(pointer_free_composite_component),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().all(pointer_free_composite_component),
         _ => true,
     }
 }
@@ -56,7 +56,7 @@ fn pointer_free_composite_component(ty: &LlType) -> bool {
         LlType::Vector(element, _) | LlType::Array(element, _) => {
             pointer_free_composite_component(element)
         }
-        LlType::Struct(fields) => fields.iter().all(pointer_free_composite_component),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().all(pointer_free_composite_component),
         _ => true,
     }
 }
@@ -471,59 +471,81 @@ pub(in crate::native) fn materialize_construct_tree_roles(
         !function_variables.contains(name) && !dominating_pointer_derivations.contains(name)
     });
 
-    let mut header_pointer_derivations = Vec::new();
-    for (owner, block) in blocks.iter().enumerate() {
-        for inst in &block.typed.as_ref().expect("checked above").insts {
-            let Some(original) = &inst.result else {
-                continue;
+    // A pointer that crosses cases is computed again in the header from its indices, together with the pointers it is
+    // derived from. A buffer pointer must not become a phi: Mesa reads such a pointer from a wrong address.
+    let pointer_insts: HashMap<&str, (usize, &tir::TirInst, String)> = blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(owner, block)| block.typed.iter().flat_map(|typed| &typed.insts).map(move |inst| (owner, inst)))
+        .filter(|(_, inst)| matches!(inst.result_ty, Some(LlType::Ptr(_))))
+        .filter_map(|(owner, inst)| {
+            let base = match (inst.gep().as_ref(), inst.identity_ptr_bitcast()) {
+                (Some(gep), _) => match &gep.base.value {
+                    LlValue::Local(base) | LlValue::Global(base) => base.clone(),
+                    _ => return None,
+                },
+                (None, Some((_, base))) => base.to_string(),
+                _ => return None,
             };
-            if !cross_values.contains(original) || inst.result_ty != Some(LlType::Ptr(0)) {
-                continue;
-            }
-            let Some(gep) = inst.gep().as_ref() else {
-                continue;
-            };
-            let LlValue::Local(base) = &gep.base.value else {
-                continue;
-            };
-            if defined_values.contains(base)
-                && !function_variables.contains(base)
-                && !dominating_pointer_derivations.contains(base)
+            Some((inst.result.as_deref()?, (owner, inst, base)))
+        })
+        .collect();
+    let mut header_pointer_derivations: Vec<HeaderPointerDerivation> = Vec::new();
+    for target in cross_values.clone() {
+        // From the pointer up to a value that every case can see.
+        let mut chain = Vec::new();
+        let mut at = target.as_str();
+        let rooted = loop {
+            if header_pointer_derivations.iter().any(|derivation| derivation.original == at)
+                || function_variables.contains(at)
+                || dominating_pointer_derivations.contains(at)
+                || !defined_values.contains(at)
             {
-                continue;
+                break true;
             }
-
-            let mut scalar_dependencies = Vec::new();
-            let mut representable = true;
-            for index in &gep.indices {
-                let LlValue::Local(name) = &index.value else {
-                    continue;
-                };
-                if rename.contains_key(name) || !defined_values.contains(name) {
-                    continue;
-                }
-                let Some((_, Some(ty))) = def_block.get(name) else {
-                    representable = false;
-                    break;
-                };
-                if matches!(ty, LlType::Ptr(_)) || !cross_case_state_type(ty) {
-                    representable = false;
-                    break;
-                }
-                scalar_dependencies.push(name.clone());
+            let Some((_, inst, base)) = pointer_insts.get(at) else { break false };
+            if chain.contains(&at) {
+                break false;
             }
-            if !representable || scalar_dependencies.is_empty() {
-                continue;
+            let representable = inst.gep().as_ref().is_none_or(|gep| {
+                gep.indices.iter().all(|index| match &index.value {
+                    LlValue::Local(name) => {
+                        rename.contains_key(name)
+                            || !defined_values.contains(name)
+                            || matches!(def_block.get(name.as_str()), Some((_, Some(ty)))
+                                if !matches!(ty, LlType::Ptr(_)) && cross_case_state_type(ty))
+                    }
+                    _ => true,
+                })
+            });
+            if !representable {
+                break false;
             }
-            for dependency in &scalar_dependencies {
-                cross_values.insert(dependency.clone());
-            }
+            chain.push(at);
+            at = base.as_str();
+        };
+        if !rooted {
+            continue;
+        }
+        for original in chain.into_iter().rev() {
+            let (owner, inst, _) = &pointer_insts[original];
+            let scalar_dependencies: Vec<String> = inst
+                .gep()
+                .as_ref()
+                .into_iter()
+                .flat_map(|gep| &gep.indices)
+                .filter_map(|index| match &index.value {
+                    LlValue::Local(name) if !rename.contains_key(name) && defined_values.contains(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            cross_values.extend(scalar_dependencies.iter().cloned());
             cross_values.remove(original);
             header_pointer_derivations.push(HeaderPointerDerivation {
-                owner,
-                original: original.clone(),
+                owner: *owner,
+                original: original.to_string(),
                 header: format!("{PREFIX}ptr.{}", header_pointer_derivations.len()),
-                inst: inst.clone(),
+                inst: (*inst).clone(),
                 scalar_dependencies,
             });
         }
@@ -564,9 +586,21 @@ pub(in crate::native) fn materialize_construct_tree_roles(
         .iter()
         .map(|slot| (slot.original.as_str(), slot))
         .collect();
+    let derivation_slots: Vec<ValueSlot> = header_pointer_derivations
+        .iter()
+        .map(|derivation| ValueSlot {
+            ty: derivation.inst.result_ty.clone().expect("a pointer has a type"),
+            owner: derivation.owner,
+            original: derivation.original.clone(),
+            current: derivation.header.clone(),
+            next: String::new(),
+        })
+        .collect();
+    let mut phi_input_by_name = value_slot_by_name.clone();
+    phi_input_by_name.extend(derivation_slots.iter().map(|slot| (slot.original.as_str(), slot)));
     for slot in &mut slots {
         for (&source, value) in &mut slot.incoming {
-            substitute_cross_slot_value(value, &value_slot_by_name, source);
+            substitute_cross_slot_value(value, &phi_input_by_name, source);
         }
     }
 
@@ -718,7 +752,7 @@ pub(in crate::native) fn materialize_construct_tree_roles(
                 substitutions.insert(
                     derivation.original.clone(),
                     TypedValue {
-                        ty: LlType::Ptr(0),
+                        ty: derivation.inst.result_ty.clone().expect("a pointer has a type"),
                         value: LlValue::Local(derivation.header.clone()),
                     },
                 );

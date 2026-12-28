@@ -7,13 +7,15 @@ use images::*;
 
 mod dispatch_texture;
 pub(in crate::passes) use dispatch_texture::*;
-pub(in crate::passes) use images::intrinsic_texture_shape;
+pub(in crate::passes) use images::{image_type_is_multisampled, intrinsic_texture_shape};
 mod sample_positions;
 use sample_positions::{lower_pull_interpolation, lower_sample_position};
 mod integer_simd;
 pub(in crate::passes) use integer_simd::*;
 mod float_imageblock;
 pub(in crate::passes) use float_imageblock::*;
+mod precise_math;
+use precise_math::lower_precise_math;
 mod rawbyte_unary;
 pub(in crate::passes) use rawbyte_unary::*;
 mod matrix;
@@ -234,7 +236,6 @@ mod tests {
         }
     }
 
-    #[allow(dead_code)]
     fn const_uint_value(ctx: &Ctx, id: Word) -> Option<u32> {
         ctx.new_globals
             .iter()
@@ -252,10 +253,13 @@ mod tests {
         let scope = ctx.const_uint(Scope::Subgroup as u32);
         let value = ctx.const_uint(7);
         let ops = group_reduce_operands(&mut ctx, scope, GroupOperation::Reduce, value);
-        assert_eq!(ops.len(), 3, "native 32-lane subgroup reduce takes 3 operands");
+        // a Metal simdgroup is 32 lanes and the device's subgroup need not be: every reduce is clustered by 32
+        assert_eq!(ops.len(), 4, "a clustered reduce takes the cluster size");
         assert_eq!(ops[0], Operand::IdScope(scope));
-        assert_eq!(ops[1], Operand::GroupOperation(GroupOperation::Reduce));
+        assert_eq!(ops[1], Operand::GroupOperation(GroupOperation::ClusteredReduce));
         assert_eq!(ops[2], Operand::IdRef(value));
+        let Operand::IdRef(cluster) = ops[3] else { panic!("cluster size is an id: {:?}", ops[3]) };
+        assert_eq!(const_uint_value(&ctx, cluster), Some(32));
     }
 
     #[test]
@@ -269,5 +273,53 @@ mod tests {
             ops[1],
             Operand::GroupOperation(GroupOperation::InclusiveScan)
         );
+    }
+
+    /// A quad reduction counts the threads of the quad that are running: it is a clustered reduce of four lanes, not a
+    /// shuffle from the neighbours, which read whatever an inactive lane held.
+    #[test]
+    fn quad_reductions_are_clustered_over_the_active_lanes() {
+        for name in [
+            "air.quad_sum.u.i32",
+            "air.quad_min.u.i32",
+            "air.quad_max.f32",
+            "air.quad_all",
+            "air.quad_any",
+            "air.quad_is_first",
+        ] {
+            let mut ctx = Ctx::new(Module::new());
+            let ty = match name {
+                "air.quad_max.f32" => ctx.ty_float(),
+                "air.quad_all" | "air.quad_any" | "air.quad_is_first" => ctx.ty_bool(),
+                _ => ctx.ty_uint(),
+            };
+            let result = ctx.module.fresh_id();
+            let value = ctx.module.fresh_id();
+            let args = if name == "air.quad_is_first" {
+                vec![]
+            } else {
+                vec![value]
+            };
+            let insts = lower_simd_op(&mut ctx, name, result, ty, &args)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !insts
+                    .iter()
+                    .any(|i| i.class.opcode == Op::GroupNonUniformShuffleXor),
+                "{name}"
+            );
+            let reduce = insts
+                .iter()
+                .find(|i| {
+                    i.operands.get(1)
+                        == Some(&Operand::GroupOperation(GroupOperation::ClusteredReduce))
+                })
+                .unwrap_or_else(|| panic!("{name} has no clustered reduce"));
+            let Some(&Operand::IdRef(cluster)) = reduce.operands.get(3) else {
+                panic!("{name} has no cluster size");
+            };
+            assert_eq!(const_uint_value(&ctx, cluster), Some(4), "{name}");
+        }
     }
 }

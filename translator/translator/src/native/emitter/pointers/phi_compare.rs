@@ -1,6 +1,17 @@
 use super::super::ops::{bfloat_lanes, shaped_type};
 use super::*;
 
+// Subtracting the common base leaves signed displacements, even for unsigned addresses.
+pub(super) fn index_predicate(pred: Op) -> Op {
+    match pred {
+        Op::ULessThan => Op::SLessThan,
+        Op::ULessThanEqual => Op::SLessThanEqual,
+        Op::UGreaterThan => Op::SGreaterThan,
+        Op::UGreaterThanEqual => Op::SGreaterThanEqual,
+        other => other,
+    }
+}
+
 impl Emitter {
     pub(in crate::native::emitter) fn emit_phi_resolved(
         &mut self,
@@ -10,6 +21,15 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let result_ty = self.resolve_type(phi_ty)?;
+        if !matches!(result_ty, LlType::Ptr(_))
+            && parsed_incoming
+                .iter()
+                .any(|(value, _)| self.symbolic_buffer_address_for_value(value).is_some())
+        {
+            return Err(format!(
+                "native emitter: phi ({name}) cannot merge a symbolic buffer address placeholder without a device address"
+            ));
+        }
         let incoming = if matches!(result_ty, LlType::Ptr(_)) {
             parsed_incoming
                 .into_iter()
@@ -18,6 +38,12 @@ impl Emitter {
         } else {
             parsed_incoming
         };
+        if self.try_emit_argument_texture_phi(&name, &incoming, &result_ty)? {
+            return Ok(());
+        }
+        if result_ty == LlType::Ptr(2) && self.emit_table_phi(&name, &incoming, instructions)? {
+            return Ok(());
+        }
         if self.emit_selected_access_tree_phi(&name, &incoming, &result_ty, instructions)? {
             return Ok(());
         }
@@ -79,6 +105,21 @@ impl Emitter {
         } else {
             self.emit_pointer_phi_provenance(&name, &incoming, instructions)?
         };
+        if pointer_provenance.is_none() {
+            // what an earlier phi guessed for this one is not true
+            self.gep_provenance.remove(&name);
+        }
+        if let (Some(meta), Some(provenance)) = (pointer_meta.as_mut(), pointer_provenance.as_ref()) {
+            self.walked_pointee(meta, provenance);
+            // Mesa reads through a phi of buffer pointers at a wrong address: the indices are enough to make the pointer.
+            if meta.pointee.is_none() && self.is_buffer_param_root(provenance.root) {
+                let pointee = self.resolve_type(&gep_pointee(&provenance.source_ty, &provenance.indices)?)?;
+                let used = self.tir_use_pointees.get(&name).map(|used| self.resolve_type(used)).transpose()?;
+                if used.is_none_or(|used| used == pointee) {
+                    meta.pointee = Some(pointee);
+                }
+            }
+        }
         self.emit_pointer_nullness_phi(&name, &incoming, &result_ty, instructions)?;
         if self.null_rooted_pointer_values.contains(&name) {
             let Some(meta) = pointer_meta.as_ref() else {
@@ -160,9 +201,11 @@ impl Emitter {
                 &provenance.indices,
             );
             let mut operands = vec![Operand::IdRef(provenance.root)];
-            for index in gep_spirv_indices(&provenance.indices)? {
+            let mut carried = Vec::new();
+            for index in self.merged_chain_indices(provenance, *storage, &mut carried)? {
                 operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
             }
+            self.phi_result_instructions.extend(carried);
             self.phi_result_instructions.push(Self::inst(
                 op,
                 Some(result_type),
@@ -227,6 +270,87 @@ impl Emitter {
         Ok(())
     }
 
+    /// A phi of argument-buffer textures (or null): a phi of their heap slot words, whose result is one more handle,
+    /// as for a select. A value of a back edge is not emitted yet, so the operands are filled in when the function
+    /// body is complete (`finish_argument_texture_phis`); taken only when one incoming handle is already known and
+    /// every other known one is a handle or null.
+    fn try_emit_argument_texture_phi(
+        &mut self,
+        name: &str,
+        incoming: &[(LlValue, String)],
+        result_ty: &LlType,
+    ) -> Result<bool, String> {
+        if !matches!(result_ty, LlType::Ptr(1)) || !self.argument_texture_names.contains(name) {
+            return Ok(false);
+        }
+        let mut known = false;
+        for (value, _) in incoming {
+            let later = matches!(value, LlValue::Local(local) if self
+                .tir_inst_sites
+                .get(local)
+                .is_some_and(|site| *site >= self.current_tir_inst));
+            match self.argument_texture_slot(value) {
+                Some(slot) => known |= slot.is_some(),
+                None if later => {}
+                None => return Ok(false),
+            }
+        }
+        if !known {
+            return Ok(false);
+        }
+        let block = self
+            .current_block
+            .clone()
+            .ok_or_else(|| format!("native emitter: phi {name} outside a block"))?;
+        let block = self.label_id(&block)?;
+        let slot = self.fresh();
+        let id = self.result_id(name, result_ty)?;
+        self.emit_sidecar
+            .device_handle_heap_loads
+            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: false });
+        self.pointer_storage.insert(name.to_string(), StorageClass::Private);
+        self.argument_texture_phis.push(ArgumentTexturePhi {
+            block,
+            slot,
+            name: name.to_string(),
+            incoming: incoming.to_vec(),
+        });
+        Ok(true)
+    }
+
+    pub(in crate::native::emitter) fn finish_argument_texture_phis(
+        &mut self,
+        blocks: &mut [Block],
+    ) -> Result<(), String> {
+        for phi in std::mem::take(&mut self.argument_texture_phis) {
+            let u32_ty = self.type_id(&LlType::Int(32))?;
+            let null_slot = self.const_uint(0)?;
+            let mut operands: Vec<Operand> = Vec::new();
+            let mut seen: HashSet<Word> = HashSet::default();
+            for (value, label) in &phi.incoming {
+                let slot = self.argument_texture_slot(value).ok_or_else(|| {
+                    format!(
+                        "native emitter: phi {} mixes argument-buffer textures with other values",
+                        phi.name
+                    )
+                })?;
+                let label = self.label_id(label)?;
+                if seen.insert(label) {
+                    operands.push(Operand::IdRef(slot.unwrap_or(null_slot)));
+                    operands.push(Operand::IdRef(label));
+                }
+            }
+            let block = blocks
+                .iter_mut()
+                .find(|block| block.label.as_ref().and_then(|l| l.result_id) == Some(phi.block))
+                .ok_or_else(|| format!("native emitter: missing block of phi {}", phi.name))?;
+            block
+                .instructions
+                .insert(0, Self::inst(Op::Phi, Some(u32_ty), Some(phi.slot), operands));
+        }
+        Ok(())
+    }
+
     fn forwarded_pointer_value(&self, value: &LlValue) -> LlValue {
         let mut value = value.clone();
         let mut visited = HashSet::default();
@@ -261,6 +385,39 @@ impl Emitter {
             let Some(pointee) = pointee else {
                 return Ok(false);
             };
+            if let [(LlValue::Local(a), left), (LlValue::Local(b), right)] = incoming {
+                // An offset computed in one predecessor may not dominate the joined load.
+                let arm = |local: &str| self.raw_offsets.get(local).filter(|raw| {
+                    matches!(raw.addrspace, 1 | 2)
+                        && self.direct_param_values.contains(&raw.root)
+                        && raw.device_addr_base.is_none()
+                        && !raw.unmodelable
+                        && raw.dyn_terms.is_empty()
+                });
+                if let (Some(a), Some(b)) = (arm(a), arm(b)) {
+                    if a.root != b.root && left != right
+                        && self.tir_direct_load_pointers.contains(name)
+                        && !self.ir.type_contains_pointer(&pointee)
+                    {
+                        let (a, b) = (a.clone(), b.clone());
+                        let edges = [
+                            (self.const_bool(true)?, self.label_id(left)?),
+                            (self.const_bool(false)?, self.label_id(right)?),
+                        ];
+                        let cond = self.merge_selected_phi_ids(
+                            edges.into_iter(), &LlType::Bool, instructions,
+                        )?;
+                        self.pointer_pointees.insert(name.to_string(), pointee.clone());
+                        self.selected_access_trees.insert(name.to_string(), SelectedAccessTree {
+                            cond,
+                            true_arm: SelectedAccessArm::Raw(a),
+                            false_arm: SelectedAccessArm::Raw(b),
+                            pointee,
+                        });
+                        return Ok(true);
+                    }
+                }
+            }
             let mut trees = Vec::with_capacity(incoming.len());
             for (value, label) in incoming {
                 let LlValue::Local(local) = value else {
@@ -361,7 +518,7 @@ impl Emitter {
                     };
                     (*ptr, *label)
                 });
-                let ptr = self.merge_selected_phi_ids_with_type(ids, ptr_type, instructions);
+                let ptr = self.merge_selected_phi_ids_with_type(ids, ptr_type, None, instructions);
                 Ok(Some(SelectedAccessArm::Typed {
                     ptr,
                     storage: *storage,
@@ -394,27 +551,28 @@ impl Emitter {
         }
     }
 
-    fn merge_selected_phi_ids(
+    pub(super) fn merge_selected_phi_ids(
         &mut self,
         ids: impl Iterator<Item = (Word, Word)>,
         ty: &LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
         let result_type = self.type_id(ty)?;
-        Ok(self.merge_selected_phi_ids_with_type(ids, result_type, instructions))
+        Ok(self.merge_selected_phi_ids_with_type(ids, result_type, None, instructions))
     }
 
-    fn merge_selected_phi_ids_with_type(
+    pub(super) fn merge_selected_phi_ids_with_type(
         &mut self,
         ids: impl Iterator<Item = (Word, Word)>,
         result_type: Word,
+        reserved: Option<Word>,
         instructions: &mut Vec<Instruction>,
     ) -> Word {
         let ids = ids.collect::<Vec<_>>();
-        if ids.iter().all(|(id, _)| *id == ids[0].0) {
+        if reserved.is_none() && ids.iter().all(|(id, _)| *id == ids[0].0) {
             return ids[0].0;
         }
-        let result = self.fresh();
+        let result = reserved.unwrap_or_else(|| self.fresh());
         let operands = ids
             .into_iter()
             .flat_map(|(id, label)| [Operand::IdRef(id), Operand::IdRef(label)])
@@ -673,12 +831,71 @@ impl Emitter {
         rest: &str,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if lhs.ty == LlType::Ptr(2)
+            && [&lhs.value, &rhs.value].iter().any(|value| {
+                matches!(value, LlValue::Local(local) if self.table_elements.contains_key(local))
+                    || matches!(value, LlValue::Global(_) if !self.pointer_phi_values.is_empty())
+                    || matches!(value, LlValue::Gep(_))
+            })
+            && staged_emit(instructions, |out| {
+                // a form tables cannot express is left to the comparisons below, which compare or refuse it
+                let Ok(Some(a)) = self.table_element(&lhs.value, out) else { return Ok(false) };
+                let Ok(Some(b)) = self.table_element(&rhs.value, out) else { return Ok(false) };
+                if !a.same_path(&b) {
+                    return Ok(false);
+                }
+                out.push(Self::inst(
+                    index_predicate(pred),
+                    Some(self.type_id(&LlType::Bool)?),
+                    Some(self.result_id(&name, &LlType::Bool)?),
+                    vec![Operand::IdRef(a.index), Operand::IdRef(b.index)],
+                ));
+                Ok(true)
+            })?
+        {
+            return Ok(());
+        }
+        if let (LlType::Ptr(space @ (1 | 2)), LlValue::Local(a), LlValue::Local(b)) =
+            (&lhs.ty, &lhs.value, &rhs.value)
+        {
+            // A selected address need not have a single typed GEP path. Compare byte offsets
+            // only if all of its leaves have the same base as the other operand.
+            let raw_pair = self.raw_offsets.contains_key(a) && self.raw_offsets.contains_key(b);
+            let typed_pair = self.gep_provenance.get(a).zip(self.gep_provenance.get(b))
+                .is_some_and(|(x, y)| compatible_pointer_provenance(x, y));
+            if !raw_pair && !typed_pair
+                && !(self.direct_param_values.contains(a) && self.direct_param_values.contains(b))
+                && staged_emit(instructions, |out| {
+                    let mut offsets = HashMap::default();
+                    let Some((left, x)) = self.buffer_compare_offset(&lhs.value, *space, &mut offsets, out)?
+                    else { return Ok(false) };
+                    let Some((right, y)) = self.buffer_compare_offset(&rhs.value, *space, &mut offsets, out)?
+                    else { return Ok(false) };
+                    if left != right {
+                        return Ok(false);
+                    }
+                    let result = self.result_id(&name, &LlType::Bool)?;
+                    out.push(Self::inst(
+                        index_predicate(pred), Some(self.type_id(&LlType::Bool)?), Some(result),
+                        vec![Operand::IdRef(x), Operand::IdRef(y)],
+                    ));
+                    Ok(true)
+                })?
+            {
+                return Ok(());
+            }
+        }
         let is_equal = match pred {
             Op::IEqual => true,
             Op::INotEqual => false,
             _ => {
+                if self.emit_raw_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)?
+                    || self.emit_provenance_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)?
+                {
+                    return Ok(());
+                }
                 return Err(format!(
-                    "native emitter: ordered pointer icmp is not supported: {rest}"
+                    "native emitter: ordered pointer icmp has no proven common base: {rest}"
                 ))
             }
         };
@@ -782,11 +999,15 @@ impl Emitter {
         }
         let nullness = match (&lhs.value, &rhs.value) {
             (LlValue::Zero, value) | (value, LlValue::Zero) => {
-                self.pointer_nullness_for_compare(value)?
+                if self.variable_address(value).is_some() {
+                    self.const_bool(false)?
+                } else {
+                    self.pointer_nullness_for_compare(value)?
+                }
             }
             _ => {
                 return Err(format!(
-                    "native emitter: pointer icmp is only supported against null: {rest}"
+                    "native emitter: pointer icmp lacks a common base or comparable addresses: {rest}"
                 ))
             }
         };
@@ -868,6 +1089,73 @@ impl Emitter {
         Ok(Some(result))
     }
 
+    fn buffer_compare_offset(
+        &mut self,
+        value: &LlValue,
+        space: u32,
+        offsets: &mut HashMap<String, Option<(Word, Word)>>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<(Word, Word)>, String> {
+        let LlValue::Local(name) = value else { return Ok(None) };
+        if let Some(offset) = offsets.get(name) {
+            return Ok(*offset);
+        }
+        // Break cycles and share repeated arms within this comparison's block.
+        offsets.insert(name.clone(), None);
+        let offset = if self.direct_param_values.contains(name) {
+            let Some(&(root, LlType::Ptr(addrspace))) = self.values.get(name) else { return Ok(None) };
+            if addrspace != space || self.opaque_resource_pointers.contains(name)
+                || self.opaque_sampler_pointers.contains(name)
+            {
+                return Ok(None);
+            }
+            (root, self.const_signed_int(64, 0)?)
+        } else if let Some(gep) = self.forward_geps.get(name).cloned() {
+            let Some((root, base)) = self.buffer_compare_offset(&gep.base.value, space, offsets, instructions)?
+            else { return Ok(None) };
+            let mut raw = self.apply_raw_gep(
+                RawBufferOffset::root(String::new(), space), &gep.source_ty, &gep.indices,
+            )?;
+            if raw.unmodelable {
+                return Ok(None);
+            }
+            raw.device_addr_base = Some(base);
+            (root, self.materialize_device_address(&raw, instructions)?)
+        } else if let (Some((a, b)), Some(cond)) = (
+            self.forward_pointer_selects.get(name).cloned(),
+            self.forward_pointer_select_conditions.get(name).cloned(),
+        ) {
+            let Some((left, x)) = self.buffer_compare_offset(&a.value, space, offsets, instructions)?
+            else { return Ok(None) };
+            let Some((right, y)) = self.buffer_compare_offset(&b.value, space, offsets, instructions)?
+            else { return Ok(None) };
+            if left != right {
+                return Ok(None);
+            }
+            let condition = self.value_id_in(&cond.value, &cond.ty, instructions)?;
+            let id = self.fresh();
+            instructions.push(Self::inst(
+                Op::Select, Some(self.type_id(&LlType::Int(64))?), Some(id),
+                vec![Operand::IdRef(condition), Operand::IdRef(x), Operand::IdRef(y)],
+            ));
+            (left, id)
+        } else if let Some(crate::slot_reaching::SlotLoadResult::Unique(stored)) =
+            self.local_slot_reaching.load(name)
+        {
+            if self.pointer_forward_values.get(name) != Some(stored) {
+                return Ok(None);
+            }
+            let stored = stored.value.clone();
+            let Some(offset) = self.buffer_compare_offset(&stored, space, offsets, instructions)?
+            else { return Ok(None) };
+            offset
+        } else {
+            return Ok(None);
+        };
+        offsets.insert(name.clone(), Some(offset));
+        Ok(Some(offset))
+    }
+
     pub(in crate::native::emitter) fn emit_icmp_int_resolved(
         &mut self,
         pred: Op,
@@ -885,11 +1173,89 @@ impl Emitter {
         if is_bool {
             return self.emit_icmp_bool(pred, lhs, rhs, operand_ty, name, instructions);
         }
+        if matches!(pred, Op::IEqual | Op::INotEqual) {
+            for (value, zero) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                let LlValue::Local(id) = &value.value else { continue };
+                let Some(&(_, Some(is_null))) = self.unresolved_ptrtoints.get(id) else { continue };
+                if const_index_i64(zero) == Some(0) || matches!(zero.value, LlValue::Zero) {
+                    instructions.push(Self::inst(
+                        if pred == Op::IEqual { Op::CopyObject } else { Op::LogicalNot },
+                        Some(self.type_id(&LlType::Bool)?),
+                        Some(self.result_id(&name, &LlType::Bool)?),
+                        vec![Operand::IdRef(is_null)],
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+        let lhs_sym = self.symbolic_buffer_address_for_value(&lhs.value).cloned();
+        let rhs_sym = self.symbolic_buffer_address_for_value(&rhs.value).cloned();
+        match (lhs_sym, rhs_sym) {
+            (None, None) => {}
+            (Some(lhs_raw), Some(rhs_raw)) => {
+                if !lhs_raw.unmodelable
+                    && !rhs_raw.unmodelable
+                    && lhs_raw.root == rhs_raw.root
+                    && lhs_raw.addrspace == rhs_raw.addrspace
+                {
+                    let result_ty = int_compare_result_type(&operand_ty)?;
+                    let result_type = self.type_id(&result_ty)?;
+                    let result = self.result_id(&name, &result_ty)?;
+                    let lhs_id = self.materialize_symbolic_byte_offset(
+                        &lhs_raw,
+                        &operand_ty,
+                        instructions,
+                    )?;
+                    let rhs_id = self.materialize_symbolic_byte_offset(
+                        &rhs_raw,
+                        &operand_ty,
+                        instructions,
+                    )?;
+                    let mut offsets = [lhs_id, rhs_id];
+                    if index_predicate(pred) != pred {
+                        // Flipping the sign bit maps signed displacement order to unsigned order.
+                        let LlType::Int(bits) = self.resolve_type(&operand_ty)? else {
+                            return Err("native emitter: expected integer buffer offset".into());
+                        };
+                        let ty = self.type_id(&operand_ty)?;
+                        let sign = self.const_int(bits, 1u64 << (bits - 1))?;
+                        for id in &mut offsets {
+                            let biased = self.fresh();
+                            instructions.push(Self::inst(
+                                Op::BitwiseXor, Some(ty), Some(biased),
+                                vec![Operand::IdRef(*id), Operand::IdRef(sign)],
+                            ));
+                            *id = biased;
+                        }
+                    }
+                    instructions.push(Self::inst(
+                        pred,
+                        Some(result_type),
+                        Some(result),
+                        offsets.into_iter().map(Operand::IdRef).collect(),
+                    ));
+                    return Ok(());
+                }
+                return Err(format!(
+                    "native emitter: icmp ({name}) of symbolic buffer addresses from different or unmodelable buffers (`{}` vs `{}`) is unsupported without device addresses",
+                    lhs_raw.root, rhs_raw.root
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "native emitter: icmp ({name}) cannot compare a symbolic buffer address placeholder without a device address"
+                ));
+            }
+        }
         let result_ty = int_compare_result_type(&operand_ty)?;
         let result_type = self.type_id(&result_ty)?;
         let result = self.result_id(&name, &result_ty)?;
-        let lhs_id = self.value_id_in(&lhs.value, &lhs.ty, instructions)?;
-        let rhs_id = self.value_id_in(&rhs.value, &rhs.ty, instructions)?;
+        let mut lhs_id = self.value_id_in(&lhs.value, &lhs.ty, instructions)?;
+        let mut rhs_id = self.value_id_in(&rhs.value, &rhs.ty, instructions)?;
+        if matches!(pred, Op::SLessThan | Op::SLessThanEqual | Op::SGreaterThan | Op::SGreaterThanEqual) {
+            lhs_id = self.signed_operand(lhs_id, &operand_ty, instructions)?;
+            rhs_id = self.signed_operand(rhs_id, &operand_ty, instructions)?;
+        }
         instructions.push(Self::inst(
             pred,
             Some(result_type),
@@ -970,9 +1336,6 @@ impl Emitter {
         rhs: &LlValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if !matches!(pred, Op::IEqual | Op::INotEqual) {
-            return Ok(false);
-        }
         let (LlValue::Local(lhs_name), LlValue::Local(rhs_name)) = (lhs, rhs) else {
             return Ok(false);
         };
@@ -1000,13 +1363,20 @@ impl Emitter {
             (false, false)
                 if lhs_raw.root == rhs_raw.root && lhs_raw.addrspace == rhs_raw.addrspace =>
             {
-                (
-                    self.emit_raw_byte_index(&lhs_raw, 0, instructions)?,
-                    self.emit_raw_byte_index(&rhs_raw, 0, instructions)?,
-                )
+                return self.emit_offset_icmp(pred, name, lhs_raw, rhs_raw, instructions);
             }
             _ => return Ok(false),
         };
+        if !matches!(pred, Op::IEqual | Op::INotEqual) {
+            let result = self.result_id(name, &result_ty)?;
+            instructions.push(Self::inst(
+                pred,
+                Some(result_type),
+                Some(result),
+                vec![Operand::IdRef(lhs_index), Operand::IdRef(rhs_index)],
+            ));
+            return Ok(true);
+        }
         instructions.push(Self::inst(
             Op::IEqual,
             Some(result_type),
@@ -1032,6 +1402,34 @@ impl Emitter {
         Ok(true)
     }
 
+    fn emit_offset_icmp(
+        &mut self,
+        pred: Op,
+        name: &str,
+        lhs: RawBufferOffset,
+        rhs: RawBufferOffset,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if lhs.unmodelable || rhs.unmodelable {
+            return Ok(false);
+        }
+        // Use the constant displacement as the base of the existing 64-bit stride calculation.
+        let mut offset = |mut raw: RawBufferOffset| {
+            raw.device_addr_base = Some(self.const_signed_int(64, raw.const_off)?);
+            raw.const_off = 0;
+            self.materialize_device_address(&raw, instructions)
+        };
+        let a = offset(lhs)?;
+        let b = offset(rhs)?;
+        let boolean = self.type_id(&LlType::Bool)?;
+        let result = self.result_id(name, &LlType::Bool)?;
+        instructions.push(Self::inst(
+            index_predicate(pred), Some(boolean), Some(result),
+            vec![Operand::IdRef(a), Operand::IdRef(b)],
+        ));
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_provenance_pointer_icmp(
         &mut self,
         pred: Op,
@@ -1040,6 +1438,9 @@ impl Emitter {
         rhs: &LlValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        if self.emit_array_element_icmp(pred, name, lhs, rhs, instructions)? {
+            return Ok(true);
+        }
         staged_emit(instructions, |instructions| {
             let Some(lhs_provenance) =
                 self.normalized_pointer_icmp_provenance(lhs, name, instructions)?
@@ -1053,6 +1454,48 @@ impl Emitter {
             };
             if !compatible_pointer_provenance(&lhs_provenance, &rhs_provenance) {
                 return Ok(false);
+            }
+            // An inner index can cross a row boundary and cancel an outer difference.
+            if lhs_provenance.indices.iter().zip(&rhs_provenance.indices)
+                .filter(|(l, r)| l != r).nth(1).is_some()
+            {
+                let base = RawBufferOffset::root(String::new(), lhs_provenance.addrspace);
+                let ty = &lhs_provenance.source_ty;
+                let lhs = self.apply_raw_gep(base.clone(), ty, &lhs_provenance.indices)?;
+                let rhs = self.apply_raw_gep(base, ty, &rhs_provenance.indices)?;
+                return self.emit_offset_icmp(pred, name, lhs, rhs, instructions);
+            }
+            if !matches!(pred, Op::IEqual | Op::INotEqual) {
+                let pred = index_predicate(pred);
+                let boolean = self.type_id(&LlType::Bool)?;
+                let mut order = self.const_bool(matches!(pred,
+                    Op::SLessThanEqual | Op::SGreaterThanEqual))?;
+                for (l, r) in lhs_provenance.indices.iter().zip(&rhs_provenance.indices).rev() {
+                    if l.ty != r.ty || !matches!(l.ty, LlType::Int(_)) {
+                        return Ok(false);
+                    }
+                    let a = self.value_id_in(&l.value, &l.ty, instructions)?;
+                    let b = self.value_id_in(&r.value, &r.ty, instructions)?;
+                    if a == b { continue; }
+                    let cmp = self.fresh();
+                    let same = self.fresh();
+                    for (op, id) in [(pred, cmp), (Op::IEqual, same)] {
+                        instructions.push(Self::inst(
+                            op, Some(boolean), Some(id), vec![Operand::IdRef(a), Operand::IdRef(b)],
+                        ));
+                    }
+                    let next = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::Select, Some(boolean), Some(next),
+                        vec![Operand::IdRef(same), Operand::IdRef(order), Operand::IdRef(cmp)],
+                    ));
+                    order = next;
+                }
+                let result = self.result_id(name, &LlType::Bool)?;
+                instructions.push(Self::inst(
+                    Op::CopyObject, Some(boolean), Some(result), vec![Operand::IdRef(order)],
+                ));
+                return Ok(true);
             }
             let Some(equal) = self.emit_pointer_index_equality(
                 &lhs_provenance.indices,

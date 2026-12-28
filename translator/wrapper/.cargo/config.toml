@@ -1,0 +1,5 @@
+# SPIRV-Tools (C++, built by spirv-tools-sys) keeps assert() on unless told otherwise, and a failed assertion
+# aborts the host process (an app or WindowServer) instead of refusing one shader. cargo reads this file only
+# when it is started in wrapper/.
+[env]
+CXXFLAGS_x86_64_apple_darwin = "-DNDEBUG"

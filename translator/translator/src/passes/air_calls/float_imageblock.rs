@@ -323,6 +323,9 @@ pub(in crate::passes) fn lower_float_math(
     rty: Word,
     args: &[Word],
 ) -> Result<Vec<Instruction>, String> {
+    if let Some(precise) = lower_precise_math(ctx, name, res, rty, args) {
+        return Ok(precise);
+    }
     if (name.starts_with("air.fast_sincos.") || name.starts_with("air.sincos.")) && args.len() == 2
     {
         let ext = ctx.glsl();
@@ -535,10 +538,17 @@ pub(in crate::passes) fn lower_float_math(
             ]);
         }
     }
-    if name.contains("fmedian3") && args.len() == 3 {
+    if name.contains("median3") && args.len() == 3 {
         let ext = ctx.glsl();
-        let fmin = nan_aware_if_precise(name, GLSLstd450::FMin);
-        let fmax = nan_aware_if_precise(name, GLSLstd450::FMax);
+        let (min, max) = if name.starts_with("air.median3.u.") {
+            (GLSLstd450::UMin, GLSLstd450::UMax)
+        } else if name.starts_with("air.median3.s.") {
+            (GLSLstd450::SMin, GLSLstd450::SMax)
+        } else {
+            (GLSLstd450::FMin, GLSLstd450::FMax)
+        };
+        let fmin = nan_aware_if_precise(name, min);
+        let fmax = nan_aware_if_precise(name, max);
         let min_ab = ctx.module.fresh_id();
         let max_ab = ctx.module.fresh_id();
         let min_max_ab_c = ctx.module.fresh_id();
@@ -592,6 +602,17 @@ pub(in crate::passes) fn lower_float_math(
     if is_llvm_bfloat_fmuladd(name) {
         return lower_bfloat_fmuladd(ctx, name, res, rty, args);
     }
+    let nextafter = is_air_math(name, "nextafter");
+    if nextafter || (is_air_math(name, "sign") && is_half_scalar_or_vector(ctx, rty)) {
+        let arity = if nextafter { 2 } else { 1 };
+        if args.len() != arity
+            || !(is_half_scalar_or_vector(ctx, rty) || is_f32_scalar_or_vector(ctx, rty))
+            || args.iter().any(|&arg| value_result_type(ctx, arg) != Some(rty))
+        {
+            return Err(format!("{name} expects {arity} arguments matching the float or half result"));
+        }
+        return Ok(lower_nextafter_or_half_sign(ctx, res, rty, args));
+    }
     if is_air_math(name, "ldexp") && args.len() == 2 {
         return lower_fast_ldexp(ctx, name, res, rty, args);
     }
@@ -618,8 +639,6 @@ pub(in crate::passes) fn lower_float_math(
     if let Some(glsl_op) = glsl_extinst(name) {
         if args.len() == 1
             && glsl_op == GLSLstd450::Round
-            && !name.starts_with("air.fast_")
-            && !name.starts_with("air.native_")
             && (is_f32_scalar_or_vector(ctx, rty) || is_half_scalar_or_vector(ctx, rty))
         {
             return Ok(lower_metal_round(ctx, res, rty, args[0]));
@@ -673,6 +692,73 @@ pub(in crate::passes) fn lower_float_math(
     }
 
     Err(format!("unhandled air.* intrinsic: {name}"))
+}
+
+// Keep subnormals out of floating-point operations, including comparisons.
+fn lower_nextafter_or_half_sign(
+    ctx: &mut Ctx,
+    res: Word,
+    rty: Word,
+    args: &[Word],
+) -> Vec<Instruction> {
+    let n = vector_len(ctx, rty);
+    let half = is_half_scalar_or_vector(ctx, rty);
+    let uint = match (half, n) {
+        (true, 1) => ctx.ty_int16(),
+        (true, _) => ctx.ty_vec_u16(n),
+        (false, _) => ty_u32_shaped(ctx, n),
+    };
+    let boolean = ty_bool_shaped(ctx, n);
+    let constant = |ctx: &mut Ctx, v| conversions::int_splat_or_scalar(ctx, uint, v, n);
+    let zero = constant(ctx, 0);
+    let sign = constant(ctx, if half { 0x8000 } else { 0x8000_0000 });
+    let magnitude = constant(ctx, if half { 0x7fff } else { 0x7fff_ffff });
+    let infinity = constant(ctx, if half { 0x7c00 } else { 0x7f80_0000 });
+    let mut out = Vec::new();
+    let mut emit = |ctx: &mut Ctx, opcode, ty, ids: &[Word]| {
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            opcode, Some(ty), Some(id),
+            ids.iter().copied().map(Operand::IdRef).collect(),
+        ));
+        id
+    };
+    let x = emit(ctx, Op::Bitcast, uint, &[args[0]]);
+    let sx = emit(ctx, Op::BitwiseAnd, uint, &[x, sign]);
+    let ax = emit(ctx, Op::BitwiseAnd, uint, &[x, magnitude]);
+    let x_zero = emit(ctx, Op::IEqual, boolean, &[ax, zero]);
+    let x_nan = emit(ctx, Op::UGreaterThan, boolean, &[ax, infinity]);
+    let bits = if let Some(&y) = args.get(1) {
+        let one = constant(ctx, 1);
+        let minus_one = constant(ctx, -1);
+        let nan = constant(ctx, if half { 0x7e00 } else { 0x7fc0_0000 });
+        let y = emit(ctx, Op::Bitcast, uint, &[y]);
+        let sy = emit(ctx, Op::BitwiseAnd, uint, &[y, sign]);
+        let ay = emit(ctx, Op::BitwiseAnd, uint, &[y, magnitude]);
+        // In sign-magnitude order only a farther target on the same side grows |x|.
+        let same_sign = emit(ctx, Op::IEqual, boolean, &[sx, sy]);
+        let farther = emit(ctx, Op::ULessThan, boolean, &[ax, ay]);
+        let grow = emit(ctx, Op::LogicalAnd, boolean, &[same_sign, farther]);
+        let delta = emit(ctx, Op::Select, uint, &[grow, one, minus_one]);
+        let moved = emit(ctx, Op::IAdd, uint, &[x, delta]);
+        let smallest = emit(ctx, Op::BitwiseOr, uint, &[sy, one]);
+        let moved = emit(ctx, Op::Select, uint, &[x_zero, smallest, moved]);
+        let both = emit(ctx, Op::BitwiseOr, uint, &[ax, ay]);
+        let both_zero = emit(ctx, Op::IEqual, boolean, &[both, zero]);
+        let identical = emit(ctx, Op::IEqual, boolean, &[x, y]);
+        let equal = emit(ctx, Op::LogicalOr, boolean, &[both_zero, identical]);
+        let value = emit(ctx, Op::Select, uint, &[equal, y, moved]);
+        let y_nan = emit(ctx, Op::UGreaterThan, boolean, &[ay, infinity]);
+        let either_nan = emit(ctx, Op::LogicalOr, boolean, &[x_nan, y_nan]);
+        emit(ctx, Op::Select, uint, &[either_nan, nan, value])
+    } else {
+        let unit = constant(ctx, 0x3c00);
+        let signed_one = emit(ctx, Op::BitwiseOr, uint, &[sx, unit]);
+        let value = emit(ctx, Op::Select, uint, &[x_zero, x, signed_one]);
+        emit(ctx, Op::Select, uint, &[x_nan, zero, value])
+    };
+    out.push(copy_or_bitcast_result(rty, res, uint, bits));
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1488,7 +1574,11 @@ pub(in crate::passes) fn lower_imageblock_slice_write_texel(
                 format!("air.write_imageblock_slice_to_texture on non-storage image id {img}")
             })?;
     }
-    ctx.require_runtime_storage_image_use(img, RuntimeStorageImageUse::Write)?;
+    if ctx.require_runtime_storage_image_use(img, RuntimeStorageImageUse::Write)?
+        == Some(crate::reflect::RuntimeStorageImageFormat::A8Unorm)
+    {
+        return Err("imageblock slice writes to A8 storage images are unsupported".into());
+    }
     let (dim, arrayed) = ctx
         .image_dims
         .get(&img)
@@ -1930,6 +2020,71 @@ pub(in crate::passes) fn pointer_pointee_type(ctx: &Ctx, ptr_ty: Word) -> Option
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_nextafter_and_half_sign_bits() {
+        // Evaluate the emitted integer instructions with raw input bits.
+        let cases: &[(u32, &[u32], u32)] = &[
+            (16, &[0x8000, 0], 0),
+            (16, &[0, 0x8000], 0x8000),
+            (16, &[0, 0x8001], 0x8001),
+            (16, &[0x8001, 1], 0x8000),
+            (16, &[0x03ff, 0x0400], 0x0400),
+            (16, &[0xfc00, 0], 0xfbff),
+            (16, &[0x7c01, 0], 0x7e00),
+            (32, &[0x8000_0001, 0xff80_0000], 0x8000_0002),
+            (32, &[0x0080_0000, 0], 0x007f_ffff),
+            (32, &[0x7f7f_ffff, 0x7f80_0000], 0x7f80_0000),
+            (32, &[1, 1], 1),
+            (32, &[0, 0xffc0_0001], 0x7fc0_0000),
+            (16, &[0x7e01], 0),
+            (16, &[0xfc01], 0),
+            (16, &[0], 0),
+            (16, &[0x8000], 0x8000),
+            (16, &[1], 0x3c00),
+            (16, &[0xfc00], 0xbc00),
+        ];
+        for &(width, inputs, expected) in cases {
+            let mut ctx = Ctx::new(crate::spirv_module::Module::new());
+            let ty = if width == 16 { ctx.ty_half() } else { ctx.ty_float() };
+            let mask = if width == 16 { 0xffff } else { u32::MAX };
+            let mut values = std::collections::HashMap::<Word, u32>::new();
+            let mut args = Vec::new();
+            for &bits in inputs {
+                let id = ctx.module.fresh_id();
+                args.push(id);
+                values.insert(id, bits);
+            }
+            let res = ctx.module.fresh_id();
+            let ops = lower_nextafter_or_half_sign(&mut ctx, res, ty, &args);
+            for inst in ctx.new_globals.iter().chain(&ops) {
+                let arg = |i: usize| match inst.operands[i] {
+                    Operand::IdRef(id) => values[&id],
+                    _ => panic!("expected id"),
+                };
+                let value = match inst.class.opcode {
+                    Op::Constant => match inst.operands[0] {
+                        Operand::LiteralBit32(v) => v,
+                        _ => panic!("expected integer"),
+                    },
+                    Op::TypeInt | Op::TypeBool | Op::TypeFloat => continue,
+                    Op::Bitcast => arg(0),
+                    Op::BitwiseAnd | Op::LogicalAnd => arg(0) & arg(1),
+                    Op::BitwiseOr | Op::LogicalOr => arg(0) | arg(1),
+                    Op::IEqual => u32::from(arg(0) == arg(1)),
+                    Op::ULessThan => u32::from(arg(0) < arg(1)),
+                    Op::UGreaterThan => u32::from(arg(0) > arg(1)),
+                    Op::Select => if arg(0) != 0 { arg(1) } else { arg(2) },
+                    Op::IAdd => arg(0).wrapping_add(arg(1)) & mask,
+                    other => panic!("unexpected {other:?}"),
+                };
+                values.insert(inst.result_id.unwrap(), value);
+            }
+            assert_eq!(values[&res], expected, "{inputs:x?}");
+        }
+    }
+
     #[test]
     fn fast_trig_flush_threshold_is_the_last_evaluated_quadrant() {
         let threshold = 6_588_397.5f32;

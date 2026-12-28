@@ -886,7 +886,7 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
             }
         }
 
-        let mut found: Option<(usize, usize, Word, Vec<Operand>, MergePatch)> = None;
+        let mut found: Option<(usize, usize, Word, Vec<Operand>, MergePatch, Option<usize>)> = None;
         'scan: for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
             for (ii, o) in blk.instructions.iter().enumerate() {
                 if !is_member_access_chain(o.class.opcode) {
@@ -932,6 +932,11 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                     root_pointee,
                     &d.operands[1..d.operands.len() - 1],
                 );
+                // The sum of the two indices counts elements of the first chain's array, so the first chain must end at one:
+                // `gep i16, ptr %vectors, 2` is byte 4, not vector 2.
+                if walk_access_chain_type(&defs, root_pointee, &d.operands[1..]) != Some(p) {
+                    continue;
+                }
                 let container_is_array = container_ty.and_then(|t| defs.get(&t)).is_some_and(|d| {
                     matches!(
                         d.class.opcode,
@@ -1012,12 +1017,12 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                     _ => continue,
                 }
 
-                found = Some((bi, ii, *d_root, merged, patch));
+                found = Some((bi, ii, *d_root, merged, patch, (stride_const != Some(0)).then_some(patch_slot)));
                 break 'scan;
             }
         }
 
-        let Some((bi, ii, d_root, mut merged, patch)) = found else {
+        let Some((bi, ii, d_root, mut merged, patch, stepped)) = found else {
             break;
         };
         let mut insert_at = ii;
@@ -1040,6 +1045,17 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                     .insert(ii, add);
                 insert_at = ii + 1;
                 merged[slot] = Operand::IdRef(add_id);
+            }
+        }
+        if let Some(slot) = stepped {
+            let ids = merged[..=slot].iter().map(|index| match index { Operand::IdRef(id) => Some(*id), _ => None });
+            if let (Some(mut ids), Some(root_type)) = (ids.collect::<Option<Vec<_>>>(), value_result_type(ctx, d_root)) {
+                let mut pre = Vec::new();
+                super::access::carry_row_overflow(ctx, root_type, &mut ids, &mut pre);
+                merged.splice(..=slot, ids.into_iter().map(Operand::IdRef));
+                let at = insert_at;
+                insert_at += pre.len();
+                ctx.module.functions[entry_idx].blocks[bi].instructions.splice(at..at, pre);
             }
         }
         let mut new_ops = vec![Operand::IdRef(d_root)];
@@ -1085,6 +1101,7 @@ fn inline_one_call(
             remap.insert(pid, *a);
         }
     }
+    let ii = ii + decay_array_arguments(ctx, entry_idx, bi, ii, &callee, &mut remap, pointer_types);
     let definitions = ctx
         .module
         .types_global_values
@@ -1300,6 +1317,74 @@ fn inline_one_call(
         &byte_view_plan,
         &elided_aggregate_extracts,
     )
+}
+
+/// A whole array variable passed where the helper takes a pointer to its elements stands for element 0: the helper's
+/// pointer arithmetic and loads apply to that element, not to the array. Returns how many instructions were put
+/// before the call.
+fn decay_array_arguments(
+    ctx: &mut Ctx,
+    entry_idx: usize,
+    bi: usize,
+    ii: usize,
+    callee: &Function,
+    remap: &mut HashMap<Word, Word>,
+    pointer_types: &mut HashMap<Word, (StorageClass, Word)>,
+) -> usize {
+    let defs = type_defs_with_new_globals(ctx);
+    let result_types = collect_result_types(ctx);
+    let mut wanted = Vec::new();
+    for parameter in &callee.parameters {
+        let (Some(id), Some(parameter_type)) = (parameter.result_id, parameter.result_type) else {
+            continue;
+        };
+        let Some(&argument) = remap.get(&id) else {
+            continue;
+        };
+        let Some((storage @ (StorageClass::Workgroup | StorageClass::Private), element)) =
+            pointer_type_info(ctx, pointer_types, parameter_type)
+        else {
+            continue;
+        };
+        let argument_type = result_types
+            .get(&argument)
+            .copied()
+            .or_else(|| defs.get(&argument).and_then(|def| def.result_type));
+        let Some((argument_storage, array)) =
+            argument_type.and_then(|ty| pointer_type_info(ctx, pointer_types, ty))
+        else {
+            continue;
+        };
+        if argument_storage == storage
+            && defs.get(&array).is_some_and(|def| {
+                def.class.opcode == Op::TypeArray && def.operands.first() == Some(&Operand::IdRef(element))
+            })
+        {
+            wanted.push((id, parameter_type, argument));
+        }
+    }
+    let Some(uint) = defs.iter().find_map(|(&id, def)| {
+        (def.class.opcode == Op::TypeInt
+            && def.operands == [Operand::LiteralBit32(32), Operand::LiteralBit32(0)])
+        .then_some(id)
+    }) else {
+        return 0;
+    };
+    for (at, &(parameter, parameter_type, argument)) in wanted.iter().enumerate() {
+        let zero = get_or_create_int_const(ctx, uint, 0);
+        let first = ctx.module.fresh_id();
+        ctx.module.functions[entry_idx].blocks[bi].instructions.insert(
+            ii + at,
+            Instruction::new(
+                Op::InBoundsAccessChain,
+                Some(parameter_type),
+                Some(first),
+                vec![Operand::IdRef(argument), Operand::IdRef(zero)],
+            ),
+        );
+        remap.insert(parameter, first);
+    }
+    wanted.len()
 }
 
 fn resolve_inserted_object(

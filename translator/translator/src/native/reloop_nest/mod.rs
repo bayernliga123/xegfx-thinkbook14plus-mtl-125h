@@ -175,6 +175,15 @@ fn build_graph(function: &Function) -> Result<Graph, String> {
         .first()
         .and_then(block_label)
         .ok_or_else(|| "function without an entry block".to_string())?;
+    // A dead end never comes back to a loop, so as a node it would be a loop exit like any other, and the
+    // `default: unreachable` of a switch inside a loop would leave the switch for the loop's dispatch.
+    let dead_ends = function
+        .blocks
+        .iter()
+        .skip(1)
+        .filter(|block| emit::is_dead_end(block, &block.instructions))
+        .filter_map(block_label)
+        .collect::<HashSet<_>>();
     let mut successors = BTreeMap::new();
     for block in &function.blocks {
         let label = block_label(block).ok_or_else(|| "block without a label".to_string())?;
@@ -203,6 +212,7 @@ fn build_graph(function: &Function) -> Result<Graph, String> {
             }
             Term::Return | Term::ReturnValue(_) | Term::Unreachable | Term::Kill(_) => {}
         }
+        targets.retain(|target| !dead_ends.contains(target));
         successors.insert(label, targets);
     }
     for targets in successors.values() {
@@ -610,6 +620,96 @@ mod tests {
         };
         let nested =
             nested_bytes(&spv).expect("the exit reads the loop phi from its owned spill slot");
+        assert!(validates(&nested));
+    }
+
+    const SWITCH_IN_A_LOOP_WITH_UNREACHABLE_DEFAULT: &str = r#"
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+         %u8 = OpConstant %uint 8
+     %fnvoid = OpTypeFunction %void
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+               OpBranch %header
+     %header = OpLabel
+          %i = OpPhi %uint %u0 %entry %next %latch
+        %bit = OpBitwiseAnd %uint %i %u1
+               OpSelectionMerge %join None
+               OpSwitch %bit %never 0 %even 1 %odd
+       %even = OpLabel
+               OpBranch %join
+        %odd = OpLabel
+               OpBranch %join
+      %never = OpLabel
+               OpUnreachable
+       %join = OpLabel
+               OpBranch %latch
+      %latch = OpLabel
+       %next = OpIAdd %uint %i %u1
+      %again = OpULessThan %bool %next %u8
+               OpBranchConditional %again %header %exit
+       %exit = OpLabel
+               OpReturn
+               OpFunctionEnd
+"#;
+
+    #[test]
+    fn an_unreachable_switch_default_in_a_loop_is_not_a_loop_exit() {
+        let Some(spv) = assemble(SWITCH_IN_A_LOOP_WITH_UNREACHABLE_DEFAULT) else {
+            return;
+        };
+        let nested = nested_bytes(&spv).expect("the loop and its switch are kept");
+        assert!(validates(&nested));
+        let asm = disassemble(&nested);
+        assert!(!asm.contains("OpVariable"), "nothing has to be carried: {asm}");
+    }
+
+    const SWITCH_DEFAULT_PAST_ITS_OWN_JOIN: &str = r#"
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+         %u0 = OpConstant %uint 0
+         %u1 = OpConstant %uint 1
+         %u2 = OpConstant %uint 2
+     %fnvoid = OpTypeFunction %void
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %c = OpIEqual %bool %u0 %u1
+               OpBranchConditional %c %plain %choose
+      %plain = OpLabel
+               OpBranch %join
+     %choose = OpLabel
+               OpSwitch %u1 %join 0 %zero 1 %one
+       %zero = OpLabel
+               OpBranch %join
+        %one = OpLabel
+               OpBranch %join
+       %join = OpLabel
+          %v = OpPhi %uint %u0 %plain %u1 %choose %u2 %zero %u0 %one
+       %used = OpIAdd %uint %v %u1
+               OpReturn
+               OpFunctionEnd
+"#;
+
+    // The default edge goes past the point where the cases are collected, which an OpSwitch cannot do:
+    // it has to leave through its own merge and be sent on from there.
+    #[test]
+    fn a_switch_default_bound_past_its_own_merge_is_sent_on_from_it() {
+        let Some(spv) = assemble(SWITCH_DEFAULT_PAST_ITS_OWN_JOIN) else {
+            return;
+        };
+        let nested = nested_bytes(&spv).expect("nested");
         assert!(validates(&nested));
     }
 

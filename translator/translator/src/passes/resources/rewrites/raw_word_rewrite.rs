@@ -1671,9 +1671,16 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
                 rewritten.push(instruction);
                 continue;
             };
-            let byte_result = result_ty == ctx.ty_int8();
+            // Word-sized strides keep the lane fixed. A halfword at byte 3 needs two loads.
+            let subword_mask = if result_ty == ctx.ty_int8() {
+                Some(0xff)
+            } else if constant % 4 != 3 && is_integer_type_with_width(&types, result_ty, 16) {
+                Some(0xffff)
+            } else {
+                None
+            };
             let word_shape = raw_32bit_load_shape(&types, result_ty);
-            if !byte_result && (constant % 4 != 0 || word_shape.is_none()) {
+            if subword_mask.is_none() && (constant % 4 != 0 || word_shape.is_none()) {
                 rewritten.push(instruction);
                 continue;
             }
@@ -1726,7 +1733,7 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
                 value_types.insert(sum, index_ty);
                 word_index = sum;
             }
-            if byte_result {
+            if let Some(mask) = subword_mask {
                 let raw = raw_word_load_at_index(
                     ctx,
                     &mut value_types,
@@ -1758,7 +1765,7 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
                     Some(masked),
                     vec![
                         Operand::IdRef(shifted),
-                        Operand::IdRef(ctx.const_uint(0xff)),
+                        Operand::IdRef(ctx.const_uint(mask)),
                     ],
                 ));
                 rewritten.push(Instruction::new(

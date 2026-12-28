@@ -71,14 +71,7 @@ impl LlModule {
             for inst in f.carrier_insts() {
                 if let Some(gep) = &inst.gep() {
                     if let LlValue::Local(name) = &gep.base.value {
-                        let mut voters = Vec::new();
-                        if params.contains(name) {
-                            voters.push(name.clone());
-                        }
-                        if let Some(arms) = pointer_select_arms.get(name) {
-                            voters.extend(merge_arm_params(arms));
-                        }
-                        for voter in voters {
+                        for voter in merge_arm_params(std::slice::from_ref(name)) {
                             let key = (f.name.clone(), voter);
                             if self.gep_source_should_override(&key, &gep.source_ty) {
                                 self.metadata_pointee_params.remove(&key);
@@ -283,7 +276,7 @@ impl LlModule {
             return false;
         }
         let resolved = self.resolve_known_type(source_ty);
-        if !matches!(resolved, LlType::Struct(_) | LlType::Array(_, _))
+        if !matches!(resolved, LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _))
             || self.type_contains_pointer(&resolved)
         {
             return false;
@@ -305,8 +298,8 @@ impl LlModule {
         if self.type_contains_pointer(&metadata_pointee) || self.type_contains_pointer(&candidate) {
             return false;
         }
-        if !matches!(metadata_pointee, LlType::Array(_, _) | LlType::Struct(_))
-            || !matches!(candidate, LlType::Array(_, _) | LlType::Struct(_))
+        if !matches!(metadata_pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_))
+            || !matches!(candidate, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_))
         {
             return false;
         }
@@ -331,6 +324,7 @@ impl LlModule {
         let mut table_params: HashMap<String, HashSet<String>> = HashMap::default();
         let mut loaded_params: HashMap<String, HashSet<String>> = HashMap::default();
         let mut sources: HashMap<String, HashSet<LlType>> = HashMap::default();
+        let mut direct_loads = HashMap::default();
 
         for inst in f.carrier_insts() {
             if let Some(res) = &inst.result {
@@ -375,12 +369,22 @@ impl LlModule {
                     continue;
                 }
                 if let Some(load) = &inst.load() {
-                    if !matches!(load.result_ty, LlType::Ptr(_)) {
-                        continue;
-                    }
                     let LlValue::Local(ptr_name) = &load.ptr.value else {
                         continue;
                     };
+                    if !matches!(load.result_ty, LlType::Ptr(_)) {
+                        // A direct dereference has no GEP to supply the buffer element type.
+                        let Some(params) = loaded_params.get(ptr_name) else { continue };
+                        if params.len() != 1 { continue; }
+                        let param = params.iter().next().unwrap();
+                        let key = (f.name.clone(), param.clone());
+                        if !self.ptr_pointees.contains_key(&key)
+                            && self.metadata_primitive_buffer_pointees.get(&key) == Some(&load.result_ty)
+                        {
+                            direct_loads.insert(param.clone(), load.result_ty.clone());
+                        }
+                        continue;
+                    }
                     let Some((root, path)) = table_slots.get(ptr_name) else {
                         continue;
                     };
@@ -422,6 +426,9 @@ impl LlModule {
             }
         }
 
+        for (param, ty) in direct_loads {
+            sources.entry(param).or_insert_with(|| crate::fxhash::set_from([ty]));
+        }
         sources
     }
 }
@@ -525,7 +532,8 @@ entry:
   ret void
 }
 "#;
-        let mut module = LlModule::parse(ll).expect("parse pointer field closure");
+        let mut parsed = LlModule::parse(ll).expect("parse pointer field closure");
+        let module = Rc::make_mut(&mut parsed);
         let key = ("k".to_string(), "%buffer".to_string());
         module
             .ptr_pointees

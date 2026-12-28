@@ -14,7 +14,7 @@ pub(super) fn gep_pointee(source: &LlType, indices: &[TypedValue]) -> Result<LlT
             continue;
         }
         match cur {
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 let idx = const_index(Some(tv)).ok_or_else(|| {
                     "native emitter: dynamic struct getelementptr indices are not covered yet"
                         .to_string()
@@ -43,7 +43,7 @@ pub(super) fn extract_value_type(source: &LlType, indices: &[u32]) -> Result<LlT
     let mut cur = source.clone();
     for idx in indices {
         match cur {
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 cur = fields.get(*idx as usize).cloned().ok_or_else(|| {
                     format!("native emitter: extractvalue struct index {idx} out of range")
                 })?;
@@ -151,6 +151,34 @@ pub(super) fn nonstandard_scalar_int_bits(ty: &LlType) -> Option<u32> {
     }
 }
 
+/// The integer helpers of LLVM that are lowered: at every width from i2 to i64, scalar and vector.
+pub(super) fn is_llvm_int_helper(callee: &str) -> bool {
+    const FAMILIES: [&str; 15] = [
+        "llvm.umax.", "llvm.umin.", "llvm.smax.", "llvm.smin.", "llvm.abs.", "llvm.uadd.sat.", "llvm.usub.sat.",
+        "llvm.sadd.sat.", "llvm.ssub.sat.", "llvm.ctpop.", "llvm.cttz.", "llvm.ctlz.", "llvm.fshl.", "llvm.fshr.",
+        "llvm.bitreverse.",
+    ];
+    FAMILIES.iter().any(|family| callee.starts_with(family))
+}
+
+pub(super) fn contains_nonstandard_int(ty: &LlType) -> bool {
+    match ty {
+        LlType::Int(_) => nonstandard_scalar_int_bits(ty).is_some(),
+        LlType::Vector(elem, _) | LlType::Array(elem, _) => contains_nonstandard_int(elem),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().any(contains_nonstandard_int),
+        _ => false,
+    }
+}
+
+pub(super) fn contains_bool(ty: &LlType) -> bool {
+    match ty {
+        LlType::Bool | LlType::Int(1) => true,
+        LlType::Vector(elem, _) | LlType::Array(elem, _) => contains_bool(elem),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().any(contains_bool),
+        _ => false,
+    }
+}
+
 pub(super) fn is_float_type(ty: &LlType) -> bool {
     match ty {
         LlType::Float | LlType::Half => true,
@@ -242,7 +270,7 @@ pub(super) fn first_aggregate_leaf(
     let inner: &LlType = match ty {
         LlType::Vector(elem, lanes) if descend_vectors && *lanes > 0 => elem,
         LlType::Array(elem, len) if *len > 0 => elem,
-        LlType::Struct(fields) => fields.first()?,
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.first()?,
         _ => return None,
     };
     let (leaf, mut path) = first_aggregate_leaf(inner, is_leaf, descend_vectors)?;
@@ -288,8 +316,8 @@ pub(super) fn function_storage_local_type(ty: &LlType) -> LlType {
         LlType::Array(elem, len) => {
             LlType::Array(Box::new(function_storage_local_type(elem)), *len)
         }
-        LlType::Struct(fields) => {
-            LlType::Struct(fields.iter().map(function_storage_local_type).collect())
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+            ty.with_struct_fields(fields.iter().map(function_storage_local_type).collect())
         }
         _ => ty.clone(),
     }
@@ -299,7 +327,7 @@ pub(super) fn i8_leaf_byte_size(ty: &LlType) -> Option<u32> {
     match ty {
         LlType::Int(8) => Some(1),
         LlType::Array(elem, len) => i8_leaf_byte_size(elem)?.checked_mul(*len),
-        LlType::Struct(fields) => {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
             let mut total: u32 = 0;
             for field in fields {
                 total = total.checked_add(i8_leaf_byte_size(field)?)?;
@@ -319,7 +347,7 @@ pub(super) fn flat_scalar_leaf_count(ty: &LlType) -> Option<(LlType, u32)> {
             let (leaf, count) = flat_scalar_leaf_count(elem)?;
             Some((leaf, count.checked_mul(*len)?))
         }
-        LlType::Struct(fields) => {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
             let mut leaf = None;
             let mut count = 0u32;
             for field in fields {
@@ -408,7 +436,7 @@ pub(super) fn gep_parent_before_last(source: &LlType, indices: &[TypedValue]) ->
             return Some(cur);
         }
         match cur {
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 let idx = const_index(Some(tv))? as usize;
                 cur = fields.get(idx)?.clone();
             }
@@ -503,7 +531,7 @@ impl Emitter {
                 .all(|(index, stride)| self.raw_dynamic_term_aligned_to(index, *stride, align))
     }
 
-    fn raw_dynamic_term_aligned_to(&self, index: &TypedValue, stride: i64, align: u64) -> bool {
+    pub(super) fn raw_dynamic_term_aligned_to(&self, index: &TypedValue, stride: i64, align: u64) -> bool {
         raw_stride_aligned_to(self.int_value_alignment(&index.value), stride, align)
     }
 }

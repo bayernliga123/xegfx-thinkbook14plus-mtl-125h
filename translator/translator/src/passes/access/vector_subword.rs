@@ -481,7 +481,7 @@ pub(in crate::passes) fn lower_cross_member_subword_store(ctx: &mut Ctx, entry_i
                     ok = false;
                     break;
                 };
-                if cursor + mbits / 8 > write_hi {
+                if mbits / 8 > write_hi - cursor {
                     ok = false;
                     break;
                 }
@@ -1072,7 +1072,7 @@ pub(in crate::passes) fn lower_cross_member_subword_load(
                 if msize == 0 {
                     continue;
                 }
-                if off < read_hi && off + msize > read_lo {
+                if off < read_hi && off.checked_add(msize).is_some_and(|end| end > read_lo) {
                     covered.push((m, *mty, off, msize));
                 }
             }

@@ -121,7 +121,7 @@ pub(in crate::passes) fn lower_simdgroup_matrix_8x8_mac(
         }
         operand_elems.push(elem);
     }
-    if mat8_mma_eligible(signature) {
+    if mat8_mma_eligible(ctx, signature) {
         match ctx.mat8_fuse.get(&res).copied() {
             Some(Mat8FuseRole::Skip) => return Ok(Vec::new()),
             Some(Mat8FuseRole::Lead(group)) => {
@@ -461,8 +461,9 @@ const MAT8_A: u8 = 0;
 const MAT8_B: u8 = 1;
 const MAT8_C: u8 = 2;
 
-fn mat8_mma_eligible(signature: Matrix8Intrinsic) -> bool {
-    signature.lhs == Matrix16Element::F16
+fn mat8_mma_eligible(ctx: &Ctx, signature: Matrix8Intrinsic) -> bool {
+    !ctx.no_cooperative_matrices
+        && signature.lhs == Matrix16Element::F16
         && signature.rhs == Matrix16Element::F16
         && matches!(
             signature.accumulator,
@@ -840,7 +841,7 @@ pub(in crate::passes) fn plan_mat8_fusion(
             else {
                 continue;
             };
-            if !mat8_mma_eligible(sig) {
+            if !mat8_mma_eligible(ctx, sig) {
                 continue;
             }
             let (Operand::IdRef(a), Operand::IdRef(b), Operand::IdRef(c)) =
@@ -1143,7 +1144,12 @@ impl Mat8Aff {
     }
 }
 
-fn mat8_cm_int(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32) -> Mat8Aff {
+fn mat8_cm_int(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32,
+    memo: &mut HashMap<(Word, u32), Mat8Aff>,
+) -> Mat8Aff {
+    if let Some(value) = memo.get(&(v, depth)) {
+        return value.clone();
+    }
     let leaf = || Mat8Aff {
         k: 0,
         t: vec![(v, 1)],
@@ -1161,17 +1167,17 @@ fn mat8_cm_int(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32) -> Mat8A
         Some(Operand::IdRef(x)) => Some(*x),
         _ => None,
     };
-    match (def.class.opcode, arg(0), arg(1)) {
+    let value = match (def.class.opcode, arg(0), arg(1)) {
         (Op::IAdd, Some(a), Some(b)) => {
-            mat8_cm_int(defs, a, depth + 1).plus(&mat8_cm_int(defs, b, depth + 1), 1)
+            mat8_cm_int(defs, a, depth + 1, memo).plus(&mat8_cm_int(defs, b, depth + 1, memo), 1)
         }
         (Op::ISub, Some(a), Some(b)) => {
-            mat8_cm_int(defs, a, depth + 1).plus(&mat8_cm_int(defs, b, depth + 1), -1)
+            mat8_cm_int(defs, a, depth + 1, memo).plus(&mat8_cm_int(defs, b, depth + 1, memo), -1)
         }
         (Op::IMul, Some(a), Some(b)) => {
             let (x, y) = (
-                mat8_cm_int(defs, a, depth + 1),
-                mat8_cm_int(defs, b, depth + 1),
+                mat8_cm_int(defs, a, depth + 1, memo),
+                mat8_cm_int(defs, b, depth + 1, memo),
             );
             if y.t.is_empty() {
                 x.scaled(y.k)
@@ -1182,17 +1188,24 @@ fn mat8_cm_int(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32) -> Mat8A
             }
         }
         (Op::ShiftLeftLogical, Some(a), Some(b)) => match mat8_cm_const(defs, b) {
-            Some(s) if (0..31).contains(&s) => mat8_cm_int(defs, a, depth + 1).scaled(1i64 << s),
+            Some(s) if (0..31).contains(&s) => mat8_cm_int(defs, a, depth + 1, memo).scaled(1i64 << s),
             _ => leaf(),
         },
         (Op::UConvert | Op::SConvert | Op::CopyObject, Some(a), _) => {
-            mat8_cm_int(defs, a, depth + 1)
+            mat8_cm_int(defs, a, depth + 1, memo)
         }
         _ => leaf(),
-    }
+    };
+    memo.insert((v, depth), value.clone());
+    value
 }
 
-fn mat8_cm_tz(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32) -> u32 {
+fn mat8_cm_tz(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32,
+    memo: &mut HashMap<(Word, u32), u32>,
+) -> u32 {
+    if let Some(&zeros) = memo.get(&(v, depth)) {
+        return zeros;
+    }
     if let Some(k) = mat8_cm_const(defs, v) {
         return if k == 0 { 64 } else { k.trailing_zeros() };
     }
@@ -1204,8 +1217,8 @@ fn mat8_cm_tz(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32) -> u32 {
         Some(Operand::IdRef(x)) => Some(*x),
         _ => None,
     };
-    let tz = |x: Word| mat8_cm_tz(defs, x, depth + 1);
-    match (def.class.opcode, arg(0), arg(1)) {
+    let mut tz = |x: Word| mat8_cm_tz(defs, x, depth + 1, memo);
+    let zeros = match (def.class.opcode, arg(0), arg(1)) {
         (Op::BitwiseAnd, Some(a), Some(b)) => tz(a).max(tz(b)),
         (Op::BitwiseOr | Op::IAdd | Op::ISub, Some(a), Some(b)) => tz(a).min(tz(b)),
         (Op::IMul, Some(a), Some(b)) => (tz(a) + tz(b)).min(64),
@@ -1215,7 +1228,16 @@ fn mat8_cm_tz(defs: &HashMap<Word, &Instruction>, v: Word, depth: u32) -> u32 {
         },
         (Op::UConvert | Op::SConvert | Op::CopyObject, Some(a), _) => tz(a),
         _ => 0,
-    }
+    };
+    memo.insert((v, depth), zeros);
+    zeros
+}
+
+#[cfg(test)]
+pub(in crate::passes) fn test_matrix_index(insts: &[Instruction], index: Word) -> (i64, u32) {
+    let defs = insts.iter().filter_map(|i| Some((i.result_id?, i))).collect();
+    (mat8_cm_int(&defs, index, 0, &mut HashMap::default()).k,
+     mat8_cm_tz(&defs, index, 0, &mut HashMap::default()))
 }
 
 fn mat8_cm_ptr(defs: &HashMap<Word, &Instruction>, p: Word, depth: u32) -> Option<(Word, Mat8Aff)> {
@@ -1244,7 +1266,7 @@ fn mat8_cm_ptr(defs: &HashMap<Word, &Instruction>, p: Word, depth: u32) -> Optio
             if !matches!(defs.get(&elem)?.class.opcode, Op::TypeFloat | Op::TypeInt) {
                 return None;
             }
-            Some((var, mat8_cm_int(defs, idx, 0)))
+            Some((var, mat8_cm_int(defs, idx, 0, &mut HashMap::default())))
         }
         Op::PtrAccessChain | Op::InBoundsPtrAccessChain if def.operands.len() == 2 => {
             let (base, n) = (arg(0)?, arg(1)?);
@@ -1252,7 +1274,7 @@ fn mat8_cm_ptr(defs: &HashMap<Word, &Instruction>, p: Word, depth: u32) -> Optio
                 return None;
             }
             let (var, a) = mat8_cm_ptr(defs, base, depth + 1)?;
-            Some((var, a.plus(&mat8_cm_int(defs, n, 0), 1)))
+            Some((var, a.plus(&mat8_cm_int(defs, n, 0, &mut HashMap::default()), 1)))
         }
         Op::CopyObject => mat8_cm_ptr(defs, arg(0)?, depth + 1),
         _ => None,
@@ -1400,7 +1422,7 @@ fn mat8_cm_tile_why(
         return Err(format!("constant offset {} is not 16 B aligned", aff.k));
     }
     for &(leaf, c) in &aff.t {
-        if c.trailing_zeros().min(64) + mat8_cm_tz(defs, leaf, 0) < 3 {
+        if c.trailing_zeros().min(64) + mat8_cm_tz(defs, leaf, 0, &mut HashMap::default()) < 3 {
             return Err(format!("term {c}*%{leaf} is not provably 16 B aligned"));
         }
     }
@@ -1476,7 +1498,7 @@ pub(in crate::passes) fn plan_mat8_nv_phis(
                     else {
                         continue;
                     };
-                    if !mat8_mma_eligible(sig) {
+                    if !mat8_mma_eligible(ctx, sig) {
                         continue;
                     }
                     if let Some(res) = inst.result_id {
@@ -3412,6 +3434,90 @@ fn simdgroup_matrix_address_for_call(
     }
 }
 
+/// Row and column of the two elements a thread holds of a product: (g, t2) and (g, t2p) of an accumulator and of the
+/// left operand, (t2, g) and (t2p, g) of the right one.
+fn matrix8_product_cells(ctx: &mut Ctx, insts: &mut Vec<Instruction>, lane: &Matrix8Lane) -> (Word, Word, Word) {
+    let uint = ctx.ty_uint();
+    let g = shift_with_const(ctx, insts, Op::ShiftRightLogical, lane.simd_lane, 2);
+    let t = bitwise_with_const(ctx, insts, Op::BitwiseAnd, uint, lane.simd_lane, 3);
+    let t2 = shift_with_const(ctx, insts, Op::ShiftLeftLogical, t, 1);
+    let t2p = bitwise_with_const(ctx, insts, Op::BitwiseOr, uint, t2, 1);
+    (g, t2, t2p)
+}
+
+/// The accumulator elements a store writes instead of the two lanes of the matrix value.
+fn matrix8_stored_product(ctx: &mut Ctx, matrix: Word, elem: Word) -> Option<Mat8Nv> {
+    let (half, float) = (ctx.ty_half(), ctx.ty_float());
+    ((elem == half || elem == float) && std::env::var_os("NVMTL_MATRIX8_NO_DIRECT").is_none())
+        .then(|| mat8_nv_cached(ctx, matrix, MAT8_C))
+        .flatten()
+}
+
+/// The calls native/matrix_memory.rs writes: the row (axis 0) or column (axis 1) of an element that a thread loads or
+/// stores, and the value to store there.
+pub(in crate::passes) fn lower_simdgroup_matrix_8x8_cell(
+    ctx: &mut Ctx,
+    name: &str,
+    res: Word,
+    rty: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    let number = |ctx: &Ctx, arg: Option<&Word>| {
+        arg.and_then(|arg| constant_scalar_value(ctx, *arg)).ok_or_else(|| format!("{name} without a constant position"))
+    };
+    let mut insts = Vec::new();
+    let (cell, product, matrix) = if name.ends_with("_load_cell") {
+        (number(ctx, args.first())?, None, None)
+    } else {
+        let matrix = *args.first().ok_or_else(|| format!("{name} without a matrix"))?;
+        let elem = value_result_type(ctx, matrix)
+            .and_then(|ty| composite_shape(ctx, ty))
+            .ok_or_else(|| format!("{name} without a matrix"))?
+            .0;
+        (number(ctx, args.get(1))?, matrix8_stored_product(ctx, matrix, elem), Some((matrix, elem)))
+    };
+    let value = if name.contains("_store_value.") {
+        let (matrix, elem) = matrix.ok_or_else(|| format!("{name} without a matrix"))?;
+        match product {
+            Some(hit) => convert_matrix_lane(ctx, &mut insts, hit.e[cell as usize & 1], hit.elem, elem),
+            None => composite_extract(ctx, &mut insts, elem, matrix, cell as u32 & 1),
+        }
+    } else {
+        let column = number(ctx, args.last())? == 1;
+        let lane = matrix8_lane(ctx, &mut insts);
+        // Of a load: the lanes of the value, then the left and the right operand of a product.
+        let kind = if product.is_some() { 1 } else { cell >> 1 };
+        if kind == 0 {
+            if column { matrix8_slot_col(ctx, &mut insts, &lane, cell as u32) } else { lane.row }
+        } else {
+            let (g, t2, t2p) = matrix8_product_cells(ctx, &mut insts, &lane);
+            if (kind == 1) != column { g } else if cell & 1 == 0 { t2 } else { t2p }
+        }
+    };
+    insts.push(Instruction::new(Op::CopyObject, Some(rty), Some(res), vec![Operand::IdRef(value)]));
+    Ok(insts)
+}
+
+/// A matrix from the elements at the cells above.
+pub(in crate::passes) fn lower_simdgroup_matrix_8x8_cells(
+    ctx: &mut Ctx,
+    res: Word,
+    rty: Word,
+    args: &[Word],
+) -> Result<Vec<Instruction>, String> {
+    let (elem, _) = composite_shape(ctx, rty)
+        .filter(|(_, lanes)| *lanes == 64 && matches!(args.len(), 2 | 6))
+        .ok_or_else(|| "air.simdgroup_matrix_8x8_cells is not a matrix of 2 or 6 elements".to_string())?;
+    if args.len() == 6 && std::env::var_os("NVMTL_MATRIX8_NO_DIRECT").is_none() {
+        for (role, at) in [(MAT8_A, 2), (MAT8_C, 2), (MAT8_B, 4)] {
+            mat8_nv_record(ctx, res, role, [args[at], args[at + 1]], elem);
+        }
+    }
+    let mut insts = Vec::new();
+    matrix8_pack(ctx, &mut insts, elem, rty, res, [args[0], args[1]]);
+    Ok(insts)
+}
+
 pub(in crate::passes) fn lower_simdgroup_matrix_8x8_load(
     ctx: &mut Ctx,
     res: Word,
@@ -3452,11 +3558,7 @@ pub(in crate::passes) fn lower_simdgroup_matrix_8x8_load(
         slots[slot as usize] = value;
     }
     if elem == ctx.ty_half() && std::env::var_os("NVMTL_MATRIX8_NO_DIRECT").is_none() {
-        let uint = ctx.ty_uint();
-        let g = shift_with_const(ctx, &mut insts, Op::ShiftRightLogical, lane.simd_lane, 2);
-        let t = bitwise_with_const(ctx, &mut insts, Op::BitwiseAnd, uint, lane.simd_lane, 3);
-        let t2 = shift_with_const(ctx, &mut insts, Op::ShiftLeftLogical, t, 1);
-        let t2p = bitwise_with_const(ctx, &mut insts, Op::BitwiseOr, uint, t2, 1);
+        let (g, t2, t2p) = matrix8_product_cells(ctx, &mut insts, &lane);
         for (role, cells) in [(MAT8_A, [(g, t2), (g, t2p)]), (MAT8_B, [(t2, g), (t2p, g)])] {
             let mut e = [0 as Word; 2];
             for (slot, (row, col)) in cells.into_iter().enumerate() {
@@ -3507,28 +3609,21 @@ pub(in crate::passes) fn lower_simdgroup_matrix_8x8_store(
     let mut insts = Vec::new();
     let address = simdgroup_matrix_address_for_call(ctx, &mut insts, &args[2..], "store")?;
     let lane = matrix8_lane(ctx, &mut insts);
-    let (half, float) = (ctx.ty_half(), ctx.ty_float());
-    if (elem == half || elem == float) && std::env::var_os("NVMTL_MATRIX8_NO_DIRECT").is_none() {
-        if let Some(hit) = mat8_nv_cached(ctx, matrix, MAT8_C) {
-            let uint = ctx.ty_uint();
-            let g = shift_with_const(ctx, &mut insts, Op::ShiftRightLogical, lane.simd_lane, 2);
-            let t = bitwise_with_const(ctx, &mut insts, Op::BitwiseAnd, uint, lane.simd_lane, 3);
-            let t2 = shift_with_const(ctx, &mut insts, Op::ShiftLeftLogical, t, 1);
-            let t2p = bitwise_with_const(ctx, &mut insts, Op::BitwiseOr, uint, t2, 1);
-            for (slot, col) in [t2, t2p].into_iter().enumerate() {
-                let value = convert_matrix_lane(ctx, &mut insts, hit.e[slot], hit.elem, elem);
-                let elem_ptr = simdgroup_matrix_elem_ptr(
-                    ctx, &mut insts, ptr_ty, &shape, &address, base, g, col,
-                );
-                insts.push(Instruction::new(
-                    Op::Store,
-                    None,
-                    None,
-                    vec![Operand::IdRef(elem_ptr), Operand::IdRef(value)],
-                ));
-            }
-            return Ok(insts);
+    if let Some(hit) = matrix8_stored_product(ctx, matrix, elem) {
+        let (g, t2, t2p) = matrix8_product_cells(ctx, &mut insts, &lane);
+        for (slot, col) in [t2, t2p].into_iter().enumerate() {
+            let value = convert_matrix_lane(ctx, &mut insts, hit.e[slot], hit.elem, elem);
+            let elem_ptr = simdgroup_matrix_elem_ptr(
+                ctx, &mut insts, ptr_ty, &shape, &address, base, g, col,
+            );
+            insts.push(Instruction::new(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(elem_ptr), Operand::IdRef(value)],
+            ));
         }
+        return Ok(insts);
     }
     for slot in 0..2u32 {
         let value = composite_extract(ctx, &mut insts, elem, matrix, slot);

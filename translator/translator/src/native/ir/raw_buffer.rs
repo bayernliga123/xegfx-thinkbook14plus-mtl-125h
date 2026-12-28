@@ -1,5 +1,13 @@
 use super::*;
 
+fn unpacked(ty: &LlType) -> LlType {
+    match ty {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => LlType::Struct(fields.iter().map(unpacked).collect()),
+        LlType::Array(elem, len) => LlType::Array(Box::new(unpacked(elem)), *len),
+        other => other.clone(),
+    }
+}
+
 impl LlModule {
     pub(in crate::native) fn entry_param_requires_raw_layout(
         &self,
@@ -25,7 +33,379 @@ impl LlModule {
             return false;
         };
         let resolved = self.resolve_known_type(pointee);
-        !matches!(resolved, LlType::Struct(_) | LlType::Array(_, _))
+        !matches!(resolved, LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _))
+    }
+
+    /// Typed lowering lays a type out naturally. That touches the wrong bytes only if a member
+    /// offset or an array stride differs; the tail of a `lone` record does not matter.
+    fn packed_differs(&self, ty: &LlType, lone: bool) -> bool {
+        let ty = self.resolve_known_type(ty);
+        if !parse::type_has_packed_struct(&ty) {
+            return false;
+        }
+        match &ty {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+                let layout = |fields: &[LlType], packed| {
+                    crate::layout::struct_layout_in(
+                        fields, packed, &self.types, self.air_data_layout.as_ref(), 0,
+                    )
+                };
+                // a packed member is aligned to 1, its natural form is not
+                let unpacked: Vec<_> = fields.iter().map(unpacked).collect();
+                let (Some(true_layout), Some(natural)) =
+                    (layout(fields, matches!(ty, LlType::PackedStruct(_))), layout(&unpacked, false))
+                else {
+                    return true;
+                };
+                true_layout.0 != natural.0
+                    || (!lone && true_layout.1 != natural.1)
+                    || fields.iter().any(|field| self.packed_differs(field, false))
+            }
+            LlType::Array(elem, _) | LlType::Vector(elem, _) => self.packed_differs(elem, false),
+            _ => false,
+        }
+    }
+
+    /// Whether the buffer's `air.struct_type_info` gives the same member offsets as `ty`. The
+    /// buffer block is then declared with those offsets and typed accesses are right.
+    fn metadata_describes(&self, meta: &AirType, ty: &LlType) -> bool {
+        let ty = self.resolve_known_type(ty);
+        if !parse::type_has_packed_struct(&ty) {
+            return true;
+        }
+        match (meta, &ty) {
+            (AirType::Struct(members), LlType::Struct(fields) | LlType::PackedStruct(fields)) => {
+                let Some((offsets, _, _)) = crate::layout::struct_layout_in(
+                    fields,
+                    matches!(ty, LlType::PackedStruct(_)),
+                    &self.types,
+                    self.air_data_layout.as_ref(),
+                    0,
+                ) else {
+                    return false;
+                };
+                members.iter().all(|member| {
+                    offsets
+                        .iter()
+                        .position(|offset| *offset == u64::from(member.offset))
+                        .is_some_and(|i| self.metadata_describes(&member.ty, &fields[i]))
+                }) && offsets.iter().zip(fields).all(|(offset, field)| {
+                    // the metadata leaves out padding
+                    members.iter().any(|member| u64::from(member.offset) == *offset)
+                        || matches!(field, LlType::Array(elem, _) if **elem == LlType::Int(8))
+                })
+            }
+            (AirType::Array { elem: meta, .. }, LlType::Array(elem, _)) => {
+                self.metadata_describes(meta, elem)
+            }
+            _ => false,
+        }
+    }
+
+    /// `metadata_describes` for an entry parameter, or for every caller's parameter behind it.
+    fn packed_param_is_declared(
+        &self,
+        func: &str,
+        param: &str,
+        ty: &LlType,
+        kern: Option<&meta::KernMeta>,
+        entry_name: Option<&str>,
+        depth: usize,
+    ) -> bool {
+        if Some(func) == entry_name {
+            return self
+                .functions
+                .iter()
+                .find(|f| f.name == func)
+                .and_then(|f| f.params.iter().position(|(name, _)| name == param))
+                .and_then(|index| kern?.layout_of(index as u32))
+                .is_some_and(|meta| self.metadata_describes(meta, ty));
+        }
+        let mut callers = self
+            .raw_param_call_edges()
+            .into_iter()
+            .filter(|edge| edge.callee_func == func && edge.callee_param == param)
+            .peekable();
+        depth < 8
+            && callers.peek().is_some()
+            && callers.all(|edge| {
+                self.packed_param_is_declared(
+                    &edge.caller_func, &edge.caller_param, ty, kern, entry_name, depth + 1,
+                )
+            })
+    }
+
+    pub(super) fn infer_byte_storage_roots(
+        &mut self,
+        kern: Option<&meta::KernMeta>,
+        entry_name: Option<&str>,
+    ) {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum Why {
+            OddWidth,
+            Packed(LlType),
+            PackedCopy,
+        }
+        let record_views = self.record_views_of_scalar_buffers(kern, entry_name);
+        self.raw_buffer_params.extend(record_views);
+        for global in &self.globals {
+            if global.addrspace != 3 {
+                continue;
+            }
+            let packed = self.packed_differs(&global.ty, false);
+            if packed
+                || (types_contain_i1(&self.types, &global.ty)
+                    && !types_contain_pointer(&self.types, &global.ty))
+            {
+                let key = (String::new(), global.name.clone());
+                if packed {
+                    self.packed_roots.insert(key.clone());
+                }
+                self.byte_storage_roots.insert(key);
+            }
+        }
+        for f in &self.functions {
+            // Function member indices don't depend on offsets. Only scalar i1/iN accesses
+            // need byte storage there when all accesses are typed.
+            let mut pending: Vec<(String, bool, Why)> = Vec::new();
+            let mut copies = Vec::new();
+            for inst in f.carrier_insts() {
+                if let Some(call) = inst.call().as_deref() {
+                    if ["llvm.memcpy.", "llvm.memmove.", "llvm.memset."]
+                        .iter()
+                        .any(|prefix| call.callee.starts_with(prefix))
+                        && call.args.len() >= 2
+                    {
+                        copies.push(call);
+                    }
+                    continue;
+                }
+                let (ty, ptr, lone) = if let Some(load) = inst.load().as_deref() {
+                    (&load.result_ty, &load.ptr.value, true)
+                } else if let Some((value, ptr)) = inst.store().as_deref() {
+                    (&value.ty, &ptr.value, true)
+                } else if let Some(gep) = inst.gep().as_deref() {
+                    (&gep.source_ty, &gep.base.value, starts_at_zero(gep))
+                } else {
+                    continue;
+                };
+                let scalar = inst.gep().is_none()
+                    && matches!(ty, LlType::Bool | LlType::Int(1 | 24 | 40 | 48 | 56));
+                let Some((name, constant_gep)) = self.pointer_base(ptr) else {
+                    continue;
+                };
+                if scalar || types_contain_i1(&self.types, ty) {
+                    pending.push((name.to_string(), scalar, Why::OddWidth));
+                }
+                if let Some(packed) =
+                    constant_gep.or_else(|| self.packed_differs(ty, lone).then_some(ty))
+                {
+                    pending.push((name.to_string(), false, Why::Packed(packed.clone())));
+                }
+            }
+            if pending.is_empty() && copies.is_empty() {
+                continue;
+            }
+            let defs: HashMap<_, _> = f
+                .carrier_insts()
+                .filter_map(|inst| Some((inst.result.as_deref()?, inst)))
+                .collect();
+            // A copy or fill of a packed record has no type of its own, and only byte-addressed
+            // pointers on both sides can start at an odd offset.
+            for call in copies {
+                let count = if call.callee.starts_with("llvm.memset.") { 1 } else { 2 };
+                let sides: Vec<_> = call.args[..count]
+                    .iter()
+                    .filter_map(|arg| self.pointer_base(&arg.value))
+                    .collect();
+                let mut packed = sides.iter().any(|(_, gep)| gep.is_some());
+                let mut names: Vec<_> = sides.iter().map(|(name, _)| *name).collect();
+                let mut visited = HashSet::default();
+                while let Some(name) = names.pop() {
+                    if !visited.insert(name) {
+                        continue;
+                    }
+                    let Some(inst) = defs.get(name) else {
+                        packed |= self
+                            .globals
+                            .iter()
+                            .any(|g| g.name == name && self.packed_differs(&g.ty, false));
+                        continue;
+                    };
+                    if let Some(gep) = inst.gep().as_deref() {
+                        packed |= self.packed_differs(&gep.source_ty, starts_at_zero(gep));
+                        if let Some((base, constant_gep)) = self.pointer_base(&gep.base.value) {
+                            packed |= constant_gep.is_some();
+                            names.push(base);
+                        }
+                    } else if let Some(alloca_ty) = inst.alloca_ty() {
+                        packed |= self.packed_differs(alloca_ty, false);
+                    } else if matches!(
+                        inst.opcode.as_str(),
+                        "bitcast" | "addrspacecast" | "freeze" | "phi" | "select"
+                    ) {
+                        inst.visit_uses(|source| {
+                            if let Some((source, _)) = defs.get_key_value(source) {
+                                names.push(*source);
+                            }
+                        });
+                    }
+                }
+                if packed {
+                    pending.extend(
+                        sides.iter().map(|(name, _)| (name.to_string(), true, Why::PackedCopy)),
+                    );
+                }
+            }
+            let mut seen = HashSet::default();
+            while let Some((name, allow_alloca, why)) = pending.pop() {
+                if !seen.insert((name.clone(), allow_alloca, why.clone())) {
+                    continue;
+                }
+                if name.starts_with('@') {
+                    if !self
+                        .globals
+                        .iter()
+                        .any(|g| g.name == name && types_contain_pointer(&self.types, &g.ty))
+                    {
+                        let key = (String::new(), name);
+                        if why != Why::OddWidth {
+                            self.packed_roots.insert(key.clone());
+                        }
+                        self.byte_storage_roots.insert(key);
+                    }
+                } else if let Some(inst) = defs.get(name.as_str()) {
+                    if let Some(gep) = inst.gep().as_deref() {
+                        if let Some((base, _)) = self.pointer_base(&gep.base.value) {
+                            pending.push((base.to_string(), allow_alloca, why));
+                        }
+                    } else if let Some(alloca_ty) = inst.alloca_ty() {
+                        if allow_alloca && !types_contain_pointer(&self.types, alloca_ty) {
+                            let key = (f.name.clone(), name);
+                            if why != Why::OddWidth {
+                                self.packed_roots.insert(key.clone());
+                            }
+                            self.byte_storage_roots.insert(key);
+                        }
+                    } else if matches!(
+                        inst.opcode.as_str(),
+                        "bitcast" | "addrspacecast" | "freeze" | "phi" | "select"
+                    ) {
+                        inst.visit_uses(|source| {
+                            pending.push((source.to_string(), allow_alloca, why.clone()))
+                        });
+                    }
+                } else if let Some((_, LlType::Ptr(space @ 1..=3))) =
+                    f.params.iter().find(|(param, _)| *param == name)
+                {
+                    if let Why::Packed(ty) = &why {
+                        if *space != 3
+                            && self.packed_param_is_declared(&f.name, &name, ty, kern, entry_name, 0)
+                        {
+                            continue;
+                        }
+                    }
+                    let key = (f.name.clone(), name);
+                    self.raw_buffer_params.insert(key.clone());
+                    self.byte_addressed_raw_params.insert(key.clone());
+                    if why != Why::OddWidth {
+                        self.packed_roots.insert(key.clone());
+                        // Buffers have word storage with byte offsets; threadgroup memory
+                        // needs byte elements.
+                        if *space != 3 {
+                            continue;
+                        }
+                    }
+                    self.byte_storage_roots.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Entry buffers declared to hold scalars but indexed as `[N x record]` down to a member. A
+    /// typed access chain drops an index there, so they are read as words.
+    fn record_views_of_scalar_buffers(
+        &self,
+        kern: Option<&meta::KernMeta>,
+        entry_name: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let (Some(kern), Some(f)) = (
+            kern,
+            self.functions.iter().find(|f| Some(f.name.as_str()) == entry_name),
+        ) else {
+            return Vec::new();
+        };
+        f.carrier_insts()
+            .filter_map(|inst| {
+                let gep = inst.gep();
+                let gep = gep.as_deref()?;
+                let LlValue::Local(base) = &gep.base.value else {
+                    return None;
+                };
+                let index = f.params.iter().position(|(name, ty)| {
+                    name == base && matches!(ty, LlType::Ptr(1 | 2))
+                })?;
+                let declared = meta::primitive_air_type_from_name(
+                    kern.buffer_type_name(index as u32)?,
+                );
+                (gep.indices.len() > 2
+                    && starts_at_zero(gep)
+                    && matches!(declared, Some(AirType::Scalar(_)))
+                    && matches!(self.resolve_known_type(&gep.source_ty), LlType::Array(elem, _)
+                        if matches!(&*elem, LlType::Struct(fields) if fields.len() > 1)))
+                .then(|| (f.name.clone(), base.clone()))
+            })
+            .collect()
+    }
+
+    /// The name a pointer is based on, and the type of a constant-expression GEP on the way whose
+    /// packed layout differs from the natural one.
+    fn pointer_base<'a>(&self, mut value: &'a LlValue) -> Option<(&'a str, Option<&'a LlType>)> {
+        let mut packed = None;
+        while let LlValue::Gep(gep) = value {
+            if self.packed_differs(&gep.source_ty, starts_at_zero(gep)) {
+                packed = Some(&gep.source_ty);
+            }
+            value = &gep.base.value;
+        }
+        match value {
+            LlValue::Local(name) | LlValue::Global(name) => Some((name, packed)),
+            _ => None,
+        }
+    }
+
+    /// Whether a load or store of `ty` at `indices` of `source` runs past the array or vector it starts in, into the
+    /// next struct member. The indices that a path leaves out are zero.
+    fn access_leaves_member(&self, source: &LlType, indices: &[TypedValue], ty: &LlType) -> bool {
+        let size = |ty: &LlType| self.native_memcpy_type_size_align(ty).map(|(size, align)| round_up_u64(size, align));
+        let width = match self.resolve_known_type(ty) {
+            LlType::Vector(lane, 3) => size(&lane).map(|lane| 3 * lane),
+            ty => size(&ty),
+        };
+        let mut current = self.resolve_known_type(source);
+        let mut in_struct = false;
+        let mut left = None;
+        let mut indices = indices.iter().skip(1);
+        loop {
+            let index = indices.next();
+            let at = index.map_or(Some(0), typed_value_u64);
+            current = match &current {
+                LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+                    (in_struct, left) = (fields.len() > 1, None);
+                    let Some(field) = at.and_then(|at| fields.get(at as usize)) else { return false };
+                    self.resolve_known_type(field)
+                }
+                LlType::Array(elem, len) | LlType::Vector(elem, len) => {
+                    // a vector of three has the room of four
+                    let len = if matches!(current, LlType::Vector(_, 3)) { 4 } else { u64::from(*len) };
+                    let Some(stride) = size(elem) else { return false };
+                    left = in_struct.then(|| stride * len.saturating_sub(at.unwrap_or(0)));
+                    in_struct = false;
+                    self.resolve_known_type(elem)
+                }
+                _ => return index.is_none() && left.zip(width).is_some_and(|(left, width)| left < width),
+            };
+        }
     }
 
     pub(in crate::native) fn infer_raw_buffer_params(&mut self) {
@@ -52,7 +432,7 @@ impl LlModule {
                 .filter_map(|(name, ty)| {
                     matches!(
                         self.resolve_known_type(&ty),
-                        LlType::Struct(_) | LlType::Array(_, _)
+                        LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _)
                     )
                     .then_some(name)
                 })
@@ -122,7 +502,32 @@ impl LlModule {
                                 }
                             }
                         }
-                        if call.callee.starts_with("llvm.memcpy.")
+                        // A device buffer that a copy or clear leaves part of a word of, or fills with another
+                        // byte than zero, is only right when it is addressed by byte.
+                        if let ("llvm.memcpy." | "llvm.memset.", [dst, second, length, _]) =
+                            (&call.callee[..call.callee.len().min(12)], call.args.as_slice())
+                        {
+                            let fill = call.callee.starts_with("llvm.memset.") && !matches!(second.value, LlValue::Int(0) | LlValue::SignedInt(0) | LlValue::Hex(0));
+                            // A copy with a local side has its own byte paths, which need that side's types.
+                            let buffers = !call.callee.starts_with("llvm.memcpy.") || (dst.ty == LlType::Ptr(1) && second.ty == LlType::Ptr(1));
+                            if buffers && typed_value_u64(length).is_some_and(|len| fill || len % 4 != 0) {
+                                for arg in [dst, second] {
+                                    let (LlType::Ptr(1), LlValue::Local(name)) = (&arg.ty, &arg.value) else {
+                                        continue;
+                                    };
+                                    byte_reinterpret_roots.extend(roots.get(name).cloned());
+                                }
+                            }
+                        }
+                        // Second attempt for a refused copy into a buffer: address its buffers by byte.
+                        if crate::wider_memory_on() && call.callee.starts_with("llvm.memcpy.p1.") {
+                            for arg in call.args.iter().take(2) {
+                                let Some((name, _)) = self.pointer_base(&arg.value) else { continue };
+                                byte_reinterpret_roots.extend(roots.get(name).cloned());
+                            }
+                        }
+                        let device_move = call.callee.starts_with("llvm.memmove.p1.p1.");
+                        if (device_move || call.callee.starts_with("llvm.memcpy."))
                             && call.args.len() == 4
                             && matches!(call.args[3].value, LlValue::Bool(false))
                         {
@@ -132,6 +537,30 @@ impl LlModule {
                             if len == 0 {
                                 continue;
                             }
+                            // A scalar GEP describes the address, not the extent of the copy.
+                            let [dst, src, ..] = call.args.as_slice() else { continue };
+                            for (device, local) in [(dst, src), (src, dst)] {
+                                if !matches!(device.ty, LlType::Ptr(1 | 2)) || (!device_move && !matches!(local.ty, LlType::Ptr(0 | 3))) {
+                                    continue;
+                                }
+                                let Some((name, _)) = self.pointer_base(&device.value) else { continue };
+                                let Some(root) = roots.get(name) else { continue };
+                                // A constant buffer is taken by byte only when it is one already: a `uchar` buffer.
+                                if device.ty == LlType::Ptr(2)
+                                    && self.ptr_pointees.get(&(f.name.clone(), root.clone())) != Some(&LlType::Int(8))
+                                {
+                                    continue;
+                                }
+                                let aggregate = local.ty == LlType::Ptr(3)
+                                    || self.pointer_base(&local.value).is_some_and(|(n, _)| local_aggregate_aliases.contains(n));
+                                if device_move || aggregate
+                                    && self.ptr_pointees.get(&(f.name.clone(), root.clone()))
+                                        .is_none_or(|ty| !self.is_struct_or_array_buffer_source(ty))
+                                {
+                                    byte_reinterpret_roots.insert(root.clone());
+                                }
+                            }
+                            if device_move { continue }
                             let LlValue::Local(src) = &call.args[1].value else {
                                 continue;
                             };
@@ -323,6 +752,64 @@ impl LlModule {
                 }
             }
 
+            // One access that starts in an array or vector member and ends in the next member has no typed path.
+            let defs: HashMap<_, _> = f.carrier_insts().filter_map(|inst| Some((inst.result.as_deref()?, inst))).collect();
+            for inst in f.carrier_insts() {
+                let (ty, ptr) = if let Some(load) = inst.load().as_deref() {
+                    (load.result_ty.clone(), load.ptr.value.clone())
+                } else if let Some((value, ptr)) = inst.store().as_deref() {
+                    (value.ty.clone(), ptr.value.clone())
+                } else {
+                    continue;
+                };
+                let LlValue::Local(mut name) = ptr else { continue };
+                while let Some((_, base)) = defs.get(name.as_str()).and_then(|def| def.identity_ptr_bitcast()) {
+                    name = base.to_string();
+                }
+                let Some(root) = roots.get(&name) else { continue };
+                let leaves = match defs.get(name.as_str()) {
+                    Some(def) => def.gep().as_deref().is_some_and(|gep| {
+                        matches!(gep.base.ty, LlType::Ptr(1 | 2)) && self.access_leaves_member(&gep.source_ty, &gep.indices, &ty)
+                    }),
+                    None => self.ptr_pointees.get(&(f.name.clone(), name.clone()))
+                        .is_some_and(|pointee| self.access_leaves_member(pointee, &[], &ty)),
+                };
+                if leaves {
+                    byte_reinterpret_roots.insert(root.clone());
+                }
+            }
+
+            // A GEP step sets the stride, not the width of a store through either end of it. A subword store updates its
+            // word as one through a byte step does.
+            let mut steps = HashMap::default();
+            for inst in f.carrier_insts() {
+                let (Some(result), Some(gep)) = (&inst.result, inst.gep().as_deref()) else { continue };
+                let LlValue::Local(base) = &gep.base.value else { continue };
+                if gep.base.ty != LlType::Ptr(1) || gep.indices.len() != 1 || !roots.contains_key(base) {
+                    continue;
+                }
+                let Some((size, align)) = self.native_memcpy_type_size_align(&gep.source_ty) else { continue };
+                let stride = round_up_u64(size, align);
+                for name in [base, result] {
+                    let step = steps.entry(name.as_str()).or_insert(0);
+                    *step = stride.max(*step);
+                }
+            }
+            if crate::wider_memory_on() {
+                for inst in f.carrier_insts() {
+                    let Some((value, ptr)) = inst.store().as_deref() else { continue };
+                    let LlValue::Local(mut name) = ptr.value.clone() else { continue };
+                    while let Some((_, base)) = defs.get(name.as_str()).and_then(|def| def.identity_ptr_bitcast()) {
+                        name = base.to_string();
+                    }
+                    let (Some(&stride), Some(root)) = (steps.get(name.as_str()), roots.get(&name)) else { continue };
+                    if matches!(value.ty, LlType::Int(_) | LlType::Float | LlType::Half | LlType::BFloat | LlType::Vector(..))
+                        && self.native_memcpy_type_size_align(&value.ty).is_some_and(|(width, _)| width != stride)
+                    {
+                        byte_reinterpret_roots.insert(root.clone());
+                    }
+                }
+            }
             for param in byte_reinterpret_roots {
                 self.raw_buffer_params.insert((f.name.clone(), param));
             }
@@ -406,7 +893,9 @@ impl LlModule {
             })
             .collect::<HashMap<_, _>>();
         let mut additions = Vec::new();
+        let members = self.member_pointer_call_edges();
         for edge in self.raw_param_call_edges() {
+            let member = members.contains(&edge);
             let caller = (edge.caller_func, edge.caller_param);
             let callee = (edge.callee_func, edge.callee_param);
             if !parameter_address_spaces.contains_key(&caller)
@@ -414,14 +903,28 @@ impl LlModule {
             {
                 continue;
             }
-            let Some(caller_pointee) = self.ptr_pointees.get(&caller) else {
+            let Some(callee_pointee) = self.ptr_pointees.get(&callee) else {
                 continue;
             };
-            let Some(callee_pointee) = self.ptr_pointees.get(&callee) else {
+            let Some(caller_pointee) = self.ptr_pointees.get(&caller) else {
+                // An untyped root defaults to bytes. Multi-index buffer GEPs bypass scalar alias discovery.
+                if (parameter_address_spaces.get(&caller) == Some(&3)
+                    || self.is_struct_or_array_buffer_source(callee_pointee))
+                    && self.resolve_known_type(callee_pointee) != LlType::Int(8)
+                {
+                    additions.push(caller.clone());
+                    additions.push(callee.clone());
+                    self.call_connected_raw_params.insert(caller);
+                    self.call_connected_raw_params.insert(callee);
+                }
                 continue;
             };
             let caller_layout = self.type_storage_size_align(caller_pointee);
             let callee_layout = self.type_storage_size_align(callee_pointee);
+            // A pointer to one member of the record is a typed view of it, not other bytes.
+            if member && parameter_address_spaces.get(&caller) == Some(&3) {
+                continue;
+            }
             let workgroup_reinterpret = parameter_address_spaces.get(&caller) == Some(&3)
                 && self.resolve_known_type(caller_pointee)
                     != self.resolve_known_type(callee_pointee);
@@ -446,7 +949,7 @@ impl LlModule {
         let mut largest_scalar = 0;
         for ty in seen.iter().filter(|ty| !self.is_zero_wrapper_type(ty)) {
             match self.resolve_known_type(ty) {
-                LlType::Struct(_) | LlType::Array(_, _) => {
+                LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _) => {
                     let Some((size, _align)) = self.type_storage_size_align(ty) else {
                         return false;
                     };
@@ -482,14 +985,14 @@ impl LlModule {
     pub(in crate::native) fn root_has_struct_pointee(&self, func: &str, root: &str) -> bool {
         self.ptr_pointees
             .get(&(func.to_string(), root.to_string()))
-            .is_some_and(|ty| matches!(self.resolve_known_type(ty), LlType::Struct(_)))
+            .is_some_and(|ty| matches!(self.resolve_known_type(ty), LlType::Struct(_) | LlType::PackedStruct(_)))
     }
 
     pub(in crate::native) fn is_struct_or_array_buffer_source(&self, ty: &LlType) -> bool {
         !self.is_zero_wrapper_type(ty)
             && matches!(
                 self.resolve_known_type(ty),
-                LlType::Struct(_) | LlType::Array(_, _)
+                LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _)
             )
     }
 
@@ -542,9 +1045,9 @@ impl LlModule {
                 for member in members {
                     let (size, align, overlaps) =
                         self.air_metadata_vulkan_block_size_align(&member.ty)?;
-                    max_align = max_align.max(align);
-                    nested_overlap |= overlaps;
                     let start = u64::from(member.offset);
+                    max_align = max_align.max(crate::layout::member_align(start, align));
+                    nested_overlap |= overlaps;
                     let end = start.checked_add(round_up_u64(size, align))?;
                     ranges.push((start, end));
                 }
@@ -562,10 +1065,129 @@ impl LlModule {
         }
     }
 
+    /// Edges on which every call passes `&p->member` of the caller's parameter, with the callee reading
+    /// it as that member's type.
+    fn member_pointer_call_edges(&self) -> HashSet<ParamCallEdge> {
+        let mut members = HashSet::default();
+        let mut others = HashSet::default();
+        for f in &self.functions {
+            let aliases = pointer_param_alias_roots(f);
+            let geps = f
+                .carrier_insts()
+                .filter_map(|inst| Some((inst.result.as_deref()?, inst.gep())))
+                .filter_map(|(name, gep)| Some((name, gep.as_deref()?.clone())))
+                .collect::<HashMap<_, _>>();
+            for call in f.carrier_insts().filter_map(|inst| inst.alias_call()) {
+                let Some(callee) = self.functions.iter().find(|c| c.name == call.callee) else {
+                    continue;
+                };
+                for (arg, (param, _)) in call.args.iter().zip(&callee.params) {
+                    let LlValue::Local(name) = &arg.value else { continue };
+                    let Some(root) = aliases.get(name) else { continue };
+                    let key = (callee.name.clone(), param.clone());
+                    let member = geps.get(name.as_str()).is_some_and(|gep| {
+                        matches!(&gep.base.value, LlValue::Local(base) if base == root)
+                            && starts_at_zero(gep)
+                            && self.ptr_pointees.get(&(f.name.clone(), root.clone()))
+                                .is_some_and(|ty| self.resolve_known_type(ty) == self.resolve_known_type(&gep.source_ty))
+                            && self.ptr_pointees.get(&key).is_some_and(|callee_ty| {
+                                self.member_type(&gep.source_ty, &gep.indices[1..])
+                                    == Some(self.resolve_known_type(callee_ty))
+                            })
+                    });
+                    let edge = ParamCallEdge {
+                        caller_func: f.name.clone(),
+                        caller_param: root.clone(),
+                        callee_func: key.0,
+                        callee_param: key.1,
+                    };
+                    if member { &mut members } else { &mut others }.insert(edge);
+                }
+            }
+        }
+        members.retain(|edge| !others.contains(edge));
+        members
+    }
+
+    fn member_type(&self, ty: &LlType, indices: &[TypedValue]) -> Option<LlType> {
+        let mut ty = self.resolve_known_type(ty);
+        for index in indices {
+            ty = match ty {
+                LlType::Struct(fields) => {
+                    self.resolve_known_type(fields.get(typed_value_u64(index)? as usize)?)
+                }
+                LlType::Array(element, _) => self.resolve_known_type(&element),
+                _ => return None,
+            };
+        }
+        Some(ty)
+    }
+
+    fn infer_atomic_word_storage(&mut self, edges: &[ParamCallEdge]) {
+        use crate::native::emit_tiers::pointer_parameter_roots;
+
+        let mut atomic = HashSet::default();
+        for f in &self.functions {
+            let targets = f.carrier_insts().filter_map(|inst| {
+                let call = inst.call().as_deref()?;
+                let name = call.callee.as_str();
+                if !name.starts_with("air.atomic.global.")
+                    || !(matches!(crate::air_intrinsics::word_atomic(name), Some((_, 32)))
+                        || matches!(name, "air.atomic.global.add.f32" | "air.atomic.global.sub.f32"))
+                {
+                    return None;
+                }
+                // The second pointer of cmpxchg holds the expected value.
+                let LlValue::Local(ptr) = &call.args.first()?.value else { return None };
+                Some(ptr.clone())
+            });
+            for index in pointer_parameter_roots(f, targets.collect()) {
+                atomic.insert((f.name.clone(), f.params[index].0.clone()));
+            }
+        }
+        if atomic.is_empty() {
+            return;
+        }
+        Self::propagate_param_fact(edges, &mut atomic);
+        let subword = |ty: &LlType| match ty {
+            LlType::Vector(elem, _) => self.scalar_storage_size(elem).is_some_and(|n| n < 4),
+            _ => self.scalar_storage_size(ty).is_some_and(|n| n < 4),
+        };
+        let mut narrow: HashSet<_> = self.metadata_primitive_buffer_pointees.iter()
+            .filter(|(_, ty)| subword(ty))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for f in &self.functions {
+            let uses = f.carrier_insts().filter_map(|inst| {
+                let (ty, ptr) = if let Some(load) = inst.load().as_deref() {
+                    (&load.result_ty, &load.ptr)
+                } else if let Some((value, ptr)) = inst.store().as_deref() {
+                    (&value.ty, ptr)
+                } else if let Some(gep) = inst.gep().as_deref() {
+                    (&gep.source_ty, &gep.base)
+                } else {
+                    return None;
+                };
+                let LlValue::Local(name) = &ptr.value else { return None };
+                (ptr.ty == LlType::Ptr(1) && subword(ty)).then(|| name.clone())
+            });
+            for index in pointer_parameter_roots(f, uses.collect()) {
+                narrow.insert((f.name.clone(), f.params[index].0.clone()));
+            }
+        }
+        for key in atomic {
+            if self.byte_storage_roots.remove(&key) || narrow.contains(&key) {
+                self.raw_buffer_params.insert(key);
+            }
+        }
+    }
+
     pub(in crate::native) fn propagate_raw_buffer_params(&mut self) {
         let call_edges = self.raw_param_call_edges();
+        self.infer_atomic_word_storage(&call_edges);
         Self::propagate_param_fact(&call_edges, &mut self.raw_buffer_params);
         Self::propagate_param_fact(&call_edges, &mut self.byte_addressed_raw_params);
+        Self::propagate_param_fact(&call_edges, &mut self.byte_storage_roots);
         Self::propagate_param_fact(&call_edges, &mut self.call_connected_raw_params);
         for edge in call_edges {
             let caller = (edge.caller_func, edge.caller_param);
@@ -665,11 +1287,7 @@ impl LlModule {
         let mut seen = HashSet::default();
         let mut edges = Vec::new();
         for f in &self.functions {
-            let caller_params = f
-                .params
-                .iter()
-                .map(|(param, _)| param.as_str())
-                .collect::<HashSet<_>>();
+            let aliases = pointer_param_alias_roots(f);
             for inst in f.carrier_insts() {
                 let Some(call) = inst.alias_call() else {
                     continue;
@@ -678,10 +1296,14 @@ impl LlModule {
                     continue;
                 };
                 for (arg, (callee_param, _)) in call.args.iter().zip(&callee.params) {
-                    let LlValue::Local(caller_param) = &arg.value else {
+                    let LlValue::Local(name) = &arg.value else {
                         continue;
                     };
-                    if !caller_params.contains(caller_param.as_str()) {
+                    let Some(caller_param) = aliases.get(name) else {
+                        continue;
+                    };
+                    // Preserve a typed Workgroup view through forwarding helpers before considering raw words.
+                    if name != caller_param && arg.ty != LlType::Ptr(3) {
                         continue;
                     }
                     let edge = ParamCallEdge {
@@ -706,7 +1328,7 @@ impl LlModule {
                 .get(name)
                 .map(|ty| self.is_zero_wrapper_type(ty))
                 .unwrap_or(false),
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 matches!(fields.as_slice(), [LlType::Array(_, 0)])
             }
             _ => false,
@@ -801,16 +1423,36 @@ impl LlModule {
     }
 
     pub(in crate::native) fn type_contains_pointer(&self, ty: &LlType) -> bool {
-        match ty {
-            LlType::Ptr(_) => true,
-            LlType::Named(name) => self
-                .types
-                .get(name)
-                .map(|ty| self.type_contains_pointer(ty))
-                .unwrap_or(false),
-            LlType::Vector(elem, _) | LlType::Array(elem, _) => self.type_contains_pointer(elem),
-            LlType::Struct(fields) => fields.iter().any(|field| self.type_contains_pointer(field)),
-            _ => false,
-        }
+        types_contain_pointer(&self.types, ty)
     }
+}
+
+fn types_contain_pointer(types: &HashMap<String, LlType>, ty: &LlType) -> bool {
+    match ty {
+        LlType::Ptr(_) => true,
+        LlType::Named(name) => types
+            .get(name)
+            .is_some_and(|ty| types_contain_pointer(types, ty)),
+        LlType::Vector(elem, _) | LlType::Array(elem, _) => types_contain_pointer(types, elem),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields
+            .iter()
+            .any(|field| types_contain_pointer(types, field)),
+        _ => false,
+    }
+}
+
+fn types_contain_i1(types: &HashMap<String, LlType>, ty: &LlType) -> bool {
+    match ty {
+        LlType::Bool | LlType::Int(1) => true,
+        LlType::Named(name) => types
+            .get(name)
+            .is_some_and(|ty| types_contain_i1(types, ty)),
+        LlType::Vector(elem, _) | LlType::Array(elem, _) => types_contain_i1(types, elem),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().any(|field| types_contain_i1(types, field)),
+        _ => false,
+    }
+}
+
+fn starts_at_zero(gep: &LlGep) -> bool {
+    gep.indices.first().is_some_and(|index| typed_value_u64(index) == Some(0))
 }

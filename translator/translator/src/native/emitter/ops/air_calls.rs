@@ -90,7 +90,13 @@ impl Emitter {
                         return Ok(true);
                     }
                     if self.unmodeled_pointers.contains(name) {
-                        return Ok(true);
+                        self.refuse_placeholder_access(name)?;
+                        if self.local_pointer_placeholder(name).is_none() {
+                            return Err(format!(
+                                "native emitter: store through {name}, an unmodeled pointer placeholder that \
+                                 addresses nothing; the write would be lost"
+                            ));
+                        }
                     }
                 }
                 let ptr = self.value_id_in(&ptr_arg.value, &ptr_arg.ty, instructions)?;
@@ -102,39 +108,7 @@ impl Emitter {
                 ));
                 Ok(true)
             }
-            "air.atomic.local.store.i32" | "air.atomic.global.store.i32" => {
-                if !Self::atomic_arity_ok(call, 5) {
-                    return Err(format!(
-                        "native emitter: {} expects 5 operands (or 6 from the newer toolchain)",
-                        call.callee
-                    ));
-                }
-                let ptr = self.atomic_i32_pointer_id(&call.args[0], instructions)?;
-                let value =
-                    self.value_id_in(&call.args[1].value, &call.args[1].ty, instructions)?;
-                let scope_kind = self.atomic_i32_scope_for_arg(&call.args[0])?;
-                let scope = self.const_uint(scope_kind as u32)?;
-                let semantics_kind =
-                    Self::atomic_i32_memory_semantics(scope_kind, MemorySemantics::RELEASE);
-                let semantics = self.const_uint(semantics_kind.bits())?;
-                instructions.push(Self::inst(
-                    Op::AtomicStore,
-                    None,
-                    None,
-                    vec![
-                        Operand::IdRef(ptr),
-                        Operand::IdScope(scope),
-                        Operand::IdMemorySemantics(semantics),
-                        Operand::IdRef(value),
-                    ],
-                ));
-                Ok(true)
-            }
-            _ if crate::air_intrinsics::integer_atomic_rmw(&call.callee).is_some() => {
-                self.emit_integer_atomic_rmw(call, None, instructions)?;
-                Ok(true)
-            }
-            _ => Ok(false),
+            _ => self.emit_word_atomic(call, None, instructions),
         }
     }
 
@@ -300,6 +274,9 @@ impl Emitter {
                         return Ok(true);
                     }
                     if self.unmodeled_pointers.contains(ptr_name) {
+                        self.refuse_placeholder_access(ptr_name)?;
+                    }
+                    if self.unmodeled_pointers.contains(ptr_name) && self.local_pointer_placeholder(ptr_name).is_none() {
                         let zero = self.const_null(&result_ty)?;
                         instructions.push(Self::inst(
                             Op::CopyObject,
@@ -307,6 +284,9 @@ impl Emitter {
                             Some(result),
                             vec![Operand::IdRef(zero)],
                         ));
+                        if let Some(&(pointer, _)) = self.values.get(ptr_name) {
+                            self.emit_sidecar.placeholder_loads.push((result, pointer));
+                        }
                         return Ok(true);
                     }
                 }
@@ -316,40 +296,6 @@ impl Emitter {
                     Some(result_type),
                     Some(result),
                     vec![Operand::IdRef(ptr)],
-                ));
-                Ok(true)
-            }
-            "air.atomic.local.load.i32" | "air.atomic.global.load.i32" => {
-                if !Self::atomic_arity_ok(call, 4) {
-                    return Err(format!(
-                        "native emitter: {} expects 4 operands (or 5 from the newer toolchain)",
-                        call.callee
-                    ));
-                }
-                let result_ty = self.resolve_type(&call.ret)?;
-                if result_ty != LlType::Int(32) {
-                    return Err(format!(
-                        "native emitter: {} returned {result_ty:?}",
-                        call.callee
-                    ));
-                }
-                let result_type = self.type_id(&result_ty)?;
-                let result = self.result_id(name, &result_ty)?;
-                let ptr = self.atomic_i32_pointer_id(&call.args[0], instructions)?;
-                let scope_kind = self.atomic_i32_scope_for_arg(&call.args[0])?;
-                let scope = self.const_uint(scope_kind as u32)?;
-                let semantics_kind =
-                    Self::atomic_i32_memory_semantics(scope_kind, MemorySemantics::ACQUIRE);
-                let semantics = self.const_uint(semantics_kind.bits())?;
-                instructions.push(Self::inst(
-                    Op::AtomicLoad,
-                    Some(result_type),
-                    Some(result),
-                    vec![
-                        Operand::IdRef(ptr),
-                        Operand::IdScope(scope),
-                        Operand::IdMemorySemantics(semantics),
-                    ],
                 ));
                 Ok(true)
             }
@@ -432,74 +378,7 @@ impl Emitter {
                 ));
                 Ok(true)
             }
-            "air.atomic.local.cmpxchg.weak.i32" | "air.atomic.global.cmpxchg.weak.i32" => {
-                if !Self::atomic_arity_ok(call, 7) {
-                    return Err(format!(
-                        "native emitter: {} expects 7 operands (or 8 from the newer toolchain)",
-                        call.callee
-                    ));
-                }
-                let result_ty = self.resolve_type(&call.ret)?;
-                if result_ty != LlType::Int(32) {
-                    return Err(format!(
-                        "native emitter: {} returned {result_ty:?}",
-                        call.callee
-                    ));
-                }
-                let compare_ptr_ty = self.resolve_type(&call.args[1].ty)?;
-                if !matches!(compare_ptr_ty, LlType::Ptr(_)) {
-                    return Err(format!(
-                        "native emitter: {} compare operand is {compare_ptr_ty:?}",
-                        call.callee
-                    ));
-                }
-                let result_type = self.type_id(&result_ty)?;
-                let result = self.result_id(name, &result_ty)?;
-                let ptr = self.atomic_i32_pointer_id(&call.args[0], instructions)?;
-                let compare_ptr = self.value_id(&call.args[1].value, &call.args[1].ty)?;
-                let compare = self.fresh();
-                instructions.push(Self::inst(
-                    Op::Load,
-                    Some(result_type),
-                    Some(compare),
-                    vec![Operand::IdRef(compare_ptr)],
-                ));
-                let value =
-                    self.value_id_in(&call.args[2].value, &call.args[2].ty, instructions)?;
-                let scope_kind = self.atomic_i32_scope_for_arg(&call.args[0])?;
-                let scope = self.const_uint(scope_kind as u32)?;
-                let success_semantics_kind =
-                    Self::atomic_i32_memory_semantics(scope_kind, MemorySemantics::ACQUIRE_RELEASE);
-                let failure_semantics_kind =
-                    Self::atomic_i32_memory_semantics(scope_kind, MemorySemantics::ACQUIRE);
-                let success_semantics = self.const_uint(success_semantics_kind.bits())?;
-                let failure_semantics = self.const_uint(failure_semantics_kind.bits())?;
-                instructions.push(Self::inst(
-                    Op::AtomicCompareExchange,
-                    Some(result_type),
-                    Some(result),
-                    vec![
-                        Operand::IdRef(ptr),
-                        Operand::IdScope(scope),
-                        Operand::IdMemorySemantics(success_semantics),
-                        Operand::IdMemorySemantics(failure_semantics),
-                        Operand::IdRef(value),
-                        Operand::IdRef(compare),
-                    ],
-                ));
-                instructions.push(Self::inst(
-                    Op::Store,
-                    None,
-                    None,
-                    vec![Operand::IdRef(compare_ptr), Operand::IdRef(result)],
-                ));
-                Ok(true)
-            }
-            _ if crate::air_intrinsics::integer_atomic_rmw(&call.callee).is_some() => {
-                self.emit_integer_atomic_rmw(call, Some(name), instructions)?;
-                Ok(true)
-            }
-            _ => Ok(false),
+            _ => self.emit_word_atomic(call, Some(name), instructions),
         }
     }
     /// Atomic intrinsics take `base` operands in AIR up to 2.8. The AIR 2.9 toolchain inserts one more i32 ahead of the
@@ -515,60 +394,132 @@ impl Emitter {
         }
     }
 
-    fn emit_integer_atomic_rmw(
+    fn emit_word_atomic(
         &mut self,
         call: &LlCall,
         name: Option<&str>,
         instructions: &mut Vec<Instruction>,
-    ) -> Result<(), String> {
-        let (op, width) = crate::air_intrinsics::integer_atomic_rmw(&call.callee)
-            .ok_or("native emitter: missing integer atomic ABI")?;
-        if !Self::atomic_arity_ok(call, 5) {
-            return Err(format!(
-                "native emitter: {} expects 5 operands (or 6 from the newer toolchain)",
-                call.callee
-            ));
-        }
-        let result_ty = LlType::Int(width);
-        if name.is_some() && self.resolve_type(&call.ret)? != result_ty {
-            return Err(format!(
-                "native emitter: {} result differs from ABI width",
-                call.callee
-            ));
-        }
-        let result_type = self.type_id(&result_ty)?;
-        let result = match name {
-            Some(name) => self.result_id(name, &result_ty)?,
-            None => self.fresh(),
+    ) -> Result<bool, String> {
+        let Some((op, width)) = crate::air_intrinsics::word_atomic(&call.callee) else {
+            return Ok(false);
         };
-        let ptr = self.atomic_integer_pointer_id(&call.args[0], width, instructions)?;
-        let value = self.value_id_in(&call.args[1].value, &call.args[1].ty, instructions)?;
-        if self.resolve_type(&call.args[1].ty)? != result_ty {
+        let (arity, ordering) = match op {
+            Op::AtomicLoad => (4, MemorySemantics::ACQUIRE),
+            Op::AtomicStore => (5, MemorySemantics::RELEASE),
+            Op::AtomicCompareExchange => (7, MemorySemantics::ACQUIRE_RELEASE),
+            _ => (5, MemorySemantics::ACQUIRE_RELEASE),
+        };
+        if !Self::atomic_arity_ok(call, arity) {
             return Err(format!(
-                "native emitter: {} value width differs from result",
-                call.callee
+                "native emitter: {} expects {arity} operands (or {} from the newer toolchain)",
+                call.callee,
+                arity + 1
+            ));
+        }
+        let float = call.callee.ends_with(".f32");
+        let ty = if float {
+            LlType::Float
+        } else {
+            LlType::Int(width)
+        };
+        if name.is_some() && (op == Op::AtomicStore || self.resolve_type(&call.ret)? != ty)
+            || name.is_none() && matches!(op, Op::AtomicLoad | Op::AtomicCompareExchange)
+        {
+            return Err(format!(
+                "native emitter: {} returned {:?}",
+                call.callee, call.ret
             ));
         }
         if width == 64 {
             self.require_capability(Capability::Int64Atomics);
         }
+        let ptr = self.atomic_integer_pointer_id(&call.args[0], width, instructions)?;
         let scope_kind = self.atomic_i32_scope_for_arg(&call.args[0])?;
         let scope = self.const_uint(scope_kind as u32)?;
-        let semantics_kind =
-            Self::atomic_i32_memory_semantics(scope_kind, MemorySemantics::ACQUIRE_RELEASE);
-        let semantics = self.const_uint(semantics_kind.bits())?;
+        let semantics = Self::atomic_i32_memory_semantics(scope_kind, ordering);
+        let mut operands = vec![
+            Operand::IdRef(ptr),
+            Operand::IdScope(scope),
+            Operand::IdMemorySemantics(self.const_uint(semantics.bits())?),
+        ];
+        let mut expected = None;
+        if op == Op::AtomicCompareExchange {
+            let arg = &call.args[1];
+            let compare_ptr_ty = self.resolve_type(&arg.ty)?;
+            if !matches!(compare_ptr_ty, LlType::Ptr(_)) {
+                return Err(format!(
+                    "native emitter: {} compare operand is {compare_ptr_ty:?}",
+                    call.callee
+                ));
+            }
+            let failure = Self::atomic_i32_memory_semantics(scope_kind, MemorySemantics::ACQUIRE);
+            operands.push(Operand::IdMemorySemantics(self.const_uint(failure.bits())?));
+            let compare_ptr = self.value_id(&arg.value, &arg.ty)?;
+            let compare = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(self.type_id(&ty)?),
+                Some(compare),
+                vec![Operand::IdRef(compare_ptr)],
+            ));
+            let bits = self.typed_memcpy_word(compare, &ty, instructions)?;
+            expected = Some((compare_ptr, bits));
+        }
+        if op != Op::AtomicLoad {
+            let arg = &call.args[if expected.is_some() { 2 } else { 1 }];
+            if self.resolve_type(&arg.ty)? != ty {
+                return Err(format!(
+                    "native emitter: {} expected a {ty:?} value",
+                    call.callee
+                ));
+            }
+            let mut value = self.value_id_in(&arg.value, &ty, instructions)?;
+            if float {
+                value = self.typed_memcpy_word(value, &ty, instructions)?;
+            }
+            operands.push(Operand::IdRef(value));
+        }
+        if let Some((_, compare)) = expected {
+            operands.push(Operand::IdRef(compare));
+        }
+        if op == Op::AtomicStore {
+            instructions.push(Self::inst(op, None, None, operands));
+            return Ok(true);
+        }
+
+        let result = match name {
+            Some(name) => self.result_id(name, &ty)?,
+            None => self.fresh(),
+        };
+        // Metal compares float atomics by their bits, including signed zeros and NaN payloads.
+        let bits = if float && name.is_some() {
+            self.fresh()
+        } else {
+            result
+        };
         instructions.push(Self::inst(
             op,
-            Some(result_type),
-            Some(result),
-            vec![
-                Operand::IdRef(ptr),
-                Operand::IdScope(scope),
-                Operand::IdMemorySemantics(semantics),
-                Operand::IdRef(value),
-            ],
+            Some(self.type_id(&LlType::Int(width))?),
+            Some(bits),
+            operands,
         ));
-        Ok(())
+        if bits != result {
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(self.type_id(&ty)?),
+                Some(result),
+                vec![Operand::IdRef(bits)],
+            ));
+        }
+        if let Some((compare_ptr, _)) = expected {
+            instructions.push(Self::inst(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(compare_ptr), Operand::IdRef(result)],
+            ));
+        }
+        Ok(true)
     }
 }
 

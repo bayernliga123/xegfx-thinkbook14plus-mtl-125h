@@ -52,10 +52,12 @@ pub struct AirIntersectionFamily {
 
 impl AirIntersectionFamily {
     pub fn parse(callee: &str) -> Result<Option<Self>, String> {
-        let Some(suffix) = callee.strip_prefix("air.intersect.") else {
+        // `intersector<>` has no tags at all: the callee is `air.intersect` with no suffix.
+        let untagged = callee == "air.intersect";
+        let Some(suffix) = callee.strip_prefix("air.intersect.").or(untagged.then_some("")) else {
             return Ok(None);
         };
-        if suffix.is_empty() {
+        if suffix.is_empty() && !untagged {
             return Err("AIR intersection symbol has an empty family suffix".into());
         }
         let mut family = Self {
@@ -69,7 +71,7 @@ impl AirIntersectionFamily {
             instance_motion: false,
             extended_limits: false,
         };
-        for token in suffix.split('.') {
+        for token in suffix.split('.').filter(|_| !untagged) {
             match token {
                 "intersection_function_buffer" if !family.intersection_function_buffer => {
                     family.intersection_function_buffer = true;

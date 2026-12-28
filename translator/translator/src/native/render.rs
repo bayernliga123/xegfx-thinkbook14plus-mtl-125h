@@ -12,7 +12,7 @@ pub(in crate::native) fn render_type(ty: &LlType) -> Option<String> {
         LlType::Vector(elem, n) => format!("<{n} x {}>", render_type(elem)?),
         LlType::Array(elem, n) => format!("[{n} x {}]", render_type(elem)?),
         LlType::Named(name) => name.clone(),
-        LlType::Struct(_) | LlType::Bool => return None,
+        LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Bool => return None,
     })
 }
 

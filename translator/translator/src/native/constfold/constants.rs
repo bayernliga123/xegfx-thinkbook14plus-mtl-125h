@@ -96,7 +96,9 @@ pub(in crate::native) fn compute_global_consts(
     let mut global_vars: HashSet<Word> = HashSet::default();
     let mut initializer: HashMap<Word, Word> = HashMap::default();
     for inst in &module.types_global_values {
-        if inst.class.opcode != Op::Variable {
+        if inst.class.opcode != Op::Variable
+            || inst.operands.first() != Some(&Operand::StorageClass(spirv::StorageClass::Private))
+        {
             continue;
         }
         let Some(rid) = inst.result_id else { continue };
@@ -109,6 +111,7 @@ pub(in crate::native) fn compute_global_consts(
     let mut store_count: HashMap<Word, usize> = HashMap::default();
     let mut single_store: HashMap<Word, (usize, usize, usize, Word)> = HashMap::default();
     let mut load_functions: HashMap<Word, HashSet<usize>> = HashMap::default();
+    let mut escaped: HashSet<Word> = HashSet::default();
     for (fi, f) in module.functions.iter().enumerate() {
         for (bi, blk) in f.blocks.iter().enumerate() {
             for (ii, inst) in blk.instructions.iter().enumerate() {
@@ -118,15 +121,42 @@ pub(in crate::native) fn compute_global_consts(
                             *store_count.entry(g).or_default() += 1;
                             if let Some(Operand::IdRef(v)) = inst.operands.get(1) {
                                 single_store.insert(g, (fi, bi, ii, *v));
+                                if global_vars.contains(v) {
+                                    escaped.insert(*v);
+                                }
+                            }
+                        } else {
+                            for op in &inst.operands {
+                                if let Operand::IdRef(id) = op {
+                                    if global_vars.contains(id) {
+                                        escaped.insert(*id);
+                                    }
+                                }
                             }
                         }
                     }
                     Op::Load => {
                         if let Some(g) = direct_global(inst, &global_vars) {
                             load_functions.entry(g).or_default().insert(fi);
+                        } else {
+                            for op in &inst.operands {
+                                if let Operand::IdRef(id) = op {
+                                    if global_vars.contains(id) {
+                                        escaped.insert(*id);
+                                    }
+                                }
+                            }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        for op in &inst.operands {
+                            if let Operand::IdRef(id) = op {
+                                if global_vars.contains(id) {
+                                    escaped.insert(*id);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -134,7 +164,7 @@ pub(in crate::native) fn compute_global_consts(
 
     let mut gc: HashMap<Word, i128> = HashMap::default();
     for g in &global_vars {
-        if store_count.get(g).copied().unwrap_or(0) == 0 {
+        if !escaped.contains(g) && store_count.get(g).copied().unwrap_or(0) == 0 {
             if let Some(init) = initializer.get(g) {
                 if let Some(c) = consts.get(init) {
                     gc.insert(*g, *c);
@@ -146,7 +176,10 @@ pub(in crate::native) fn compute_global_consts(
     loop {
         let mut candidates = Vec::new();
         for (&g, &(fi, bi, ii, vid)) in &single_store {
-            if gc.contains_key(&g) || store_count.get(&g).copied().unwrap_or(0) != 1 {
+            if gc.contains_key(&g)
+                || escaped.contains(&g)
+                || store_count.get(&g).copied().unwrap_or(0) != 1
+            {
                 continue;
             }
             let f = &module.functions[fi];
@@ -259,7 +292,9 @@ pub(in crate::native) fn compute_vector_global_consts(
     let mut global_vars: HashSet<Word> = HashSet::default();
     let mut initializer: HashMap<Word, Word> = HashMap::default();
     for inst in &module.types_global_values {
-        if inst.class.opcode != Op::Variable {
+        if inst.class.opcode != Op::Variable
+            || inst.operands.first() != Some(&Operand::StorageClass(spirv::StorageClass::Private))
+        {
             continue;
         }
         let Some(rid) = inst.result_id else { continue };
@@ -271,16 +306,49 @@ pub(in crate::native) fn compute_vector_global_consts(
 
     let mut store_count: HashMap<Word, usize> = HashMap::default();
     let mut single_store: HashMap<Word, (usize, usize, usize, Word)> = HashMap::default();
+    let mut escaped: HashSet<Word> = HashSet::default();
     for (fi, f) in module.functions.iter().enumerate() {
         for (bi, blk) in f.blocks.iter().enumerate() {
             for (ii, inst) in blk.instructions.iter().enumerate() {
-                if inst.class.opcode != Op::Store {
-                    continue;
-                }
-                if let Some(g) = direct_global(inst, &global_vars) {
-                    *store_count.entry(g).or_default() += 1;
-                    if let Some(Operand::IdRef(v)) = inst.operands.get(1) {
-                        single_store.insert(g, (fi, bi, ii, *v));
+                match inst.class.opcode {
+                    Op::Store => {
+                        if let Some(g) = direct_global(inst, &global_vars) {
+                            *store_count.entry(g).or_default() += 1;
+                            if let Some(Operand::IdRef(v)) = inst.operands.get(1) {
+                                single_store.insert(g, (fi, bi, ii, *v));
+                                if global_vars.contains(v) {
+                                    escaped.insert(*v);
+                                }
+                            }
+                        } else {
+                            for op in &inst.operands {
+                                if let Operand::IdRef(id) = op {
+                                    if global_vars.contains(id) {
+                                        escaped.insert(*id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Load => {
+                        if direct_global(inst, &global_vars).is_none() {
+                            for op in &inst.operands {
+                                if let Operand::IdRef(id) = op {
+                                    if global_vars.contains(id) {
+                                        escaped.insert(*id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for op in &inst.operands {
+                            if let Operand::IdRef(id) = op {
+                                if global_vars.contains(id) {
+                                    escaped.insert(*id);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -289,7 +357,7 @@ pub(in crate::native) fn compute_vector_global_consts(
 
     let mut gc: HashMap<Word, Vec<i128>> = HashMap::default();
     for g in &global_vars {
-        if store_count.get(g).copied().unwrap_or(0) == 0 {
+        if !escaped.contains(g) && store_count.get(g).copied().unwrap_or(0) == 0 {
             if let Some(init) = initializer.get(g) {
                 if let Some(c) = composites.get(init) {
                     gc.insert(*g, c.clone());
@@ -326,7 +394,11 @@ pub(in crate::native) fn compute_vector_global_consts(
     loop {
         let mut changed = false;
         for (&g, &(fi, bi, ii, vid)) in &single_store {
-            if gc.contains_key(&g) || store_count.get(&g).copied().unwrap_or(0) != 1 || bi != 0 {
+            if gc.contains_key(&g)
+                || escaped.contains(&g)
+                || store_count.get(&g).copied().unwrap_or(0) != 1
+                || bi != 0
+            {
                 continue;
             }
             let entry = &module.functions[fi].blocks[0];

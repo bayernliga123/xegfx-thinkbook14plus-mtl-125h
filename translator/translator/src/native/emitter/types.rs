@@ -20,7 +20,7 @@ impl Emitter {
             LlType::Array(elem, len) => {
                 LlType::Array(Box::new(Self::storage_type_at_depth(elem, true)), *len)
             }
-            LlType::Struct(fields) => LlType::Struct(
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => ty.with_struct_fields(
                 fields
                     .iter()
                     .map(|field| Self::storage_type_at_depth(field, true))
@@ -134,7 +134,7 @@ impl Emitter {
                     )
                 }
             }
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 let mut operands = Vec::with_capacity(fields.len());
                 for field in fields {
                     operands.push(Operand::IdRef(self.type_id(field)?));
@@ -231,7 +231,7 @@ impl Emitter {
             })
         };
         match &ty {
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 if root
                     && !has_decoration(&self.module.annotations, type_id, spirv::Decoration::Block)
                 {
@@ -247,7 +247,9 @@ impl Emitter {
                 }
                 let mut offset = 0u64;
                 for (member, field) in fields.iter().enumerate() {
-                    let (size, align) = self.raw_type_size_align(field)?;
+                    let (size, align) = crate::layout::struct_field_layout(
+                        self.raw_type_size_align(field)?, matches!(ty, LlType::PackedStruct(_)),
+                    );
                     offset = offset.div_ceil(align) * align;
                     let already_decorated = self.module.annotations.iter().any(|instruction| {
                         instruction.class.opcode == Op::MemberDecorate
@@ -329,6 +331,7 @@ impl Emitter {
     pub(super) fn resolve_type(&self, ty: &LlType) -> Result<LlType, String> {
         match ty {
             LlType::Int(1) => Ok(LlType::Bool),
+            LlType::Int(bits @ (0 | 65..)) => Err(format!("native emitter: unsupported integer width i{bits}")),
             LlType::Named(name) => {
                 let aliased = self
                     .ir
@@ -340,20 +343,27 @@ impl Emitter {
             }
             LlType::Vector(elem, 1) => self.resolve_type(elem),
             LlType::Vector(elem, lanes) => {
-                Ok(LlType::Vector(Box::new(self.resolve_type(elem)?), *lanes))
+                let elem = self.resolve_type(elem)?;
+                if nonstandard_scalar_int_bits(&elem).is_some() {
+                    return Err(format!("native emitter: unsupported vector lane {elem:?}"));
+                }
+                Ok(LlType::Vector(Box::new(elem), *lanes))
             }
             LlType::Array(elem, len) => Ok(LlType::Array(Box::new(self.resolve_type(elem)?), *len)),
-            LlType::Struct(fields) => fields
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => fields
                 .iter()
                 .map(|f| self.resolve_type(f))
                 .collect::<Result<Vec<_>, _>>()
-                .map(LlType::Struct),
+                .map(|fields| ty.with_struct_fields(fields)),
             _ => Ok(ty.clone()),
         }
     }
 
     pub(super) fn undef_id(&mut self, ty: &LlType) -> Result<Word, String> {
         let ty = self.resolve_type(ty)?;
+        if nonstandard_scalar_int_bits(&ty).is_some() {
+            return self.const_null(&ty);
+        }
         if let Some(id) = self.interner.undefs.get(&ty) {
             return Ok(*id);
         }
@@ -518,10 +528,12 @@ impl Emitter {
                 )),
             },
             LlValue::Int(value) => match self.resolve_type(ty)? {
+                LlType::Bool if *value <= 1 => self.const_bool(*value == 1),
                 LlType::Int(bits) => self.const_int(bits, *value),
                 other => self.int_literal_bits_as_float(*value, &other),
             },
             LlValue::SignedInt(value) => match self.resolve_type(ty)? {
+                LlType::Bool if *value == -1 => self.const_bool(true),
                 LlType::Int(bits) => self.const_signed_int(bits, *value),
                 other => self.int_literal_bits_as_float(*value as u64, &other),
             },
@@ -557,10 +569,9 @@ impl Emitter {
                     "native emitter: bfloat literal 0xR{bits:04x} used as non-bfloat type {other:?}"
                 )),
             },
-            LlValue::Vector(_) | LlValue::Array(_) | LlValue::Struct(_) | LlValue::Splat(_) => Err(
-                "native emitter: aggregate literal requires instruction-local materialization"
-                    .into(),
-            ),
+            LlValue::Vector(_) | LlValue::Array(_) | LlValue::Struct(_) | LlValue::Splat(_) => self
+                .const_composite_id(value, ty)?
+                .ok_or_else(|| "native emitter: aggregate literal requires instruction-local materialization".into()),
             LlValue::Zero => self.const_null(ty),
             LlValue::Undef => self.undef_id(ty),
         }
@@ -742,7 +753,7 @@ impl Emitter {
         let (elem, count, is_array) = match &ty {
             LlType::Vector(elem, count) => (elem, count, false),
             LlType::Array(elem, count) => (elem, count, true),
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 let LlValue::Struct(values) = value else {
                     if matches!(value, LlValue::Vector(_) | LlValue::Array(_)) {
                         return Err(

@@ -1,4 +1,4 @@
-pub(super) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::with_capacity(4);
     if sep.is_ascii() {
         let sep_b = sep as u8;
@@ -84,7 +84,7 @@ fn is_metadata_attachment(part: &str) -> bool {
 
 // Attachments are not operands. Leave the original instruction and all module
 // metadata intact; only skip attachments in comma-separated operand parsers.
-pub(super) fn split_instruction_operands(s: &str) -> Vec<&str> {
+pub(crate) fn split_instruction_operands(s: &str) -> Vec<&str> {
     let s = strip_comment(s);
     let mut parts = split_top_level(s, ',');
     if !s.as_bytes().contains(&b'!') {
@@ -99,6 +99,67 @@ pub(super) fn split_instruction_operands(s: &str) -> Vec<&str> {
         }
     }
     parts
+}
+
+/// The next name from `from` on, `%a`, `@a` or `%"a b"`, as the place of its sigil and its end. Text in other quotes has none.
+pub(super) fn next_name(s: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let quoted = |open: usize| bytes[open + 1..].iter().position(|&b| b == b'"').map_or(bytes.len(), |n| open + n + 2);
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = quoted(i),
+            b'%' | b'@' => {
+                let end = match bytes.get(i + 1) {
+                    Some(b'"') => quoted(i + 1),
+                    _ => i + 1 + bytes[i + 1..].iter().take_while(|&&b| b.is_ascii_alphanumeric() || b"._-$".contains(&b)).count(),
+                };
+                if end > i + 1 {
+                    return Some((i, end));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// A call of a named function in an instruction.
+pub(super) struct DirectCall<'a> {
+    pub(super) result: Option<&'a str>,
+    /// Flags, attributes and the type of the result.
+    pub(super) head: &'a str,
+    /// With its `@`.
+    pub(super) callee: &'a str,
+    pub(super) args: &'a str,
+    /// Attributes and operand bundles.
+    pub(super) tail: &'a str,
+}
+
+pub(super) fn direct_call(line: &str) -> Option<DirectCall<'_>> {
+    let code = instruction_without_attachments(line).trim();
+    let (result, code) = match next_name(code, 0) {
+        Some((0, end)) if code.starts_with('%') => (Some(&code[..end]), code[end..].trim_start().strip_prefix('=')?.trim_start()),
+        _ => (None, code),
+    };
+    let marker = ["tail ", "musttail ", "notail "].iter().find_map(|marker| code.strip_prefix(marker));
+    let call = marker.unwrap_or(code).trim_start().strip_prefix("call ")?;
+    let mut from = 0;
+    let (start, end) = loop {
+        let (start, end) = next_name(call, from)?;
+        if call.as_bytes()[start] == b'@' {
+            break (start, end);
+        }
+        from = end;
+    };
+    let head = call[..start].trim();
+    // behind an open parenthesis the name is an argument of an indirect call
+    if head.matches('(').count() != head.matches(')').count() {
+        return None;
+    }
+    let close = matching_paren(call, end)?;
+    Some(DirectCall { result, head, callee: &call[start..end], args: &call[end + 1..close], tail: call[close + 1..].trim() })
 }
 
 pub(super) fn instruction_without_attachments(s: &str) -> &str {
@@ -116,7 +177,7 @@ pub(super) fn instruction_without_attachments(s: &str) -> &str {
     s
 }
 
-pub(super) fn split_top_level_whitespace(s: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_whitespace(s: &str) -> Vec<&str> {
     let mut out = Vec::with_capacity(4);
     if s.is_ascii() {
         let bytes = s.as_bytes();
@@ -215,9 +276,9 @@ pub(super) fn split_top_level_whitespace(s: &str) -> Vec<&str> {
     out
 }
 
-pub(super) fn strip_comment(s: &str) -> &str {
+pub(crate) fn strip_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
-    let Some(first_semi) = bytes.iter().position(|&b| b == b';') else {
+    let Some(first_semi) = s.find(';') else {
         return s;
     };
     if !bytes[..first_semi].contains(&b'"') {
@@ -247,7 +308,7 @@ pub(super) fn strip_comment(s: &str) -> &str {
     s
 }
 
-pub(super) fn matching_paren(s: &str, open: usize) -> Option<usize> {
+pub(crate) fn matching_paren(s: &str, open: usize) -> Option<usize> {
     matching_delim(s, open, '(', ')')
 }
 
@@ -265,8 +326,13 @@ pub(super) fn matching_delim(s: &str, open: usize, left: char, right: char) -> O
             return None;
         }
         let mut depth = 0i32;
+        let mut in_string = false;
         for (rel, &b) in bytes.iter().enumerate() {
-            if b == lb {
+            if b == b'"' {
+                in_string = !in_string;
+            } else if in_string {
+                continue;
+            } else if b == lb {
                 depth += 1;
             } else if b == rb {
                 depth -= 1;

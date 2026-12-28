@@ -103,7 +103,7 @@ fn static_init_global_values(ll: &str) -> StaticInitGlobals {
         };
     }
     let lines: Vec<&str> = ll.lines().collect();
-    let inits: Vec<std::ops::Range<usize>> = function_bodies(ll)
+    let inits: Vec<std::ops::Range<usize>> = function_bodies(&lines)
         .into_iter()
         .filter_map(|(is_init, body)| is_init.then_some(body))
         .collect();
@@ -297,8 +297,15 @@ fn apply_static_init_fallback(
 }
 
 pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, StaticIntValue> {
-    let has_fc_init = ll.contains("air.fc_initializer");
-    let has_static_init = ll.contains(crate::air_static_init::AIR_STATIC_INIT_SECTION);
+    let mut has_fc_init = false;
+    let mut has_static_init = false;
+    for (at, _) in ll.match_indices("air.") {
+        has_fc_init |= ll[at..].starts_with("air.fc_initializer");
+        has_static_init |= ll[at..].starts_with(crate::air_static_init::AIR_STATIC_INIT_SECTION);
+        if has_fc_init && has_static_init {
+            break;
+        }
+    }
     if !has_fc_init && !has_static_init {
         return HashMap::default();
     }
@@ -345,11 +352,7 @@ pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, St
                 && ((line.starts_with("br ") && !line.starts_with("br label "))
                     || line.starts_with("switch "))
             {
-                if derived_globals
-                    .iter()
-                    .chain(&derived_locals)
-                    .any(|symbol| references_symbol(line, symbol))
-                {
+                if references_any_symbol(line, &derived_globals, &derived_locals) {
                     control_derived = true;
                 }
                 continue;
@@ -379,10 +382,7 @@ pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, St
             if result.starts_with('%')
                 && (literal_predicate
                     || phi_from_derived_branch
-                    || derived_globals
-                        .iter()
-                        .chain(&derived_locals)
-                        .any(|symbol| references_symbol(rhs, symbol)))
+                    || references_any_symbol(rhs, &derived_globals, &derived_locals))
             {
                 derived_locals.insert(result.to_string());
             }
@@ -440,7 +440,16 @@ pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, St
             }
         }
     }
-    values.retain(|global, _| !initializer_globals.contains(global));
+    // The folded form is 32 bits wide; a `long` that needs more stays a load of the global its initializer stores.
+    let fits = |value: &u64| u32::try_from(*value).is_ok();
+    values.retain(|global, value| {
+        !initializer_globals.contains(global)
+            && match value {
+                StaticValue::Bool(_) => true,
+                StaticValue::Int(value) => fits(value),
+                StaticValue::Vector(values) => values.iter().all(fits),
+            }
+    });
     values
         .into_iter()
         .map(|(global, value)| {
@@ -467,6 +476,24 @@ fn references_symbol(text: &str, symbol: &str) -> bool {
         (start == 0 || boundary(text.as_bytes()[start - 1]))
             && (end == text.len() || boundary(text.as_bytes()[end]))
     })
+}
+
+/// `references_symbol` for any member of two sets of `%`/`@` names, by looking up each substring of `text` that
+/// could be one. Searching the line once per name costs lines x names in a large static initializer.
+fn references_any_symbol(text: &str, first: &HashSet<String>, second: &HashSet<String>) -> bool {
+    if first.is_empty() && second.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    (0..bytes.len())
+        .filter(|&at| matches!(bytes[at], b'%' | b'@') && (at == 0 || !symbol_byte(bytes[at - 1])))
+        .any(|at| {
+            (at + 1..=bytes.len())
+                .filter(|&end| end == bytes.len() || !symbol_byte(bytes[end]))
+                // a symbol byte is ASCII, so a boundary can still fall inside a UTF-8 character
+                .filter_map(|end| text.get(at..end))
+                .any(|name| first.contains(name) || second.contains(name))
+        })
 }
 
 fn parse_value_kind(ty: &str) -> DeclaredGlobalKind {
@@ -910,6 +937,7 @@ type FieldKey = (String, u64);
 // the v<bits> table. A type this does not know makes the whole fold give up.
 struct Layouts<'a> {
     named: HashMap<String, &'a str>,
+    sizes: std::cell::RefCell<HashMap<(&'a str, u32), Option<(u64, u64)>>>,
 }
 
 fn vector_align(bits: u64) -> Option<u64> {
@@ -959,7 +987,7 @@ impl<'a> Layouts<'a> {
                 named.insert(name.trim().to_string(), body.trim());
             }
         }
-        Layouts { named }
+        Layouts { named, sizes: Default::default() }
     }
     // (size, align) in bytes
     fn size_align(&self, ty: &str, depth: u32) -> Option<(u64, u64)> {
@@ -967,8 +995,14 @@ impl<'a> Layouts<'a> {
         if depth > 32 {
             return None;
         }
-        if let Some(body) = self.named.get(ty) {
-            return self.size_align(body, depth + 1);
+        if let Some(&body) = self.named.get(ty) {
+            // Repeated fields share the layout, including the remaining recursion allowance.
+            if let Some(&size) = self.sizes.borrow().get(&(body, depth)) {
+                return size;
+            }
+            let size = self.size_align(body, depth + 1);
+            self.sizes.borrow_mut().insert((body, depth), size);
+            return size;
         }
         match ty {
             "half" => return Some((2, 2)),
@@ -1072,9 +1106,7 @@ impl<'a> Layouts<'a> {
 
 const STATIC_INIT_STEP_LIMIT: usize = 200_000; // chosen: the CA initializer runs ~600 instructions
 
-fn function_bodies(ll: &str) -> Vec<(bool, std::ops::Range<usize>)> {
-    // (is static initializer, line range of the body) for every defined function
-    let lines: Vec<&str> = ll.lines().collect();
+fn function_bodies(lines: &[&str]) -> Vec<(bool, std::ops::Range<usize>)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -1615,12 +1647,15 @@ fn replace_local(text: &str, name: &str, literal: &str) -> String {
 }
 
 pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
+    if !ll.contains(crate::air_static_init::AIR_STATIC_INIT_SECTION) {
+        return None;
+    }
     let structs = candidate_structs(ll);
     if structs.is_empty() {
         return None;
     }
     let lines: Vec<&str> = ll.lines().collect();
-    let bodies = function_bodies(ll);
+    let bodies = function_bodies(&lines);
     let inits: Vec<_> = bodies.iter().filter(|(init, _)| *init).collect();
     if inits.len() != 1 {
         return None;
@@ -2545,5 +2580,30 @@ entry:
         let struct_vals = static_init_int_global_values(struct_after_call_ll);
         assert_eq!(struct_vals.get("@g"), None);
         assert!(struct_vals.is_unknown("@g"));
+    }
+}
+
+#[cfg(test)]
+mod references_any_symbol_tests {
+    use super::*;
+
+    #[test]
+    fn answers_what_searching_for_each_name_answers() {
+        let names = ["%1", "%12", "%a.b", "%a-b", "%a", "@g", "@g.x", "@\"q r\"", "%$v"];
+        let lines = [
+            "", "%1", "add i32 %12, 3", "add i32 %123, 3", "load i32, ptr @g.x", "load i32, ptr @g",
+            "br i1 %a-b, label %x", "x%a y", "%a.bc", "%a,%1", "store ptr @\"q r\", ptr %$v",
+            "%%1", "caf\u{e9} %a\u{e9}", "\u{e9}%12", "phi i1 [ %z, %a ]",
+        ];
+        for name in names {
+            let set = crate::fxhash::HashSet::from_iter([name.to_string()]);
+            for line in lines {
+                assert_eq!(
+                    references_any_symbol(line, &set, &HashSet::default()),
+                    references_symbol(line, name),
+                    "name {name:?} line {line:?}"
+                );
+            }
+        }
     }
 }

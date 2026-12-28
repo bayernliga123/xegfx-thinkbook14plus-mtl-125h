@@ -13,69 +13,56 @@ impl Emitter {
         if !matches!(result_ty, LlType::Ptr(_)) {
             return Ok(None);
         }
-        let Some(template) = self.first_merge_provenance([true_value, false_value].into_iter())
+        let Some(mut template) = self.first_merge_provenance([true_value, false_value].into_iter())
         else {
             return Ok(None);
         };
-        if template.indices.len() != 1 {
-            return Ok(None);
-        }
-        let index_ty = template.indices[0].ty.clone();
-        let true_is_null = matches!(true_value, LlValue::Zero);
-        let false_is_null = matches!(false_value, LlValue::Zero);
-        let true_provenance = if true_is_null {
-            GepProvenance {
-                root: template.root,
-                addrspace: template.addrspace,
-                source_ty: template.source_ty.clone(),
-                indices: vec![TypedValue {
+        // A scalar step from &array[0] composes to [0, i]. Only i varies.
+        let position = match template.indices.as_slice() {
+            [_] => 0,
+            [_, _] if matches!(template.source_ty, LlType::Array(_, _)) => 1,
+            _ => return Ok(None),
+        };
+        let index_ty = template.indices[position].ty.clone();
+        let mut index_for = |value: &LlValue| -> Result<Option<TypedValue>, String> {
+            if position == 1 {
+                let LlValue::Local(local) = value else {
+                    return Ok(None);
+                };
+                let Some(p) = self.gep_provenance.get(local) else {
+                    return Ok(None);
+                };
+                if self.pointer_storage.get(local) != Some(&StorageClass::Function)
+                    || !compatible_pointer_provenance(&template, p)
+                    || p.root_indices.is_some()
+                    || const_index(p.indices.first()) != Some(0)
+                    || p.indices[1].ty != index_ty
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(p.indices[1].clone()));
+            }
+            if matches!(value, LlValue::Zero) {
+                return Ok(Some(TypedValue {
                     ty: index_ty.clone(),
                     value: LlValue::Int(0),
-                }],
-                root_indices: None,
-                root_is_indexed_container: template.root_is_indexed_container,
+                }));
             }
-        } else {
-            let Some(provenance) =
-                self.provenance_for_pointer_value(true_value, Some(&template), Some(&index_ty))?
-            else {
-                return Ok(None);
-            };
-            provenance
+            Ok(self
+                .provenance_for_pointer_value(value, Some(&template), Some(&index_ty))?
+                .filter(|p| compatible_pointer_provenance(&template, p))
+                .map(|p| p.indices[0].clone()))
         };
-        let false_provenance = if false_is_null {
-            GepProvenance {
-                root: template.root,
-                addrspace: template.addrspace,
-                source_ty: template.source_ty.clone(),
-                indices: vec![TypedValue {
-                    ty: index_ty.clone(),
-                    value: LlValue::Int(0),
-                }],
-                root_indices: None,
-                root_is_indexed_container: template.root_is_indexed_container,
-            }
-        } else {
-            let Some(provenance) =
-                self.provenance_for_pointer_value(false_value, Some(&template), Some(&index_ty))?
-            else {
-                return Ok(None);
-            };
-            provenance
-        };
-        if !compatible_pointer_provenance(&template, &true_provenance)
-            || !compatible_pointer_provenance(&template, &false_provenance)
-            || true_provenance.indices.len() != 1
-            || false_provenance.indices.len() != 1
-        {
+        let Some(true_index) = index_for(true_value)? else {
             return Ok(None);
-        }
+        };
+        let Some(false_index) = index_for(false_value)? else {
+            return Ok(None);
+        };
 
         let result_type = self.type_id(&index_ty)?;
         let index_name = pointer_index_name(name);
         let result = self.result_id(&index_name, &index_ty)?;
-        let true_index = &true_provenance.indices[0];
-        let false_index = &false_provenance.indices[0];
         let true_id = self.value_id_in(&true_index.value, &true_index.ty, instructions)?;
         let false_id = self.value_id_in(&false_index.value, &false_index.ty, instructions)?;
         instructions.push(Self::inst(
@@ -88,17 +75,9 @@ impl Emitter {
                 Operand::IdRef(false_id),
             ],
         ));
-        Ok(Some(GepProvenance {
-            root: template.root,
-            addrspace: template.addrspace,
-            source_ty: template.source_ty,
-            indices: vec![TypedValue {
-                ty: index_ty,
-                value: LlValue::Local(index_name),
-            }],
-            root_indices: None,
-            root_is_indexed_container: template.root_is_indexed_container,
-        }))
+        template.indices[position].value = LlValue::Local(index_name);
+        template.root_indices = None;
+        Ok(Some(template))
     }
 
     pub(in crate::native::emitter) fn first_merge_provenance<'a>(
@@ -116,6 +95,9 @@ impl Emitter {
         name: &str,
         incoming: &[(LlValue, String)],
     ) -> Result<Option<GepProvenance>, String> {
+        if let Some(template) = self.array_walk_template(name, incoming)? {
+            return Ok(Some(template));
+        }
         if let Some(template) = self.first_merge_provenance(incoming.iter().map(|(value, _)| value))
         {
             if template.indices.len() != 1 {
@@ -139,6 +121,49 @@ impl Emitter {
             return Ok(Some(template));
         }
         Ok(None)
+    }
+
+    pub(super) fn prepare_loop_index(
+        &self,
+        name: &str,
+        incoming: &[(LlValue, String)],
+        template: &mut GepProvenance,
+    ) -> bool {
+        let [index] = template.indices.as_mut_slice() else {
+            return false;
+        };
+        let mut recurrence = false;
+        let mut width = 0;
+        for (value, _) in incoming {
+            let LlValue::Local(arm) = value else {
+                continue;
+            };
+            let step = self.forward_geps.get(arm).filter(|gep| {
+                matches!(&gep.base.value, LlValue::Local(base) if base == name)
+            });
+            let selected = self.forward_select_recurrence_gep(arm, name);
+            let indices = if let Some(gep) = step.or(selected.as_ref()) {
+                recurrence = true;
+                // combine_gep_indices elides a zero step even when its literal is wider.
+                if const_index(gep.indices.first()) == Some(0) {
+                    continue;
+                }
+                &gep.indices
+            } else if let Some(p) = self.gep_provenance.get(arm) {
+                &p.indices
+            } else {
+                continue;
+            };
+            if let [TypedValue { ty: LlType::Int(bits), .. }] = indices.as_slice() {
+                width = width.max(*bits);
+            }
+        }
+        if recurrence {
+            if let LlType::Int(bits) = &mut index.ty {
+                *bits = (*bits).max(width);
+            }
+        }
+        recurrence
     }
 
     fn pointer_network_forward_template(
@@ -219,7 +244,7 @@ impl Emitter {
             };
             self.forward_select_recurrence_gep(incoming_name, name)
         });
-        let Some(gep) = direct_gep.or(select_gep) else {
+        let Some(gep) = direct_gep.as_ref().or(select_gep.as_ref()) else {
             return Ok(None);
         };
         let LlValue::Local(base_name) = &gep.base.value else {
@@ -253,10 +278,27 @@ impl Emitter {
         let Some(root) = root else {
             return Ok(None);
         };
+        // typed_buffer_gep divides inbounds byte steps into slots before composing the back edge.
+        let mut source_ty = self.resolve_type(&gep.source_ty)?;
+        if direct_gep.is_some()
+            && gep.inbounds
+            && matches!(addrspace, 1 | 2)
+            && source_ty == LlType::Int(8)
+        {
+            if let [start] = root_candidates.as_slice() {
+                if let Some(PointerMeta {
+                    storage: StorageClass::StorageBuffer | StorageClass::UniformConstant,
+                    pointee: Some(element @ (LlType::Int(32) | LlType::Float)),
+                }) = self.pointer_meta_for_value(start, addrspace)?
+                {
+                    source_ty = element;
+                }
+            }
+        }
         Ok(Some(GepProvenance {
             root,
             addrspace,
-            source_ty: self.resolve_type(&gep.source_ty)?,
+            source_ty,
             indices: vec![TypedValue {
                 ty: gep.indices[0].ty.clone(),
                 value: LlValue::Int(0),
@@ -266,7 +308,7 @@ impl Emitter {
         }))
     }
 
-    fn forward_gep_chain_rooted_at(&self, value: &str, root: &str) -> Option<LlGep> {
+    pub(super) fn forward_gep_chain_rooted_at(&self, value: &str, root: &str) -> Option<LlGep> {
         let mut current = value;
         let mut seen = crate::fxhash::HashSet::default();
         loop {
@@ -312,6 +354,10 @@ impl Emitter {
         value: &LlValue,
         ty: &LlType,
     ) -> Result<Option<Word>, String> {
+        // Resolving an unreserved phi here would restart the walk with a fresh visited set.
+        if matches!(value, LlValue::Local(name) if self.reserving_phis.contains(name)) {
+            return Ok(None);
+        }
         if let Ok(id) = self.value_id(value, ty) {
             return Ok(Some(id));
         }
@@ -338,6 +384,55 @@ impl Emitter {
         template: Option<&GepProvenance>,
         index_ty: Option<&LlType>,
     ) -> Result<Option<GepProvenance>, String> {
+        let provenance = self.provenance_or_guess(value, template, index_ty)?;
+        if let (LlValue::Local(name), Some(provenance)) = (value, &provenance) {
+            if !self.values.contains_key(name) {
+                self.guessed_provenance.push((name.clone(), provenance.clone()));
+            }
+        }
+        Ok(provenance)
+    }
+
+    /// A pointer that a phi read over a back edge got its root before it was emitted. The index of that phi counts
+    /// from this root, so the pointer must have turned out to have it.
+    pub(in crate::native::emitter) fn check_guessed_provenance(&mut self) -> Result<(), String> {
+        for (name, guess) in std::mem::take(&mut self.guessed_provenance) {
+            if !self.gep_provenance.get(&name).is_some_and(|p| compatible_pointer_provenance(&guess, p)) {
+                return Err(format!(
+                    "native emitter: pointer {name} has another root than an earlier pointer phi assumed"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn provenance_or_guess(
+        &mut self,
+        value: &LlValue,
+        template: Option<&GepProvenance>,
+        index_ty: Option<&LlType>,
+    ) -> Result<Option<GepProvenance>, String> {
+        // a pointer that is not emitted yet is left to the guess below, which is checked at the end
+        let pending = matches!(value, LlValue::Local(name) if !self.values.contains_key(name));
+        if let Some(template) = template.filter(|template| !pending && template.root_is_indexed_container) {
+            let merged = matches!(value, LlValue::Local(name) if self
+                .gep_provenance
+                .get(name)
+                .is_some_and(|have| compatible_pointer_provenance(template, have)));
+            if !merged && template.indices.len() == 1 {
+                if let Some((root, mut index)) = self.array_element(value, &template.source_ty) {
+                    if root == template.root {
+                        if const_index_i64(&index).is_some() {
+                            index.ty = template.indices[0].ty.clone();
+                        }
+                        let mut provenance = template.clone();
+                        provenance.indices = vec![index];
+                        provenance.root_indices = None;
+                        return Ok(Some(provenance));
+                    }
+                }
+            }
+        }
         match value {
             LlValue::Local(name) => {
                 let had_existing_provenance = self.gep_provenance.contains_key(name);
@@ -352,7 +447,8 @@ impl Emitter {
                 }
                 let (Some(template), Some(index_ty)) = (template, index_ty) else {
                     if let Some(template) = template {
-                        if self.tir_phi_incomings.contains_key(name) {
+                        // A phi that has a place already keeps it, in another variable too.
+                        if !had_existing_provenance && self.tir_phi_incomings.contains_key(name) {
                             return self
                                 .reserve_pointer_provenance_from_template(name, template, false);
                         }
@@ -615,9 +711,13 @@ impl Emitter {
         let Some(incoming) = self.tir_phi_incomings.get(name).cloned() else {
             return Ok(());
         };
-        let Some(template) = self.pointer_phi_template_provenance(name, &incoming)? else {
+        self.reserving_phis.insert(name.to_string());
+        let template = self.pointer_phi_template_provenance(name, &incoming);
+        self.reserving_phis.remove(name);
+        let Some(mut template) = template? else {
             return Ok(());
         };
+        self.prepare_loop_index(name, &incoming, &mut template);
         self.reserve_pointer_provenance_from_template(name, &template, false)?;
         Ok(())
     }
@@ -745,6 +845,13 @@ impl Emitter {
             }
             _ => llvm_pointer_storage(addrspace),
         }
+    }
+
+    /// A parameter in the `device` or `constant` address space.
+    pub(in crate::native::emitter) fn is_buffer_param_root(&self, root: Word) -> bool {
+        self.direct_param_values.iter().any(|name| {
+            self.values.get(name).is_some_and(|(id, ty)| *id == root && matches!(ty, LlType::Ptr(1 | 2)))
+        })
     }
 
     pub(in crate::native::emitter) fn is_workgroup_global_root(&self, root: Word) -> bool {

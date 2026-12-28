@@ -122,6 +122,34 @@ impl Emitter {
         }
     }
 
+    // Scalar iN values keep bits N and above zero, including phi and select inputs.
+    // Only signed-operation temporaries replicate bit N-1 into the carrier's high bits.
+    pub(in crate::native::emitter) fn signed_operand(
+        &mut self,
+        id: Word,
+        ty: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Word, String> {
+        let Some(bits) = nonstandard_scalar_int_bits(ty) else {
+            return Ok(id);
+        };
+        let width = spirv_int_width(bits)?;
+        let shift = self.const_int(width, u64::from(width - bits))?;
+        let carrier = self.type_id(ty)?;
+        let mut value = id;
+        for op in [Op::ShiftLeftLogical, Op::ShiftRightArithmetic] {
+            let next = self.fresh();
+            instructions.push(Self::inst(
+                op,
+                Some(carrier),
+                Some(next),
+                vec![Operand::IdRef(value), Operand::IdRef(shift)],
+            ));
+            value = next;
+        }
+        Ok(value)
+    }
+
     pub(in crate::native::emitter) fn emit_int_convert_resolved(
         &mut self,
         op: Op,
@@ -131,6 +159,29 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let src_ty = self.resolve_type(&src.ty)?;
+        // AIR can truncate both addresses before subtracting. Keep the cursor until that subtraction.
+        if let (LlValue::Local(local), LlType::Int(64), LlType::Int(32)) = (&src.value, &src_ty, &dst_ty) {
+            if let Some(element) = self.table_ptrtoints.get(local).cloned() {
+                if self.tir_other_uses.contains(&name) {
+                    return Err(format!("native emitter: truncated table address {name} escapes a difference"));
+                }
+                self.table_ptrtoints.insert(name.clone(), element);
+            }
+        }
+        if self.symbolic_buffer_address_for_value(&src.value).is_some() {
+            let inst_name = if op == Op::SConvert {
+                "sext"
+            } else if matches!((&src_ty, &dst_ty), (LlType::Int(s), LlType::Int(d)) if d < s)
+                || is_bool_type(&dst_ty)
+            {
+                "trunc"
+            } else {
+                "zext"
+            };
+            return Err(format!(
+                "native emitter: {inst_name} ({name}) cannot read a symbolic buffer address placeholder without a device address"
+            ));
+        }
         if is_bool_type(&src_ty) && is_integer_type(&dst_ty) {
             let result_type = self.type_id(&dst_ty)?;
             let result = self.result_id(&name, &dst_ty)?;
@@ -156,11 +207,21 @@ impl Emitter {
             let result = self.result_id(&name, &dst_ty)?;
             let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
             let zero = self.int_constant_like(&src_ty, 0)?;
+            // trunc to i1 keeps bit 0 only: 2 becomes false
+            let one = self.int_constant_like(&src_ty, 1)?;
+            let source_type = self.type_id(&src_ty)?;
+            let low = self.fresh();
+            instructions.push(Self::inst(
+                Op::BitwiseAnd,
+                Some(source_type),
+                Some(low),
+                vec![Operand::IdRef(src_id), Operand::IdRef(one)],
+            ));
             instructions.push(Self::inst(
                 Op::INotEqual,
                 Some(result_type),
                 Some(result),
-                vec![Operand::IdRef(src_id), Operand::IdRef(zero)],
+                vec![Operand::IdRef(low), Operand::IdRef(zero)],
             ));
             return Ok(());
         }
@@ -174,27 +235,7 @@ impl Emitter {
         let result = self.result_id(&name, &dst_ty)?;
         let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
         let converted_src = if op == Op::SConvert {
-            if let Some(bits) = nonstandard_scalar_int_bits(&src_ty) {
-                let legal = spirv_int_width(bits)?;
-                let shift = self.const_int(legal, u64::from(legal - bits))?;
-                let shifted = self.fresh();
-                instructions.push(Self::inst(
-                    Op::ShiftLeftLogical,
-                    Some(source_type),
-                    Some(shifted),
-                    vec![Operand::IdRef(src_id), Operand::IdRef(shift)],
-                ));
-                let extended = self.fresh();
-                instructions.push(Self::inst(
-                    Op::ShiftRightArithmetic,
-                    Some(source_type),
-                    Some(extended),
-                    vec![Operand::IdRef(shifted), Operand::IdRef(shift)],
-                ));
-                extended
-            } else {
-                src_id
-            }
+            self.signed_operand(src_id, &src_ty, instructions)?
         } else {
             src_id
         };
@@ -296,6 +337,16 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let src_ty = self.resolve_type(&src.ty)?;
+        if self.symbolic_buffer_address_for_value(&src.value).is_some() {
+            let inst_name = if op == Op::ConvertSToF {
+                "sitofp"
+            } else {
+                "uitofp"
+            };
+            return Err(format!(
+                "native emitter: {inst_name} ({name}) cannot read a symbolic buffer address placeholder without a device address"
+            ));
+        }
         if is_bool_type(&src_ty) {
             let result_type = self.type_id(&dst_ty)?;
             let result = self.result_id(&name, &dst_ty)?;
@@ -325,6 +376,11 @@ impl Emitter {
         let result_type = self.type_id(&dst_ty)?;
         let result = self.result_id(&name, &dst_ty)?;
         let src_id = self.value_id_in(&src.value, &src.ty, instructions)?;
+        let src_id = if op == Op::ConvertSToF {
+            self.signed_operand(src_id, &src_ty, instructions)?
+        } else {
+            src_id
+        };
         instructions.push(Self::inst(
             op,
             Some(result_type),
@@ -371,6 +427,9 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let src_ty = self.resolve_type(&src.ty)?;
+        if nonstandard_scalar_int_bits(&dst_ty).is_some() {
+            return Err(format!("native emitter: {op:?} to {dst_ty:?} is unsupported"));
+        }
         if !int_to_float_convert_supported(&dst_ty, &src_ty) {
             return Err(format!(
                 "native emitter: float-to-integer conversion needs matching float-to-integer shapes, got {src_ty:?} to {dst_ty:?}"
@@ -565,6 +624,7 @@ impl Emitter {
     pub(in crate::native::emitter) fn emit_i32_to_v4i8(
         &mut self,
         src: Word,
+        result: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
         let i32_ty = self.type_id(&LlType::Int(32))?;
@@ -602,7 +662,6 @@ impl Emitter {
             ));
             lanes.push(narrow);
         }
-        let result = self.fresh();
         instructions.push(Self::inst(
             Op::CompositeConstruct,
             Some(v4i8_ty),

@@ -1,7 +1,7 @@
 use super::*;
 use crate::native::tir::TirOperand;
 
-fn parsed(ll: &str) -> LlModule {
+fn parsed(ll: &str) -> Rc<LlModule> {
     LlModule::parse_with_stage_meta(ll, None, Some("main")).expect("typed module")
 }
 

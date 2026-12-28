@@ -18,6 +18,7 @@ pub(in crate::passes) fn lower_air_calls(ctx: &mut Ctx, entry_idx: usize) -> Res
     plan_mat8_nv_phis(ctx, entry_idx, &names);
     plan_mat8_fusion(ctx, entry_idx, &names);
     let sampler_selects = sampler_select_defs(ctx, entry_idx);
+    let unread = unread_samples(ctx, entry_idx, &names);
     for bi in 0..n_blocks {
         if !ctx.module.functions[entry_idx].blocks[bi]
             .instructions
@@ -58,12 +59,15 @@ pub(in crate::passes) fn lower_air_calls(ctx: &mut Ctx, entry_idx: usize) -> Res
                 .collect();
             let res = inst.result_id;
             let rty = inst.result_type;
+            if res.is_some_and(|res| unread.contains(&res)) {
+                continue;
+            }
 
             if let Err(error) = refuse_texture_from_unforwarded_field(ctx, name, &args) {
                 ctx.air_call_body = None;
                 return Err(error);
             }
-            let lowered = match lower_sampling_call(ctx, name, res, rty, &args, v4, &sampler_selects) {
+            let lowered = match lower_sampling_call(ctx, name, res, rty, &args, v4, &sampler_selects, &mut HashMap::default()) {
                 Ok(lowered) => lowered,
                 Err(error) => {
                     ctx.air_call_body = None;
@@ -74,6 +78,7 @@ pub(in crate::passes) fn lower_air_calls(ctx: &mut Ctx, entry_idx: usize) -> Res
         }
         ctx.module.functions[entry_idx].blocks[bi].instructions = new_insts;
     }
+    insert_after_defs(ctx, entry_idx);
     if let Err(error) = emit_mat8_nv_phis(ctx, entry_idx) {
         ctx.air_call_body = None;
         return Err(error);
@@ -84,6 +89,53 @@ pub(in crate::passes) fn lower_air_calls(ctx: &mut Ctx, entry_idx: usize) -> Res
     }
     ctx.air_call_body = None;
     Ok(())
+}
+
+/// Places each queued group of instructions next to the definition of its anchor: a phi beside the anchor phi, other
+/// code after it (after all phis, or all variables). An anchor with no instruction in the body is a global.
+fn insert_after_defs(ctx: &mut Ctx, entry_idx: usize) {
+    for (anchor, instructions) in std::mem::take(&mut ctx.after_def) {
+        let blocks = &mut ctx.module.functions[entry_idx].blocks;
+        let (block, mut at) = blocks
+            .iter()
+            .enumerate()
+            .find_map(|(block, b)| {
+                let at = b.instructions.iter().position(|i| i.result_id == Some(anchor))?;
+                Some((block, at + 1))
+            })
+            .unwrap_or((0, 0));
+        let body = &mut blocks[block].instructions;
+        if instructions.first().is_some_and(|i| i.class.opcode != Op::Phi) {
+            while body.get(at).is_some_and(|i| matches!(i.class.opcode, Op::Phi | Op::Variable)) {
+                at += 1;
+            }
+        }
+        body.splice(at..at, instructions);
+    }
+}
+
+/// Sample calls whose result nothing reads. They do nothing, and their sampler may be an argument that a function
+/// constant switched off: `chosen_sampler` samples through every candidate before the constant picks one.
+fn unread_samples(ctx: &Ctx, entry_idx: usize, names: &HashMap<Word, String>) -> HashSet<Word> {
+    let body = || ctx.module.functions[entry_idx].blocks.iter().flat_map(|block| &block.instructions);
+    let mut unread: HashSet<Word> = body()
+        .filter(|inst| inst.class.opcode == Op::FunctionCall)
+        .filter(|inst| {
+            matches!(inst.operands.first(), Some(Operand::IdRef(callee))
+                if names.get(callee).is_some_and(|name| {
+                    ["air.sample_", "air.gather_", "air.calculate_"].iter().any(|call| name.starts_with(call))
+                }))
+        })
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    if !unread.is_empty() {
+        for operand in body().flat_map(|inst| &inst.operands) {
+            if let Operand::IdRef(id) = operand {
+                unread.remove(id);
+            }
+        }
+    }
+    unread
 }
 
 /// `select cond, samplerA, samplerB` results of the function, by result id. A shader that picks one of two runtime
@@ -118,6 +170,7 @@ fn lower_sampling_call(
     args: &[Word],
     v4: Word,
     selects: &HashMap<Word, (Word, Word, Word)>,
+    samples_by_sampler: &mut HashMap<Word, Option<Word>>,
 ) -> Result<Vec<Instruction>, String> {
     let samples = name.starts_with("air.sample_") || name.starts_with("air.gather_");
     if let (true, Some(res), Some(rty), Some(&sampler)) = (samples, res, rty, args.get(1)) {
@@ -127,13 +180,22 @@ fn lower_sampling_call(
                 value_result_type(ctx, v) == Some(sty) || selects.contains_key(&v)
             };
             if is_sampler(ctx, when_true) && is_sampler(ctx, when_false) {
-                let (first, second) = (ctx.module.fresh_id(), ctx.module.fresh_id());
-                let mut with_true = args.to_vec();
-                with_true[1] = when_true;
-                let mut with_false = args.to_vec();
-                with_false[1] = when_false;
-                let mut out = lower_sampling_call(ctx, name, Some(first), Some(rty), &with_true, v4, selects)?;
-                out.extend(lower_sampling_call(ctx, name, Some(second), Some(rty), &with_false, v4, selects)?);
+                // The texture, coordinates and sampling mode are fixed for this call only.
+                samples_by_sampler.insert(sampler, None);
+                let mut out = Vec::new();
+                let mut sample = |arm| -> Result<Word, String> {
+                    if let Some(id) = samples_by_sampler.get(&arm) {
+                        return id.ok_or_else(|| "cyclic sampler select".to_string());
+                    }
+                    let id = ctx.module.fresh_id();
+                    let mut args = args.to_vec();
+                    args[1] = arm;
+                    out.extend(lower_sampling_call(ctx, name, Some(id), Some(rty), &args, v4, selects, samples_by_sampler)?);
+                    samples_by_sampler.insert(arm, Some(id));
+                    Ok(id)
+                };
+                let first = sample(when_true)?;
+                let second = sample(when_false)?;
                 out.push(Instruction::new(
                     Op::Select,
                     Some(rty),
@@ -156,41 +218,108 @@ fn lower_sampling_call(
 /// draws nothing and no error says why (a terminal with its background and no text). Facts recorded for such a load say
 /// where the placeholder came from, so a call whose texture operand is one is refused, with the words the inline retry
 /// looks for; the retry inlines the helper and forwards the fields, and the call is lowered again from the text it makes.
+fn handle_is_variant_absent_texture(ctx: &Ctx, handle: Word, img: Word) -> bool {
+    if operand_is_variant_absent_texture(ctx, img) {
+        return true;
+    }
+    let mut current = handle;
+    for _ in 0..8 {
+        if operand_is_variant_absent_texture(ctx, current)
+            || ctx.emit_sidecar.local_pointer_field_loads.iter().any(|fact| {
+                fact.id == current && ctx.variant_absent_texture_values.contains(&fact.root)
+            })
+            || ctx
+                .emit_sidecar
+                .local_pointer_dynamic_field_loads
+                .iter()
+                .any(|fact| {
+                    fact.id == current && ctx.variant_absent_texture_values.contains(&fact.root)
+                })
+        {
+            return true;
+        }
+        let Some(inst) = value_inst(ctx, current) else {
+            break;
+        };
+        if inst.class.opcode == Op::CopyObject {
+            if let Some(Operand::IdRef(source)) = inst.operands.first() {
+                current = *source;
+                continue;
+            }
+        }
+        break;
+    }
+    false
+}
+
 fn refuse_texture_from_unforwarded_field(
     ctx: &Ctx,
     name: &str,
     args: &[Word],
 ) -> Result<(), String> {
-    let loses_data_when_absent = name.starts_with("air.sample_texture")
-        || name.starts_with("air.sample_depth")
-        || name.starts_with("air.sample_compare_depth")
-        || name.starts_with("air.gather_")
-        || name.starts_with("air.read_texture")
-        || name.starts_with("air.read_depth")
-        || name.starts_with("air.write_texture");
+    let is_size_or_prop_query = is_image_size_query(name)
+        || name.starts_with("air.get_num_mip_levels_texture")
+        || name.starts_with("air.get_num_mip_levels_depth")
+        || crate::air_intrinsics::is_image_sample_count_query(name);
+    let is_null_query = name.starts_with("air.is_null_texture");
     let Some(&handle) = args.first() else {
         return Ok(());
     };
-    if !loses_data_when_absent
-        || !ctx
-            .emit_sidecar
-            .local_pointer_field_loads
-            .iter()
-            .any(|fact| fact.id == handle)
+    let facts = &ctx.emit_sidecar;
+    let from_buffer = |id| {
+        argument_texture_slot(ctx, id).is_some()
+            || facts.buffer_pointer_field_loads.iter().any(|f| f.id == id)
+            || facts.buffer_pointer_dynamic_field_loads.iter().any(|f| f.id == id)
+    };
+    let needs_image = crate::air_intrinsics::needs_texture_image(name);
+    if !needs_image && !is_null_query {
+        if (ctx.image_dims.contains_key(&handle)
+            || ((name.contains("texture") || name.contains("depth")) && from_buffer(handle)))
+            && !crate::air_intrinsics::air_image_intrinsic(name)
+        {
+            return Err(format!("{name}: unsupported AIR call on texture handle %{handle}"));
+        }
+        return Ok(());
+    }
+    if needs_image && intrinsic_texture_shape(name).is_none() {
+        return Err(format!("{name}: unsupported texture shape for operand %{handle}"));
+    }
+    if let Some(&dims) = ctx.image_dims.get(&handle) {
+        if name.starts_with("air.read_") && name.contains("_2d_ms")
+            && (intrinsic_texture_shape(name) != Some(dims) || !image_value_is_multisampled(ctx, handle))
+        {
+            return Err(format!("{name}: texture %{handle} does not match the multisample/array ABI"));
+        }
+    }
+    let img = resolve_image_value(ctx, handle);
+    if handle_is_variant_absent_texture(ctx, handle, img) {
+        return Ok(());
+    }
+    // A recorded buffer load cannot be replaced by zero or by an unrelated in-scope image.
+    if needs_image
+        && (from_buffer(handle) || from_buffer(img))
+        && image_type_from_value_or_pointer(ctx, img).is_none()
+    {
+        return Err(format!("{name}: unresolved argument-buffer texture handle %{handle}"));
+    }
+    if !facts.local_pointer_field_loads.iter().any(|fact| fact.id == handle)
+        || !texture_operand_is_absent(ctx, img)
     {
         return Ok(());
     }
-    let img = resolve_image_value(ctx, handle);
-    if !texture_operand_is_absent(ctx, img) || operand_is_variant_absent_texture(ctx, img) {
-        return Ok(());
-    }
-    let recoverable = [
-        ImageOperandUse::Sampled,
-        ImageOperandUse::Storage,
-        ImageOperandUse::Query,
-    ]
-    .into_iter()
-    .any(|use_as| recovered_image_for_private_operand(ctx, img, name, use_as).is_some());
+    let recoverable = if is_null_query {
+        false
+    } else if is_size_or_prop_query {
+        recovered_image_for_private_operand(ctx, img, name, ImageOperandUse::Query).is_some()
+    } else {
+        [
+            ImageOperandUse::Sampled,
+            ImageOperandUse::Storage,
+            ImageOperandUse::Query,
+        ]
+        .into_iter()
+        .any(|use_as| recovered_image_for_private_operand(ctx, img, name, use_as).is_some())
+    };
     if recoverable {
         return Ok(());
     }
@@ -356,7 +485,7 @@ pub(in crate::passes) fn lower_pack(
     if name.starts_with("air.pack.unorm.rgb565") {
         return lower_pack_rgb565(ctx, name, res, rty, args);
     }
-    if name.starts_with("air.pack.unorm.rgb10a2") {
+    if name.starts_with("air.pack.unorm.rgb10a2") || name.starts_with("air.pack.snorm.rgb10a2") {
         return lower_pack_rgb10a2(ctx, name, res, rty, args);
     }
     if is_srgb_packed_format(name) {
@@ -694,13 +823,12 @@ fn lower_pack_rgb10a2(
     let half = ctx.const_float(0.5);
     let uint_zero = ctx.const_uint(0);
     let uint_one = ctx.const_uint(1);
+    let signed = name.starts_with("air.pack.snorm");
+    let (color, alpha) = if signed { (511.0f32, 1.0) } else { (1023.0, 3.0) };
     let mut fields = Vec::with_capacity(4);
-    for (component, maximum, shift) in [
-        (0u32, 1023.0f32, 0u32),
-        (1, 1023.0, 10),
-        (2, 1023.0, 20),
-        (3, 3.0, 30),
-    ] {
+    for (component, maximum, shift) in
+        [(0u32, color, 0u32), (1, color, 10), (2, color, 20), (3, alpha, 30)]
+    {
         let scale = ctx.const_float(maximum);
         let extracted = ctx.module.fresh_id();
         out.push(Instruction::new(
@@ -710,6 +838,23 @@ fn lower_pack_rgb10a2(
             vec![Operand::IdRef(vector), Operand::LiteralBit32(component)],
         ));
 
+        // The signed form rounds the magnitude and puts the sign back below.
+        let magnitude = if signed {
+            let magnitude = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float),
+                Some(magnitude),
+                vec![
+                    Operand::IdRef(ctx.glsl()),
+                    Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
+                    Operand::IdRef(extracted),
+                ],
+            ));
+            magnitude
+        } else {
+            extracted
+        };
         let clamped = ctx.module.fresh_id();
         out.push(Instruction::new(
             Op::ExtInst,
@@ -718,7 +863,7 @@ fn lower_pack_rgb10a2(
             vec![
                 Operand::IdRef(ctx.glsl()),
                 Operand::LiteralExtInstInteger(GLSLstd450::NClamp as u32),
-                Operand::IdRef(extracted),
+                Operand::IdRef(magnitude),
                 Operand::IdRef(zero),
                 Operand::IdRef(one),
             ],
@@ -875,6 +1020,46 @@ fn lower_pack_rgb10a2(
             Some(integer),
             vec![Operand::IdRef(base), Operand::IdRef(carry)],
         ));
+        let integer = if signed {
+            let negative = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::FOrdLessThan,
+                Some(bool_ty),
+                Some(negative),
+                vec![Operand::IdRef(extracted), Operand::IdRef(zero)],
+            ));
+            let negated = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ISub,
+                Some(uint),
+                Some(negated),
+                vec![Operand::IdRef(uint_zero), Operand::IdRef(integer)],
+            ));
+            let chosen = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::Select,
+                Some(uint),
+                Some(chosen),
+                vec![
+                    Operand::IdRef(negative),
+                    Operand::IdRef(negated),
+                    Operand::IdRef(integer),
+                ],
+            ));
+            let field = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::BitwiseAnd,
+                Some(uint),
+                Some(field),
+                vec![
+                    Operand::IdRef(chosen),
+                    Operand::IdRef(ctx.const_uint(if component == 3 { 0x3 } else { 0x3FF })),
+                ],
+            ));
+            field
+        } else {
+            integer
+        };
         if shift == 0 {
             fields.push(integer);
         } else {
@@ -1057,27 +1242,88 @@ fn narrowed_unpack_result(ctx: &mut Ctx, res: Word, rty: Word) -> (Word, Option<
     (wide, Some(narrow))
 }
 
-pub(in crate::passes) fn lower_unpack_rgb10a2(
+/// 10a2 (unsigned and signed) and 565: fields from the lowest bit up, first component first.
+pub(in crate::passes) fn lower_unpack_fields(
     ctx: &mut Ctx,
+    name: &str,
     res: Word,
     rty: Word,
     args: &[Word],
 ) -> Result<Vec<Instruction>, String> {
     let uint_ty = ctx.ty_uint();
     let float_ty = ctx.ty_float();
-    let v_float = ctx.ty_vecf(4);
-    let c1023 = ctx.const_float(1023.0);
-    let c3 = ctx.const_float(3.0);
-    let fields = [
-        (0u32, 0x3FFu32, c1023),
-        (10, 0x3FF, c1023),
-        (20, 0x3FF, c1023),
-        (30, 0x3, c3),
-    ];
+    let signed = name.starts_with("air.unpack.snorm");
+    let (fields, color, other): (&[(u32, u32)], f32, f32) = if name.contains("rgb565") {
+        (&[(0, 5), (5, 6), (11, 5)], 31.0, 63.0)
+    } else if signed {
+        (&[(0, 10), (10, 10), (20, 10), (30, 2)], 511.0, 1.0)
+    } else {
+        (&[(0, 10), (10, 10), (20, 10), (30, 2)], 1023.0, 3.0)
+    };
+    let v_float = ctx.ty_vecf(fields.len() as u32);
+    let color = ctx.const_float(color);
+    let other = ctx.const_float(other);
     let mut out = Vec::new();
-    let mut comps = Vec::with_capacity(4);
-    for (shift, mask, div) in fields {
-        let mut val = args[0];
+    let mut source = args[0];
+    if value_result_type(ctx, source).and_then(|ty| int_scalar_width(ctx, ty)) == Some(16) {
+        source = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(uint_ty),
+            Some(source),
+            vec![Operand::IdRef(args[0])],
+        ));
+    }
+    let mut comps = Vec::with_capacity(fields.len());
+    for &(shift, bits) in fields {
+        let div = if bits == fields[0].1 { color } else { other };
+        if signed {
+            let field = ctx.module.fresh_id();
+            let offset = ctx.const_uint(shift);
+            let count = ctx.const_uint(bits);
+            out.push(Instruction::new(
+                Op::BitFieldSExtract,
+                Some(uint_ty),
+                Some(field),
+                vec![
+                    Operand::IdRef(source),
+                    Operand::IdRef(offset),
+                    Operand::IdRef(count),
+                ],
+            ));
+            let asf = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ConvertSToF,
+                Some(float_ty),
+                Some(asf),
+                vec![Operand::IdRef(field)],
+            ));
+            let quotient = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::FDiv,
+                Some(float_ty),
+                Some(quotient),
+                vec![Operand::IdRef(asf), Operand::IdRef(div)],
+            ));
+            // the lowest code means -1 as well
+            let comp = ctx.module.fresh_id();
+            let lowest = ctx.const_float(-1.0);
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(comp),
+                vec![
+                    Operand::IdRef(ctx.glsl()),
+                    Operand::LiteralExtInstInteger(GLSLstd450::FMax as u32),
+                    Operand::IdRef(quotient),
+                    Operand::IdRef(lowest),
+                ],
+            ));
+            comps.push(comp);
+            continue;
+        }
+        let mask = (1u32 << bits) - 1;
+        let mut val = source;
         if shift != 0 {
             let sh = ctx.const_uint(shift);
             let shifted = ctx.module.fresh_id();
@@ -1364,6 +1610,79 @@ pub(in crate::passes) fn lower_unpack(
     Ok(out)
 }
 
+/// A texture chosen by `select`/`phi` has no image type yet; a later pass clones the query per arm.
+/// Walks Select arms, Phi incoming values and CopyObject (visited set: a Phi can be cyclic). Returns one leaf
+/// when every leaf is a real image (typed, recorded in image_dims, or loaded from an image variable or image
+/// array) and all leaves agree on type, dims, multisample and storage; None for anything else (null, undef,
+/// unforwarded local loads, mixed shapes), so the caller refuses instead of guessing a value.
+fn selected_image_leaf(ctx: &Ctx, handle: Word) -> Option<Word> {
+    if !value_inst(ctx, handle)
+        .is_some_and(|inst| matches!(inst.class.opcode, Op::Select | Op::Phi | Op::CopyObject))
+    {
+        return None;
+    }
+    let id_of = |operand: &Operand| match operand {
+        Operand::IdRef(id) => Some(*id),
+        _ => None,
+    };
+    let mut visited = crate::fxhash::HashSet::default();
+    let mut work = vec![handle];
+    let mut first: Option<(Word, (Option<Word>, Option<(Dim, bool)>, bool, bool))> = None;
+    while let Some(id) = work.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let inst = value_inst(ctx, id)?;
+        match inst.class.opcode {
+            Op::Select => work.extend(inst.operands.iter().skip(1).filter_map(id_of)),
+            Op::Phi => work.extend(inst.operands.iter().step_by(2).filter_map(id_of)),
+            Op::CopyObject => work.extend(inst.operands.first().and_then(id_of)),
+            Op::ConstantNull | Op::Undef => return None,
+            op => {
+                let real = if op == Op::Load {
+                    let pointer = inst.operands.first().and_then(id_of)?;
+                    let pointer_inst = value_inst(ctx, pointer)?;
+                    let from_image_storage = match pointer_inst.class.opcode {
+                        Op::Variable => {
+                            pointer_inst.operands.first()
+                                == Some(&Operand::StorageClass(StorageClass::UniformConstant))
+                        }
+                        Op::AccessChain | Op::InBoundsAccessChain => pointer_inst
+                            .operands
+                            .first()
+                            .and_then(id_of)
+                            .is_some_and(|base| ctx.image_array_vars.contains_key(&base)),
+                        _ => false,
+                    };
+                    from_image_storage
+                        && (image_type_from_value_or_pointer(ctx, id).is_some()
+                            || ctx.image_dims.contains_key(&id))
+                } else {
+                    image_type_from_value_or_pointer(ctx, id).is_some()
+                        || ctx.image_dims.contains_key(&id)
+                };
+                if !real {
+                    return None;
+                }
+                let shape = (
+                    image_type_from_value_or_pointer(ctx, id).map(|info| info.0),
+                    ctx.image_dims.get(&id).copied(),
+                    image_value_is_multisampled(ctx, id),
+                    image_is_storage(ctx, id),
+                );
+                if let Some((_, expected)) = &first {
+                    if *expected != shape {
+                        return None;
+                    }
+                } else {
+                    first = Some((id, shape));
+                }
+            }
+        }
+    }
+    first.map(|(leaf, _)| leaf)
+}
+
 pub(in crate::passes) fn lower_image_size_query(
     ctx: &mut Ctx,
     name: &str,
@@ -1377,24 +1696,41 @@ pub(in crate::passes) fn lower_image_size_query(
         return Err(format!("{name} missing texture"));
     }
     let mut img = resolve_image_value(ctx, args[0]);
+    if handle_is_variant_absent_texture(ctx, args[0], img) {
+        let zero = ctx.const_int_of(rty, 0);
+        return Ok(vec![Instruction::new(
+            Op::CopyObject,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(zero)],
+        )]);
+    }
     if texture_operand_is_absent(ctx, img) {
         if let Some(query_img) =
             recovered_image_for_private_operand(ctx, img, name, ImageOperandUse::Query)
         {
             img = query_img;
         } else {
-            let zero = ctx.const_int_of(rty, 0);
-            return Ok(vec![Instruction::new(
-                Op::CopyObject,
-                Some(rty),
-                Some(res),
-                vec![Operand::IdRef(zero)],
-            )]);
+            return Err(format!(
+                "{name}: texture operand id {img} ({}) is unresolved",
+                describe_value(ctx, img)
+            ));
         }
     }
+    let shape_img =
+        if image_type_from_value_or_pointer(ctx, img).is_none() && !ctx.image_dims.contains_key(&img) {
+            selected_image_leaf(ctx, img).ok_or_else(|| {
+                format!(
+                    "{name}: texture operand id {img} ({}) is unresolved",
+                    describe_value(ctx, img)
+                )
+            })?
+        } else {
+            img
+        };
     let (dim, arrayed) = ctx
         .image_dims
-        .get(&img)
+        .get(&shape_img)
         .copied()
         .unwrap_or((Dim::Dim2D, false));
     let spatial = match dim {
@@ -1403,7 +1739,7 @@ pub(in crate::passes) fn lower_image_size_query(
         _ => 2,
     };
     let ncomp = spatial + if arrayed { 1 } else { 0 };
-    let is_array_size_query = name.starts_with("air.get_array_size_texture");
+    let is_array_size_query = name.starts_with("air.get_array_size_");
     if is_array_size_query && !arrayed {
         return Err(format!(
             "{name} used on non-array texture id {img} ({})",
@@ -1428,7 +1764,15 @@ pub(in crate::passes) fn lower_image_size_query(
     };
     let size = ctx.module.fresh_id();
     let mut out = vec![];
-    let query_op = image_size_query_op(ctx, img);
+    if let Some(lod) = lod.filter(|_| {
+        !is_array_size_query
+            && !matches!(dim, Dim::Dim1D | Dim::DimBuffer)
+            && image_is_storage(ctx, shape_img)
+            && !image_value_is_multisampled(ctx, shape_img)
+    }) {
+        img = storage_level_image(ctx, img, lod, &mut out, name)?;
+    }
+    let query_op = image_size_query_op(ctx, shape_img);
     let mut ops = vec![Operand::IdRef(img)];
     if query_op == Op::ImageQuerySizeLod {
         let lod = lod.unwrap_or_else(|| ctx.const_uint(0));
@@ -1463,18 +1807,163 @@ pub(in crate::passes) fn lower_is_null_texture(
 ) -> Result<Vec<Instruction>, String> {
     let res = res.ok_or_else(|| format!("{name} has no result"))?;
     let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
-    let img = args
+    let handle = args
         .first()
         .copied()
         .ok_or_else(|| format!("{name} missing texture"))?;
-    let is_null = ctx.null_image_values.contains(&img);
-    let c = ctx.const_bool_of(rty, is_null);
-    Ok(vec![Instruction::new(
-        Op::CopyObject,
-        Some(rty),
-        Some(res),
-        vec![Operand::IdRef(c)],
-    )])
+    let img = resolve_image_value(ctx, handle);
+    let answer = if ctx.null_image_values.contains(&img)
+        || handle_is_variant_absent_texture(ctx, handle, img)
+    {
+        ctx.const_bool_of(rty, true)
+    } else if value_inst(ctx, img).is_some_and(|inst| {
+        matches!(
+            inst.class.opcode,
+            Op::Select | Op::Phi | Op::ConstantNull | Op::Undef
+        )
+    }) {
+        merged_texture_is_null(ctx, name, rty, handle, &mut HashMap::default())?
+    } else {
+        return is_null_single_texture(ctx, name, res, rty, handle, img);
+    };
+    Ok(vec![Instruction::new(Op::CopyObject, Some(rty), Some(res),
+        vec![Operand::IdRef(answer)])])
+}
+
+/// `is_null_texture` of a texture chosen by `select`/`phi`: a bool id that follows the same choices. Each answer is
+/// defined next to the value it describes (queued in `ctx.after_def`, inserted when all calls are lowered), so it
+/// dominates whatever that value dominates and the incoming blocks of the bool phis are those of the texture phis.
+fn merged_texture_is_null(
+    ctx: &mut Ctx,
+    name: &str,
+    rty: Word,
+    handle: Word,
+    answers: &mut HashMap<Word, Word>,
+) -> Result<Word, String> {
+    refuse_texture_from_unforwarded_field(ctx, name, &[handle])?;
+    let img = resolve_image_value(ctx, handle);
+    // a merge is named before its operands are visited: a loop phi reaches itself
+    if let Some(&answer) = answers.get(&img) {
+        return Ok(answer);
+    }
+    if ctx.null_image_values.contains(&img) || handle_is_variant_absent_texture(ctx, handle, img) {
+        return Ok(ctx.const_bool_of(rty, true));
+    }
+    let id_of = |operand: &Operand| match operand {
+        Operand::IdRef(id) => Ok(*id),
+        _ => Err(format!("{name}: cannot recover the Metal texture slot")),
+    };
+    let merge = value_inst(ctx, img).map(|inst| (inst.class.opcode, inst.operands.clone()));
+    let answer = match merge {
+        Some((Op::ConstantNull | Op::Undef, _)) => return Ok(ctx.const_bool_of(rty, true)),
+        Some((Op::Select, operands)) if operands.len() == 3 => {
+            let answer = ctx.module.fresh_id();
+            answers.insert(img, answer);
+            let when_true = merged_texture_is_null(ctx, name, rty, id_of(&operands[1])?, answers)?;
+            let when_false = merged_texture_is_null(ctx, name, rty, id_of(&operands[2])?, answers)?;
+            ctx.after_def.push((img, vec![Instruction::new(Op::Select, Some(rty), Some(answer),
+                vec![operands[0].clone(), Operand::IdRef(when_true), Operand::IdRef(when_false)])]));
+            answer
+        }
+        Some((Op::Phi, operands)) => {
+            let answer = ctx.module.fresh_id();
+            answers.insert(img, answer);
+            let mut incoming = Vec::with_capacity(operands.len());
+            for pair in operands.chunks_exact(2) {
+                let value = merged_texture_is_null(ctx, name, rty, id_of(&pair[0])?, answers)?;
+                incoming.extend([Operand::IdRef(value), pair[1].clone()]);
+            }
+            ctx.after_def.push((img, vec![Instruction::new(Op::Phi, Some(rty), Some(answer), incoming)]));
+            answer
+        }
+        _ => {
+            let answer = ctx.module.fresh_id();
+            let slot = argument_texture_slot(ctx, handle);
+            let out = is_null_single_texture(ctx, name, answer, rty, handle, img)?;
+            // An argument-buffer texture is answered from its slot word, which is defined where the handle was
+            // loaded; the handle itself may have no instruction.
+            ctx.after_def.push((slot.unwrap_or(img), out));
+            answer
+        }
+    };
+    Ok(answer)
+}
+
+/// The heap slot word the emitter noted for an argument-buffer texture handle.
+fn argument_texture_slot(ctx: &Ctx, handle: Word) -> Option<Word> {
+    let facts = &ctx.emit_sidecar;
+    facts.buffer_pointer_heap_loads.iter().find(|f| f.id == handle).map(|f| f.slot)
+        .or_else(|| facts.device_handle_heap_loads.iter().find(|f| f.id == handle && !f.sampler).map(|f| f.slot))
+}
+
+fn is_null_single_texture(
+    ctx: &mut Ctx,
+    name: &str,
+    res: Word,
+    rty: Word,
+    handle: Word,
+    img: Word,
+) -> Result<Vec<Instruction>, String> {
+    let mut out = Vec::new();
+    let uint = ctx.ty_uint();
+    let zero = ctx.const_uint(0);
+    // An argument-buffer texture that nothing reads never becomes an image; the emitter noted its handle word.
+    if let Some(slot) = argument_texture_slot(ctx, handle) {
+        return Ok(vec![Instruction::new(Op::IEqual, Some(rty), Some(res),
+            vec![Operand::IdRef(slot), Operand::IdRef(zero)])]);
+    }
+    let ptr = value_inst(ctx, img).and_then(|inst| match inst.operands.first() {
+        Some(Operand::IdRef(p)) if inst.class.opcode == Op::Load => Some(*p),
+        _ => None,
+    }).unwrap_or(img);
+    let binding = descriptor_binding(ctx, ptr);
+    let direct = ctx.heap_image_slots.get(&img).copied().or_else(|| {
+        let b = binding?;
+        [ctx.descriptor_layout.sampled_textures, ctx.descriptor_layout.storage_textures]
+            .into_iter().find(|range| range.contains(b)).map(|range| b - range.start)
+    });
+    let first = crate::passes::resources::TEXTURE_INDEX_BASE + crate::reflect::SAMPLER_ARGUMENT_COUNT;
+    let (cell, bit) = if let Some(slot) = direct.filter(|&s| s < crate::reflect::TEXTURE_ARGUMENT_COUNT) {
+        (ctx.const_uint(first + slot / 32), ctx.const_uint(1u32 << (slot % 32)))
+    } else {
+        let (root, index) = value_inst(ctx, ptr).and_then(|inst| match inst.operands.as_slice() {
+            [Operand::IdRef(root), Operand::IdRef(index)]
+                if matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) =>
+                    Some((*root, *index)),
+            _ => None,
+        }).ok_or_else(|| format!("{name}: cannot recover the Metal texture slot"))?;
+        let index = sample_layer_to_uint(ctx, index, &mut out)?;
+        if ctx.bindless_heap_vars.values().any(|&v| v == root) {
+            // Argument-buffer handles use zero before typed dummy substitution.
+            out.push(Instruction::new(Op::IEqual, Some(rty), Some(res),
+                vec![Operand::IdRef(index), Operand::IdRef(zero)]));
+            return Ok(out);
+        }
+        let base = ctx.image_array_base.get(&root).map(|&(base, _)| base)
+            .or_else(|| ctx.storage_array_base.get(&root).copied())
+            .ok_or_else(|| format!("{name}: unknown texture array base"))?;
+        let mut binary = |ctx: &mut Ctx, op, a, b: Word| {
+            let id = ctx.module.fresh_id();
+            out.push(Instruction::new(op, Some(uint), Some(id), vec![Operand::IdRef(a), Operand::IdRef(ctx.const_uint(b))]));
+            id
+        };
+        let slot = binary(ctx, Op::IAdd, index, base);
+        let word = binary(ctx, Op::ShiftRightLogical, slot, 5);
+        let word = binary(ctx, Op::BitwiseAnd, word, 3);
+        let lane = binary(ctx, Op::BitwiseAnd, slot, 31);
+        let cell = binary(ctx, Op::IAdd, word, first);
+        let bit = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::ShiftLeftLogical, Some(uint), Some(bit),
+            vec![Operand::IdRef(ctx.const_uint(1)), Operand::IdRef(lane)]));
+        (cell, bit)
+    };
+    let mask = crate::passes::resources::load_table_high(ctx, cell, "nvmtl.texture-presence", &mut out)?;
+    let bound = ctx.module.fresh_id();
+    out.push(Instruction::new(Op::BitwiseAnd, Some(uint), Some(bound),
+        vec![Operand::IdRef(mask), Operand::IdRef(bit)]));
+    out.push(Instruction::new(Op::IEqual, Some(rty), Some(res),
+        vec![Operand::IdRef(bound), Operand::IdRef(zero)]));
+    Ok(out)
 }
 
 pub(in crate::passes) fn lower_get_num_mip_levels(
@@ -1486,26 +1975,53 @@ pub(in crate::passes) fn lower_get_num_mip_levels(
 ) -> Result<Vec<Instruction>, String> {
     let res = res.ok_or_else(|| format!("{name} has no result"))?;
     let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
+    if name.contains("_texture_1d") {
+        // Metal has no mipmaps for one dimension: the answer is always 0 (MSL 4.1, page 244).
+        let uint = ctx.ty_uint();
+        let zero = ctx.const_uint(0);
+        return Ok(vec![copy_or_bitcast_result(rty, res, uint, zero)]);
+    }
     let mut img = args
         .first()
         .copied()
         .ok_or_else(|| format!("{name} missing texture"))?;
     img = resolve_image_value(ctx, img);
+    if handle_is_variant_absent_texture(ctx, args[0], img) {
+        let uint = ctx.ty_uint();
+        let one = ctx.const_uint(1);
+        return Ok(vec![copy_or_bitcast_result(rty, res, uint, one)]);
+    }
     if texture_operand_is_absent(ctx, img) {
         if let Some(query_img) =
             recovered_image_for_private_operand(ctx, img, name, ImageOperandUse::Query)
         {
             img = query_img;
         } else {
-            let uint = ctx.ty_uint();
-            let one = ctx.const_uint(1);
-            return Ok(vec![copy_or_bitcast_result(rty, res, uint, one)]);
+            return Err(format!(
+                "{name}: texture operand id {img} ({}) is unresolved",
+                describe_value(ctx, img)
+            ));
         }
     }
-    if image_is_storage(ctx, img) {
+    let shape_img = if image_type_from_value_or_pointer(ctx, img).is_none()
+        && !ctx.image_dims.contains_key(&img)
+        && !ctx.image_storage.contains(&img)
+    {
+        selected_image_leaf(ctx, img).ok_or_else(|| {
+            format!(
+                "{name}: texture operand id {img} ({}) is unresolved",
+                describe_value(ctx, img)
+            )
+        })?
+    } else {
+        img
+    };
+    if image_is_storage(ctx, shape_img) {
         let uint = ctx.ty_uint();
-        let one = ctx.const_uint(1);
-        return Ok(vec![copy_or_bitcast_result(rty, res, uint, one)]);
+        let mut out = vec![];
+        let count = storage_level_count(ctx, img, &mut out, name)?;
+        out.push(copy_or_bitcast_result(rty, res, uint, count));
+        return Ok(out);
     }
     let uint = ctx.ty_uint();
     let levels = ctx.module.fresh_id();
@@ -1553,17 +2069,29 @@ pub(in crate::passes) fn lower_get_num_samples_texture(
         return Err(format!("{name} missing texture"));
     };
     img = resolve_image_value(ctx, img);
+    if handle_is_variant_absent_texture(ctx, args[0], img) {
+        if depth_query {
+            return Err(format!("{name} lacks a resolved multisample image"));
+        }
+        return Ok(single_sample(ctx));
+    }
     if texture_operand_is_absent(ctx, img) {
         match recovered_image_for_private_operand(ctx, img, name, ImageOperandUse::Query) {
             Some(query_img) => img = query_img,
             None if depth_query => {
                 return Err(format!("{name} lacks a resolved multisample image"))
             }
-            None => return Ok(single_sample(ctx)),
+            None => {
+                return Err(format!(
+                    "{name}: texture operand id {img} ({}) is unresolved",
+                    describe_value(ctx, img)
+                ))
+            }
         }
     }
     let mut out = Vec::new();
     let img = load_image_if_pointer(ctx, img, &mut out);
+    let mut shape_img = img;
     if depth_query {
         let Some((_, dim, arrayed, _)) = image_type_from_value_or_pointer(ctx, img) else {
             return Err(format!("{name} requires an actual typed image operand"));
@@ -1576,11 +2104,20 @@ pub(in crate::passes) fn lower_get_num_samples_texture(
                 "{name} image must match the 2D multisample/array ABI"
             ));
         }
+    } else if image_type_from_value_or_pointer(ctx, img).is_none()
+        && !ctx.image_dims.contains_key(&img)
+    {
+        shape_img = selected_image_leaf(ctx, img).ok_or_else(|| {
+            format!(
+                "{name}: texture operand id {img} ({}) is unresolved",
+                describe_value(ctx, img)
+            )
+        })?;
     }
-    if !image_value_is_multisampled(ctx, img) {
+    if !image_value_is_multisampled(ctx, shape_img) {
         return Ok(single_sample(ctx));
     }
-    let (dim, _, _) = image_shape_or_recorded(ctx, img);
+    let (dim, _, _) = image_shape_or_recorded(ctx, shape_img);
     if dim != Dim::Dim2D {
         return Err(format!(
             "{name} requires a 2D multisample texture; OpImageQuerySamples is undefined for {dim:?}"
@@ -1623,7 +2160,7 @@ pub(in crate::passes) fn lower_raster_sample_count(
     Ok(vec![copy_or_bitcast_result(rty, res, uint, value)])
 }
 
-pub(in crate::passes) fn lower_calculate_lod_texture_2d(
+pub(in crate::passes) fn lower_calculate_lod(
     ctx: &mut Ctx,
     name: &str,
     res: Option<Word>,
@@ -1655,10 +2192,11 @@ pub(in crate::passes) fn lower_calculate_lod_texture_2d(
     let mut out = Vec::new();
     img = load_image_if_pointer(ctx, img, &mut out);
     let (dim, arrayed, comp) = image_shape_or_recorded(ctx, img);
-    if dim != Dim::Dim2D || arrayed {
-        return Err(format!("{name} requires a non-array 2D texture"));
+    // the coordinate of the query has no array layer
+    if !matches!(dim, Dim::Dim2D | Dim::Dim3D | Dim::DimCube) {
+        return Err(format!("{name} requires a 2D, 3D or cube texture"));
     }
-    let (img_ty, _, _, _) = sampled_operand_image_info(ctx, img, dim, false, comp);
+    let (img_ty, _, _, _) = sampled_operand_image_info(ctx, img, dim, arrayed, comp);
     let si_ty = ctx.ty_sampled_image(img_ty);
     validate_runtime_sampler_specialization(ctx, args[1])?;
     if ctx
@@ -1785,6 +2323,28 @@ pub(in crate::passes) fn lower_get_read_sampler(
 mod tests {
     use super::*;
     use crate::spirv_module::Module;
+
+    #[test]
+    fn argument_texture_handle_must_be_resolved_before_lowering() {
+        let mut ctx = Ctx::new(Module::new());
+        ctx.emit_sidecar.device_handle_heap_loads.push(crate::emit_sidecar::DeviceHandleHeapLoad {
+            id: 10,
+            slot: 11,
+            sampler: false,
+        });
+        for name in ["air.read_depth_2d.f32", "air.read_texture_2d_ms.v4f32", "air.write_texture_2d.v4f32"] {
+            let error = refuse_texture_from_unforwarded_field(&ctx, name, &[10]).unwrap_err();
+            assert!(error.contains(name) && error.contains("argument-buffer texture"), "{error}");
+        }
+        for name in ["air.future_texture_2d", "air.read_depth_2d_future.f32", "air.read_texture_7d.v4f32"] {
+            let error = refuse_texture_from_unforwarded_field(&ctx, name, &[10]).unwrap_err();
+            assert!(error.contains(name) && error.contains("unsupported"), "{error}");
+        }
+        refuse_texture_from_unforwarded_field(&ctx, "air.is_null_texture_2d", &[10]).unwrap();
+        ctx.image_dims.insert(10, (Dim::Dim2D, false));
+        let error = refuse_texture_from_unforwarded_field(&ctx, "air.read_texture_2d_ms.v4f32", &[10]).unwrap_err();
+        assert!(error.contains("multisample/array ABI"), "{error}");
+    }
 
     fn ext_inst_number(instructions: &[Instruction]) -> u32 {
         instructions

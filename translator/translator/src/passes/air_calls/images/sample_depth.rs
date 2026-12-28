@@ -50,10 +50,10 @@ pub(in crate::passes) fn lower_sample_depth(
         .copied()
         .filter(|state| state.uses_pixel_coordinates());
     let color = if let Some(state) = pixel_state {
-        let lod = match find_sample_lod(ctx, arrayed, &sample_args, &mut out) {
-            Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-            None => ctx.const_uint(0),
-        };
+        // one level, one filter and no anisotropy: a gradient changes nothing with pixel coordinates
+        let lod = find_sample_lod(ctx, arrayed, &sample_args, &mut out)
+            .filter(|_| !is_gradient_family(name));
+            let lod = sampler_fetch_level(ctx, state, img, lod, &mut out)?;
         if state.uses_linear_filter() && matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D) {
             lower_pixel_linear_sample(
                 ctx,
@@ -92,6 +92,7 @@ pub(in crate::passes) fn lower_sample_depth(
         let si_ty = ctx.ty_sampled_image(img_ty);
         let si = ctx.module.fresh_id();
         let color = ctx.module.fresh_id();
+        let static_sampler = ctx.sampler_states.get(&samp).copied();
         let samp = valid_sampler_value(ctx, samp, &mut out)?;
         out.push(Instruction::new(
             Op::SampledImage,
@@ -111,7 +112,13 @@ pub(in crate::passes) fn lower_sample_depth(
         } else {
             coord
         };
-        let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        let (grad, min_lod) = depth_grad_min_lod(ctx, name, dim, arrayed, &sample_args)?;
+        let min_lod = min_lod_without_mips(ctx, static_sampler, min_lod, &mut out);
+        let level = if grad.is_some() {
+            None
+        } else {
+            find_sample_level(ctx, arrayed, &sample_args, &mut out)
+        };
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -129,6 +136,9 @@ pub(in crate::passes) fn lower_sample_depth(
             None => (None, None),
         };
         if let (Some(spatial), Some(offset)) = (spatial, dynamic_offset) {
+            let offset_level = sampled_offset_level(
+                ctx, img, si, coord_for_sample, level, grad, min_lod, spatial, arrayed, &mut out,
+            )?;
             coord_for_sample = apply_dynamic_sample_offset(
                 ctx,
                 img,
@@ -136,20 +146,12 @@ pub(in crate::passes) fn lower_sample_depth(
                 coord_for_sample,
                 offset,
                 spatial,
+                offset_level,
                 &mut out,
             )?;
         }
-        push_image_sample(
-            ctx,
-            &mut out,
-            v4,
-            color,
-            si,
-            coord_for_sample,
-            level,
-            false,
-            const_offset,
-            None,
+        push_image_sample_min_lod(
+            ctx, &mut out, v4, color, si, coord_for_sample, level, false, const_offset, grad, min_lod,
         );
         color
     };
@@ -263,12 +265,19 @@ pub(in crate::passes) fn lower_sample_compare_depth(
         args.get(5..).unwrap_or_default()
     };
     sample_args.extend_from_slice(trailing);
-    let hw_dref = sampler_state.is_none();
+    // Comparing what the sampler returns is right only when that is a single texel: a filtering sampler must
+    // compare each texel first, which only the hardware sampler does. It is left emulated for `never`,
+    // whose Vulkan sampler has comparison off.
+    let hw_dref = sampler_state.map_or(true, |state| {
+        !state.uses_pixel_coordinates()
+            && state.blends_texels()
+            && state.compare_function != crate::reflect::SamplerCompareFunction::Never
+    });
     let color = if let Some(state) = sampler_state.filter(|state| state.uses_pixel_coordinates()) {
-        let lod = match find_sample_lod(ctx, arrayed, &sample_args, &mut out) {
-            Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-            None => ctx.const_uint(0),
-        };
+        // one level, one filter and no anisotropy: a gradient changes nothing with pixel coordinates
+        let lod = find_sample_lod(ctx, arrayed, &sample_args, &mut out)
+            .filter(|_| !is_gradient_family(name));
+            let lod = sampler_fetch_level(ctx, state, img, lod, &mut out)?;
         if state.uses_linear_filter() && matches!(dim, Dim::Dim2D | Dim::Dim3D) {
             lower_pixel_linear_sample(
                 ctx,
@@ -314,7 +323,13 @@ pub(in crate::passes) fn lower_sample_compare_depth(
             Some(si),
             vec![Operand::IdRef(img), Operand::IdRef(valid_sampler)],
         ));
-        let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        let (grad, min_lod) = depth_grad_min_lod(ctx, name, dim, arrayed, &sample_args)?;
+        let min_lod = min_lod_without_mips(ctx, sampler_state, min_lod, &mut out);
+        let level = if grad.is_some() {
+            None
+        } else {
+            find_sample_level(ctx, arrayed, &sample_args, &mut out)
+        };
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -332,6 +347,9 @@ pub(in crate::passes) fn lower_sample_compare_depth(
             None => (None, None),
         };
         if let (Some(spatial), Some(offset)) = (spatial, dynamic_offset) {
+            let offset_level = sampled_offset_level(
+                ctx, img, si, coord_for_sample, level, grad, min_lod, spatial, arrayed, &mut out,
+            )?;
             coord_for_sample = apply_dynamic_sample_offset(
                 ctx,
                 img,
@@ -339,6 +357,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 coord_for_sample,
                 offset,
                 spatial,
+                offset_level,
                 &mut out,
             )?;
         }
@@ -353,19 +372,12 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 reference,
                 level,
                 const_offset,
+                grad,
+                min_lod,
             );
         } else {
-            push_image_sample(
-                ctx,
-                &mut out,
-                v4,
-                color,
-                si,
-                coord_for_sample,
-                level,
-                false,
-                const_offset,
-                None,
+            push_image_sample_min_lod(
+                ctx, &mut out, v4, color, si, coord_for_sample, level, false, const_offset, grad, min_lod,
             );
         }
         color
@@ -461,11 +473,25 @@ pub(in crate::passes) fn classify_sample_level(ctx: &Ctx, arrayed: bool, args: &
         .find(|(_, arg)| scalar_float_width(ctx, **arg).is_some())?;
     if !sample_level_flag(ctx, args, start + offset)? {
         if float_operand_is_constant_zero(ctx, slot) {
-            return None;
+            // outside a fragment function the implicit level is 0, so a minimum-LOD clamp alone picks it
+            return implicit_min_lod(ctx, arrayed, args)
+                .filter(|_| !matches!(ctx.stage, Stage::Fragment))
+                .map(SampleLevel::Explicit);
         }
         return Some(SampleLevel::Bias(slot));
     }
     Some(SampleLevel::Explicit(slot))
+}
+
+pub(in crate::passes) fn implicit_min_lod(ctx: &Ctx, arrayed: bool, args: &[Word]) -> Option<Word> {
+    // AIR ends the sampling controls with (explicit, level or bias, clamp).
+    let start = if arrayed { 4 } else { 3 };
+    let slot = start + args.get(start..)?.iter()
+        .position(|&arg| scalar_float_width(ctx, arg).is_some())?;
+    let clamp = *args.get(slot + 1)?;
+    (sample_level_flag(ctx, args, slot) == Some(false)
+        && scalar_float_width(ctx, clamp) == Some(32)
+        && !float_operand_is_constant_zero(ctx, clamp)).then_some(clamp)
 }
 
 pub(in crate::passes) fn find_sample_level(
@@ -576,13 +602,17 @@ pub(in crate::passes) fn push_image_sample_dref(
     dref: Word,
     level: Option<SampleLevel>,
     const_offset: Option<Word>,
+    grad: Option<(Word, Word)>,
+    min_lod: Option<Word>,
 ) {
     let lod = match level {
+        _ if grad.is_some() => None,
         Some(SampleLevel::Explicit(lod)) => Some(lod),
         _ => (!matches!(ctx.stage, Stage::Fragment)).then(|| ctx.const_float(0.0)),
     };
+    let min_lod = min_lod.filter(|_| lod.is_none());
     let bias = match level {
-        Some(SampleLevel::Bias(bias)) if lod.is_none() => Some(bias),
+        Some(SampleLevel::Bias(bias)) if lod.is_none() && grad.is_none() => Some(bias),
         _ => None,
     };
     let mut operands = vec![
@@ -600,6 +630,12 @@ pub(in crate::passes) fn push_image_sample_dref(
     if const_offset.is_some() {
         image_operands |= spirv::ImageOperands::CONST_OFFSET;
     }
+    if grad.is_some() {
+        image_operands |= spirv::ImageOperands::GRAD;
+    }
+    if min_lod.is_some() {
+        image_operands |= spirv::ImageOperands::MIN_LOD;
+    }
     if !image_operands.is_empty() {
         operands.push(Operand::ImageOperands(image_operands));
         if let Some(bias) = bias {
@@ -608,12 +644,19 @@ pub(in crate::passes) fn push_image_sample_dref(
         if let Some(lod) = lod {
             operands.push(Operand::IdRef(lod));
         }
+        if let Some((dx, dy)) = grad {
+            operands.push(Operand::IdRef(dx));
+            operands.push(Operand::IdRef(dy));
+        }
         if let Some(offset) = const_offset {
             operands.push(Operand::IdRef(offset));
         }
+        if let Some(min_lod) = min_lod {
+            operands.push(Operand::IdRef(min_lod));
+        }
     }
     out.push(Instruction::new(
-        if lod.is_some() {
+        if lod.is_some() || grad.is_some() {
             Op::ImageSampleDrefExplicitLod
         } else {
             Op::ImageSampleDrefImplicitLod
@@ -727,4 +770,24 @@ pub(in crate::passes) fn sample_lod_as_f32(
         return Some(widened);
     }
     None
+}
+
+/// The gradient and the minimum-LOD clamp of a depth sample, read like the colour ones.
+fn depth_grad_min_lod(
+    ctx: &mut Ctx,
+    name: &str,
+    dim: Dim,
+    arrayed: bool,
+    args: &[Word],
+) -> Result<(Option<(Word, Word)>, Option<Word>), String> {
+    let lanes = if dim == Dim::DimCube { 3 } else { 2 };
+    let (grad, min_lod) = match sample_gradient_pair(ctx, name, arrayed, args, lanes)? {
+        Some((dx, dy, min_lod)) => (Some((dx, dy)), min_lod),
+        None if matches!(ctx.stage, Stage::Fragment) => (None, implicit_min_lod(ctx, arrayed, args)),
+        None => (None, None),
+    };
+    if min_lod.is_some() {
+        require_min_lod(ctx);
+    }
+    Ok((grad, min_lod))
 }

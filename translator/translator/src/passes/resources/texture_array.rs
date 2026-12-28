@@ -59,9 +59,33 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
             alias = *source;
         }
     }
+    let mut table_queries: HashMap<Word, crate::slot_reaching::SpirvSlotQuery> = HashMap::default();
+    for fact in &ctx.emit_sidecar.local_pointer_dynamic_field_loads {
+        if crate::slot_reaching::spirv_function_mentions_word(
+            &ctx.module.functions[entry_idx],
+            fact.root,
+        ) {
+            let mut pattern: Vec<Option<u32>> =
+                fact.prefix.iter().copied().map(Some).collect();
+            pattern.push(None);
+            pattern.extend(fact.suffix.iter().copied().map(Some));
+            table_queries.insert(
+                fact.id,
+                crate::slot_reaching::SpirvSlotQuery::Dynamic {
+                    root: fact.root,
+                    pattern,
+                },
+            );
+        }
+    }
+    let table_reaching =
+        crate::passes::access::analyze_sidecar_local_pointer_slots(ctx, entry_idx, &table_queries);
     let mut local_table_handles = HashMap::default();
     for fact in &ctx.emit_sidecar.local_pointer_dynamic_field_loads {
-        let resolved = local_table_array_elements(ctx, &defs, fact, &fixed_handles);
+        let reaching = table_queries
+            .contains_key(&fact.id)
+            .then(|| table_reaching.dynamic_loads.get(&(fact.id as usize)));
+        let resolved = local_table_array_elements(ctx, entry_idx, &defs, fact, &fixed_handles, reaching);
         if let Some(resolved) = resolved {
             local_table_handles.insert(fact.id, resolved);
         }
@@ -121,7 +145,9 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
             let Some(name) = names.get(callee) else {
                 continue;
             };
-            if !is_texture_intrinsic(name) {
+            if !crate::air_intrinsics::needs_texture_image(name)
+                && !name.starts_with("air.is_null_texture")
+            {
                 continue;
             }
             let Some(Operand::IdRef(handle)) = inst.operands.get(1) else {
@@ -181,60 +207,36 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         let atomic = names
             .iter()
             .any(|n| crate::air_intrinsics::is_texture_atomic(n));
-        let storage = atomic
-            || names
-                .iter()
-                .any(|n| n.starts_with("air.write_texture") || n.contains(".device_coherent"));
-        let Some(name) = names
+        let storage = atomic || names.iter().any(|n| {
+            n.starts_with("air.write_texture")
+                || n.starts_with("air.write_imageblock_slice_to_texture")
+                || n.contains(".device_coherent")
+        });
+        // A null test or a size query may precede the read that gives the full type.
+        let name = names.iter().find(|n| n.contains("_2d_ms"))
+            .or_else(|| names.iter().find(|n| !n.starts_with("air.is_null_texture")))
+            .unwrap_or(&names[0]);
+        let Some((dim, arrayed)) = crate::passes::air_calls::intrinsic_texture_shape(name) else {
+            continue;
+        };
+        let multisampled = name.contains("_ms");
+        let comp = names
             .iter()
-            .find(|n| crate::passes::air_calls::intrinsic_texture_shape(n).is_some())
-            .cloned()
-        else {
-            continue;
-        };
-        let comp_name = names
-            .iter()
-            .find(|n| n.contains(".u.") || n.contains(".s."))
-            .cloned()
-            .unwrap_or_else(|| name.clone());
-        let Some((dim, arrayed)) = crate::passes::air_calls::intrinsic_texture_shape(&name) else {
-            continue;
-        };
-        if names.iter().any(|n| n.contains("_ms")) {
-            continue;
-        }
-        let comp = if comp_name.contains(".u.") {
-            crate::passes::ImageComp::Uint
-        } else if comp_name.contains(".s.") {
-            crate::passes::ImageComp::Sint
-        } else {
-            crate::passes::ImageComp::Float
-        };
-        let (image_ty, heap) = if storage {
+            .find_map(|n| super::discovery::texture_comp(n))
+            .unwrap_or(crate::passes::ImageComp::Float);
+        let heap = if storage {
             let format = match (atomic, comp) {
                 (false, _) => spirv::ImageFormat::Unknown,
                 (true, crate::passes::ImageComp::Uint) => spirv::ImageFormat::R32ui,
                 (true, crate::passes::ImageComp::Sint) => spirv::ImageFormat::R32i,
                 (true, crate::passes::ImageComp::Float) => spirv::ImageFormat::R32f,
             };
-            let ty = ctx.ty_storage_image(dim, arrayed, format, comp);
-            (
-                ty,
-                crate::passes::stage_input::bindless_storage_heap_var(
-                    ctx,
-                    ty,
-                    (dim, arrayed),
-                    comp,
-                ),
-            )
+            let ty = ctx.ty_storage_image_ms(dim, arrayed, format, comp, multisampled);
+            crate::passes::stage_input::bindless_storage_heap_var(ctx, ty, (dim, arrayed), comp)
         } else {
-            let ty = ctx.ty_image(dim, arrayed, comp);
-            (
-                ty,
-                crate::passes::stage_input::bindless_heap_var(ctx, ty, (dim, arrayed), comp),
-            )
+            let ty = ctx.ty_image_ms(dim, arrayed, comp, multisampled);
+            crate::passes::stage_input::bindless_heap_var(ctx, ty, (dim, arrayed), comp)
         };
-        let _ = image_ty;
         if handles.insert(handle, (heap, slot)).is_none() {
             handle_order.push(handle);
         }
@@ -409,6 +411,74 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
     retire_dead_pointer_projections(ctx, entry_idx, dead_roots.iter().copied());
 }
 
+pub(super) fn result_types(ctx: &Ctx, entry_idx: usize) -> HashMap<Word, Word> {
+    ctx.module.functions[entry_idx]
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter())
+        .filter_map(|inst| Some((inst.result_id?, inst.result_type?)))
+        .collect()
+}
+
+/// `idx` as a 32-bit unsigned value, converted by instructions pushed to `out`. None when its type cannot be read.
+pub(super) fn array_index_as_uint(
+    ctx: &mut Ctx,
+    idx: Word,
+    local_types: &HashMap<Word, Word>,
+    out: &mut Vec<Instruction>,
+) -> Option<Word> {
+    let uint_ty = ctx.ty_uint();
+    let index_ty = local_types.get(&idx).copied().or_else(|| value_result_type(ctx, idx))?;
+    if index_ty == uint_ty {
+        return Some(idx);
+    }
+    let def = type_def_of(ctx, index_ty).filter(|def| def.class.opcode == Op::TypeInt)?;
+    let opcode = match def.operands.first() {
+        Some(Operand::LiteralBit32(32)) => Op::Bitcast,
+        Some(Operand::LiteralBit32(64)) => Op::UConvert,
+        _ => return None,
+    };
+    let cast = ctx.module.fresh_id();
+    out.push(Instruction::new(opcode, Some(uint_ty), Some(cast), vec![Operand::IdRef(idx)]));
+    Some(cast)
+}
+
+/// Element `i` of a written `array<texture, N>` entry parameter is descriptor `base + i` of the binding its variable is
+/// declared at. An array at texture index 3 used to be declared at a binding of its own, which holds one descriptor.
+pub(crate) fn rebase_storage_array_elements(ctx: &mut Ctx, entry_idx: usize) {
+    if ctx.storage_array_base.values().all(|base| *base == 0) {
+        return;
+    }
+    let local_types = result_types(ctx, entry_idx);
+    let uint_ty = ctx.ty_uint();
+    let mut blocks = std::mem::take(&mut ctx.module.functions[entry_idx].blocks);
+    for block in &mut blocks {
+        let mut rebuilt = Vec::with_capacity(block.instructions.len() + 4);
+        for mut inst in block.instructions.drain(..) {
+            if matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) {
+                if let [Operand::IdRef(var), Operand::IdRef(idx)] = *inst.operands.as_slice() {
+                    if let Some(base) = ctx.storage_array_base.get(&var).copied().filter(|base| *base > 0) {
+                        if let Some(index) = array_index_as_uint(ctx, idx, &local_types, &mut rebuilt) {
+                            let first = ctx.const_uint(base);
+                            let sum = ctx.module.fresh_id();
+                            rebuilt.push(Instruction::new(
+                                Op::IAdd,
+                                Some(uint_ty),
+                                Some(sum),
+                                vec![Operand::IdRef(first), Operand::IdRef(index)],
+                            ));
+                            inst.operands[1] = Operand::IdRef(sum);
+                        }
+                    }
+                }
+            }
+            rebuilt.push(inst);
+        }
+        block.instructions = rebuilt;
+    }
+    ctx.module.functions[entry_idx].blocks = blocks;
+}
+
 /// Element `i` of a sampled `array<texture, N>` entry parameter reads the texture bound at Metal index
 /// `base + i` the way a single texture does under bindless-all: its heap slot from the per-draw table,
 /// then the heap. The plugin declares every texture index as its own count-1 binding, so the
@@ -449,38 +519,15 @@ pub(crate) fn route_texture_array_elements_through_heap(ctx: &mut Ctx, entry_idx
     let uint_ty = ctx.ty_uint();
     let c0 = ctx.const_uint(0);
     let mask = ctx.const_uint(crate::reflect::BINDLESS_HEAP_SLOTS - 1);
-    let local_types: HashMap<Word, Word> = ctx.module.functions[entry_idx]
-        .blocks
-        .iter()
-        .flat_map(|block| block.instructions.iter())
-        .filter_map(|inst| Some((inst.result_id?, inst.result_type?)))
-        .collect();
+    let local_types = result_types(ctx, entry_idx);
     let mut replacements: HashMap<(usize, usize), Vec<Instruction>> = HashMap::default();
     for (block_idx, inst_idx, result, result_ty, var, idx, base, count) in sites {
         let &(elem_ty, dims, comp, _) = ctx.image_array_vars.get(&var).unwrap();
         let mut out = Vec::new();
         // the element index as a 32-bit unsigned value: AIR's dynamic indices are 64-bit (a GEP index), a
         // signed 32-bit one is reinterpreted; an index whose type cannot be read leaves the chain as it was
-        let index_ty = local_types.get(&idx).copied().or_else(|| value_result_type(ctx, idx));
-        let width = index_ty.and_then(|ty| type_def_of(ctx, ty)).and_then(|def| {
-            (def.class.opcode == Op::TypeInt).then(|| match def.operands.first() {
-                Some(Operand::LiteralBit32(width)) => Some(*width),
-                _ => None,
-            })?
-        });
-        let index = match (index_ty, width) {
-            (Some(ty), _) if ty == uint_ty => idx,
-            (Some(_), Some(32)) => {
-                let cast = ctx.module.fresh_id();
-                out.push(Instruction::new(Op::Bitcast, Some(uint_ty), Some(cast), vec![Operand::IdRef(idx)]));
-                cast
-            }
-            (Some(_), Some(64)) => {
-                let narrow = ctx.module.fresh_id();
-                out.push(Instruction::new(Op::UConvert, Some(uint_ty), Some(narrow), vec![Operand::IdRef(idx)]));
-                narrow
-            }
-            _ => continue,
+        let Some(index) = array_index_as_uint(ctx, idx, &local_types, &mut out) else {
+            continue;
         };
         // an index past the array reads its last element instead of another table word (a buffer address)
         let last = ctx.const_uint(count.saturating_sub(1));
@@ -665,29 +712,6 @@ pub(crate) fn sink_loop_header_texture_array_loads(ctx: &mut Ctx, entry_idx: usi
     }
 }
 
-fn is_texture_intrinsic(name: &str) -> bool {
-    name.starts_with("air.sample_texture")
-        || name.starts_with("air.sample_depth")
-        || name.starts_with("air.sample_compare_depth")
-        || name.starts_with("air.gather_compare_depth")
-        || crate::air_intrinsics::is_texture_atomic(name)
-        || name.starts_with("air.read_texture")
-        || name.starts_with("air.read_depth")
-        || name.starts_with("air.write_texture")
-        || name.starts_with("air.gather_texture")
-        || name.starts_with("air.gather_depth")
-        || name.starts_with("air.get_width_texture")
-        || name.starts_with("air.get_height_texture")
-        || name.starts_with("air.get_depth_texture")
-        || name.starts_with("air.get_array_size_texture")
-        || name.starts_with("air.get_width_depth")
-        || name.starts_with("air.get_height_depth")
-        || name.starts_with("air.get_depth_depth")
-        || name.starts_with("air.get_num_mip_levels_texture")
-        || name.starts_with("air.get_num_mip_levels_depth")
-        || crate::air_intrinsics::is_image_sample_count_query(name)
-        || name.starts_with("air.is_null_texture")
-}
 fn image_type_is_storage(ctx: &Ctx, image_ty: Word) -> bool {
     type_def_of(ctx, image_ty)
         .filter(|def| def.class.opcode == Op::TypeImage)
@@ -713,31 +737,57 @@ fn dynamic_array_element(
 
 fn local_table_array_elements(
     ctx: &Ctx,
+    entry_idx: usize,
     defs: &HashMap<Word, Instruction>,
     fact: &crate::emit_sidecar::LocalPointerDynamicFieldLoad,
     fixed_handles: &HashMap<Word, (Word, Word)>,
+    reaching: Option<Option<&crate::slot_reaching::DynamicLoadResult<Word>>>,
 ) -> Option<(Word, Word, Vec<(u32, Word)>)> {
     let mut entries = Vec::new();
     let mut arrayvar = None;
-    for store in &ctx.emit_sidecar.local_pointer_field_stores {
-        if store.root != fact.root {
-            continue;
+    let prefix_len = fact.prefix.len();
+    if let Some(result) = reaching {
+        let Some(crate::slot_reaching::DynamicLoadResult::Unique(slot_entries)) = result else {
+            return None;
+        };
+        for (slot, source) in slot_entries {
+            if slot.len() != prefix_len + 1 + fact.suffix.len()
+                || !slot.starts_with(&fact.prefix)
+                || slot[prefix_len + 1..] != fact.suffix
+            {
+                continue;
+            }
+            let (source_array, descriptor_index) =
+                fixed_descriptor_element(defs, fixed_handles, *source)?;
+            match arrayvar {
+                Some(existing) if existing != source_array => return None,
+                Some(_) => {}
+                None => arrayvar = Some(source_array),
+            }
+            entries.push((slot[prefix_len], descriptor_index));
         }
-        let prefix_len = fact.prefix.len();
-        if store.indices.len() != prefix_len + 1 + fact.suffix.len()
-            || !store.indices.starts_with(&fact.prefix)
-            || store.indices[prefix_len + 1..] != fact.suffix
-        {
-            continue;
+    } else if ctx.module.functions[entry_idx].blocks.len() <= 1 {
+        for store in &ctx.emit_sidecar.local_pointer_field_stores {
+            if store.root != fact.root {
+                continue;
+            }
+            if store.indices.len() != prefix_len + 1 + fact.suffix.len()
+                || !store.indices.starts_with(&fact.prefix)
+                || store.indices[prefix_len + 1..] != fact.suffix
+            {
+                continue;
+            }
+            let (source_array, descriptor_index) =
+                fixed_descriptor_element(defs, fixed_handles, store.source)?;
+            match arrayvar {
+                Some(existing) if existing != source_array => return None,
+                Some(_) => {}
+                None => arrayvar = Some(source_array),
+            }
+            entries.push((store.indices[prefix_len], descriptor_index));
         }
-        let (source_array, descriptor_index) =
-            fixed_descriptor_element(defs, fixed_handles, store.source)?;
-        match arrayvar {
-            Some(existing) if existing != source_array => return None,
-            Some(_) => {}
-            None => arrayvar = Some(source_array),
-        }
-        entries.push((store.indices[prefix_len], descriptor_index));
+    } else {
+        return None;
     }
     entries.sort_unstable_by_key(|(table_index, _)| *table_index);
     if entries

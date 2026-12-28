@@ -278,18 +278,19 @@ impl Emitter {
                     ids.into_iter().map(Operand::IdRef).collect(),
                 ));
             }
-            LlType::Struct(fields) => {
+            ref record @ (LlType::Struct(ref fields) | LlType::PackedStruct(ref fields)) => {
+                let packed = matches!(record, LlType::PackedStruct(_));
                 let mut off = 0u64;
                 let mut ids = Vec::with_capacity(fields.len());
-                for field in &fields {
-                    let (size, align) = self.raw_type_size_align(field)?;
+                for field in fields {
+                    let (size, align) = crate::layout::struct_field_layout(self.raw_type_size_align(field)?, packed);
                     off = off.div_ceil(align) * align;
                     let id = self.fresh();
                     self.emit_raw_load_at(id, field, raw, extra + off, access_align, instructions)?;
                     ids.push(id);
-                    off += size;
+                    off += round_up_u64(size, align);
                 }
-                let result_type = self.type_id(&LlType::Struct(fields))?;
+                let result_type = self.type_id(record)?;
                 instructions.push(Self::inst(
                     Op::CompositeConstruct,
                     Some(result_type),
@@ -302,6 +303,52 @@ impl Emitter {
             }
         }
         Ok(())
+    }
+
+    pub(in crate::native::emitter) fn materialize_named_device_address(
+        &mut self,
+        name: &str,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<Word>, String> {
+        if let Some(&address) = self.bda_direct_addresses.get(name) {
+            return Ok(Some(address));
+        }
+        if let Some(mut raw) = self.raw_offsets.get(name).cloned() {
+            if raw.device_addr_base.is_none() {
+                if let Some(&base) = self.bda_direct_addresses.get(&raw.root) {
+                    raw.device_addr_base = Some(base);
+                }
+            }
+            if raw.device_addr_base.is_some() {
+                if raw.unmodelable {
+                    return Err(format!(
+                        "native emitter: cannot model device address offset for {name}"
+                    ));
+                }
+                return self.materialize_device_address(&raw, instructions).map(Some);
+            }
+            return Ok(None);
+        }
+        if self.pointer_storage.get(name) == Some(&StorageClass::PhysicalStorageBuffer) {
+            if let Some(&(pointer, LlType::Ptr(_))) = self.values.get(name) {
+                if !self.unmodeled_pointers.contains(name) {
+                    let address_type = self.type_id(&LlType::Int(64))?;
+                    let address = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ConvertPtrToU,
+                        Some(address_type),
+                        Some(address),
+                        vec![Operand::IdRef(pointer)],
+                    ));
+                    self.used_device_address = true;
+                    return Ok(Some(address));
+                }
+            }
+            return Err(format!(
+                "native emitter: cannot materialize device address for {name}"
+            ));
+        }
+        Ok(None)
     }
 
     pub(in crate::native::emitter) fn materialize_device_address(
@@ -470,6 +517,16 @@ impl Emitter {
         raw: &RawBufferOffset,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if matches!(ty, LlType::Bool | LlType::Int(24 | 40 | 48 | 56)) {
+            self.require_extension("SPV_KHR_8bit_storage");
+            self.require_capability(Capability::StorageBuffer8BitAccess);
+            return self.emit_raw_scalar_load(result, ty, raw, 0, None, instructions);
+        }
+        if contains_nonstandard_int(ty) || contains_bool(ty) {
+            return Err(format!(
+                "native emitter: device address load of {ty:?} is unsupported"
+            ));
+        }
         self.used_device_address = true;
         let addr = self.materialize_device_address(raw, instructions)?;
         let base = raw
@@ -1014,6 +1071,16 @@ impl Emitter {
         raw: &RawBufferOffset,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if matches!(ty, LlType::Bool | LlType::Int(24 | 40 | 48 | 56)) {
+            self.require_extension("SPV_KHR_8bit_storage");
+            self.require_capability(Capability::StorageBuffer8BitAccess);
+            return self.emit_raw_scalar_store(ty, value, raw, 0, None, instructions);
+        }
+        if contains_nonstandard_int(ty) || contains_bool(ty) {
+            return Err(format!(
+                "native emitter: device address store of {ty:?} is unsupported"
+            ));
+        }
         self.used_device_address = true;
         if let Some(base) = raw.device_addr_base {
             self.block_nonnull_bda_bases.insert(base);

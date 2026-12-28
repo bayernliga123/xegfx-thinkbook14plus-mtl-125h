@@ -1,28 +1,13 @@
 use super::*;
 use crate::passes::stage_input::{layout_ty_size_align, round_up};
 
-pub(in crate::passes) fn const_int_like(ctx: &mut Ctx, like: Word, value: u64) -> Word {
-    let Some(ty) = value_result_type(ctx, like) else {
-        return ctx.const_uint(value as u32);
-    };
-    let Some(def) = type_def_of(ctx, ty) else {
-        return ctx.const_uint(value as u32);
-    };
-    if def.class.opcode != Op::TypeInt {
-        return ctx.const_uint(value as u32);
-    }
-    match def.operands.first() {
-        Some(Operand::LiteralBit32(64)) => {
-            let id = ctx.module.fresh_id();
-            ctx.new_globals.push(Instruction::new(
-                Op::Constant,
-                Some(ty),
-                Some(id),
-                vec![Operand::LiteralBit64(value)],
-            ));
-            id
-        }
-        _ => ctx.const_uint(value as u32),
+// Access-chain indices are signed displacements even when the integer type is unsigned.
+pub(in crate::passes) fn signed_access_index(ctx: &Ctx, id: Word) -> Option<i64> {
+    let bits = const_i64_value(ctx, id)? as i64;
+    let width = int_type_width(ctx, value_result_type(ctx, id)?)?;
+    match width {
+        1..=64 => Some((bits << (64 - width)) >> (64 - width)),
+        _ => None,
     }
 }
 
@@ -510,7 +495,7 @@ fn scalar_i64_mul_as_u32_halves(
     ));
 
     let (lo, carry) =
-        mul_u32_to_u64_halves_via_u16(ctx, out, lhs_lo, rhs_lo, uint, shift16, mask16);
+        mul_unsigned_halves(ctx, out, lhs_lo, rhs_lo, uint, shift16, mask16);
 
     let lhs_hi_rhs_lo = ctx.module.fresh_id();
     out.push(Instruction::new(
@@ -572,44 +557,52 @@ fn scalar_i64_mul_as_u32_halves(
     product
 }
 
-fn mul_u32_to_u64_halves_via_u16(
+// Both the optional i32 decomposition and AIR's i64 high product need the middle carry.
+pub(in crate::passes) fn mul_unsigned_halves(
     ctx: &mut Ctx,
     out: &mut Vec<Instruction>,
     lhs: Word,
     rhs: Word,
     uint: Word,
-    shift16: Word,
-    mask16: Word,
+    half_shift: Word,
+    half_mask: Word,
 ) -> (Word, Word) {
-    let lhs_lo = and_u32(ctx, out, lhs, mask16, uint);
-    let lhs_hi_shifted = shr_u32(ctx, out, lhs, shift16, uint);
-    let lhs_hi = and_u32(ctx, out, lhs_hi_shifted, mask16, uint);
-    let rhs_lo = and_u32(ctx, out, rhs, mask16, uint);
-    let rhs_hi_shifted = shr_u32(ctx, out, rhs, shift16, uint);
-    let rhs_hi = and_u32(ctx, out, rhs_hi_shifted, mask16, uint);
+    let mut binary = |op, a, b| {
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            op, Some(uint), Some(id), vec![Operand::IdRef(a), Operand::IdRef(b)],
+        ));
+        id
+    };
+    let lhs_lo = binary(Op::BitwiseAnd, lhs, half_mask);
+    let lhs_hi_shifted = binary(Op::ShiftRightLogical, lhs, half_shift);
+    let lhs_hi = binary(Op::BitwiseAnd, lhs_hi_shifted, half_mask);
+    let rhs_lo = binary(Op::BitwiseAnd, rhs, half_mask);
+    let rhs_hi_shifted = binary(Op::ShiftRightLogical, rhs, half_shift);
+    let rhs_hi = binary(Op::BitwiseAnd, rhs_hi_shifted, half_mask);
 
-    let p0 = imul_u32(ctx, out, lhs_lo, rhs_lo, uint);
-    let p1 = imul_u32(ctx, out, lhs_hi, rhs_lo, uint);
-    let p2 = imul_u32(ctx, out, lhs_lo, rhs_hi, uint);
-    let p3 = imul_u32(ctx, out, lhs_hi, rhs_hi, uint);
+    let p0 = binary(Op::IMul, lhs_lo, rhs_lo);
+    let p1 = binary(Op::IMul, lhs_hi, rhs_lo);
+    let p2 = binary(Op::IMul, lhs_lo, rhs_hi);
+    let p3 = binary(Op::IMul, lhs_hi, rhs_hi);
 
-    let p0_lo = and_u32(ctx, out, p0, mask16, uint);
-    let p0_hi = shr_u32(ctx, out, p0, shift16, uint);
-    let p1_lo = and_u32(ctx, out, p1, mask16, uint);
-    let p1_hi = shr_u32(ctx, out, p1, shift16, uint);
-    let p2_lo = and_u32(ctx, out, p2, mask16, uint);
-    let p2_hi = shr_u32(ctx, out, p2, shift16, uint);
+    let p0_lo = binary(Op::BitwiseAnd, p0, half_mask);
+    let p0_hi = binary(Op::ShiftRightLogical, p0, half_shift);
+    let p1_lo = binary(Op::BitwiseAnd, p1, half_mask);
+    let p1_hi = binary(Op::ShiftRightLogical, p1, half_shift);
+    let p2_lo = binary(Op::BitwiseAnd, p2, half_mask);
+    let p2_hi = binary(Op::ShiftRightLogical, p2, half_shift);
 
-    let middle_a = iadd_u32(ctx, out, p0_hi, p1_lo, uint);
-    let middle = iadd_u32(ctx, out, middle_a, p2_lo, uint);
-    let middle_lo = and_u32(ctx, out, middle, mask16, uint);
-    let middle_carry = shr_u32(ctx, out, middle, shift16, uint);
-    let middle_lo_shifted = shl_u32(ctx, out, middle_lo, shift16, uint);
-    let low = or_u32(ctx, out, p0_lo, middle_lo_shifted, uint);
+    let middle_a = binary(Op::IAdd, p0_hi, p1_lo);
+    let middle = binary(Op::IAdd, middle_a, p2_lo);
+    let middle_lo = binary(Op::BitwiseAnd, middle, half_mask);
+    let middle_carry = binary(Op::ShiftRightLogical, middle, half_shift);
+    let middle_lo_shifted = binary(Op::ShiftLeftLogical, middle_lo, half_shift);
+    let low = binary(Op::BitwiseOr, p0_lo, middle_lo_shifted);
 
-    let high_a = iadd_u32(ctx, out, p3, p1_hi, uint);
-    let high_b = iadd_u32(ctx, out, high_a, p2_hi, uint);
-    let high = iadd_u32(ctx, out, high_b, middle_carry, uint);
+    let high_a = binary(Op::IAdd, p3, p1_hi);
+    let high_b = binary(Op::IAdd, high_a, p2_hi);
+    let high = binary(Op::IAdd, high_b, middle_carry);
     (low, high)
 }
 
@@ -684,17 +677,6 @@ fn assemble_u64_halves(
     result
 }
 
-fn imul_u32(ctx: &mut Ctx, out: &mut Vec<Instruction>, lhs: Word, rhs: Word, uint: Word) -> Word {
-    let result = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::IMul,
-        Some(uint),
-        Some(result),
-        vec![Operand::IdRef(lhs), Operand::IdRef(rhs)],
-    ));
-    result
-}
-
 fn isub_u32(ctx: &mut Ctx, out: &mut Vec<Instruction>, lhs: Word, rhs: Word, uint: Word) -> Word {
     let result = ctx.module.fresh_id();
     out.push(Instruction::new(
@@ -744,50 +726,6 @@ fn ult_u32_select_bit(
             Operand::IdRef(one),
             Operand::IdRef(zero),
         ],
-    ));
-    result
-}
-
-fn and_u32(ctx: &mut Ctx, out: &mut Vec<Instruction>, lhs: Word, rhs: Word, uint: Word) -> Word {
-    let result = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::BitwiseAnd,
-        Some(uint),
-        Some(result),
-        vec![Operand::IdRef(lhs), Operand::IdRef(rhs)],
-    ));
-    result
-}
-
-fn or_u32(ctx: &mut Ctx, out: &mut Vec<Instruction>, lhs: Word, rhs: Word, uint: Word) -> Word {
-    let result = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::BitwiseOr,
-        Some(uint),
-        Some(result),
-        vec![Operand::IdRef(lhs), Operand::IdRef(rhs)],
-    ));
-    result
-}
-
-fn shl_u32(ctx: &mut Ctx, out: &mut Vec<Instruction>, base: Word, shift: Word, uint: Word) -> Word {
-    let result = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::ShiftLeftLogical,
-        Some(uint),
-        Some(result),
-        vec![Operand::IdRef(base), Operand::IdRef(shift)],
-    ));
-    result
-}
-
-fn shr_u32(ctx: &mut Ctx, out: &mut Vec<Instruction>, base: Word, shift: Word, uint: Word) -> Word {
-    let result = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::ShiftRightLogical,
-        Some(uint),
-        Some(result),
-        vec![Operand::IdRef(base), Operand::IdRef(shift)],
     ));
     result
 }

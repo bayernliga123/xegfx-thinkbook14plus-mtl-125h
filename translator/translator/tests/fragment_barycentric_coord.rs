@@ -92,21 +92,35 @@ fn a_fragment_without_barycentrics_declares_neither() {
     );
 }
 
-#[test]
-fn a_barycentric_parameter_of_the_wrong_shape_fallbacks() {
+fn with_type(ir: &str, name: &str) -> String {
     let ll = BARYCENTRIC_FRAGMENT
         .replace("air.PERSPECTIVE", "air.perspective")
-        .replace("<3 x float> %bary", "<2 x float> %bary")
-        .replace("extractelement <3 x float>", "extractelement <2 x float>")
+        .replace("<3 x float> %bary", &format!("{ir} %bary"))
         .replace(
             r#"!"float3", !"air.arg_name", !"bary""#,
-            r#"!"float2", !"air.arg_name", !"bary""#,
+            &format!(r#"!"{name}", !"air.arg_name", !"bary""#),
         );
-    match translate_sanitized_native(&ll, Stage::Fragment, &tmp()) {
-        Ok(spv) => panic!("expected a FALLBACK, got {} bytes", spv.len()),
-        Err(e) => assert!(
-            e.contains("barycentric_coord") && e.contains("float3"),
-            "the diagnostic should say what shape is required; got: {e}"
-        ),
+    if ir.starts_with('<') {
+        ll.replace("extractelement <3 x float>", &format!("extractelement {ir}"))
+    } else {
+        ll.replace("%x = extractelement <3 x float> %bary, i32 0", "%x = fadd float %bary, 0.000000e+00")
+    }
+}
+
+#[test]
+fn a_narrower_barycentric_parameter_reads_the_first_components() {
+    for (ir, name) in [("<2 x float>", "float2"), ("float", "float")] {
+        let spv = translate_sanitized_native(&with_type(ir, name), Stage::Fragment, &tmp())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(barycentric_builtin(&asm).as_deref(), Some("BaryCoordKHR"), "{asm}");
+    }
+}
+
+#[test]
+fn a_barycentric_parameter_of_the_wrong_shape_is_refused() {
+    match translate_sanitized_native(&with_type("<4 x float>", "float4"), Stage::Fragment, &tmp()) {
+        Ok(spv) => panic!("expected an error, got {} bytes", spv.len()),
+        Err(e) => assert!(e.contains("barycentric_coord") && e.contains("float3"), "{e}"),
     }
 }

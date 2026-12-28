@@ -44,7 +44,26 @@ pub(in crate::native) fn normalize_continue_selection_merge_targets(
 ) -> bool {
     let mut counter = next_selection_merge_suffix(blocks);
     let mut changed = false;
-    while let Some(cfg) = super::super::graph::Cfg::from_blocks(blocks) {
+    loop {
+        // The selections that merge in the continue target of a loop, in block order.
+        let continue_targets = loop_merges
+            .values()
+            .map(|info| info.continue_target.as_str())
+            .collect::<HashSet<_>>();
+        let mut merging_in = HashMap::<String, Vec<String>>::default();
+        for name in blocks.iter().map(|block| &block.name) {
+            if let Some(merge) = branch_merges_by_header.get(name) {
+                if continue_targets.contains(merge.as_str()) && !loop_merges.contains_key(name) {
+                    merging_in.entry(merge.clone()).or_default().push(name.clone());
+                }
+            }
+        }
+        if merging_in.is_empty() {
+            break;
+        }
+        let Some(cfg) = super::super::graph::Cfg::from_blocks(blocks) else {
+            break;
+        };
         let dominators = cfg.dominators();
         let mut applied = false;
         let loop_headers = blocks
@@ -54,16 +73,8 @@ pub(in crate::native) fn normalize_continue_selection_merge_targets(
             .collect::<Vec<_>>();
         for loop_header in loop_headers {
             let info = &loop_merges[&loop_header];
-            let selection_names = blocks
-                .iter()
-                .map(|block| block.name.clone())
-                .collect::<Vec<_>>();
-            for selection_name in selection_names {
-                if loop_merges.contains_key(&selection_name)
-                    || branch_merges_by_header.get(&selection_name) != Some(&info.continue_target)
-                {
-                    continue;
-                }
+            let selection_names = merging_in.get(&info.continue_target);
+            for selection_name in selection_names.into_iter().flatten().cloned() {
                 let Some((true_target, false_target)) = blocks
                     .iter()
                     .find(|block| block.name == selection_name)
@@ -1356,7 +1367,7 @@ pub(in crate::native) fn forest_loop_merges(
         let terminal_exits = out_blocks
             .get()
             .iter()
-            .filter(|block| block_ends_in_unreachable(out_blocks.get(), &block.name))
+            .filter(|block| is_bare_unreachable(block))
             .map(|block| block.name.clone())
             .collect::<HashSet<_>>();
         let current_plans = forest.structured_plan_ignoring_exits(&terminal_exits);

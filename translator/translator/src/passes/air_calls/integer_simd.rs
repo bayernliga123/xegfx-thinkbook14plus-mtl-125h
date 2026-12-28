@@ -130,34 +130,20 @@ pub(in crate::passes) fn lower_integer_op(
             vec![Operand::IdRef(args[0])],
         )]));
     }
-    if name == "llvm.bswap.i32" && args.len() == 1 {
-        if !is_int_scalar_width(ctx, rty, 32) {
-            return Err("llvm.bswap.i32 result type is not i32".to_string());
-        }
-        return Ok(Some(byte_swap_i32(ctx, res, rty, args[0])));
-    }
-    if name.starts_with("air.rotate.") && args.len() == 2 {
+    if (name.starts_with("llvm.bswap.") || name.starts_with("air.bswap.")) && args.len() == 1 {
         let width = int_scalar_width(ctx, rty)
-            .ok_or_else(|| format!("{name} result type is not a scalar integer"))?;
-        if width != 32 {
-            return Err(format!("{name} currently supports i32 results"));
-        }
-        let value_ty = value_result_type(ctx, args[0])
-            .ok_or_else(|| format!("{name} value operand has no result type"))?;
-        let shift_ty = value_result_type(ctx, args[1])
-            .ok_or_else(|| format!("{name} shift operand has no result type"))?;
-        if value_ty != rty || shift_ty != rty {
-            return Err(format!("{name} operand/result type mismatch"));
-        }
-        return Ok(Some(rotate_left_i32(ctx, res, rty, args[0], args[1])));
+            .or_else(|| int_vector_width(ctx, rty).map(|(_, width)| width));
+        let Some(width @ (16 | 32 | 64)) = width else {
+            return Err(format!("{name} needs a 16, 32 or 64-bit integer scalar or vector"));
+        };
+        return Ok(Some(by_lane(ctx, res, rty, args, 1, |ctx, res, ty, args| {
+            Ok(byte_swap(ctx, res, ty, args[0], width))
+        })?));
     }
     if name.starts_with("air.extract_bits.u.") && args.len() == 3 {
         let (lanes, width) = validate_extract_bits_shape(ctx, name, rty, args)?;
         if width == 64 {
-            if lanes != 1 {
-                return Err(format!("{name} currently supports 64-bit scalar results"));
-            }
-            return Ok(Some(extract_bits_i64(ctx, res, rty, args, false)?));
+            return Ok(Some(by_lane(ctx, res, rty, args, 1, |ctx, res, ty, args| extract_bits_i64(ctx, res, ty, args, false))?));
         }
         if width < 32 {
             return Ok(Some(extract_bits_narrow(ctx, res, rty, args, lanes, false)));
@@ -179,10 +165,7 @@ pub(in crate::passes) fn lower_integer_op(
     if name.starts_with("air.extract_bits.s.") && args.len() == 3 {
         let (lanes, width) = validate_extract_bits_shape(ctx, name, rty, args)?;
         if width == 64 {
-            if lanes != 1 {
-                return Err(format!("{name} currently supports 64-bit scalar results"));
-            }
-            return Ok(Some(extract_bits_i64(ctx, res, rty, args, true)?));
+            return Ok(Some(by_lane(ctx, res, rty, args, 1, |ctx, res, ty, args| extract_bits_i64(ctx, res, ty, args, true))?));
         }
         if width < 32 {
             return Ok(Some(extract_bits_narrow(ctx, res, rty, args, lanes, true)));
@@ -204,10 +187,7 @@ pub(in crate::passes) fn lower_integer_op(
     if name.starts_with("air.insert_bits.") && args.len() == 4 {
         let (lanes, width) = validate_insert_bits_shape(ctx, name, rty, args)?;
         if width == 64 {
-            if lanes != 1 {
-                return Err(format!("{name} currently supports 64-bit scalar results"));
-            }
-            return Ok(Some(insert_bits_i64(ctx, res, rty, args)?));
+            return Ok(Some(by_lane(ctx, res, rty, args, 2, |ctx, res, ty, args| insert_bits_i64(ctx, res, ty, args))?));
         }
         if width < 32 {
             return Ok(Some(insert_bits_narrow(ctx, res, rty, args, lanes)));
@@ -311,39 +291,50 @@ pub(in crate::passes) fn lower_integer_op(
             vec![Operand::IdRef(args[0])],
         )]));
     }
-    if name.starts_with("air.ctz.") && args.len() == 2 {
-        let width = int_scalar_width(ctx, rty)
-            .ok_or_else(|| format!("{name} result type is not a scalar integer"))?;
-        if !matches!(width, 8 | 16 | 32 | 64) {
-            return Err(format!("{name} unsupported result width {width}"));
-        }
-        let arg_ty = value_result_type(ctx, args[0])
-            .ok_or_else(|| format!("{name} operand has no result type"))?;
-        if arg_ty != rty {
-            return Err(format!("{name} operand/result type mismatch"));
-        }
-        return Ok(Some(ctz_scalar(ctx, res, rty, args[0], width)));
+    let multiply = wide_multiply_op(name, args.len());
+    let count = name.starts_with("air.ctz.") || name.starts_with("air.clz.");
+    let data = if count && matches!(args.len(), 1 | 2) {
+        &args[..1] // The optional zero-is-undefined flag is not a vector operand.
+    } else if multiply.is_some() || (name.starts_with("air.rotate.") && args.len() == 2) {
+        args
+    } else {
+        return Ok(None);
+    };
+    let (lanes, width) = integer_shape(ctx, rty)
+        .ok_or_else(|| format!("{name} result is not an integer scalar or vector"))?;
+    if !matches!(width, 8 | 16 | 32 | 64) {
+        return Err(format!("{name} unsupported result width {width}"));
     }
-    if name.starts_with("air.clz.") && args.len() == 2 {
-        let width = int_scalar_width(ctx, rty)
-            .ok_or_else(|| format!("{name} result type is not a scalar integer"))?;
-        if !matches!(width, 8 | 16 | 32 | 64) {
-            return Err(format!("{name} unsupported result width {width}"));
-        }
-        let arg_ty = value_result_type(ctx, args[0])
-            .ok_or_else(|| format!("{name} operand has no result type"))?;
-        if arg_ty != rty {
-            return Err(format!("{name} operand/result type mismatch"));
-        }
-        return Ok(Some(clz_scalar(ctx, res, rty, args[0], width)));
+    if data.iter().any(|&id| value_result_type(ctx, id) != Some(rty)) {
+        return Err(format!("{name} operand/result type mismatch"));
     }
-    if let Some(op) = wide_multiply_op(name, args.len()) {
-        if int_scalar_width(ctx, rty) != Some(32) {
-            return Err(format!("{name} currently supports i32 results"));
+    let elem = element_type(ctx, rty);
+    let scalar = |ctx: &mut Ctx, result, values: &[Word]| {
+        if let Some(op) = multiply {
+            lower_wide_multiply(ctx, result, elem, width, op, values)
+        } else if name.starts_with("air.ctz.") {
+            ctz_scalar(ctx, result, elem, values[0], width)
+        } else if count {
+            clz_scalar(ctx, result, elem, values[0], width)
+        } else {
+            rotate_left_scalar(ctx, result, elem, values[0], values[1], width)
         }
-        return Ok(Some(lower_wide_multiply(ctx, res, rty, op, args)));
+    };
+    if lanes == 1 {
+        return Ok(Some(scalar(ctx, res, data)));
     }
-    Ok(None)
+    let mut out = Vec::new();
+    let mut results = Vec::new();
+    for lane in 0..lanes {
+        let values: Vec<_> = data.iter()
+            .map(|&arg| composite_extract(ctx, &mut out, elem, arg, lane))
+            .collect();
+        let result = ctx.module.fresh_id();
+        out.extend(scalar(ctx, result, &values));
+        results.push(Operand::IdRef(result));
+    }
+    out.push(Instruction::new(Op::CompositeConstruct, Some(rty), Some(res), results));
+    Ok(Some(out))
 }
 
 #[derive(Clone, Copy)]
@@ -378,10 +369,14 @@ fn lower_wide_multiply(
     ctx: &mut Ctx,
     res: Word,
     rty: Word,
+    width: u32,
     op: WideMultiplyOp,
     args: &[Word],
 ) -> Vec<Instruction> {
-    let wide = ctx.ty_ulong();
+    if width == 64 {
+        return lower_wide_i64(ctx, res, rty, op, args);
+    }
+    let wide = if width == 32 { ctx.ty_ulong() } else { ctx.ty_uint() };
     let (widen, narrow) = if op.signed {
         (Op::SConvert, Op::SConvert)
     } else {
@@ -410,7 +405,7 @@ fn lower_wide_multiply(
 
     if op.high_half {
         let hi = ctx.module.fresh_id();
-        let thirty_two = ctx.const_uint(32);
+        let shift = ctx.const_uint(width);
         insts.push(Instruction::new(
             if op.signed {
                 Op::ShiftRightArithmetic
@@ -419,7 +414,7 @@ fn lower_wide_multiply(
             },
             Some(wide),
             Some(hi),
-            vec![Operand::IdRef(product), Operand::IdRef(thirty_two)],
+            vec![Operand::IdRef(product), Operand::IdRef(shift)],
         ));
         let narrowed = if op.fused { ctx.module.fresh_id() } else { res };
         insts.push(Instruction::new(
@@ -452,14 +447,14 @@ fn lower_wide_multiply(
     let (clamp, lo, hi) = if op.signed {
         (
             GLSLstd450::SClamp,
-            ctx.const_int_of(wide, i64::from(i32::MIN)),
-            ctx.const_int_of(wide, i64::from(i32::MAX)),
+            ctx.const_int_of(wide, -(1i64 << (width - 1))),
+            ctx.const_int_of(wide, (1i64 << (width - 1)) - 1),
         )
     } else {
         (
             GLSLstd450::UClamp,
             ctx.const_int_of(wide, 0),
-            ctx.const_int_of(wide, i64::from(u32::MAX)),
+            ctx.const_int_of(wide, (1i64 << width) - 1),
         )
     };
     let clamped = ctx.module.fresh_id();
@@ -482,6 +477,67 @@ fn lower_wide_multiply(
         vec![Operand::IdRef(clamped)],
     ));
     insts
+}
+
+fn lower_wide_i64(
+    ctx: &mut Ctx,
+    res: Word,
+    ty: Word,
+    op: WideMultiplyOp,
+    args: &[Word],
+) -> Vec<Instruction> {
+    let (a, b) = (args[0], args[1]);
+    let mut out = Vec::new();
+    let shift = ctx.const_uint(32);
+    let mask = ctx.const_int_of(ty, i64::from(u32::MAX));
+    let (lo, mut hi) = crate::passes::access::mul_unsigned_halves(
+        ctx, &mut out, a, b, ty, shift, mask,
+    );
+    let sign = ctx.const_uint(63);
+    let boolean = ctx.ty_bool();
+    let zero = ctx.const_int_of(ty, 0);
+    let one = ctx.const_int_of(ty, 1);
+    let limit = ctx.const_int_of(ty, if op.signed { i64::MAX } else { -1 });
+    let mut emit = |opcode, result_type, ids: &[Word]| {
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            opcode, Some(result_type), Some(id),
+            ids.iter().copied().map(Operand::IdRef).collect(),
+        ));
+        id
+    };
+    if op.signed {
+        // Sign-extending either factor subtracts the other factor from the upper word.
+        for (x, y) in [(a, b), (b, a)] {
+            let negative = emit(Op::ShiftRightArithmetic, ty, &[x, sign]);
+            let correction = emit(Op::BitwiseAnd, ty, &[negative, y]);
+            hi = emit(Op::ISub, ty, &[hi, correction]);
+        }
+    }
+    if op.high_half {
+        if op.fused {
+            emit(Op::IAdd, ty, &[hi, args[2]]);
+        }
+    } else {
+        let c = args[2];
+        let sum = emit(Op::IAdd, ty, &[lo, c]);
+        let overflow = emit(Op::ULessThan, boolean, &[sum, lo]);
+        let carry = emit(Op::Select, ty, &[overflow, one, zero]);
+        hi = emit(Op::IAdd, ty, &[hi, carry]);
+        let (extension, saturated) = if op.signed {
+            let c_sign = emit(Op::ShiftRightArithmetic, ty, &[c, sign]);
+            hi = emit(Op::IAdd, ty, &[hi, c_sign]);
+            let sum_sign = emit(Op::ShiftRightArithmetic, ty, &[sum, sign]);
+            let wide_sign = emit(Op::ShiftRightArithmetic, ty, &[hi, sign]);
+            (sum_sign, emit(Op::BitwiseXor, ty, &[wide_sign, limit]))
+        } else {
+            (zero, limit)
+        };
+        let fits = emit(Op::IEqual, boolean, &[hi, extension]);
+        emit(Op::Select, ty, &[fits, sum, saturated]);
+    }
+    out.last_mut().expect("product has a high word").result_id = Some(res);
+    out
 }
 
 fn integer_shape(ctx: &Ctx, ty: Word) -> Option<(u32, u32)> {
@@ -624,6 +680,34 @@ fn insert_bits_narrow(
             vec![Operand::IdRef(inserted)],
         ),
     ]
+}
+
+/// Runs a scalar lowering on each lane; the first `vectors` arguments have lanes, the others are shared.
+fn by_lane(
+    ctx: &mut Ctx,
+    res: Word,
+    rty: Word,
+    args: &[Word],
+    vectors: usize,
+    scalar: impl Fn(&mut Ctx, Word, Word, &[Word]) -> Result<Vec<Instruction>, String>,
+) -> Result<Vec<Instruction>, String> {
+    let Some((lane_ty, lanes)) = vector_type_shape(ctx, rty) else { return scalar(ctx, res, rty, args) };
+    let mut out = Vec::new();
+    let mut results = Vec::new();
+    for lane in 0..lanes {
+        let mut own = args.to_vec();
+        for arg in &mut own[..vectors] {
+            let part = ctx.module.fresh_id();
+            let operands = vec![Operand::IdRef(*arg), Operand::LiteralBit32(lane)];
+            out.push(Instruction::new(Op::CompositeExtract, Some(lane_ty), Some(part), operands));
+            *arg = part;
+        }
+        let result = ctx.module.fresh_id();
+        out.extend(scalar(ctx, result, lane_ty, &own)?);
+        results.push(Operand::IdRef(result));
+    }
+    out.push(Instruction::new(Op::CompositeConstruct, Some(rty), Some(res), results));
+    Ok(out)
 }
 
 fn insert_bits_i64(
@@ -857,66 +941,32 @@ fn lower_quad_vote(
     let uint = ctx.ty_uint();
     let one = ctx.const_uint(1);
     let zero = ctx.const_uint(0);
-    let scope = ctx.const_uint(Scope::Subgroup as u32);
     let word = ctx.module.fresh_id();
-    let peer_one = ctx.module.fresh_id();
-    let pair = ctx.module.fresh_id();
-    let peer_two = ctx.module.fresh_id();
     let quad = ctx.module.fresh_id();
-    let op = if all { Op::BitwiseAnd } else { Op::BitwiseOr };
-    Ok(vec![
-        Instruction::new(
-            Op::Select,
-            Some(uint),
-            Some(word),
-            vec![
-                Operand::IdRef(predicate),
-                Operand::IdRef(one),
-                Operand::IdRef(zero),
-            ],
-        ),
-        Instruction::new(
-            Op::GroupNonUniformShuffleXor,
-            Some(uint),
-            Some(peer_one),
-            vec![
-                Operand::IdScope(scope),
-                Operand::IdRef(word),
-                Operand::IdRef(one),
-            ],
-        ),
-        Instruction::new(
-            op,
-            Some(uint),
-            Some(pair),
-            vec![Operand::IdRef(word), Operand::IdRef(peer_one)],
-        ),
-        Instruction::new(
-            Op::GroupNonUniformShuffleXor,
-            Some(uint),
-            Some(peer_two),
-            vec![
-                Operand::IdScope(scope),
-                Operand::IdRef(pair),
-                Operand::IdRef(ctx.const_uint(2)),
-            ],
-        ),
-        Instruction::new(
-            op,
-            Some(uint),
-            Some(quad),
-            vec![Operand::IdRef(pair), Operand::IdRef(peer_two)],
-        ),
-        Instruction::new(
-            if all { Op::IEqual } else { Op::INotEqual },
-            Some(rty),
-            Some(res),
-            vec![
-                Operand::IdRef(quad),
-                Operand::IdRef(if all { one } else { zero }),
-            ],
-        ),
-    ])
+    let mut insts = vec![Instruction::new(
+        Op::Select,
+        Some(uint),
+        Some(word),
+        vec![
+            Operand::IdRef(predicate),
+            Operand::IdRef(one),
+            Operand::IdRef(zero),
+        ],
+    )];
+    let op = if all {
+        Op::GroupNonUniformBitwiseAnd
+    } else {
+        Op::GroupNonUniformBitwiseOr
+    };
+    let reduce = lower_simd_bitwise(ctx, quad, uint, word, GroupOperation::Reduce, op)?;
+    insts.extend(quad_cluster(ctx, reduce));
+    insts.push(Instruction::new(
+        Op::INotEqual,
+        Some(rty),
+        Some(res),
+        vec![Operand::IdRef(quad), Operand::IdRef(zero)],
+    ));
+    Ok(insts)
 }
 
 /// The subgroup lane of the first ACTIVE lane in this lane's 32-lane Metal SIMD-group. simd_broadcast_first and
@@ -979,20 +1029,55 @@ fn subgroup_partition_ballot_word(
     word
 }
 
-fn lower_quad_active_threads_mask(
+/// `simd_vote::any` / `all` and the quad pair: tests on the bits of a mask. A simd_vote has 64 bits and the SIMD-group
+/// 32 lanes; Metal leaves the top bits of a simd_vote undefined.
+fn lower_vote_test(
     ctx: &mut Ctx,
     res: Word,
     rty: Word,
+    mask: Word,
+    lanes: u32,
+    all: bool,
 ) -> Result<Vec<Instruction>, String> {
-    if int_scalar_width(ctx, rty) != Some(16) {
-        return Err("air.quad_active_threads_mask result is not i16".to_string());
+    if !is_bool_type(ctx, rty) {
+        return Err("a vote test result is not bool".to_string());
     }
     let uint = ctx.ty_uint();
+    let every = ctx.const_uint(u32::MAX >> (32 - lanes));
+    let zero = ctx.const_uint(0);
+    let low = ctx.module.fresh_id();
+    let kept = ctx.module.fresh_id();
+    Ok(vec![
+        Instruction::new(Op::UConvert, Some(uint), Some(low), vec![Operand::IdRef(mask)]),
+        Instruction::new(
+            Op::BitwiseAnd,
+            Some(uint),
+            Some(kept),
+            vec![Operand::IdRef(low), Operand::IdRef(every)],
+        ),
+        Instruction::new(
+            if all { Op::IEqual } else { Op::INotEqual },
+            Some(rty),
+            Some(res),
+            vec![
+                Operand::IdRef(kept),
+                Operand::IdRef(if all { every } else { zero }),
+            ],
+        ),
+    ])
+}
+
+/// This lane and the four bits of its quad in the ballot of the running threads (of those where `predicate` holds).
+pub(in crate::passes) fn quad_running_mask(
+    ctx: &mut Ctx,
+    predicate: Option<Word>,
+    insts: &mut Vec<Instruction>,
+) -> (Word, Word) {
+    let uint = ctx.ty_uint();
     let bool_ty = ctx.ty_bool();
-    let active = ctx.const_bool_of(bool_ty, true);
-    let mut insts = Vec::new();
-    let lane = subgroup_lane_index_u32(ctx, &mut insts);
-    let word = subgroup_partition_ballot_word(ctx, &mut insts, lane, active);
+    let predicate = predicate.unwrap_or_else(|| ctx.const_bool_of(bool_ty, true));
+    let lane = subgroup_lane_index_u32(ctx, insts);
+    let word = subgroup_partition_ballot_word(ctx, insts, lane, predicate);
     let quad_shift = ctx.module.fresh_id();
     let shifted = ctx.module.fresh_id();
     let masked = ctx.module.fresh_id();
@@ -1015,14 +1100,41 @@ fn lower_quad_active_threads_mask(
             Some(masked),
             vec![Operand::IdRef(shifted), Operand::IdRef(ctx.const_uint(15))],
         ),
-        Instruction::new(
-            Op::UConvert,
-            Some(rty),
-            Some(res),
-            vec![Operand::IdRef(masked)],
-        ),
     ]);
+    (lane, masked)
+}
+
+/// `quad_ballot` and `quad_active_threads_mask`.
+fn lower_quad_ballot(
+    ctx: &mut Ctx,
+    res: Word,
+    rty: Word,
+    predicate: Option<Word>,
+) -> Result<Vec<Instruction>, String> {
+    if int_scalar_width(ctx, rty) != Some(16) {
+        return Err("a quad ballot result is not i16".to_string());
+    }
+    let mut insts = Vec::new();
+    let (_, masked) = quad_running_mask(ctx, predicate, &mut insts);
+    insts.push(Instruction::new(
+        Op::UConvert,
+        Some(rty),
+        Some(res),
+        vec![Operand::IdRef(masked)],
+    ));
     Ok(insts)
+}
+
+/// This lane and the lane of the first running thread of its quad.
+fn quad_first_lane(ctx: &mut Ctx, insts: &mut Vec<Instruction>) -> (Word, Word) {
+    let lane = subgroup_lane_index_u32(ctx, insts);
+    let uint = ctx.ty_uint();
+    let first = ctx.module.fresh_id();
+    let scope = ctx.const_uint(Scope::Subgroup as u32);
+    let operands = group_reduce_operands(ctx, scope, GroupOperation::Reduce, lane);
+    let lowest = Instruction::new(Op::GroupNonUniformUMin, Some(uint), Some(first), operands);
+    insts.extend(quad_cluster(ctx, vec![lowest]));
+    (lane, first)
 }
 
 fn lower_simd_vote(
@@ -1114,8 +1226,46 @@ pub(in crate::passes) fn lower_simd_op(
     if (name == "air.simd_ballot.i64" || name == "air.simd_ballot.i32") && args.len() == 1 {
         return lower_simd_ballot(ctx, res, rty, args[0]).map(Some);
     }
+    if matches!(
+        name,
+        "air.simd_active_threads_mask.i64" | "air.simd_active_threads_mask.i32"
+    ) && args.is_empty()
+    {
+        let bool_ty = ctx.ty_bool();
+        let active = ctx.const_bool_of(bool_ty, true);
+        return lower_simd_ballot(ctx, res, rty, active).map(Some);
+    }
+    for (prefix, lanes, all) in [
+        ("air.simd_vote_all.", 32, true),
+        ("air.simd_vote_any.", 32, false),
+        ("air.quad_vote_all", 4, true),
+        ("air.quad_vote_any", 4, false),
+    ] {
+        if name.starts_with(prefix) && args.len() == 1 {
+            return lower_vote_test(ctx, res, rty, args[0], lanes, all).map(Some);
+        }
+    }
     if name == "air.quad_active_threads_mask" && args.is_empty() {
-        return lower_quad_active_threads_mask(ctx, res, rty).map(Some);
+        return lower_quad_ballot(ctx, res, rty, None).map(Some);
+    }
+    if name == "air.quad_ballot" && args.len() == 1 {
+        return lower_quad_ballot(ctx, res, rty, Some(args[0])).map(Some);
+    }
+    if name.starts_with("air.quad_broadcast_first.") && args.len() == 1 {
+        let scope = ctx.const_uint(Scope::Subgroup as u32);
+        let mut insts = Vec::new();
+        let (_, first) = quad_first_lane(ctx, &mut insts);
+        insts.push(Instruction::new(
+            Op::GroupNonUniformShuffle,
+            Some(rty),
+            Some(res),
+            vec![
+                Operand::IdScope(scope),
+                Operand::IdRef(args[0]),
+                Operand::IdRef(first),
+            ],
+        ));
+        return Ok(Some(insts));
     }
     if name.starts_with("air.get_simdgroup_size.") && args.is_empty() {
         if int_scalar_width(ctx, rty).is_none() {
@@ -1134,24 +1284,16 @@ pub(in crate::passes) fn lower_simd_op(
             return Err(format!("{name} result type is not bool"));
         }
         let mut insts = Vec::new();
-        let lane = subgroup_lane_index_u32(ctx, &mut insts);
-        let uint = ctx.ty_uint();
-        let quad_lane = ctx.module.fresh_id();
-        insts.push(Instruction::new(
-            Op::BitwiseAnd,
-            Some(uint),
-            Some(quad_lane),
-            vec![Operand::IdRef(lane), Operand::IdRef(ctx.const_uint(3))],
-        ));
+        let (lane, first) = quad_first_lane(ctx, &mut insts);
         insts.push(Instruction::new(
             Op::IEqual,
             Some(rty),
             Some(res),
-            vec![Operand::IdRef(quad_lane), Operand::IdRef(ctx.const_uint(0))],
+            vec![Operand::IdRef(lane), Operand::IdRef(first)],
         ));
         return Ok(Some(insts));
     }
-    if name == "air.simd_is_helper_thread" && args.is_empty() {
+    if matches!(name, "air.simd_is_helper_thread" | "air.quad_is_helper_thread") && args.is_empty() {
         if !is_bool_type(ctx, rty) {
             return Err(format!("{name} result type is not bool"));
         }
@@ -1226,12 +1368,22 @@ pub(in crate::passes) fn lower_simd_op(
         return lower_simd_shuffle_down(ctx, res, rty, args).map(Some);
     }
     if name.starts_with("air.simd_shuffle_rotate_down.") && args.len() == 2 {
-        return lower_simd_shuffle_rotate_down(ctx, res, rty, args).map(Some);
+        return lower_simd_shuffle_rotate(ctx, false, res, rty, args).map(Some);
     }
-    if name.starts_with("air.simd_shuffle_and_fill_down.") && args.len() == 4 {
+    if name.starts_with("air.simd_shuffle_rotate_up.") && args.len() == 2 {
+        return lower_simd_shuffle_rotate(ctx, true, res, rty, args).map(Some);
+    }
+    // the quad forms pass their modulo (2 or 4), so they stay inside the quad
+    if (name.starts_with("air.simd_shuffle_and_fill_down.")
+        || name.starts_with("air.quad_shuffle_and_fill_down."))
+        && args.len() == 4
+    {
         return lower_simd_shuffle_and_fill_down(ctx, res, rty, args).map(Some);
     }
-    if name.starts_with("air.simd_shuffle_and_fill_up.") && args.len() == 4 {
+    if (name.starts_with("air.simd_shuffle_and_fill_up.")
+        || name.starts_with("air.quad_shuffle_and_fill_up."))
+        && args.len() == 4
+    {
         return lower_simd_shuffle_and_fill_up(ctx, res, rty, args).map(Some);
     }
     if name.starts_with("air.simd_shuffle_up.") && args.len() == 2 {
@@ -1259,11 +1411,31 @@ pub(in crate::passes) fn lower_simd_op(
     if name.starts_with("air.quad_broadcast.") && args.len() == 2 {
         return lower_quad_shuffle(ctx, res, rty, args).map(Some);
     }
-    if name.starts_with("air.quad_sum.") && args.len() == 1 {
-        return lower_quad_sum(ctx, res, rty, args[0]).map(Some);
+    for (prefix, product) in [("air.quad_sum.", false), ("air.quad_product.", true)] {
+        if name.starts_with(prefix) && args.len() == 1 {
+            let operation = GroupOperation::Reduce;
+            let insts = lower_simd_arithmetic(ctx, res, rty, args[0], operation, product)?;
+            return Ok(Some(quad_cluster(ctx, insts)));
+        }
+    }
+    for (prefix, op) in [
+        ("air.quad_and.", Op::GroupNonUniformBitwiseAnd),
+        ("air.quad_or.", Op::GroupNonUniformBitwiseOr),
+        ("air.quad_xor.", Op::GroupNonUniformBitwiseXor),
+    ] {
+        if name.starts_with(prefix) && args.len() == 1 {
+            let insts = lower_simd_bitwise(ctx, res, rty, args[0], GroupOperation::Reduce, op)?;
+            return Ok(Some(quad_cluster(ctx, insts)));
+        }
     }
     if (name.starts_with("air.quad_min.") || name.starts_with("air.quad_max.")) && args.len() == 1 {
-        return lower_quad_integer_extrema(ctx, name, res, rty, args[0]).map(Some);
+        let extrema = if name.starts_with("air.quad_max.") {
+            SimdExtrema::Max
+        } else {
+            SimdExtrema::Min
+        };
+        let insts = lower_simd_extrema(ctx, name, res, rty, args[0], GroupOperation::Reduce, extrema)?;
+        return Ok(Some(quad_cluster(ctx, insts)));
     }
     if name.starts_with("air.quad_shuffle_xor.") && args.len() == 2 {
         let scope = ctx.const_uint(Scope::Subgroup as u32);
@@ -1298,35 +1470,38 @@ pub(in crate::passes) fn lower_simd_op(
         return Ok(Some(insts));
     }
     if name.starts_with("air.quad_shuffle_rotate_down.") && args.len() == 2 {
-        return lower_quad_shuffle_rotate_down(ctx, res, rty, args).map(Some);
+        return lower_quad_shuffle_rotate(ctx, false, res, rty, args).map(Some);
+    }
+    if name.starts_with("air.quad_shuffle_rotate_up.") && args.len() == 2 {
+        return lower_quad_shuffle_rotate(ctx, true, res, rty, args).map(Some);
     }
     if name.starts_with("air.quad_shuffle_up.") && args.len() == 2 {
-        return lower_quad_shuffle_up(ctx, res, rty, args).map(Some);
+        return lower_quad_shuffle_shift(ctx, true, res, rty, args).map(Some);
     }
     if name.starts_with("air.quad_shuffle_down.") && args.len() == 2 {
-        let scope = ctx.const_uint(Scope::Subgroup as u32);
-        let mut insts = Vec::new();
-        let delta = subgroup_shuffle_index_u32(ctx, args[1], &mut insts)?;
-        insts.push(Instruction::new(
-            Op::GroupNonUniformShuffleDown,
-            Some(rty),
-            Some(res),
-            vec![
-                Operand::IdScope(scope),
-                Operand::IdRef(args[0]),
-                Operand::IdRef(delta),
-            ],
-        ));
-        return Ok(Some(insts));
+        return lower_quad_shuffle_shift(ctx, false, res, rty, args).map(Some);
     }
-    if name.starts_with("air.simd_prefix_exclusive_sum.") && args.len() == 1 {
-        return lower_simd_sum(ctx, res, rty, args[0], GroupOperation::ExclusiveScan).map(Some);
+    for (prefix, operation, product) in [
+        ("air.simd_sum.", GroupOperation::Reduce, false),
+        ("air.simd_prefix_inclusive_sum.", GroupOperation::InclusiveScan, false),
+        ("air.simd_prefix_exclusive_sum.", GroupOperation::ExclusiveScan, false),
+        ("air.simd_product.", GroupOperation::Reduce, true),
+        ("air.simd_prefix_inclusive_product.", GroupOperation::InclusiveScan, true),
+        ("air.simd_prefix_exclusive_product.", GroupOperation::ExclusiveScan, true),
+    ] {
+        if name.starts_with(prefix) && args.len() == 1 {
+            return lower_simd_arithmetic(ctx, res, rty, args[0], operation, product).map(Some);
+        }
     }
-    if name.starts_with("air.simd_prefix_inclusive_sum.") && args.len() == 1 {
-        return lower_simd_sum(ctx, res, rty, args[0], GroupOperation::InclusiveScan).map(Some);
-    }
-    if name.starts_with("air.simd_sum.") && args.len() == 1 {
-        return lower_simd_sum(ctx, res, rty, args[0], GroupOperation::Reduce).map(Some);
+    for (prefix, inclusive, product) in [
+        ("air.quad_prefix_inclusive_sum.", true, false),
+        ("air.quad_prefix_exclusive_sum.", false, false),
+        ("air.quad_prefix_inclusive_product.", true, true),
+        ("air.quad_prefix_exclusive_product.", false, true),
+    ] {
+        if name.starts_with(prefix) && args.len() == 1 {
+            return lower_quad_scan(ctx, res, rty, args[0], inclusive, product).map(Some);
+        }
     }
     if name.starts_with("air.simd_or.") && args.len() == 1 {
         return lower_simd_bitwise(
@@ -1534,11 +1709,11 @@ pub(in crate::passes) fn lower_one(
     if crate::air_intrinsics::is_texture_atomic(name) {
         return lower_atomic_texture(ctx, name, res, rty, args);
     }
-    if name == "air.calculate_unclamped_lod_texture_2d" {
-        return lower_calculate_lod_texture_2d(ctx, name, res, rty, args, 1);
+    if name.starts_with("air.calculate_unclamped_lod_") {
+        return lower_calculate_lod(ctx, name, res, rty, args, 1);
     }
-    if name == "air.calculate_clamped_lod_texture_2d" {
-        return lower_calculate_lod_texture_2d(ctx, name, res, rty, args, 0);
+    if name.starts_with("air.calculate_clamped_lod_") {
+        return lower_calculate_lod(ctx, name, res, rty, args, 0);
     }
     if name.starts_with("air.write_imageblock_slice_to_texture") {
         return lower_imageblock_slice_write(ctx, name, args, v4);
@@ -1680,14 +1855,26 @@ pub(in crate::passes) fn lower_one(
     if name.starts_with("air.simdgroup_matrix_8x8_load.") {
         return lower_simdgroup_matrix_8x8_load(ctx, res, rty, args);
     }
+    if name.starts_with("air.simdgroup_matrix_8x8_cells.") {
+        return lower_simdgroup_matrix_8x8_cells(ctx, res, rty, args);
+    }
+    if name == "air.simdgroup_matrix_8x8_load_cell"
+        || name.starts_with("air.simdgroup_matrix_8x8_store_cell.")
+        || name.starts_with("air.simdgroup_matrix_8x8_store_value.")
+    {
+        return lower_simdgroup_matrix_8x8_cell(ctx, name, res, rty, args);
+    }
     if let Some(insts) = lower_simd_op(ctx, name, res, rty, args)? {
         return Ok(insts);
     }
     if name.starts_with("air.pack.") {
         return lower_pack(ctx, name, res, rty, args);
     }
-    if name.starts_with("air.unpack.unorm.rgb10a2") {
-        return lower_unpack_rgb10a2(ctx, res, rty, args);
+    if ["air.unpack.unorm.rgb10a2", "air.unpack.snorm.rgb10a2", "air.unpack.unorm.rgb565"]
+        .iter()
+        .any(|format| name.starts_with(format))
+    {
+        return lower_unpack_fields(ctx, name, res, rty, args);
     }
     if name.starts_with("air.unpack.unorm.rg11b10f") {
         return lower_unpack_rg11b10f(ctx, res, rty, args);

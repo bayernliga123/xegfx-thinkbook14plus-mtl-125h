@@ -84,7 +84,7 @@ pub(in crate::native) fn gep_base_storage(
     let base = local_storage(&gep.base.value, storage);
     let source_ty = resolve_named(&gep.source_ty, named_types);
     if base == Some(StorageClass::Private)
-        && matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_))
+        && matches!(source_ty, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_))
         && type_contains_pointer(&source_ty, named_types)
     {
         return Some(StorageClass::Function);
@@ -111,7 +111,7 @@ pub(in crate::native) fn type_contains_pointer(
         LlType::Vector(elem, _) | LlType::Array(elem, _) => {
             type_contains_pointer(elem, named_types)
         }
-        LlType::Struct(fields) => fields.iter().any(|f| type_contains_pointer(f, named_types)),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().any(|f| type_contains_pointer(f, named_types)),
         LlType::Named(name) => named_types
             .get(name)
             .is_some_and(|t| type_contains_pointer(t, named_types)),
@@ -253,7 +253,7 @@ pub(in crate::native) fn record_use_pointee(
 
 pub(in crate::native) fn pointee_richness(ty: &LlType) -> u8 {
     match ty {
-        LlType::Struct(_) | LlType::Array(_, _) | LlType::Vector(_, _) => 3,
+        LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _) | LlType::Vector(_, _) => 3,
         LlType::Int(8) => 1,
         _ => 2,
     }

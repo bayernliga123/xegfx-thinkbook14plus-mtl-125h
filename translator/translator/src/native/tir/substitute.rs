@@ -42,28 +42,29 @@ fn mentions_key(value: &LlValue, substitutions: &Substitutions) -> bool {
     }
 }
 
-fn rename_in_place(line: &mut String, tokens: &HashMap<String, String>) {
-    if line.is_ascii() {
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        let mut hit = false;
-        while let Some(relative) = bytes[i..].iter().position(|&b| b == b'%') {
-            let at = i + relative;
-            let mut j = at + 1;
-            while j < bytes.len() && crate::native::cfg::clone_crossarm::is_ident_byte(bytes[j]) {
-                j += 1;
-            }
-            if tokens.contains_key(&line[at..j]) {
-                hit = true;
-                break;
-            }
-            i = j;
+/// Renames the substituted `%` tokens of `line`. The token map holds only the names this line mentions:
+/// a map of every substitution, built for each block, costs blocks x substitutions.
+fn rename_in_place(line: &mut String, substitutions: &Substitutions) {
+    let bytes = line.as_bytes();
+    let mut tokens = HashMap::<String, String>::default();
+    let mut i = 0usize;
+    while let Some(relative) = bytes[i..].iter().position(|&b| b == b'%') {
+        let at = i + relative;
+        let mut j = at + 1;
+        while j < bytes.len() && crate::native::cfg::clone_crossarm::is_ident_byte(bytes[j]) {
+            j += 1;
         }
-        if !hit {
-            return;
+        let token = &line[at..j];
+        if let Some(value) = lookup(substitutions, token) {
+            tokens.insert(token.to_string(), replacement_token(value));
         }
+        i = j;
     }
-    *line = crate::native::cfg::rename_tokens(line, tokens);
+    // a non-ASCII line has always gone through rename_tokens, with or without a hit
+    if tokens.is_empty() && line.is_ascii() {
+        return;
+    }
+    *line = crate::native::cfg::rename_tokens(line, &tokens);
 }
 
 fn substitute_typed_value(value: &mut TypedValue, substitutions: &Substitutions) {
@@ -191,18 +192,7 @@ fn replacement_token(value: &TypedValue) -> String {
     }
 }
 
-fn token_map(substitutions: &Substitutions) -> HashMap<String, String> {
-    substitutions
-        .iter()
-        .map(|(name, value)| (name.clone(), replacement_token(value)))
-        .collect()
-}
-
-fn substitute_inst(
-    inst: &mut TirInst,
-    substitutions: &Substitutions,
-    tokens: &HashMap<String, String>,
-) {
+fn substitute_inst(inst: &mut TirInst, substitutions: &Substitutions) {
     if let Some(stored_uses) = &mut inst.uses {
         if stored_uses
             .iter()
@@ -228,7 +218,7 @@ fn substitute_inst(
     match &mut inst.data.payload {
         TirInstData::Compare { rest, .. } => {
             if let Some(rest) = rest {
-                rename_in_place(rest, tokens);
+                rename_in_place(rest, substitutions);
             }
         }
         TirInstData::Memory { load, store, .. } => {
@@ -265,7 +255,7 @@ fn substitute_inst(
                 }
             }
             for text in [void_line, value_error].into_iter().flatten() {
-                rename_in_place(text, tokens);
+                rename_in_place(text, substitutions);
             }
         }
         TirInstData::Phi {
@@ -286,7 +276,7 @@ fn substitute_inst(
         }
         TirInstData::Element { diag_line, .. } => {
             if let Some(line) = diag_line {
-                rename_in_place(line, tokens);
+                rename_in_place(line, substitutions);
             }
         }
         TirInstData::Bitcast { .. } => {}
@@ -296,7 +286,8 @@ fn substitute_inst(
                 substitute_typed_value(false_value, substitutions);
             }
         }
-        TirInstData::Plain | TirInstData::Alloca(_) | TirInstData::Aggregate(_) => {}
+        TirInstData::Plain | TirInstData::SubPtrToIntGlobal(_)
+        | TirInstData::Alloca(_) | TirInstData::Aggregate(_) => {}
     }
 }
 
@@ -312,27 +303,26 @@ impl TirBlock {
         if substitutions.is_empty() {
             return;
         }
-        let tokens = token_map(substitutions);
         for inst in &mut self.insts {
             if include_phis || !inst.is_phi() {
-                substitute_inst(inst, substitutions, &tokens);
+                substitute_inst(inst, substitutions);
             }
         }
         match &mut self.terminator {
             TirTerminator::Br(_) | TirTerminator::Ret(None) | TirTerminator::Unreachable => {}
             TirTerminator::BrCond { cond, .. } => {
-                if let Some(replacement) = tokens.get(cond) {
-                    *cond = replacement.clone();
+                if let Some(replacement) = lookup(substitutions, cond) {
+                    *cond = replacement_token(replacement);
                 }
             }
             TirTerminator::Switch { selector, .. } => {
-                if let Some(replacement) = tokens.get(selector) {
-                    *selector = replacement.clone();
+                if let Some(replacement) = lookup(substitutions, selector) {
+                    *selector = replacement_token(replacement);
                 }
             }
             TirTerminator::Ret(Some(value)) => {
-                if let Some(replacement) = tokens.get(value) {
-                    *value = replacement.clone();
+                if let Some(replacement) = lookup(substitutions, value) {
+                    *value = replacement_token(replacement);
                 }
             }
         }
@@ -484,6 +474,7 @@ mod b52_equiv_tests {
     #[test]
     fn rename_in_place_equals_rename_tokens_and_a_non_ascii_line_still_takes_the_full_path() {
         let tokens = crate::fxhash::map_from([("%a".to_string(), "7".to_string())]);
+        let substitutions = crate::fxhash::map_from([("%a".to_string(), int(LlValue::Int(7)))]);
         let lines = [
             "icmp eq i32 %a, 1",
             "icmp eq i32 %ab, 1",
@@ -499,7 +490,7 @@ mod b52_equiv_tests {
         for line in lines {
             let want = crate::native::cfg::rename_tokens(line, &tokens);
             let mut got = line.to_string();
-            rename_in_place(&mut got, &tokens);
+            rename_in_place(&mut got, &substitutions);
             assert_eq!(got, want, "line {line:?}");
         }
         assert_ne!(

@@ -9,14 +9,103 @@ impl Emitter {
         name: String,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        let arms = [true_value.value.clone(), false_value.value.clone()];
+        let selected_by = cond.clone();
+        self.emit_select_arms(cond, true_value, false_value, name.clone(), instructions)?;
+        self.keep_null_arm(&name, &selected_by, &arms, instructions)
+    }
+
+    /// A merge that stands on one arm's pointer also took that arm's "never null", though the other arm may be null:
+    /// the null test then answers by the arm the condition picks, or is refused where an arm's answer is unknown.
+    fn keep_null_arm(
+        &mut self,
+        name: &str,
+        cond: &TypedValue,
+        arms: &[LlValue; 2],
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let Some(&recorded) = self.pointer_nullness.get(name) else {
+            return Ok(());
+        };
+        let never = self.const_bool(false)?;
+        if recorded != never {
+            return Ok(());
+        }
+        let mut nullness = [None; 2];
+        for (arm, nullness) in arms.iter().zip(&mut nullness) {
+            *nullness = match arm {
+                LlValue::Zero => Some(self.const_bool(true)?),
+                LlValue::Local(local) => self.pointer_nullness.get(local).copied(),
+                _ => Some(never),
+            };
+        }
+        if nullness.iter().all(|arm| arm.is_none_or(|arm| arm == never)) {
+            return Ok(());
+        }
+        let [Some(true_is_null), Some(false_is_null)] = nullness else {
+            self.pointer_nullness.remove(name);
+            return Ok(());
+        };
+        let is_null = if true_is_null == false_is_null {
+            true_is_null
+        } else {
+            let cond = self.value_id_in(&cond.value, &cond.ty, instructions)?;
+            let bool_ty = self.type_id(&LlType::Bool)?;
+            let is_null = self.fresh();
+            instructions.push(Self::inst(
+                Op::Select,
+                Some(bool_ty),
+                Some(is_null),
+                vec![Operand::IdRef(cond), Operand::IdRef(true_is_null), Operand::IdRef(false_is_null)],
+            ));
+            is_null
+        };
+        self.record_pointer_nullness(name.to_string(), is_null);
+        Ok(())
+    }
+
+    fn emit_select_arms(
+        &mut self,
+        cond: TypedValue,
+        true_value: TypedValue,
+        false_value: TypedValue,
+        name: String,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
         let result_ty = self.resolve_type(&true_value.ty)?;
         let false_ty = self.resolve_type(&false_value.ty)?;
+        if self.symbolic_buffer_address_for_value(&cond.value).is_some()
+            || self.symbolic_buffer_address_for_value(&true_value.value).is_some()
+            || self.symbolic_buffer_address_for_value(&false_value.value).is_some()
+        {
+            return Err(format!(
+                "native emitter: select ({name}) cannot read a symbolic buffer address placeholder without a device address"
+            ));
+        }
         if !types_compatible(&result_ty, &false_ty) {
             return Err(format!(
                 "native emitter: select arm type mismatch {result_ty:?} vs {false_ty:?}"
             ));
         }
         let cond_id = self.value_id_in(&cond.value, &cond.ty, instructions)?;
+        if matches!(result_ty, LlType::Ptr(1))
+            && self.argument_texture_names.contains(&name)
+            && self.try_emit_argument_texture_select(
+                &name,
+                &result_ty,
+                &true_value.value,
+                &false_value.value,
+                cond_id,
+                instructions,
+            )?
+        {
+            return Ok(());
+        }
+        if result_ty == LlType::Ptr(2)
+            && self.emit_table_select(&name, cond_id, &true_value.value, &false_value.value, instructions)?
+        {
+            return Ok(());
+        }
         if let LlType::Ptr(_) = result_ty {
             let arm_is_deferred = |value: &LlValue| {
                 matches!(value, LlValue::Local(local)
@@ -31,6 +120,22 @@ impl Emitter {
                         true_value: true_value.value.clone(),
                         false_value: false_value.value.clone(),
                         ty: result_ty.clone(),
+                    },
+                );
+                return Ok(());
+            }
+            // Two constant tables of one type, only read: nothing to choose until the read.
+            if matches!(result_ty, LlType::Ptr(2))
+                && self.tir_direct_load_pointers.contains(&name)
+                && self.same_typed_globals(&true_value.value, &false_value.value)
+            {
+                self.selected_pointers.insert(
+                    name,
+                    SelectedPointer {
+                        cond: cond_id,
+                        true_value: true_value.value,
+                        false_value: false_value.value,
+                        ty: result_ty,
                     },
                 );
                 return Ok(());
@@ -62,6 +167,59 @@ impl Emitter {
                 cond_id,
             )? {
                 return Ok(());
+            }
+            if let (true, LlType::Ptr(addrspace @ 1..=2)) = (self.bda_device_pointers, &result_ty) {
+                let loaded = |emitter: &Self, value: &LlValue| {
+                    matches!(value, LlValue::Local(local) if emitter
+                        .raw_offsets
+                        .get(local)
+                        .is_some_and(|raw| raw.device_addr_base.is_some() && !raw.unmodelable))
+                };
+                let direct = |emitter: &Self, value: &LlValue| {
+                    matches!(value, LlValue::Local(local) if emitter.bda_direct_addresses.contains_key(local))
+                };
+                let disabled = |emitter: &Self, value: &LlValue| {
+                    matches!(value, LlValue::Local(local) if emitter.ir.metadata_disabled_buffer_params.iter().any(|(_, param)| param == local))
+                };
+                let arms = [&true_value.value, &false_value.value];
+                // two stepped addresses already have pointers, which the select below joins
+                let stepped = |emitter: &Self, value: &LlValue| {
+                    matches!(value, LlValue::Local(local) if emitter
+                        .raw_offsets
+                        .get(local)
+                        .is_some_and(|raw| raw.const_off != 0 || !raw.dyn_terms.is_empty()))
+                };
+                if arms.iter().all(|arm| loaded(self, arm) || direct(self, arm))
+                    // a table of device pointers can only keep an address, also of two plain buffer arguments
+                    && (crate::local_table_bda_on() || arms.iter().any(|arm| loaded(self, arm) || disabled(self, arm)))
+                    && !arms.iter().all(|arm| stepped(self, arm))
+                {
+                    // neither arm has a pointer id of its own (Logical SPIR-V cannot load one), so the addresses are chosen between
+                    let true_address = self.bda_phi_address_id(&true_value.value, instructions)?;
+                    let false_address = self.bda_phi_address_id(&false_value.value, instructions)?;
+                    let address_type = self.type_id(&LlType::Int(64))?;
+                    let address = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
+                    instructions.push(Self::inst(
+                        Op::Select,
+                        Some(address_type),
+                        Some(address),
+                        vec![
+                            Operand::IdRef(cond_id),
+                            Operand::IdRef(true_address),
+                            Operand::IdRef(false_address),
+                        ],
+                    ));
+                    self.bda_address_values.insert(address);
+                    self.bda_direct_addresses.insert(name.clone(), address);
+                    let mut raw = RawBufferOffset::root(format!(".bda_{address}"), *addrspace);
+                    raw.device_addr_base = Some(address);
+                    self.raw_offsets.insert(name.clone(), raw);
+                    self.pointer_storage.insert(name.clone(), StorageClass::PhysicalStorageBuffer);
+                    self.pointer_pointees.insert(name.clone(), LlType::Int(8));
+                    self.emit_device_address_nullness(&name, address, instructions)?;
+                    self.used_device_address = true;
+                    return Ok(());
+                }
             }
         }
         let pointer_meta =
@@ -99,6 +257,8 @@ impl Emitter {
             }
         }
         if let LlType::Ptr(addrspace) = result_ty {
+            let local_pair = addrspace == 0
+                && matches!((&true_value.value, &false_value.value), (LlValue::Local(_), LlValue::Local(_)));
             if let Some(meta) = pointer_meta.as_ref() {
                 let arm_storage_mismatch = |emitter: &Self,
                                             value: &LlValue|
@@ -122,8 +282,16 @@ impl Emitter {
                 if arm_storage_mismatch(self, &true_value.value)?
                     || arm_storage_mismatch(self, &false_value.value)?
                 {
-                    let pointee = meta.pointee.as_ref().unwrap_or(&LlType::Int(8)).clone();
-                    self.define_unmodeled_pointer_value(&name, addrspace, &pointee)?;
+                    if local_pair {
+                        return Err(format!("native emitter: incompatible local pointer select {name}"));
+                    }
+                    if !self.emit_collapsed_local_pointer_merge(
+                        &name, addrspace, [&true_value.value, &false_value.value], instructions,
+                    )? {
+                        let pointee = meta.pointee.as_ref().unwrap_or(&LlType::Int(8)).clone();
+                        self.define_unmodeled_pointer_value(&name, addrspace, &pointee)?;
+                        self.record_lost_merge(&name);
+                    }
                     return Ok(());
                 }
             }
@@ -157,34 +325,17 @@ impl Emitter {
                         | StorageClass::PhysicalStorageBuffer
                 )
             });
-            if !can_select_pointer {
-                pointer_provenance = self.emit_pointer_select_provenance(
+            if can_select_pointer
+                && self.try_emit_decayed_aggregate_pointer_select(
                     &name,
                     &result_ty,
                     &true_value.value,
                     &false_value.value,
                     cond_id,
+                    pointer_meta.as_ref(),
                     instructions,
-                )?;
-                if let Some(provenance) = pointer_provenance.clone() {
-                    self.gep_provenance.insert(name.clone(), provenance);
-                    if let Some(meta) = pointer_meta {
-                        self.record_pointer_meta(name.clone(), meta);
-                    }
-                    return Ok(());
-                }
-                self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
-                return Ok(());
-            }
-            if self.try_emit_decayed_aggregate_pointer_select(
-                &name,
-                &result_ty,
-                &true_value.value,
-                &false_value.value,
-                cond_id,
-                pointer_meta.as_ref(),
-                instructions,
-            )? {
+                )?
+            {
                 return Ok(());
             }
             pointer_provenance = self.emit_pointer_select_provenance(
@@ -195,6 +346,34 @@ impl Emitter {
                 cond_id,
                 instructions,
             )?;
+            // A local [0, i] path can use a normal array access chain below.
+            if !can_select_pointer
+                && pointer_provenance.as_ref().is_none_or(|p| p.indices.len() == 1)
+            {
+                if let Some(provenance) = pointer_provenance {
+                    self.gep_provenance.insert(name.clone(), provenance);
+                    if let Some(meta) = pointer_meta {
+                        self.record_pointer_meta(name, meta);
+                    }
+                } else if local_pair {
+                    if self.tir_null_only_selects.contains(&name) {
+                        let a = self.pointer_nullness_for_compare(&true_value.value)?;
+                        let b = self.pointer_nullness_for_compare(&false_value.value)?;
+                        if a == b {
+                            self.record_pointer_nullness(name, a);
+                            return Ok(());
+                        }
+                    }
+                    // The placeholder would turn every load, including a cursor backedge, into zero.
+                    return Err(format!("native emitter: Function pointer select {name} needs distinct access paths"));
+                } else if !self.emit_collapsed_local_pointer_merge(
+                    &name, addrspace, [&true_value.value, &false_value.value], instructions,
+                )? {
+                    self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
+                    self.record_lost_merge(&name);
+                }
+                return Ok(());
+            }
             if let (
                 Some(
                     meta @ PointerMeta {
@@ -214,7 +393,7 @@ impl Emitter {
                     &provenance.indices,
                 );
                 let mut operands = vec![Operand::IdRef(provenance.root)];
-                for index in gep_spirv_indices(&provenance.indices)? {
+                for index in self.merged_chain_indices(provenance, *storage, instructions)? {
                     operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
                 }
                 instructions.push(Self::inst(op, Some(result_type), Some(result), operands));
@@ -283,6 +462,81 @@ impl Emitter {
         Ok(())
     }
 
+    fn same_typed_globals(&self, a: &LlValue, b: &LlValue) -> bool {
+        let ty = |value: &LlValue| match value {
+            LlValue::Global(name) => self.ir.globals.iter().find(|g| &g.name == name).map(|g| &g.ty),
+            _ => None,
+        };
+        ty(a).is_some() && ty(a) == ty(b)
+    }
+
+    /// The heap slot word of an argument-buffer texture handle, `Some(None)` for null, None for anything else.
+    pub(in crate::native::emitter) fn argument_texture_slot(&self, value: &LlValue) -> Option<Option<Word>> {
+        if matches!(value, LlValue::Zero | LlValue::Undef) {
+            return Some(None);
+        }
+        let LlValue::Local(local) = value else {
+            return None;
+        };
+        let id = self.values.get(local)?.0;
+        let facts = &self.emit_sidecar;
+        facts
+            .buffer_pointer_heap_loads
+            .iter()
+            .find(|fact| fact.id == id)
+            .map(|fact| fact.slot)
+            .or_else(|| {
+                facts
+                    .device_handle_heap_loads
+                    .iter()
+                    .find(|fact| fact.id == id && !fact.sampler)
+                    .map(|fact| fact.slot)
+            })
+            .map(Some)
+    }
+
+    /// A select between two textures of an argument buffer (or one and null). A handle there is only its heap slot,
+    /// so the choice is made between the slot words and the result is one more handle: queries, reads and
+    /// `is_null_texture` of it (slot 0) then follow the condition.
+    fn try_emit_argument_texture_select(
+        &mut self,
+        name: &str,
+        result_ty: &LlType,
+        true_value: &LlValue,
+        false_value: &LlValue,
+        cond_id: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (Some(when_true), Some(when_false)) = (
+            self.argument_texture_slot(true_value),
+            self.argument_texture_slot(false_value),
+        ) else {
+            return Ok(false);
+        };
+        if when_true.is_none() && when_false.is_none() {
+            return Ok(false);
+        }
+        let null_slot = self.const_uint(0)?;
+        let u32_ty = self.type_id(&LlType::Int(32))?;
+        let slot = self.fresh();
+        instructions.push(Self::inst(
+            Op::Select,
+            Some(u32_ty),
+            Some(slot),
+            vec![
+                Operand::IdRef(cond_id),
+                Operand::IdRef(when_true.unwrap_or(null_slot)),
+                Operand::IdRef(when_false.unwrap_or(null_slot)),
+            ],
+        ));
+        let id = self.result_id(name, result_ty)?;
+        self.emit_sidecar
+            .device_handle_heap_loads
+            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: false });
+        self.pointer_storage.insert(name.to_string(), StorageClass::Private);
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn record_cross_storage_pointer_select(
         &mut self,
         name: &str,
@@ -328,6 +582,7 @@ impl Emitter {
             && (opaque_parameter_arm(true_value) || opaque_parameter_arm(false_value))
         {
             self.define_unmodeled_byte_pointer_value(name, *addrspace)?;
+            self.record_lost_merge(name);
             return Ok(true);
         }
         self.selected_pointers.insert(

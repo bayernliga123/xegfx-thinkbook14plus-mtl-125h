@@ -26,7 +26,7 @@ pub(in crate::passes) fn lower_write(
             ));
         }
     }
-    ctx.require_runtime_storage_image_use(img, RuntimeStorageImageUse::Write)?;
+    let format = ctx.require_runtime_storage_image_use(img, RuntimeStorageImageUse::Write)?;
     let mut out = vec![];
     let (_, _, comp) = image_shape_or_recorded(ctx, img);
     if crate::env_vars::tex_dbg() {
@@ -70,6 +70,14 @@ pub(in crate::passes) fn lower_write(
     } else {
         (args[1], None, args[2])
     };
+
+    // The level follows the texel; buffers and multisample textures have none.
+    if !ms_write && dim != Dim::DimBuffer {
+        let at = 1 + args.iter().skip(2).position(|&a| a == texel).map_or(args.len(), |i| i + 2);
+        if at + 1 < args.len() {
+            img = storage_level_image(ctx, img, args[at], &mut out, "air.write_texture")?;
+        }
+    }
 
     let coord32 = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
 
@@ -118,6 +126,27 @@ pub(in crate::passes) fn lower_write(
     };
 
     let texel32 = preserve_defined_texel_lanes(ctx, &mut out, img, coord32, texel, texel32)?;
+
+    // The identity R8 storage view keeps only lane zero.
+    let texel32 = if format == Some(crate::reflect::RuntimeStorageImageFormat::A8Unorm) {
+        let alpha = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::VectorShuffle,
+            Some(v4),
+            Some(alpha),
+            vec![
+                Operand::IdRef(texel32),
+                Operand::IdRef(texel32),
+                Operand::LiteralBit32(3),
+                Operand::LiteralBit32(1),
+                Operand::LiteralBit32(2),
+                Operand::LiteralBit32(3),
+            ],
+        ));
+        alpha
+    } else {
+        texel32
+    };
 
     let mut operands = vec![
         Operand::IdRef(img),
@@ -337,9 +366,6 @@ pub(in crate::passes) fn lower_read(
         .unwrap_or((Dim::Dim2D, false));
     let cube = dim == Dim::DimCube && !arrayed;
     let cube_array = dim == Dim::DimCube && arrayed;
-    if cube_array && !image_is_storage(ctx, img) {
-        return Err("air.read_texture on a sampled cube array texture is unsupported".into());
-    }
     let (coord, layer, lod, slice) = if cube_array {
         let base = if value_is_int_or_intvec(ctx, args[1]) {
             1
@@ -366,7 +392,9 @@ pub(in crate::passes) fn lower_read(
         (coord, layer, lod, None)
     };
     let mut out = vec![];
-    let layer = match (layer, slice) {
+    // a sampled cube keeps face and slice apart; a storage cube is bound as layers
+    let cube_slice = slice.filter(|_| !image_is_storage(ctx, img));
+    let layer = match (layer, slice.filter(|_| cube_slice.is_none())) {
         (Some(face), Some(slice)) => Some(combine_cube_array_layer(
             ctx,
             face,
@@ -378,7 +406,7 @@ pub(in crate::passes) fn lower_read(
     };
     let fetch_v4 = image_fetch_v4(ctx, img, v4);
     let color = ctx.module.fresh_id();
-    if cube && !image_is_storage(ctx, img) {
+    if (cube || cube_array) && !image_is_storage(ctx, img) {
         let face = layer.ok_or("air.read_texture cube read missing face")?;
         let sampler_arg = (!value_is_int_or_intvec(ctx, args[1])).then_some(args[1]);
         cube_fetch_as_center_sample(
@@ -387,12 +415,19 @@ pub(in crate::passes) fn lower_read(
             img,
             coord,
             face,
+            cube_slice,
+            lod,
             fetch_v4,
             color,
             sampler_arg,
         )?;
     } else {
         let coord32 = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
+        if let Some(lod) = lod.filter(|_| {
+            dim != Dim::DimBuffer && image_is_storage(ctx, img) && !image_value_is_multisampled(ctx, img)
+        }) {
+            img = storage_level_image(ctx, img, lod, &mut out, "air.read_texture")?;
+        }
         read_rest(ctx, &mut out, img, dim, coord32, lod, fetch_v4, color)?;
     }
     finish_read(ctx, out, res, rty, v4, fetch_v4, color)
@@ -625,28 +660,48 @@ pub(in crate::passes) fn lower_read_depth(
         }
     };
     let mut out = vec![];
-    let coord32 = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
-    let lod32 = match lod {
-        Some(lod) => Some(coerce_image_coord32(
-            ctx,
-            lod,
-            &mut out,
-            "air.read_depth lod",
-        )?),
-        None => None,
-    };
     let color = ctx.module.fresh_id();
-    let mut ops = vec![Operand::IdRef(img), Operand::IdRef(coord32)];
-    if image_value_is_multisampled(ctx, img) {
-        let sample = lod.ok_or("air.read_depth multisample read missing sample index")?;
-        let sample32 = coerce_image_coord32(ctx, sample, &mut out, "air.read_depth sample")?;
-        ops.push(Operand::ImageOperands(spirv::ImageOperands::SAMPLE));
-        ops.push(Operand::IdRef(sample32));
-    } else if let Some(lod) = lod32 {
-        ops.push(Operand::ImageOperands(spirv::ImageOperands::LOD));
-        ops.push(Operand::IdRef(lod));
+    if dim == Dim::DimCube {
+        // (texture, sampler, format, coord, face, [slice], lod, access)
+        if value_is_int_or_intvec(ctx, args[1]) || args.len() < 7 + usize::from(arrayed) {
+            return Err("air.read_depth cube read has an unexpected shape".into());
+        }
+        let slice = arrayed.then(|| args[5]);
+        cube_fetch_as_center_sample(
+            ctx,
+            &mut out,
+            img,
+            coord,
+            args[4],
+            slice,
+            Some(args[5 + usize::from(arrayed)]),
+            v4,
+            color,
+            Some(args[1]),
+        )?;
+    } else {
+        let coord32 = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
+        let lod32 = match lod {
+            Some(lod) => Some(coerce_image_coord32(
+                ctx,
+                lod,
+                &mut out,
+                "air.read_depth lod",
+            )?),
+            None => None,
+        };
+        let mut ops = vec![Operand::IdRef(img), Operand::IdRef(coord32)];
+        if image_value_is_multisampled(ctx, img) {
+            let sample = lod.ok_or("air.read_depth multisample read missing sample index")?;
+            let sample32 = coerce_image_coord32(ctx, sample, &mut out, "air.read_depth sample")?;
+            ops.push(Operand::ImageOperands(spirv::ImageOperands::SAMPLE));
+            ops.push(Operand::IdRef(sample32));
+        } else if let Some(lod) = lod32 {
+            ops.push(Operand::ImageOperands(spirv::ImageOperands::LOD));
+            ops.push(Operand::IdRef(lod));
+        }
+        out.push(Instruction::new(Op::ImageFetch, Some(v4), Some(color), ops));
     }
-    out.push(Instruction::new(Op::ImageFetch, Some(v4), Some(color), ops));
     let depth = ctx.module.fresh_id();
     out.push(Instruction::new(
         Op::CompositeExtract,

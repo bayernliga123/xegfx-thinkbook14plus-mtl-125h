@@ -21,6 +21,13 @@ impl Emitter {
             Some(result),
             vec![Operand::IdRef(value_id)],
         ));
+        if let LlValue::Local(source) = &value.value {
+            if self.unmodeled_pointers.contains(source) {
+                if let Some(input) = self.local_pointer_placeholder(source) {
+                    self.emit_sidecar.local_pointer_origins.push((result, input));
+                }
+            }
+        }
         self.record_freeze_metadata(&name, &value.value, &result_ty, pointer_meta)?;
         Ok(())
     }
@@ -41,11 +48,17 @@ impl Emitter {
         let LlValue::Local(src_name) = value else {
             return Ok(());
         };
+        if self.zext_values.contains(src_name) {
+            self.zext_values.insert(name.to_string());
+        }
         if let Some(is_null) = self.pointer_nullness.get(src_name).copied() {
             self.record_pointer_nullness(name.to_string(), is_null);
         }
         if let Some(raw) = self.raw_offsets.get(src_name).cloned() {
             self.raw_offsets.insert(name.to_string(), raw);
+        }
+        if let Some(addr) = self.symbolic_buffer_addresses.get(src_name).cloned() {
+            self.symbolic_buffer_addresses.insert(name.to_string(), addr);
         }
         if let Some(provenance) = self.gep_provenance.get(src_name).cloned() {
             self.gep_provenance.insert(name.to_string(), provenance);

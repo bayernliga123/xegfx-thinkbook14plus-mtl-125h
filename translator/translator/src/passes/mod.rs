@@ -3,7 +3,7 @@ use crate::meta::{
     AirScalar, AirType, FragMeta, FragRole, KernMeta, KernRole, VertMeta, VertOutRole, VertRole,
 };
 use crate::reflect::{
-    RuntimeSamplerState, RuntimeStorageImageState, StaticSamplerState,
+    RuntimeSamplerState, RuntimeStorageImageFormat, RuntimeStorageImageState, StaticSamplerState,
     SAMPLER_ARGUMENT_COUNT_USIZE, TEXTURE_ARGUMENT_COUNT_USIZE,
     THREADGROUP_BUFFER_ARGUMENT_COUNT_USIZE,
 };
@@ -25,32 +25,65 @@ pub enum Stage {
 /// `MTLStageInputOutputDescriptor`. Without it a stage-in member is read as an array of its own type at its natural size,
 /// which is wrong for any other stride (a float3 attribute at a 12-byte stride was read at 16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StageInFormat {
+pub enum StageInKind {
     Float,
-    Float2,
-    Float3,
-    Float4,
-    Int,
-    Int2,
-    Int3,
-    Int4,
+    SInt,
     UInt,
-    UInt2,
-    UInt3,
-    UInt4,
-    Half2,
-    Half4,
-    UChar4Normalized,
+    SNorm,
+    UNorm,
+    /// Four normalized bytes stored blue first.
+    UNormBgra,
+    SNorm1010102,
+    UNorm1010102,
+    Rg11b10Float,
+    Rgb9e5Float,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageInFormat {
+    pub kind: StageInKind,
+    pub lanes: u32,
+    /// Bits of a lane; 0 for the packed kinds, whose lanes differ.
+    pub bits: u32,
 }
 
 impl StageInFormat {
-    pub fn bytes(self) -> u32 {
-        match self {
-            Self::Float | Self::Int | Self::UInt | Self::Half2 | Self::UChar4Normalized => 4,
-            Self::Float2 | Self::Int2 | Self::UInt2 | Self::Half4 => 8,
-            Self::Float3 | Self::Int3 | Self::UInt3 => 12,
-            Self::Float4 | Self::Int4 | Self::UInt4 => 16,
+    /// The format of an `MTLAttributeFormat`.
+    pub fn from_metal(format: u32) -> Option<Self> {
+        use StageInKind as K;
+        let make = |kind, bits, lanes| Some(Self { kind, lanes, bits });
+        match format {
+            1..=3 => make(K::UInt, 8, format + 1),
+            4..=6 => make(K::SInt, 8, format - 2),
+            7..=9 => make(K::UNorm, 8, format - 5),
+            10..=12 => make(K::SNorm, 8, format - 8),
+            13..=15 => make(K::UInt, 16, format - 11),
+            16..=18 => make(K::SInt, 16, format - 14),
+            19..=21 => make(K::UNorm, 16, format - 17),
+            22..=24 => make(K::SNorm, 16, format - 20),
+            25..=27 => make(K::Float, 16, format - 23),
+            28..=31 => make(K::Float, 32, format - 27),
+            32..=35 => make(K::SInt, 32, format - 31),
+            36..=39 => make(K::UInt, 32, format - 35),
+            40 => make(K::SNorm1010102, 0, 4),
+            41 => make(K::UNorm1010102, 0, 4),
+            42 => make(K::UNormBgra, 8, 4),
+            45 => make(K::UInt, 8, 1),
+            46 => make(K::SInt, 8, 1),
+            47 => make(K::UNorm, 8, 1),
+            48 => make(K::SNorm, 8, 1),
+            49 => make(K::UInt, 16, 1),
+            50 => make(K::SInt, 16, 1),
+            51 => make(K::UNorm, 16, 1),
+            52 => make(K::SNorm, 16, 1),
+            53 => make(K::Float, 16, 1),
+            54 => make(K::Rg11b10Float, 0, 3),
+            55 => make(K::Rgb9e5Float, 0, 3),
+            _ => None,
         }
+    }
+    pub fn bytes(self) -> u32 {
+        if self.bits == 0 { 4 } else { self.bits * self.lanes / 8 }
     }
 }
 
@@ -79,7 +112,7 @@ pub struct StageInLayout {
     pub rate: u32,
 }
 
-pub const STAGE_IN_MAX_ATTRIBUTES: usize = 16;
+pub const STAGE_IN_MAX_ATTRIBUTES: usize = 31;
 pub const STAGE_IN_MAX_LAYOUTS: usize = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -109,6 +142,8 @@ pub struct TransformOptions {
     /// The caller guarantees that no rasterization rate map can be bound.
     /// Generic translation must keep rejecting undecoded runtime map data.
     pub no_rasterization_rate_maps: bool,
+    /// The device has no 16x8 half tiles: products of half matrices use shuffles like the others.
+    pub no_cooperative_matrices: bool,
     /// The plugin reserved heap slots 1..5 for typed dummies: a null resource id reads the dummy of the declared
     /// image dimensionality instead of slot 0 (reflect::BINDLESS_DUMMY_SLOT_*).
     pub typed_dummy_slots: bool,
@@ -133,6 +168,7 @@ impl Default for TransformOptions {
             denorm_flush_to_zero_f32: false,
             raster_sample_count: None,
             no_rasterization_rate_maps: false,
+            no_cooperative_matrices: false,
             typed_dummy_slots: false,
             vertex_amplification_count: 1,
             kernel_stage_in: KernelStageIn::default(),
@@ -392,6 +428,8 @@ struct Ctx {
     singleton_types: HashMap<SingletonType, Word>,
     struct_cache: HashMap<(Op, Option<Word>, Vec<Operand>), Word>,
     phase_value_types: Option<HashMap<Word, Word>>,
+    /// (pointer, placeholder) of a used load that a pass turned into a zero.
+    zeroed_placeholder_load: Option<(Word, Word)>,
     phase_type_positions: Option<HashMap<Word, (bool, usize)>>,
     image_dims: HashMap<Word, (Dim, bool)>,
     image_comp: HashMap<Word, ImageComp>,
@@ -401,10 +439,15 @@ struct Ctx {
     image_array_vars: HashMap<Word, (Word, (Dim, bool), ImageComp, bool)>,
     /// sampled texture-array entry parameters -> (Metal texture index of element 0, element count)
     image_array_base: HashMap<Word, (u32, u32)>,
+    /// written texture-array entry parameters -> Metal texture index of element 0
+    storage_array_base: HashMap<Word, u32>,
+    /// written texture variable -> (first slot, descriptor array) of its single-level views (images/levels.rs)
+    storage_level_views: HashMap<Word, (u32, Word)>,
     sampler_array_vars: HashMap<Word, Vec<Word>>,
     bindless_heap_vars: HashMap<Word, Word>,
     address_table: Option<(Word, Word, Option<Word>)>,
     bound_buffer_vars: HashSet<Word>,
+    heap_image_slots: HashMap<Word, u32>,
     null_image_values: HashSet<Word>,
     laid_out: HashSet<Word>,
     air_struct_offsets: HashMap<Word, Vec<u32>>,
@@ -416,6 +459,7 @@ struct Ctx {
     kernel_dispatch: crate::reflect::KernelDispatch,
     raster_sample_count: Option<u32>,
     no_rasterization_rate_maps: bool,
+    no_cooperative_matrices: bool,
     typed_dummy_slots: bool,
     vertex_amplification_count: u32,
     kernel_stage_in: KernelStageIn,
@@ -430,6 +474,8 @@ struct Ctx {
     read_sampler_values: HashSet<Word>,
     air_call_body: Option<AirCallBody>,
     air_call_block: usize,
+    /// Instructions to place after a value's definition once every air call is lowered.
+    after_def: Vec<(Word, Vec<Instruction>)>,
     mat8_nv: HashMap<(Word, u8), Mat8Nv>,
     mat8_nv_phis: Vec<Mat8NvPhi>,
     mat8_fuse: HashMap<Word, Mat8FuseRole>,
@@ -487,6 +533,7 @@ impl Ctx {
             singleton_types: HashMap::default(),
             struct_cache: HashMap::default(),
             phase_value_types: None,
+            zeroed_placeholder_load: None,
             phase_type_positions: None,
             image_dims: HashMap::default(),
             image_comp: HashMap::default(),
@@ -495,10 +542,13 @@ impl Ctx {
             image_write_only: HashSet::default(),
             image_array_vars: HashMap::default(),
             image_array_base: HashMap::default(),
+            storage_array_base: HashMap::default(),
+            storage_level_views: HashMap::default(),
             sampler_array_vars: HashMap::default(),
             bindless_heap_vars: HashMap::default(),
             address_table: None,
             bound_buffer_vars: HashSet::default(),
+            heap_image_slots: HashMap::default(),
             null_image_values: HashSet::default(),
             laid_out: HashSet::default(),
             air_struct_offsets,
@@ -512,6 +562,7 @@ impl Ctx {
                 .unwrap_or_else(crate::reflect::KernelDispatch::safe_default),
             raster_sample_count: options.raster_sample_count,
             no_rasterization_rate_maps: options.no_rasterization_rate_maps,
+            no_cooperative_matrices: options.no_cooperative_matrices,
             typed_dummy_slots: options.typed_dummy_slots,
             vertex_amplification_count: options.vertex_amplification_count,
             kernel_stage_in: options.kernel_stage_in,
@@ -526,6 +577,7 @@ impl Ctx {
             read_sampler_values: HashSet::default(),
             air_call_body: None,
             air_call_block: 0,
+            after_def: Vec::new(),
             mat8_nv: HashMap::default(),
             mat8_nv_phis: Vec::new(),
             mat8_fuse: HashMap::default(),
@@ -612,20 +664,23 @@ impl Ctx {
         &mut self,
         image: Word,
         usage: RuntimeStorageImageUse,
-    ) -> Result<(), String> {
+    ) -> Result<Option<RuntimeStorageImageFormat>, String> {
         let specializations = self.runtime_storage_image_origins(image);
         if specializations.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let first_format = specializations[0].1.format.explicit_format();
+        let first_format = specializations[0].1.format;
         if specializations
             .iter()
-            .any(|(_, state)| state.format.explicit_format() != first_format)
+            .any(|(_, state)| state.format != first_format)
         {
             return Err(
                 "differently formatted runtime storage images cannot be selected into one image value"
                     .into(),
             );
+        }
+        if first_format == RuntimeStorageImageFormat::A8Unorm && usage != RuntimeStorageImageUse::Write {
+            return Err("A8 storage images only support writes".into());
         }
         for (metal_index, state) in specializations {
             if usage == RuntimeStorageImageUse::Atomic {
@@ -670,7 +725,7 @@ impl Ctx {
             }
             self.add_capability(capability);
         }
-        Ok(())
+        Ok(Some(first_format))
     }
 
     fn runtime_storage_image_origins(&self, image: Word) -> Vec<(u32, RuntimeStorageImageState)> {
@@ -1580,6 +1635,7 @@ pub(crate) use module_cleanup::{
 };
 mod byte_words;
 mod prune;
+mod raster_order;
 mod resource_phi_fold;
 mod resources;
 mod spirv_cfg;
@@ -1598,9 +1654,10 @@ use access::{
     lower_private_byte_aggregate_reinterpret, lower_private_low_byte_word_load,
     lower_private_memory_atomics, lower_scalar_i64_arithmetic_to_u32_halves,
     lower_subword_scalar_store, materialize_inlined_local_pointer_field_stores,
-    narrow_access_chain_indices, neutralize_null_access_chains,
+    narrow_access_chain_indices, neutralize_null_access_chains, placeholder_derived_pointers,
+    refuse_placeholder_accesses, refuse_used_placeholder_loads, used_ids,
     neutralize_private_placeholder_access_chains, recover_inlined_local_dynamic_pointer_fields,
-    recover_inlined_local_pointer_fields, recover_unique_local_pointer_field_loads,
+    describe_selected_images, recover_inlined_local_pointer_fields, recover_unique_local_pointer_field_loads,
     remap_dynamic_word_index_to_array_member, remap_dynamic_word_index_to_array_struct_field,
     remap_overflow_word_index_to_outer_member, remap_word_index_to_struct_member,
     remodel_workgroup_flatword_aggregate, remodel_workgroup_floatarray_atomic_as_uint,
@@ -1617,6 +1674,10 @@ use access::{
     rewrite_scalar_slot_array_overindex, rewrite_strided_descent_access_chains,
     rewrite_thread_local_aggregate_prefix_stores, split_workgroup_ptr_access_chain_descent,
 };
+#[cfg(test)]
+pub(crate) fn matrix_index_for_test(insts: &[Instruction], index: Word) -> (i64, u32) {
+    air_calls::test_matrix_index(insts, index)
+}
 use air_calls::lower_air_calls;
 use air_calls::lower_ray_queries;
 use emitted_inline::{
@@ -1624,8 +1685,16 @@ use emitted_inline::{
 };
 use finalize::finalize;
 use prune::prune_unreachable_blocks;
+pub(crate) use raster_order::order_raster_groups;
 use resources::rewrites::{rewrite_affine_raw_word_loads, rewrite_exact_raw_word_loads};
 use resources::*;
+
+#[cfg(test)]
+pub(crate) fn test_resource_fields(module: Module, parameter: Word) -> (HashSet<Word>, Vec<Word>) {
+    let aliases = buffer_pointer_aliases(&module.functions[0], parameter);
+    let roots = collapse_resource_wrappers(&mut Ctx::new(module), 0, &crate::fxhash::set_from([parameter]));
+    (aliases, roots)
+}
 use stage_input::{
     build_stage_input, load_kernel_dispatch_component, materialize_kernel_dispatch_field,
 };
@@ -2910,6 +2979,7 @@ pub(crate) fn transform_with_options_and_sidecar(
     prune_unreferenced_functions(&mut ctx, entry_idx);
     entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "entry vanished after helper cleanup".to_string())?;
+    refuse_used_placeholder_loads(&ctx)?;
     recover_inlined_local_pointer_fields(&mut ctx, entry_idx);
     compose_derived_access_chains(&mut ctx, entry_idx);
     neutralize_null_access_chains(&mut ctx, entry_idx);
@@ -2920,14 +2990,15 @@ pub(crate) fn transform_with_options_and_sidecar(
     materialize_inlined_local_pointer_field_stores(&mut ctx, entry_idx);
     rewrite_return(&mut ctx, entry_idx, &stage, frag, vert, &input_defs)?;
     resources::materialize_texture_array_loads(&mut ctx, entry_idx);
-    resources::materialize_sampler_array_loads(&mut ctx, entry_idx);
+    resources::materialize_sampler_array_loads(&mut ctx, entry_idx)?;
     hoist_function_variables(&mut ctx, entry_idx);
     recover_inlined_local_pointer_fields(&mut ctx, entry_idx);
     resources::materialize_texture_array_loads(&mut ctx, entry_idx);
-    resources::materialize_sampler_array_loads(&mut ctx, entry_idx);
+    resources::materialize_sampler_array_loads(&mut ctx, entry_idx)?;
     neutralize_private_placeholder_access_chains(&mut ctx, entry_idx)?;
     resource_phi_fold::fold_constant_resource_phis(&mut ctx, entry_idx);
     propagate_sampler_state_aliases(&mut ctx, entry_idx);
+    describe_selected_images(&mut ctx, entry_idx);
 
     lower_ray_queries(&mut ctx, entry_idx)?;
 
@@ -2952,6 +3023,8 @@ pub(crate) fn transform_with_options_and_sidecar(
     resources::collapse_late_pointer_and_opaque_wrappers(&mut ctx, entry_idx)?;
     recover_unique_local_pointer_field_loads(&mut ctx, entry_idx);
     recover_inlined_local_dynamic_pointer_fields(&mut ctx, entry_idx)?;
+    // Before the passes below that drop or reshape accesses, and after every pointer recovery.
+    refuse_placeholder_accesses(&ctx)?;
     lower_private_memory_atomics(&mut ctx, entry_idx);
 
     guard_integer_division_by_zero(&mut ctx, entry_idx);
@@ -3074,6 +3147,8 @@ pub(crate) fn transform_with_options_and_sidecar(
     decorate_ptr_access_chain_base_strides(&mut ctx);
     ctx.emit_sidecar.buffer_root_source_types.clear();
     neutralize_private_placeholder_access_chains(&mut ctx, entry_idx)?;
+    // Again: the passes above rewrite pointers too.
+    refuse_placeholder_accesses(&ctx)?;
     resources::redirect_zero_heap_slots(&mut ctx);
     ctx.phase_type_positions = None;
     ctx.module.types_global_values.append(&mut ctx.new_globals);
@@ -3114,6 +3189,7 @@ pub(crate) fn transform_with_options_and_sidecar(
 
     resources::sink_loop_header_texture_array_loads(&mut ctx, entry_idx);
     resources::route_texture_array_elements_through_heap(&mut ctx, entry_idx);
+    resources::rebase_storage_array_elements(&mut ctx, entry_idx);
     ctx.emit_sidecar.local_pointer_field_stores.clear();
     ctx.emit_sidecar.aggregate_pointer_values.clear();
     finalize(&mut ctx, entry_idx, &stage, frag, vert)?;

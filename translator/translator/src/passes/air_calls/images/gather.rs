@@ -12,7 +12,9 @@ pub(in crate::passes) fn lower_gather(
         (Some(r), Some(t)) => (r, t),
         _ => return Err("air.gather_texture has no result".into()),
     };
-    if args.len() < 6 {
+    // Cube gathers have no offset operand: coordinate, [layer,] component.
+    let cube = name.starts_with("air.gather_texture_cube");
+    if args.len() < if cube { 4 } else { 6 } {
         return Err("air.gather_texture missing texture/sampler/coord/offset/component".into());
     }
     let samp = args[1];
@@ -27,14 +29,18 @@ pub(in crate::passes) fn lower_gather(
         }
     }
     let (dim, _, _) = image_shape_or_recorded(ctx, img);
-    let arrayed = name.starts_with("air.gather_texture_2d_array.");
-    let (layer, offset, component) = if arrayed {
-        if args.len() < 7 {
-            return Err("air.gather_texture array form missing layer/offset/component".into());
-        }
-        (Some(args[3]), args[5], args[6])
+    let arrayed = name.starts_with("air.gather_texture_2d_array.")
+        || name.starts_with("air.gather_texture_cube_array.");
+    let fixed = if cube { 4 } else { 6 };
+    if args.len() < fixed + usize::from(arrayed) {
+        return Err("air.gather_texture array form missing layer/offset/component".into());
+    }
+    let layer = arrayed.then(|| args[3]);
+    let at = 3 + usize::from(arrayed);
+    let (offset, component) = if cube {
+        (None, args[at])
     } else {
-        (None, args[4], args[5])
+        (Some(args[at + 1]), args[at + 2])
     };
     lower_gather_2d(
         ctx, res, rty, img, dim, arrayed, samp, args[2], layer, offset, component, v4,
@@ -53,7 +59,8 @@ pub(in crate::passes) fn lower_gather_depth(
         (Some(r), Some(t)) => (r, t),
         _ => return Err("air.gather_depth has no result".into()),
     };
-    if args.len() < 7 {
+    let cube = name.starts_with("air.gather_depth_cube");
+    if args.len() < if cube { 5 } else { 7 } {
         return Err("air.gather_depth missing texture/sampler/coord/offset".into());
     }
     let samp = args[1];
@@ -68,17 +75,14 @@ pub(in crate::passes) fn lower_gather_depth(
         }
     }
     let (dim, _, _) = image_shape_or_recorded(ctx, img);
-    let arrayed = name.starts_with("air.gather_depth_2d_array.");
+    let arrayed = name.starts_with("air.gather_depth_2d_array.")
+        || name.starts_with("air.gather_depth_cube_array.");
     let coord = args[3];
-    let (layer, offset_index) = if arrayed {
-        if args.len() < 8 {
-            return Err("air.gather_depth array form missing layer/offset".into());
-        }
-        (Some(args[4]), 6)
-    } else {
-        (None, 5)
-    };
-    let offset = args[offset_index];
+    if arrayed && args.len() < if cube { 6 } else { 8 } {
+        return Err("air.gather_depth array form missing layer/offset".into());
+    }
+    let layer = arrayed.then(|| args[4]);
+    let offset = (!cube).then(|| args[5 + usize::from(arrayed)]);
     let component = ctx.const_uint(0);
     lower_gather_2d(
         ctx, res, rty, img, dim, arrayed, samp, coord, layer, offset, component, v4,
@@ -157,9 +161,9 @@ pub(in crate::passes) fn lower_gather_compare_depth(
                 "air.gather_compare_depth requires a sampler with comparison enabled".into(),
             );
         }
-        if dim != Dim::Dim2D {
+        if !matches!(dim, Dim::Dim2D | Dim::DimCube) {
             return Err(
-                "air.gather_compare_depth with a known sampler state supports 2D textures only"
+                "air.gather_compare_depth with a known sampler state supports 2D and cube textures only"
                     .into(),
             );
         }
@@ -167,7 +171,12 @@ pub(in crate::passes) fn lower_gather_compare_depth(
         let v4f = ctx.ty_vecf(4);
         let depths = ctx.module.fresh_id();
         let component = ctx.const_uint(0);
-        let zero_offset = const_sint_vec(ctx, &[0, 0]);
+        // cube maps take no offset
+        let offset = if dim == Dim::Dim2D {
+            Some(offset.unwrap_or_else(|| const_sint_vec(ctx, &[0, 0])))
+        } else {
+            None
+        };
         out.extend(lower_gather_2d(
             ctx,
             depths,
@@ -178,7 +187,7 @@ pub(in crate::passes) fn lower_gather_compare_depth(
             samp,
             coord,
             layer,
-            offset.unwrap_or(zero_offset),
+            offset,
             component,
             v4f,
         )?);
@@ -268,6 +277,7 @@ pub(in crate::passes) fn lower_gather_compare_depth(
                 coord_for_gather,
                 offset,
                 2,
+                None,
                 &mut out,
             )?;
         }
@@ -304,12 +314,12 @@ pub(in crate::passes) fn lower_gather_2d(
     samp: Word,
     coord: Word,
     layer: Option<Word>,
-    offset: Word,
+    offset: Option<Word>,
     component: Word,
     v4: Word,
 ) -> Result<Vec<Instruction>, String> {
-    if dim != Dim::Dim2D {
-        return Err("air.gather_texture currently supports 2D textures only".into());
+    if !matches!(dim, Dim::Dim2D | Dim::DimCube) {
+        return Err("air.gather_texture supports 2D and cube textures only".into());
     }
     let mut out = vec![];
     let img = load_image_if_pointer(ctx, img, &mut out);
@@ -324,6 +334,9 @@ pub(in crate::passes) fn lower_gather_2d(
         .copied()
         .filter(|state| state.uses_pixel_coordinates())
     {
+        let (Dim::Dim2D, Some(offset)) = (dim, offset) else {
+            return Err("air.gather_texture with pixel coordinates supports 2D textures only".into());
+        };
         return lower_pixel_gather_2d(
             ctx,
             res,
@@ -350,11 +363,19 @@ pub(in crate::passes) fn lower_gather_2d(
         vec![Operand::IdRef(img), Operand::IdRef(samp)],
     ));
 
-    let mut coord_for_gather = build_gather_coord_2d(ctx, arrayed, coord, layer, &mut out)?;
-    let (const_offset, dynamic_offset) = gather_const_or_dynamic_offset(ctx, offset)?;
+    let spatial = if dim == Dim::DimCube { 3 } else { 2 };
+    let mut coord_for_gather = match layer {
+        Some(layer) if arrayed => build_arrayed_sample_coord(ctx, spatial, coord, layer, &mut out)?,
+        _ if arrayed => return Err("air.gather_texture array texture missing layer".into()),
+        _ => coord,
+    };
+    let (const_offset, dynamic_offset) = match offset {
+        Some(offset) => gather_const_or_dynamic_offset(ctx, offset)?,
+        None => (None, None),
+    };
     if let Some(offset) = dynamic_offset {
         coord_for_gather =
-            apply_dynamic_sample_offset(ctx, img, arrayed, coord_for_gather, offset, 2, &mut out)?;
+            apply_dynamic_sample_offset(ctx, img, arrayed, coord_for_gather, offset, 2, None, &mut out)?;
     }
 
     let color = ctx.module.fresh_id();
@@ -398,20 +419,6 @@ pub(in crate::passes) fn build_arrayed_sample_coord(
         comps,
     ));
     Ok(combined)
-}
-
-pub(in crate::passes) fn build_gather_coord_2d(
-    ctx: &mut Ctx,
-    arrayed: bool,
-    coord: Word,
-    layer: Option<Word>,
-    out: &mut Vec<Instruction>,
-) -> Result<Word, String> {
-    if !arrayed {
-        return Ok(coord);
-    }
-    let layer = layer.ok_or("air.gather_texture array texture missing layer")?;
-    build_arrayed_sample_coord(ctx, 2, coord, layer, out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,7 +639,11 @@ pub(in crate::passes) fn validate_runtime_sampler_specialization(
             "runtime sampler specialization is ambiguous after an SSA select/phi join".into(),
         );
     }
-    if value_is_pointer(ctx, samp) && !ctx.specialized_runtime_sampler_values.is_empty() {
+    // the translator's own read sampler is never an app sampler that could have been specialized
+    if value_is_pointer(ctx, samp)
+        && !ctx.read_sampler_values.contains(&samp)
+        && !ctx.specialized_runtime_sampler_values.is_empty()
+    {
         return Err(
             "runtime sampler specialization cannot recover an exact state after pointer selection"
                 .into(),

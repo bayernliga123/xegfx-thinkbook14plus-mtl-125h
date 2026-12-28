@@ -1,12 +1,14 @@
 pub(in crate::native) mod graph;
 pub(super) mod loopforest;
 pub(super) mod clone_crossarm;
+mod convergence;
 mod exit_check;
 pub(super) mod structured_emit;
 mod blocks;
 pub(super) mod structured_order;
 
 pub(super) use clone_crossarm::rename_tokens;
+pub(in crate::native) use convergence::{has_convergent_call, ConvergenceScope, ConvergentCalls};
 pub(in crate::native) use exit_check::EmittedDominators;
 
 pub(super) fn loop_forest_is_empty(blocks: &[BodyBlock]) -> bool {

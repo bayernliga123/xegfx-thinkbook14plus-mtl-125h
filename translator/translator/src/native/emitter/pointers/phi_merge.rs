@@ -95,7 +95,7 @@ impl Emitter {
         })
     }
 
-    pub(in crate::native::emitter) fn bda_phi_value_is_addressable(&self, value: &LlValue) -> bool {
+    pub(in crate::native) fn bda_phi_value_is_addressable(&self, value: &LlValue) -> bool {
         self.bda_phi_value_is_addressable_inner(value, &mut HashSet::default())
     }
 
@@ -126,17 +126,15 @@ impl Emitter {
                 if !visiting.insert(name.clone()) {
                     return true;
                 }
-                let addressable = incoming
+                incoming
                     .iter()
-                    .all(|(value, _)| self.bda_phi_value_is_addressable_inner(value, visiting));
-                visiting.remove(name);
-                addressable
+                    .all(|(value, _)| self.bda_phi_value_is_addressable_inner(value, visiting))
             }
             _ => false,
         }
     }
 
-    fn bda_phi_address_id(
+    pub(in crate::native::emitter) fn bda_phi_address_id(
         &mut self,
         value: &LlValue,
         instructions: &mut Vec<Instruction>,
@@ -188,14 +186,14 @@ impl Emitter {
                     self.forward_pointer_selects.get(name).cloned(),
                     self.forward_pointer_select_conditions.get(name).cloned(),
                 ) {
-                    let true_address = self.bda_phi_address_id(&true_value.value, instructions)?;
-                    let false_address =
-                        self.bda_phi_address_id(&false_value.value, instructions)?;
-                    let condition =
-                        self.value_id_in(&condition.value, &condition.ty, instructions)?;
+                    let deferred = self.built_at_definition(name);
+                    let mut code = Vec::new();
+                    let true_address = self.bda_phi_address_id(&true_value.value, &mut code)?;
+                    let false_address = self.bda_phi_address_id(&false_value.value, &mut code)?;
+                    let condition = self.value_id_in(&condition.value, &condition.ty, &mut code)?;
                     let address_type = self.type_id(&LlType::Int(64))?;
                     let address = self.fresh();
-                    instructions.push(Self::inst(
+                    code.push(Self::inst(
                         Op::Select,
                         Some(address_type),
                         Some(address),
@@ -206,7 +204,13 @@ impl Emitter {
                         ],
                     ));
                     self.bda_address_values.insert(address);
-                    self.bda_direct_addresses.insert(name.clone(), address);
+                    if deferred {
+                        self.at_definition.entry(name.clone()).or_default().extend(code);
+                        self.bda_direct_addresses.insert(name.clone(), address);
+                    } else {
+                        // Without a definition to put it at, it is only good here.
+                        instructions.append(&mut code);
+                    }
                     return Ok(address);
                 }
                 if let Some(gep) = self.forward_geps.get(name).cloned() {
@@ -328,7 +332,8 @@ impl Emitter {
             merged.storage = meta.storage;
             if let Some(pointee) = meta.pointee {
                 match &merged.pointee {
-                    Some(existing) if existing != &pointee => {
+                    // a struct by its name and by its members is one type
+                    Some(existing) if existing != &pointee && self.resolve_type(existing)? != self.resolve_type(&pointee)? => {
                         return Err(format!(
                             "native emitter: pointer merge pointee mismatch {existing:?} vs {pointee:?} across {values:?}"
                         ));
@@ -413,6 +418,13 @@ impl Emitter {
         match value {
             LlValue::Local(name) => {
                 if let Some(pointee) = self.pointer_pointees.get(name) {
+                    // A byte inside a threadgroup aggregate is real storage, and a wider use spans its leaves. Thread memory
+                    // needs no such care: byte accesses there are rewritten to words afterwards.
+                    if *pointee == LlType::Int(8) && self.gep_provenance.get(name)
+                        .is_some_and(|gep| gep.addrspace == 3 && gep.indices.len() > 1)
+                    {
+                        return Ok(Some(pointee.clone()));
+                    }
                     if *pointee == LlType::Int(8)
                         && !self.raw_offsets.contains_key(name)
                         && !self.unmodeled_pointers.contains(name)
@@ -708,7 +720,15 @@ impl Emitter {
             );
             return Ok(true);
         }
-        self.define_unmodeled_pointer_value(name, *addrspace, &LlType::Int(8))?;
+        let mut copy = Vec::new();
+        if self.emit_collapsed_local_pointer_merge(
+            name, *addrspace, incoming.iter().map(|(value, _)| value), &mut copy,
+        )? {
+            self.phi_result_instructions.extend(copy);
+        } else {
+            self.define_unmodeled_pointer_value(name, *addrspace, &LlType::Int(8))?;
+            self.record_lost_merge(name);
+        }
         Ok(true)
     }
 
@@ -771,21 +791,23 @@ impl Emitter {
         incoming: &[(LlValue, String)],
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<GepProvenance>, String> {
-        let Some(template) = self.pointer_phi_template_provenance(name, incoming)? else {
+        let Some(mut template) = self.pointer_phi_template_provenance(name, incoming)? else {
             return Ok(None);
         };
-        let first_index_is_pointer_arithmetic = template.indices.len() == 1
-            && incoming.iter().any(|(value, _)| {
-                let LlValue::Local(incoming_name) = value else {
-                    return false;
-                };
-                self.forward_geps.get(incoming_name).is_some_and(
-                    |gep| matches!(&gep.base.value, LlValue::Local(base) if base == name),
-                ) || self
-                    .forward_select_recurrence_gep(incoming_name, name)
-                    .is_some()
-            });
+        let first_index_is_pointer_arithmetic =
+            self.prepare_loop_index(name, incoming, &mut template) || self.indexes_array_elements(&template);
         let forward_index_ty = (template.indices.len() == 1).then(|| &template.indices[0].ty);
+        let compatible = |p: &GepProvenance| {
+            compatible_pointer_provenance(&template, p)
+                && p.indices.iter().zip(&template.indices).all(|(index, target)| {
+                    index.ty == target.ty
+                        || first_index_is_pointer_arithmetic
+                            && matches!((&index.ty, &target.ty),
+                                (LlType::Int(from), LlType::Int(to))
+                                    if from < to && is_spirv_legal_int_width(*from)
+                                        && is_spirv_legal_int_width(*to))
+                })
+        };
         let mut provenances = vec![None; incoming.len()];
         for (position, (value, _)) in incoming.iter().enumerate() {
             let LlValue::Local(value_name) = value else {
@@ -799,18 +821,19 @@ impl Emitter {
             else {
                 return Ok(None);
             };
-            if !compatible_pointer_provenance(&template, &provenance)
-                || provenance
-                    .indices
-                    .iter()
-                    .zip(&template.indices)
-                    .any(|(index, template_index)| index.ty != template_index.ty)
-            {
+            if !compatible(&provenance) {
                 return Ok(None);
             }
             provenances[position] = Some(provenance);
         }
         let prior_provenance = self.gep_provenance.get(name).cloned();
+        // An earlier phi that reads this one over a back edge had to guess its root. Its accesses are already
+        // emitted on that guess, so a different root here means they address the wrong object.
+        if prior_provenance.as_ref().is_some_and(|prior| !compatible(prior)) {
+            return Err(format!(
+                "native emitter: pointer phi {name} has another root than an earlier pointer phi assumed"
+            ));
+        }
         let index_names = if template.indices.len() == 1 {
             vec![pointer_index_name(name)]
         } else {
@@ -844,13 +867,7 @@ impl Emitter {
                 self.restore_pointer_phi_reservation(name, prior_provenance, &prior_index_values);
                 return Ok(None);
             };
-            if !compatible_pointer_provenance(&template, &provenance)
-                || provenance
-                    .indices
-                    .iter()
-                    .zip(&template.indices)
-                    .any(|(index, template_index)| index.ty != template_index.ty)
-            {
+            if !compatible(&provenance) {
                 self.restore_pointer_phi_reservation(name, prior_provenance, &prior_index_values);
                 return Ok(None);
             }
@@ -906,7 +923,6 @@ impl Emitter {
                 let value_id =
                     self.phi_value_id(&index.value, &index.ty, &mut edge_instructions)?;
                 let label_id = self.label_id(label)?;
-                pending_edges.push((label_id, edge_instructions));
                 if let Some(existing) = seen_incoming.insert(label_id, value_id) {
                     if existing != value_id {
                         return Err(format!(
@@ -915,6 +931,19 @@ impl Emitter {
                     }
                     continue;
                 }
+                let value_id = if index.ty == template_index.ty {
+                    value_id
+                } else {
+                    let wide = self.fresh();
+                    edge_instructions.push(Self::inst(
+                        Op::SConvert,
+                        Some(result_type),
+                        Some(wide),
+                        vec![Operand::IdRef(value_id)],
+                    ));
+                    wide
+                };
+                pending_edges.push((label_id, edge_instructions));
                 ops.push(Operand::IdRef(value_id));
                 ops.push(Operand::IdRef(label_id));
             }

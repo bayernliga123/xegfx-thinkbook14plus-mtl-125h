@@ -1,137 +1,17 @@
 use super::*;
 use spirv::GroupOperation;
 
-pub(in crate::passes) fn lower_quad_sum(
-    ctx: &mut Ctx,
-    result: Word,
-    result_type: Word,
-    value: Word,
-) -> Result<Vec<Instruction>, String> {
-    let elem_ty = element_type(ctx, result_type);
-    let Some(elem_def) = type_def_of(ctx, elem_ty) else {
-        return Err("quad sum element type is undefined".to_string());
-    };
-    let add = match elem_def.class.opcode {
-        Op::TypeFloat => Op::FAdd,
-        Op::TypeInt => Op::IAdd,
-        _ => return Err("quad sum element type is not numeric".to_string()),
-    };
-    let scope = ctx.const_uint(Scope::Subgroup as u32);
-    let mut insts = Vec::new();
-    let mask1 = ctx.const_uint(1);
-    let horiz = ctx.module.fresh_id();
-    insts.push(Instruction::new(
-        Op::GroupNonUniformShuffleXor,
-        Some(result_type),
-        Some(horiz),
-        vec![
-            Operand::IdScope(scope),
-            Operand::IdRef(value),
-            Operand::IdRef(mask1),
-        ],
-    ));
-    let pair = ctx.module.fresh_id();
-    insts.push(Instruction::new(
-        add,
-        Some(result_type),
-        Some(pair),
-        vec![Operand::IdRef(value), Operand::IdRef(horiz)],
-    ));
-    let mask2 = ctx.const_uint(2);
-    let vert = ctx.module.fresh_id();
-    insts.push(Instruction::new(
-        Op::GroupNonUniformShuffleXor,
-        Some(result_type),
-        Some(vert),
-        vec![
-            Operand::IdScope(scope),
-            Operand::IdRef(pair),
-            Operand::IdRef(mask2),
-        ],
-    ));
-    insts.push(Instruction::new(
-        add,
-        Some(result_type),
-        Some(result),
-        vec![Operand::IdRef(pair), Operand::IdRef(vert)],
-    ));
-    Ok(insts)
-}
-
-pub(in crate::passes) fn lower_quad_integer_extrema(
-    ctx: &mut Ctx,
-    name: &str,
-    result: Word,
-    result_type: Word,
-    value: Word,
-) -> Result<Vec<Instruction>, String> {
-    let is_max = name.starts_with("air.quad_max.");
-    let compare = match (is_max, name.contains(".s."), name.contains(".u.")) {
-        (true, true, false) => Op::SGreaterThan,
-        (true, false, true) => Op::UGreaterThan,
-        (false, true, false) => Op::SLessThan,
-        (false, false, true) => Op::ULessThan,
-        _ => {
-            return Err(format!(
-                "unsupported quad integer extrema intrinsic: {name}"
-            ))
+/// The quad forms are the SIMD reductions over a cluster of four lanes: only the threads of the quad that are running
+/// count, and the helper threads of a fragment quad are running. A shuffle from the neighbouring lanes read whatever an
+/// inactive lane held.
+pub(in crate::passes) fn quad_cluster(ctx: &mut Ctx, mut insts: Vec<Instruction>) -> Vec<Instruction> {
+    let four = ctx.const_uint(4);
+    for inst in &mut insts {
+        if inst.operands.get(1) == Some(&Operand::GroupOperation(GroupOperation::ClusteredReduce)) {
+            inst.operands[3] = Operand::IdRef(four);
         }
-    };
-    let result_definition =
-        type_def_of(ctx, result_type).ok_or_else(|| format!("{name} result type is undefined"))?;
-    let lanes = match result_definition.class.opcode {
-        Op::TypeInt => 1,
-        Op::TypeVector => match result_definition.operands.get(1) {
-            Some(Operand::LiteralBit32(lanes)) => *lanes,
-            _ => return Err(format!("{name} result vector has no lane count")),
-        },
-        _ => return Err(format!("{name} result is not an integer scalar or vector")),
-    };
-    let bool_type = if lanes == 1 {
-        ctx.ty_bool()
-    } else {
-        ctx.ty_vec_bool(lanes)
-    };
-    let scope = ctx.const_uint(Scope::Subgroup as u32);
-    let mut out = Vec::new();
-    let mut winner = value;
-    for (axis, mask) in [1, 2].into_iter().enumerate() {
-        let peer = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::GroupNonUniformShuffleXor,
-            Some(result_type),
-            Some(peer),
-            vec![
-                Operand::IdScope(scope),
-                Operand::IdRef(winner),
-                Operand::IdRef(ctx.const_uint(mask)),
-            ],
-        ));
-        let predicate = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            compare,
-            Some(bool_type),
-            Some(predicate),
-            vec![Operand::IdRef(winner), Operand::IdRef(peer)],
-        ));
-        let selected = if axis == 1 {
-            result
-        } else {
-            ctx.module.fresh_id()
-        };
-        out.push(Instruction::new(
-            Op::Select,
-            Some(result_type),
-            Some(selected),
-            vec![
-                Operand::IdRef(predicate),
-                Operand::IdRef(winner),
-                Operand::IdRef(peer),
-            ],
-        ));
-        winner = selected;
     }
-    Ok(out)
+    insts
 }
 
 pub(in crate::passes) fn group_reduce_operands(
@@ -156,21 +36,48 @@ pub(in crate::passes) fn group_reduce_operands(
     ]
 }
 
-pub(in crate::passes) fn lower_simd_sum(
+/// The identity of a sum (null) or of a product (one) of this scalar or vector type.
+fn arithmetic_identity(ctx: &mut Ctx, ty: Word, product: bool) -> Word {
+    if !product {
+        return ctx.const_null(ty);
+    }
+    let elem = element_type(ctx, ty);
+    let one = if !is_float_type(ctx, elem) {
+        ctx.const_int_of(elem, 1)
+    } else if is_f32_scalar(ctx, elem) {
+        ctx.const_float(1.0)
+    } else {
+        ctx.const_half(1.0)
+    };
+    match vector_type_shape(ctx, ty) {
+        Some((_, lanes)) => ctx.const_composite(ty, vec![one; lanes as usize]),
+        None => one,
+    }
+}
+
+fn is_float_type(ctx: &Ctx, ty: Word) -> bool {
+    type_def_of(ctx, ty).is_some_and(|def| def.class.opcode == Op::TypeFloat)
+}
+
+/// Sum or product over the SIMD-group: the reduction and the two scans.
+pub(in crate::passes) fn lower_simd_arithmetic(
     ctx: &mut Ctx,
     result: Word,
     result_type: Word,
     value: Word,
     operation: GroupOperation,
+    product: bool,
 ) -> Result<Vec<Instruction>, String> {
     let elem_ty = element_type(ctx, result_type);
     let Some(elem_def) = type_def_of(ctx, elem_ty) else {
-        return Err("simd sum element type is undefined".to_string());
+        return Err("simd sum or product element type is undefined".to_string());
     };
-    let op = match elem_def.class.opcode {
-        Op::TypeFloat => Op::GroupNonUniformFAdd,
-        Op::TypeInt => Op::GroupNonUniformIAdd,
-        _ => return Err("simd sum element type is not numeric".to_string()),
+    let op = match (elem_def.class.opcode, product) {
+        (Op::TypeFloat, false) => Op::GroupNonUniformFAdd,
+        (Op::TypeInt, false) => Op::GroupNonUniformIAdd,
+        (Op::TypeFloat, true) => Op::GroupNonUniformFMul,
+        (Op::TypeInt, true) => Op::GroupNonUniformIMul,
+        _ => return Err("simd sum or product element type is not numeric".to_string()),
     };
     let scope = ctx.const_uint(Scope::Subgroup as u32);
     if !matches!(
@@ -202,7 +109,7 @@ pub(in crate::passes) fn lower_simd_sum(
         Some(n) => ctx.ty_vec_bool(n),
         None => bool_ty,
     };
-    let zero = ctx.const_null(result_type);
+    let identity = arithmetic_identity(ctx, result_type, product);
     let mut insts = Vec::new();
     let lane = subgroup_lane_index_u32(ctx, &mut insts);
     let part = ctx.module.fresh_id();
@@ -213,7 +120,7 @@ pub(in crate::passes) fn lower_simd_sum(
         vec![Operand::IdRef(lane), Operand::IdRef(ctx.const_uint(5))],
     ));
     // Isolate each 32-lane Metal simdgroup partition (0..4 covers max Vulkan SubgroupSize 128)
-    // by masking non-member lanes to additive identity 0 before each subgroup scan. This avoids
+    // by masking non-member lanes to the identity before each subgroup scan. This avoids
     // cross-partition FP rounding error and remains sound even when a partition's base lane is
     // inactive.
     let mut acc = 0;
@@ -242,7 +149,7 @@ pub(in crate::passes) fn lower_simd_sum(
             Op::Select,
             Some(result_type),
             Some(masked),
-            vec![Operand::IdRef(is_p), Operand::IdRef(value), Operand::IdRef(zero)],
+            vec![Operand::IdRef(is_p), Operand::IdRef(value), Operand::IdRef(identity)],
         ));
         let scan_p = ctx.module.fresh_id();
         insts.push(Instruction::new(
@@ -271,6 +178,106 @@ pub(in crate::passes) fn lower_simd_sum(
             ));
             acc = next_acc;
         }
+    }
+    Ok(insts)
+}
+
+/// The quad scans: SPIR-V has no clustered scan, so each thread combines the running threads of its quad that come
+/// before it (and itself for an inclusive scan).
+pub(in crate::passes) fn lower_quad_scan(
+    ctx: &mut Ctx,
+    result: Word,
+    result_type: Word,
+    value: Word,
+    inclusive: bool,
+    product: bool,
+) -> Result<Vec<Instruction>, String> {
+    let elem_ty = element_type(ctx, result_type);
+    let op = match type_def_of(ctx, elem_ty).map(|def| def.class.opcode) {
+        Some(Op::TypeFloat) if product => Op::FMul,
+        Some(Op::TypeFloat) => Op::FAdd,
+        Some(Op::TypeInt) if product => Op::IMul,
+        Some(Op::TypeInt) => Op::IAdd,
+        _ => return Err("quad scan element type is not numeric".to_string()),
+    };
+    let lanes = vector_type_shape(ctx, result_type).map(|(_, lanes)| lanes);
+    let uint = ctx.ty_uint();
+    let bool_ty = ctx.ty_bool();
+    let condition_ty = match lanes {
+        Some(n) => ctx.ty_vec_bool(n),
+        None => bool_ty,
+    };
+    let scope = ctx.const_uint(Scope::Subgroup as u32);
+    let mut insts = Vec::new();
+    let (lane, running) = quad_running_mask(ctx, None, &mut insts);
+    let mut binary = |ctx: &mut Ctx, insts: &mut Vec<Instruction>, op, ty, a, b| {
+        let id = ctx.module.fresh_id();
+        insts.push(Instruction::new(
+            op,
+            Some(ty),
+            Some(id),
+            vec![Operand::IdRef(a), Operand::IdRef(b)],
+        ));
+        id
+    };
+    let three = ctx.const_uint(3);
+    let local = binary(ctx, &mut insts, Op::BitwiseAnd, uint, lane, three);
+    let base = binary(ctx, &mut insts, Op::ISub, uint, lane, local);
+    // lanes below this limit take part
+    let limit = if inclusive {
+        let one = ctx.const_uint(1);
+        binary(ctx, &mut insts, Op::IAdd, uint, local, one)
+    } else {
+        local
+    };
+    let mut total = arithmetic_identity(ctx, result_type, product);
+    for j in 0..4 {
+        let index = ctx.const_uint(j);
+        let source = binary(ctx, &mut insts, Op::IAdd, uint, base, index);
+        let other = ctx.module.fresh_id();
+        insts.push(Instruction::new(
+            Op::GroupNonUniformShuffle,
+            Some(result_type),
+            Some(other),
+            vec![
+                Operand::IdScope(scope),
+                Operand::IdRef(value),
+                Operand::IdRef(source),
+            ],
+        ));
+        let combined = binary(ctx, &mut insts, op, result_type, total, other);
+        let below = binary(ctx, &mut insts, Op::ULessThan, bool_ty, index, limit);
+        let bit = ctx.const_uint(1 << j);
+        let alone = binary(ctx, &mut insts, Op::BitwiseAnd, uint, running, bit);
+        let zero = ctx.const_uint(0);
+        let is_running = binary(ctx, &mut insts, Op::INotEqual, bool_ty, alone, zero);
+        let mut takes_part = binary(ctx, &mut insts, Op::LogicalAnd, bool_ty, below, is_running);
+        if let Some(n) = lanes {
+            let splat = ctx.module.fresh_id();
+            insts.push(Instruction::new(
+                Op::CompositeConstruct,
+                Some(condition_ty),
+                Some(splat),
+                vec![Operand::IdRef(takes_part); n as usize],
+            ));
+            takes_part = splat;
+        }
+        let next = if j == 3 {
+            result
+        } else {
+            ctx.module.fresh_id()
+        };
+        insts.push(Instruction::new(
+            Op::Select,
+            Some(result_type),
+            Some(next),
+            vec![
+                Operand::IdRef(takes_part),
+                Operand::IdRef(combined),
+                Operand::IdRef(total),
+            ],
+        ));
+        total = next;
     }
     Ok(insts)
 }
@@ -499,17 +506,18 @@ pub(in crate::passes) fn int_scalar_width(ctx: &Ctx, ty: Word) -> Option<u32> {
     })
 }
 
-pub(in crate::passes) fn rotate_left_i32(
+pub(in crate::passes) fn rotate_left_scalar(
     ctx: &mut Ctx,
     res: Word,
     rty: Word,
     value: Word,
     shift: Word,
+    bits: u32,
 ) -> Vec<Instruction> {
-    let mask = ctx.const_int_of(rty, 31);
+    let mask = ctx.const_int_of(rty, i64::from(bits - 1));
     let normalized_shift = ctx.module.fresh_id();
     let left = ctx.module.fresh_id();
-    let width = ctx.const_int_of(rty, 32);
+    let width = ctx.const_int_of(rty, i64::from(bits));
     let inverse_unmasked = ctx.module.fresh_id();
     let inverse_shift = ctx.module.fresh_id();
     let right = ctx.module.fresh_id();
@@ -553,98 +561,61 @@ pub(in crate::passes) fn rotate_left_i32(
     ]
 }
 
-pub(in crate::passes) fn byte_swap_i32(
+/// The bytes of a 16, 32 or 64-bit scalar in reverse order: exchange the halves, then the halves of each half.
+pub(in crate::passes) fn byte_swap(
     ctx: &mut Ctx,
     res: Word,
     rty: Word,
     value: Word,
+    width: u32,
 ) -> Vec<Instruction> {
-    let mask_byte0 = ctx.const_int_of(rty, 0x0000_00ff);
-    let mask_byte1 = ctx.const_int_of(rty, 0x0000_ff00);
-    let mask_byte2 = ctx.const_int_of(rty, 0x00ff_0000);
-    let mask_byte3 = ctx.const_int_of(rty, 0xff00_0000);
-    let shift8 = ctx.const_int_of(rty, 8);
-    let shift24 = ctx.const_int_of(rty, 24);
-
-    let b0 = ctx.module.fresh_id();
-    let b1 = ctx.module.fresh_id();
-    let b2 = ctx.module.fresh_id();
-    let b3 = ctx.module.fresh_id();
-    let b0_hi = ctx.module.fresh_id();
-    let b1_hi = ctx.module.fresh_id();
-    let b2_lo = ctx.module.fresh_id();
-    let b3_lo = ctx.module.fresh_id();
-    let hi = ctx.module.fresh_id();
-    let lo = ctx.module.fresh_id();
-
-    vec![
-        Instruction::new(
-            Op::BitwiseAnd,
-            Some(rty),
-            Some(b0),
-            vec![Operand::IdRef(value), Operand::IdRef(mask_byte0)],
-        ),
-        Instruction::new(
-            Op::BitwiseAnd,
-            Some(rty),
-            Some(b1),
-            vec![Operand::IdRef(value), Operand::IdRef(mask_byte1)],
-        ),
-        Instruction::new(
-            Op::BitwiseAnd,
-            Some(rty),
-            Some(b2),
-            vec![Operand::IdRef(value), Operand::IdRef(mask_byte2)],
-        ),
-        Instruction::new(
-            Op::BitwiseAnd,
-            Some(rty),
-            Some(b3),
-            vec![Operand::IdRef(value), Operand::IdRef(mask_byte3)],
-        ),
-        Instruction::new(
-            Op::ShiftLeftLogical,
-            Some(rty),
-            Some(b0_hi),
-            vec![Operand::IdRef(b0), Operand::IdRef(shift24)],
-        ),
-        Instruction::new(
-            Op::ShiftLeftLogical,
-            Some(rty),
-            Some(b1_hi),
-            vec![Operand::IdRef(b1), Operand::IdRef(shift8)],
-        ),
-        Instruction::new(
+    let mut insts = Vec::new();
+    let mut current = value;
+    let mut step = width / 2;
+    while step >= 8 {
+        let shift = ctx.const_int_of(rty, i64::from(step));
+        let mut high = ctx.module.fresh_id();
+        insts.push(Instruction::new(
             Op::ShiftRightLogical,
             Some(rty),
-            Some(b2_lo),
-            vec![Operand::IdRef(b2), Operand::IdRef(shift8)],
-        ),
-        Instruction::new(
-            Op::ShiftRightLogical,
+            Some(high),
+            vec![Operand::IdRef(current), Operand::IdRef(shift)],
+        ));
+        let mut low = current;
+        if step != width / 2 {
+            let mask = ctx.const_int_of(rty, (u64::MAX / ((1 << step) + 1)) as i64);
+            for part in [&mut high, &mut low] {
+                let masked = ctx.module.fresh_id();
+                insts.push(Instruction::new(
+                    Op::BitwiseAnd,
+                    Some(rty),
+                    Some(masked),
+                    vec![Operand::IdRef(*part), Operand::IdRef(mask)],
+                ));
+                *part = masked;
+            }
+        }
+        let raised = ctx.module.fresh_id();
+        insts.push(Instruction::new(
+            Op::ShiftLeftLogical,
             Some(rty),
-            Some(b3_lo),
-            vec![Operand::IdRef(b3), Operand::IdRef(shift24)],
-        ),
-        Instruction::new(
+            Some(raised),
+            vec![Operand::IdRef(low), Operand::IdRef(shift)],
+        ));
+        current = if step == 8 {
+            res
+        } else {
+            ctx.module.fresh_id()
+        };
+        insts.push(Instruction::new(
             Op::BitwiseOr,
             Some(rty),
-            Some(hi),
-            vec![Operand::IdRef(b0_hi), Operand::IdRef(b1_hi)],
-        ),
-        Instruction::new(
-            Op::BitwiseOr,
-            Some(rty),
-            Some(lo),
-            vec![Operand::IdRef(b2_lo), Operand::IdRef(b3_lo)],
-        ),
-        Instruction::new(
-            Op::BitwiseOr,
-            Some(rty),
-            Some(res),
-            vec![Operand::IdRef(hi), Operand::IdRef(lo)],
-        ),
-    ]
+            Some(current),
+            vec![Operand::IdRef(raised), Operand::IdRef(high)],
+        ));
+        step /= 2;
+    }
+    insts
 }
 
 pub(in crate::passes) fn trailing_zero_steps(width: u32) -> Vec<(i64, u32)> {

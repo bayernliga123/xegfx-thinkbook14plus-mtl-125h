@@ -21,7 +21,7 @@ fn vector_len_of_value(ctx: &Ctx, v: Word) -> u32 {
         .unwrap_or(1)
 }
 
-fn int_splat_or_scalar(ctx: &mut Ctx, rty: Word, iv: i64, n: u32) -> Word {
+pub(super) fn int_splat_or_scalar(ctx: &mut Ctx, rty: Word, iv: i64, n: u32) -> Word {
     let elem = element_type(ctx, rty);
     let s = ctx.const_int_of(elem, iv);
     if n <= 1 {

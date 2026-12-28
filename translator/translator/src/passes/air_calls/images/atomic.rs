@@ -7,42 +7,33 @@ pub(in crate::passes) fn lower_atomic_texture(
     rty: Option<Word>,
     args: &[Word],
 ) -> Result<Vec<Instruction>, String> {
-    if name == "air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32" {
-        return lower_atomic_texture_fetch_max(ctx, name, res, rty, args);
-    }
     let op = name
         .strip_prefix("air.atomic_")
         .and_then(|rest| rest.split("_explicit_texture_").next())
-        .ok_or_else(|| format!("unsupported texture atomic intrinsic: {name}"))?
-        .to_string();
+        .ok_or_else(|| format!("unsupported texture atomic intrinsic: {name}"))?;
     let (dim, arrayed) = intrinsic_texture_shape(name)
         .ok_or_else(|| format!("{name}: no texture shape in the intrinsic name"))?;
     if !matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D | Dim::DimBuffer)
-        || (arrayed && dim != Dim::Dim2D)
+        || (arrayed && !matches!(dim, Dim::Dim1D | Dim::Dim2D))
     {
         return Err(format!(
-            "{name}: texture atomics exist on 1d, 2d, 2d_array and 3d only"
+            "{name}: texture atomics exist on 1d, 1d_array, 2d, 2d_array, 3d and buffer only"
         ));
     }
-    let layer_n = usize::from(arrayed);
-    let (value_at, coord_at) = if op == "store" {
-        (Some(1usize), 2usize)
-    } else {
-        (None, 1usize)
+    // Older store calls put the texel before the coordinate. Newer calls can
+    // carry a spatial offset between the address and the operation's payload.
+    let store_first = op == "store" && args.get(1)
+        .and_then(|&v| value_result_type(ctx, v))
+        .and_then(|ty| resolve::integer_shape(ctx, ty)) == Some((32, 4));
+    let coord_at = 1 + usize::from(store_first);
+    let after_coord = coord_at + 1 + usize::from(arrayed);
+    let payload = match op {
+        "load" => 0,
+        "store" if store_first => 0,
+        "compare_exchange_weak" => 3, // expected, desired and failure ordering
+        _ => 1,
     };
-    let after_coord = coord_at + 1 + layer_n;
-    let value_at = match op.as_str() {
-        "store" => value_at,
-        "load" => None,
-        "compare_exchange_weak" => Some(after_coord + 1),
-        _ => Some(after_coord),
-    };
-    let min_args = match op.as_str() {
-        "load" => after_coord + 2,
-        "store" => after_coord + 2,
-        "compare_exchange_weak" => after_coord + 5,
-        _ => after_coord + 3,
-    };
+    let min_args = after_coord + payload + 2;
     if args.len() < min_args {
         return Err(format!(
             "{name} expects at least {min_args} operands, got {}",
@@ -76,8 +67,40 @@ pub(in crate::passes) fn lower_atomic_texture(
             .ok_or_else(|| format!("{name} image has no descriptor pointer"))?
     };
     let mut out = Vec::new();
-    let layer = arrayed.then(|| args[coord_at + 1]);
-    let coord = build_fetch_coord(ctx, dim, arrayed, args[coord_at], layer, &mut out)?;
+    let mut coord = args[coord_at];
+    let mut layer = arrayed.then(|| args[coord_at + 1]);
+    let mut data = after_coord;
+    if args.len() > min_args {
+        let lanes = match dim {
+            Dim::Dim2D => 2,
+            Dim::Dim3D => 3,
+            _ => 1,
+        };
+        let is_offset = |id| value_result_type(ctx, id)
+            .and_then(|ty| resolve::integer_shape(ctx, ty))
+            .is_some_and(|(_, n)| n == lanes);
+        // a 1d array has no offset operand: the scalar after its coordinate is the layer
+        let offset = if arrayed && lanes > 1 && is_offset(args[coord_at + 1]) {
+            layer = Some(args[after_coord]);
+            args[coord_at + 1]
+        } else {
+            args[after_coord]
+        };
+        if is_offset(offset) {
+            let (base, ty) = coerce_image_coord32_typed(ctx, coord, &mut out, name)?;
+            let (delta, delta_ty) = coerce_image_coord32_typed(ctx, offset, &mut out, name)?;
+            if ty != delta_ty {
+                return Err(format!("{name} coordinate and offset shapes differ"));
+            }
+            coord = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::IAdd, Some(ty), Some(coord),
+                vec![Operand::IdRef(base), Operand::IdRef(delta)],
+            ));
+            data += 1;
+        }
+    }
+    let coord = build_fetch_coord(ctx, dim, arrayed, coord, layer, &mut out)?;
     let uint = ctx.ty_uint();
     let elem = if signed { ctx.ty_sint() } else { uint };
     let lane0t =
@@ -156,9 +179,9 @@ pub(in crate::passes) fn lower_atomic_texture(
             ],
         ));
     };
-    match op.as_str() {
+    match op {
         "store" => {
-            let value = lane0(ctx, &mut out, args[value_at.unwrap_or(1)])?;
+            let value = lane0(ctx, &mut out, args[if store_first { 1 } else { data }])?;
             out.push(Instruction::new(
                 Op::AtomicStore,
                 None,
@@ -190,8 +213,8 @@ pub(in crate::passes) fn lower_atomic_texture(
         "compare_exchange_weak" => {
             let res = res.ok_or_else(|| format!("{name} has no result"))?;
             let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
-            let expected_ptr = args[after_coord];
-            let expected_ty = value_result_type(ctx, args[value_at.unwrap_or(after_coord + 1)])
+            let expected_ptr = args[data];
+            let expected_ty = value_result_type(ctx, args[data + 1])
                 .ok_or_else(|| format!("{name} desired value untyped"))?;
             let loaded = ctx.module.fresh_id();
             out.push(Instruction::new(
@@ -201,7 +224,7 @@ pub(in crate::passes) fn lower_atomic_texture(
                 vec![Operand::IdRef(expected_ptr)],
             ));
             let comparator = lane0t(ctx, &mut out, loaded, expected_ty)?;
-            let desired = lane0(ctx, &mut out, args[value_at.unwrap_or(after_coord + 1)])?;
+            let desired = lane0(ctx, &mut out, args[data + 1])?;
             let found = ctx.module.fresh_id();
             out.push(Instruction::new(
                 Op::AtomicCompareExchange,
@@ -256,7 +279,7 @@ pub(in crate::passes) fn lower_atomic_texture(
         _ => {
             let res = res.ok_or_else(|| format!("{name} has no result"))?;
             let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
-            let opcode = match (op.as_str(), signed) {
+            let opcode = match (op, signed) {
                 ("fetch_add", _) => Op::AtomicIAdd,
                 ("fetch_sub", _) => Op::AtomicISub,
                 ("fetch_and", _) => Op::AtomicAnd,
@@ -273,7 +296,7 @@ pub(in crate::passes) fn lower_atomic_texture(
                     ))
                 }
             };
-            let value = lane0(ctx, &mut out, args[value_at.unwrap_or(after_coord)])?;
+            let value = lane0(ctx, &mut out, args[data])?;
             let found = ctx.module.fresh_id();
             out.push(Instruction::new(
                 opcode,
@@ -289,119 +312,5 @@ pub(in crate::passes) fn lower_atomic_texture(
             widen(ctx, &mut out, found, rty, res);
         }
     }
-    Ok(out)
-}
-
-pub(in crate::passes) fn lower_atomic_texture_fetch_max(
-    ctx: &mut Ctx,
-    name: &str,
-    res: Option<Word>,
-    rty: Option<Word>,
-    args: &[Word],
-) -> Result<Vec<Instruction>, String> {
-    if name != "air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32" {
-        return Err(format!("unsupported texture atomic intrinsic: {name}"));
-    }
-    if args.len() != 6 {
-        return Err(format!("{name} expects 6 operands"));
-    }
-    let res = res.ok_or_else(|| format!("{name} has no result"))?;
-    let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
-    let mut image = resolve_image_value(ctx, args[0]);
-    if !image_is_storage(ctx, image) {
-        image = recovered_image_for_private_operand(ctx, image, name, ImageOperandUse::Storage)
-            .ok_or_else(|| format!("{name} on non-storage image id {image}"))?;
-    }
-    let (_, _, comp) = image_shape_or_recorded(ctx, image);
-    if comp != crate::passes::ImageComp::Uint {
-        return Err(format!("{name} requires an unsigned integer storage image"));
-    }
-    ctx.require_runtime_storage_image_use(image, RuntimeStorageImageUse::Atomic)?;
-    let image_pointer = if value_is_pointer(ctx, image) {
-        image
-    } else {
-        value_inst(ctx, image)
-            .filter(|instruction| instruction.class.opcode == Op::Load)
-            .and_then(|instruction| instruction.operands.first())
-            .and_then(|operand| match operand {
-                Operand::IdRef(pointer) => Some(*pointer),
-                _ => None,
-            })
-            .ok_or_else(|| format!("{name} image has no descriptor pointer"))?
-    };
-
-    let mut out = Vec::new();
-    let (coord, coord_ty) =
-        coerce_image_coord32_typed(ctx, args[1], &mut out, "texture atomic coordinate")?;
-    let (offset, offset_ty) =
-        coerce_image_coord32_typed(ctx, args[2], &mut out, "texture atomic offset")?;
-    if offset_ty != coord_ty {
-        return Err(format!("{name} coordinate and offset shapes differ"));
-    }
-    let offset_coord = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::IAdd,
-        Some(coord_ty),
-        Some(offset_coord),
-        vec![Operand::IdRef(coord), Operand::IdRef(offset)],
-    ));
-
-    let uint = ctx.ty_uint();
-    let value_ty =
-        value_result_type(ctx, args[3]).ok_or_else(|| format!("{name} value untyped"))?;
-    if resolve::integer_shape(ctx, value_ty) != Some((32, 4)) {
-        return Err(format!("{name} value must be a four-lane i32 vector"));
-    }
-    let value = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::CompositeExtract,
-        Some(uint),
-        Some(value),
-        vec![Operand::IdRef(args[3]), Operand::LiteralBit32(0)],
-    ));
-    let pointer_ty = ctx.ty_ptr(StorageClass::Image, uint);
-    let pointer = ctx.module.fresh_id();
-    let sample = ctx.const_uint(0);
-    out.push(Instruction::new(
-        Op::ImageTexelPointer,
-        Some(pointer_ty),
-        Some(pointer),
-        vec![
-            Operand::IdRef(image_pointer),
-            Operand::IdRef(offset_coord),
-            Operand::IdRef(sample),
-        ],
-    ));
-    let previous = ctx.module.fresh_id();
-    let scope = ctx.const_uint(Scope::Device as u32);
-    let semantics = ctx.const_uint(MemorySemantics::RELAXED.bits());
-    out.push(Instruction::new(
-        Op::AtomicUMax,
-        Some(uint),
-        Some(previous),
-        vec![
-            Operand::IdRef(pointer),
-            Operand::IdScope(scope),
-            Operand::IdMemorySemantics(semantics),
-            Operand::IdRef(value),
-        ],
-    ));
-    let undefined = ctx.module.fresh_id();
-    out.push(Instruction::new(
-        Op::Undef,
-        Some(rty),
-        Some(undefined),
-        vec![],
-    ));
-    out.push(Instruction::new(
-        Op::CompositeInsert,
-        Some(rty),
-        Some(res),
-        vec![
-            Operand::IdRef(previous),
-            Operand::IdRef(undefined),
-            Operand::LiteralBit32(0),
-        ],
-    ));
     Ok(out)
 }

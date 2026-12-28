@@ -635,7 +635,7 @@ pub(in crate::native) fn renest_cond_phi_shared_own_arm(
         derive_witness(blocks)
             .ok_or_else(|| "construct-tree:own-arm-witness-decline".to_string())?,
     )
-    .map(Some)
+    .and_then(|candidate| candidate_keeping_convergence(blocks, candidate))
 }
 
 #[cfg(test)]

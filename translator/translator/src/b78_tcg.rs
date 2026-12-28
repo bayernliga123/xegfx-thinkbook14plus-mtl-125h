@@ -51,6 +51,26 @@ fn pointer_type(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<(StorageC
     }
 }
 
+fn scalar_size(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
+    let t = defs.get(&ty)?;
+    match t.class.opcode {
+        Op::TypeVector => byte_size(defs, id_of(t.operands.first()?)?),
+        _ => byte_size(defs, ty),
+    }
+}
+
+fn lower_aligned(operands: &mut Vec<Operand>, at: usize, known: u32) {
+    if let (Some(Operand::MemoryAccess(flags)), Some(Operand::LiteralBit32(a))) =
+        (operands.get(at).cloned(), operands.get(at + 1).cloned())
+    {
+        if flags.contains(MemoryAccess::ALIGNED) {
+            operands[at + 1] = Operand::LiteralBit32(a.min(known));
+            return;
+        }
+    }
+    raise_aligned(operands, at, known);
+}
+
 fn raise_aligned(operands: &mut Vec<Operand>, at: usize, claim: u32) -> bool {
     match operands.get(at).cloned() {
         Some(Operand::MemoryAccess(flags)) if flags.contains(MemoryAccess::ALIGNED) => {
@@ -490,7 +510,7 @@ pub(crate) fn apply_air_access_aligns(
                 let Some(&(claim, bytes)) = hints.get(&ptr) else {
                     continue;
                 };
-                if claim < 2 {
+                if claim == 0 {
                     continue;
                 }
                 let Some((storage, pointee)) =
@@ -510,6 +530,14 @@ pub(crate) fn apply_air_access_aligns(
                     continue;
                 }
                 let proof = 1u32 << proven.get(&ptr).copied().unwrap_or(0);
+                // a packed member: without this note the access is taken to start at a multiple of its own size
+                let scalar = scalar_size(&defs, pointee).unwrap_or(1);
+                let known = claim.max(proof);
+                if known < scalar {
+                    lower_aligned(&mut i.operands, at, known);
+                    changed += 1;
+                    continue;
+                }
                 if proof < claim {
                     capped += 1;
                 }
@@ -672,7 +700,11 @@ pub(crate) fn state_readonly_psb(
     }
     let (mut d2, mut ml3) = (0, 0);
     if !table_vars.is_empty() && !refused_bindings.contains(&SYNTHETIC_BINDING_BASE) {
-        match table_self_derived(module, &table_vars) {
+        // an address of a buffer that is also written through its descriptor is no read-only address
+        let writable = |location: u64| {
+            layout.buffer_binding(location as u32).is_none_or(|b| refused_bindings.contains(&b))
+        };
+        match table_self_derived(module, &table_vars, &writable) {
             Ok(wrap) => {
                 for n in &table_vars {
                     if !already.contains_key(n) {
@@ -722,6 +754,7 @@ fn int_constants(module: &Module) -> HashMap<Word, u64> {
 fn table_self_derived(
     module: &Module,
     table_vars: &HashSet<Word>,
+    writable: &dyn Fn(u64) -> bool,
 ) -> Result<HashSet<Word>, String> {
     let consts = int_constants(module);
     let mut defs: HashMap<Word, &Instruction> = HashMap::default();
@@ -864,7 +897,7 @@ fn table_self_derived(
                 .get(2)
                 .and_then(id_of)
                 .and_then(|x| consts.get(&x))
-                .is_some_and(|k| *k >= TABLE_SELF_BASE)
+                .is_some_and(|k| *k >= TABLE_SELF_BASE && !writable(*k - TABLE_SELF_BASE))
     };
     let propagates = |op: Op| {
         matches!(

@@ -93,7 +93,9 @@ fn every_shape_the_type_name_grammar_produces_matches_its_emitted_image() {
 #[test]
 fn a_texel_read_cube_reflects_the_two_dimensional_array_it_binds() {
     let (spirv, reflection) = translate(CUBE_TEXEL_COPY, Stage::Kernel, "cube_texel_copy");
-    assert_shapes_match_the_module("the cube texel copy", &spirv, &reflection);
+    assert_eq!(assert_shapes_match_the_module("the cube texel copy", &spirv, &reflection), 2,
+        "the heap only stores a cube view, so the source must have a direct face-array binding");
+    assert!(metal2vulkan::disassemble(&spirv).unwrap().contains("OpImageFetch"));
 
     let shapes = reflection
         .bindings

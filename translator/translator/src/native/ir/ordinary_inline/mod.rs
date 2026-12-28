@@ -164,7 +164,7 @@ fn collect_type_capabilities(
         LlType::Vector(element, _) | LlType::Array(element, _) => {
             collect_type_capabilities(element, aliases, visiting, capabilities);
         }
-        LlType::Struct(fields) => {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
             for field in fields {
                 collect_type_capabilities(field, aliases, visiting, capabilities);
             }
@@ -173,7 +173,6 @@ fn collect_type_capabilities(
             if let Some(resolved) = aliases.get(name) {
                 collect_type_capabilities(resolved, aliases, visiting, capabilities);
             }
-            visiting.remove(name);
         }
         LlType::Void
         | LlType::Bool
@@ -336,12 +335,61 @@ fn function_type_capabilities(
 }
 
 impl LlModule {
+    // A helper's buffer view does not apply to an element of a typed constant table.
+    fn typed_table_argument(&self, helper: &OrdinaryLeaf, param: &str, arg: &TypedValue) -> Option<(TypedValue, Vec<String>)> {
+        let (base, gep) = match &arg.value {
+            LlValue::Global(name) => (name, None),
+            LlValue::Gep(gep) => {
+                let (LlValue::Global(name), [zero, _]) = (&gep.base.value, gep.indices.as_slice()) else { return None };
+                if !matches!(zero.value, LlValue::Int(0)) {
+                    return None;
+                }
+                (name, Some(gep))
+            }
+            _ => return None,
+        };
+        let table = self.globals.iter().find(|g|
+            &g.name == base && g.addrspace == 2 && g.is_constant && g.initializer.is_some())?;
+        let LlType::Array(elem, 1..) = &table.ty else { return None };
+        // A forwarding helper gets no inferred pointee; its geps, once the callee is spliced in, say what it is.
+        if !matches!(elem.as_ref(), LlType::Vector(_, 2..=4) | LlType::Named(_) | LlType::Struct(_))
+            || self.type_contains_pointer(elem)
+            || self.ptr_pointees.get(&(helper.name.clone(), param.to_string())).is_some_and(|p| p != elem.as_ref())
+        {
+            return None;
+        }
+        // The parameter, and the stand-ins an earlier round bound it to when it passed it on.
+        let mut names = vec![param.to_string()];
+        for inst in &helper.blocks[0].typed.as_ref()?.insts {
+            if !inst.uses_any(|name| names.iter().any(|alias| alias == name)) {
+                continue;
+            }
+            match &inst.result {
+                Some(proxy) if inst.opcode == "metal2vulkan.inline_parameter" => names.push(proxy.clone()),
+                _ if inst.gep().as_deref().is_some_and(|step| &step.source_ty == elem.as_ref()) => {}
+                _ => return None,
+            }
+        }
+        if let Some(gep) = gep {
+            return (gep.source_ty == table.ty).then(|| (arg.clone(), names));
+        }
+        // Give element zero the same provenance as an explicit offset.
+        let zero = TypedValue { ty: LlType::Int(64), value: LlValue::Int(0) };
+        let element_zero = TypedValue {
+            ty: arg.ty.clone(),
+            value: LlValue::Gep(Box::new(LlGep {
+                inbounds: true, source_ty: table.ty.clone(), base: arg.clone(), indices: vec![zero; 2],
+            })),
+        };
+        Some((element_zero, names))
+    }
+
     /// Inlines leaf helpers until none is left. A helper that calls other helpers (Geekbench 6's OpenCL compare_intensity
     /// calls the cos/sin/round wrappers) only becomes a leaf once those are spliced into it, and one pass never came
     /// back for it: the call stayed, and a descriptor-backed pointer argument cannot cross a call, so the kernel failed
     /// to translate ("byte cursor cannot cross the call", Feature Matching). Bounded: a call graph is at most this deep
     /// before a round splices nothing.
-    pub(in crate::native) fn inline_ordinary_leaf_helpers(&mut self) -> TypedInlineStats {
+    pub(in crate::native) fn inline_ordinary_leaf_helpers(self: &mut Rc<Self>) -> TypedInlineStats {
         const MAX_ROUNDS: usize = 8;
         let mut total = TypedInlineStats::default();
         let mut site = 0usize;
@@ -358,7 +406,7 @@ impl LlModule {
     }
 
     /// One round; `first_site` continues the previous round's numbering so spliced locals never share a name.
-    fn inline_ordinary_leaf_round(&mut self, first_site: usize) -> (TypedInlineStats, usize) {
+    fn inline_ordinary_leaf_round(self: &mut Rc<Self>, first_site: usize) -> (TypedInlineStats, usize) {
         let Some(entry_name) = self
             .entry_name
             .clone()
@@ -454,11 +502,18 @@ impl LlModule {
                                 }
                                 _ => return None,
                             };
+                            let mut tables = HashSet::default();
                             let arguments = helper
                                 .params
                                 .iter()
                                 .zip(&call.args)
                                 .map(|((parameter, expected_type), argument)| {
+                                    if *expected_type == LlType::Ptr(2) && argument.ty == *expected_type {
+                                        if let Some((table, names)) = self.typed_table_argument(&helper, parameter, argument) {
+                                            tables.extend(names);
+                                            return Some(table);
+                                        }
+                                    }
                                     if &argument.ty == expected_type
                                         && (matches!(argument.value, LlValue::Local(_))
                                             || matches!(argument.value, LlValue::Gep(_))
@@ -484,9 +539,9 @@ impl LlModule {
                                     }
                                 })
                                 .collect::<Option<Vec<_>>>()?;
-                            Some((helper, arguments, call_result))
+                            Some((helper, arguments, call_result, tables))
                         });
-                    let Some((helper, arguments, call_result)) = plan else {
+                    let Some((helper, arguments, call_result, tables)) = plan else {
                         let Some(block) = self.functions[function_index].blocks[block_index]
                             .typed
                             .as_ref()
@@ -568,16 +623,14 @@ impl LlModule {
                         .flatten()
                     }));
                     typed.insts.splice(0..0, parameter_bindings);
-                    for (parameter, _) in &helper.params {
-                        let Some(proxy) = local_rename.get(parameter) else {
-                            continue;
-                        };
-                        if source_raw_buffers.contains(&(helper.name.clone(), parameter.clone())) {
-                            cloned_raw_buffers.push((caller_name.clone(), proxy.clone()));
-                        }
-                        if source_data_buffers.contains(&(helper.name.clone(), parameter.clone())) {
-                            cloned_data_buffers.push((caller_name.clone(), proxy.clone()));
-                        }
+                    // every local, not only the parameters: a parameter spliced in by an earlier round is a local here
+                    for (source, cloned) in [
+                        (&source_raw_buffers, &mut cloned_raw_buffers),
+                        (&source_data_buffers, &mut cloned_data_buffers),
+                    ] {
+                        cloned.extend(source.iter()
+                            .filter(|(function, local)| function == &helper.name && !tables.contains(local))
+                            .filter_map(|(_, local)| Some((caller_name.clone(), local_rename.get(local)?.clone()))));
                     }
 
                     let returned = match (&helper.ret, &typed.ret) {
@@ -610,13 +663,14 @@ impl LlModule {
 
                     let inserted = typed.insts.len();
                     let replacement = typed.insts.clone();
-                    self.functions[function_index].blocks[block_index]
+                    let caller = &mut Rc::make_mut(self).functions[function_index];
+                    caller.blocks[block_index]
                         .typed_mut()
                         .expect("call site came from a typed block")
                         .insts
                         .splice(instruction_index..=instruction_index, replacement);
                     if let Some(result_substitution) = &result_substitution {
-                        for caller_block in &mut self.functions[function_index].blocks {
+                        for caller_block in &mut caller.blocks {
                             if let Some(typed) = caller_block.typed_mut() {
                                 typed.substitute_values(result_substitution);
                             }
@@ -630,33 +684,42 @@ impl LlModule {
                 block_index += 1;
             }
         }
-        for (key, pointee) in cloned_pointees {
-            self.ptr_pointees.entry(key).or_insert(pointee);
+        if stats.splices == 0
+            && cloned_raw_buffers.is_empty()
+            && cloned_data_buffers.is_empty()
+            && cloned_pointer_loads.is_empty()
+            && self.functions.iter().all(|f| reachable.contains(&f.name))
+        {
+            return (stats, site);
         }
-        self.raw_buffer_params.extend(cloned_raw_buffers);
-        self.metadata_data_buffer_params.extend(cloned_data_buffers);
-        self.preinlined_helper_pointer_loads
+        let module = Rc::make_mut(self);
+        for (key, pointee) in cloned_pointees {
+            module.ptr_pointees.entry(key).or_insert(pointee);
+        }
+        module.raw_buffer_params.extend(cloned_raw_buffers);
+        module.metadata_data_buffer_params.extend(cloned_data_buffers);
+        module.preinlined_helper_pointer_loads
             .extend(cloned_pointer_loads);
         stats.helper_instances = processed_helpers.len();
-        let remaining_bodied = self
+        let remaining_bodied = module
             .functions
             .iter()
             .map(|function| function.name.clone())
             .collect::<HashSet<_>>();
-        let remaining_reachable = reachable_functions(self, &entry_name, &remaining_bodied);
-        for function in self.functions.iter().filter(|function| {
+        let remaining_reachable = reachable_functions(module, &entry_name, &remaining_bodied);
+        for function in module.functions.iter().filter(|function| {
             processed_helpers.contains(&function.name)
                 && !remaining_reachable.contains(&function.name)
         }) {
-            self.preinlined_helper_type_capabilities
+            module.preinlined_helper_type_capabilities
                 .extend(function_type_capabilities(
                     function,
-                    &self.types,
-                    &self.ptr_pointees,
-                    &self.raw_buffer_params,
+                    &module.types,
+                    &module.ptr_pointees,
+                    &module.raw_buffer_params,
                 ));
         }
-        self.functions
+        module.functions
             .retain(|function| remaining_reachable.contains(&function.name));
         (stats, site)
     }

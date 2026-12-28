@@ -94,7 +94,7 @@ impl Defs<'_> {
     }
 }
 
-fn is_pure(op: Op) -> bool {
+pub(crate) fn is_pure(op: Op) -> bool {
     matches!(op, Op::IAdd | Op::ISub | Op::IMul | Op::UDiv | Op::SDiv | Op::UMod | Op::SMod | Op::SRem | Op::SNegate | Op::Not
         | Op::ShiftLeftLogical | Op::ShiftRightLogical | Op::ShiftRightArithmetic | Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor
         | Op::UConvert | Op::SConvert | Op::FConvert | Op::ConvertUToF | Op::ConvertSToF | Op::ConvertFToU | Op::ConvertFToS | Op::Bitcast
@@ -108,7 +108,7 @@ fn is_pure(op: Op) -> bool {
 #[derive(Clone, Copy)]
 enum Route { Byte(u32), ByteViaWord(u32), Word }
 
-fn find_or_push(types: &mut Vec<Instruction>, op: Op, operands: Vec<Operand>, fresh: &mut impl FnMut() -> u32) -> u32 {
+pub(crate) fn find_or_push(types: &mut Vec<Instruction>, op: Op, operands: Vec<Operand>, fresh: &mut impl FnMut() -> u32) -> u32 {
     if let Some(n) = types.iter().find(|t| t.class.opcode == op && t.operands == operands).and_then(|t| t.result_id) { return n; }
     let n = fresh();
     types.push(Instruction::new(op, None, Some(n), operands));

@@ -3,7 +3,9 @@ use super::*;
 mod calls;
 mod core_inst;
 mod gep_provenance;
+mod local_access;
 mod memcpy_memset;
+use local_access::LocalAccess;
 mod reinterpret_pointer;
 mod vector_load;
 mod vector_store;
@@ -120,7 +122,7 @@ fn typed_value_u64(value: &TypedValue) -> Option<u64> {
 }
 
 fn is_copy_memory_aggregate(ty: &LlType) -> bool {
-    matches!(ty, LlType::Array(_, _) | LlType::Struct(_))
+    matches!(ty, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_))
 }
 
 fn is_interface_backed_copy_storage(storage: StorageClass) -> bool {
@@ -167,7 +169,7 @@ fn align_reinterpreted_workgroup_type(
 fn aggregate_member0_wraps_source(base: &LlType, source: &LlType) -> bool {
     match base {
         LlType::Array(elem, _) => types_compatible(elem, source),
-        LlType::Struct(fields) => fields
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields
             .first()
             .is_some_and(|field| types_compatible(field, source)),
         _ => false,
@@ -176,7 +178,7 @@ fn aggregate_member0_wraps_source(base: &LlType, source: &LlType) -> bool {
 
 fn aggregate_member0_array_element_wraps_source(base: &LlType, source: &LlType) -> bool {
     match base {
-        LlType::Struct(fields) => fields.first().is_some_and(
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.first().is_some_and(
             |field| matches!(field, LlType::Array(elem, _) if types_compatible(elem, source)),
         ),
         _ => false,
@@ -197,6 +199,13 @@ fn is_i8_array_type(ty: &LlType) -> bool {
     matches!(ty, LlType::Array(elem, _) if elem.as_ref() == &LlType::Int(8))
 }
 
+impl Emitter {
+    fn is_typed_local(&self, ptr: &TypedValue) -> Result<bool, String> {
+        Ok(matches!(ptr.ty, LlType::Ptr(0))
+            && self.pointer_storage_for(&ptr.value, 0)? == StorageClass::Function)
+    }
+}
+
 fn is_scalar_storage_type(ty: &LlType) -> bool {
     matches!(
         ty,
@@ -208,7 +217,7 @@ fn type_contains_pointer(ty: &LlType) -> bool {
     match ty {
         LlType::Ptr(_) => true,
         LlType::Vector(elem, _) | LlType::Array(elem, _) => type_contains_pointer(elem),
-        LlType::Struct(fields) => fields.iter().any(type_contains_pointer),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().any(type_contains_pointer),
         _ => false,
     }
 }

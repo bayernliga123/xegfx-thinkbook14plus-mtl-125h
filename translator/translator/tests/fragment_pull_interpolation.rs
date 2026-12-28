@@ -70,6 +70,8 @@ fn a_value_asked_for_at_an_offset_and_at_the_centroid_is_interpolated_on_the_inp
     );
     assert!(asm.contains("OpCapability InterpolationFunction"), "{asm}");
     assert_eq!(asm.matches("InterpolateAtOffset").count(), 1, "{asm}");
+    // Metal counts from the corner of the pixel, Vulkan from its centre.
+    assert_eq!(asm.matches("OpFSub %v2float").count(), 1, "{asm}");
     assert_eq!(asm.matches("InterpolateAtCentroid").count(), 1, "{asm}");
     assert!(!asm.contains("NoPerspective"), "a perspective input keeps perspective interpolation:\n{asm}");
     spirv_val(&spv);

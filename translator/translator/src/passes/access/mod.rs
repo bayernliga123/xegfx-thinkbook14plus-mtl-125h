@@ -2,6 +2,8 @@ use super::*;
 
 mod access_provenance;
 pub(in crate::passes) use access_provenance::*;
+mod placeholder_guard;
+pub(in crate::passes) use placeholder_guard::*;
 mod private_memory;
 pub(in crate::passes) use private_memory::*;
 mod access_chain;
@@ -887,9 +889,14 @@ mod byte_reinterpret_tests {
 
     #[test]
     fn dynamic_struct_index_vector_reinterpret_replays_scalar_lanes() {
+        check_vector_reinterpret(2, 2);
+        check_vector_reinterpret(3, 4);
+    }
+
+    fn check_vector_reinterpret(lanes: u32, stride: u32) {
         let mut ctx = Ctx::new(Module::new());
         let uint = ctx.ty_uint();
-        let v2uint = ctx.ty_vec_uint(2);
+        let vector = ctx.ty_vec_uint(lanes);
         let runtime = ctx.ty_runtime_array(uint);
         let block = ctx.module.fresh_id();
         ctx.new_globals.push(Instruction::new(
@@ -899,7 +906,7 @@ mod byte_reinterpret_tests {
             vec![Operand::IdRef(runtime)],
         ));
         let ptr_block = ctx.ty_ptr(StorageClass::StorageBuffer, block);
-        let ptr_v2uint = ctx.ty_ptr(StorageClass::StorageBuffer, v2uint);
+        let ptr_vector = ctx.ty_ptr(StorageClass::StorageBuffer, vector);
         let base = storage_buffer_var(&mut ctx, ptr_block);
         let dyn_idx = ctx.module.fresh_id();
         let chain = ctx.module.fresh_id();
@@ -910,13 +917,13 @@ mod byte_reinterpret_tests {
                 Instruction::new(Op::Undef, Some(uint), Some(dyn_idx), vec![]),
                 Instruction::new(
                     Op::InBoundsAccessChain,
-                    Some(ptr_v2uint),
+                    Some(ptr_vector),
                     Some(chain),
                     vec![Operand::IdRef(base), Operand::IdRef(dyn_idx)],
                 ),
                 Instruction::new(
                     Op::Load,
-                    Some(v2uint),
+                    Some(vector),
                     Some(value),
                     vec![Operand::IdRef(chain)],
                 ),
@@ -933,18 +940,18 @@ mod byte_reinterpret_tests {
         let mul = insts
             .iter()
             .find(|inst| inst.class.opcode == Op::IMul)
-            .expect("vector index is scaled by lane count");
+            .expect("vector index is scaled by allocation stride");
         assert_eq!(mul.operands.first(), Some(&Operand::IdRef(dyn_idx)));
-        let Operand::IdRef(two) = mul.operands.get(1).expect("lane multiplier") else {
-            panic!("lane multiplier is not an id")
+        let Operand::IdRef(factor) = mul.operands.get(1).expect("stride multiplier") else {
+            panic!("stride multiplier is not an id")
         };
-        assert_eq!(const_u32(&ctx, *two), Some(2));
+        assert_eq!(const_u32(&ctx, *factor), Some(stride));
 
         let chains: Vec<&Instruction> = insts
             .iter()
             .filter(|inst| inst.class.opcode == Op::InBoundsAccessChain)
             .collect();
-        assert_eq!(chains.len(), 2, "one scalar pointer per vector lane");
+        assert_eq!(chains.len(), lanes as usize, "one scalar pointer per vector lane");
         for chain in &chains {
             assert_eq!(chain.operands.first(), Some(&Operand::IdRef(base)));
             let Operand::IdRef(member0) = chain.operands.get(1).expect("member-0 index") else {
@@ -955,8 +962,8 @@ mod byte_reinterpret_tests {
 
         let rebuilt = find_inst(&ctx, value);
         assert_eq!(rebuilt.class.opcode, Op::CompositeConstruct);
-        assert_eq!(rebuilt.result_type, Some(v2uint));
-        assert_eq!(rebuilt.operands.len(), 2);
+        assert_eq!(rebuilt.result_type, Some(vector));
+        assert_eq!(rebuilt.operands.len(), lanes as usize);
     }
 
     #[test]
@@ -1428,18 +1435,18 @@ mod byte_reinterpret_tests {
         chain_id: Word,
         load_id: Word,
         byte: Word,
-        v4float: Word,
+        vector: Word,
         base_phi: Word,
         index: Word,
         ulong: Word,
     }
 
-    fn build_raw_byte_phi_wide_load(ctx: &mut Ctx) -> RawByteWideFixture {
+    fn build_raw_byte_phi_wide_load(ctx: &mut Ctx, lanes: u32) -> RawByteWideFixture {
         let byte = ty_uint8(ctx);
         let ulong = ctx.ty_ulong();
-        let v4float = ctx.ty_vecf(4);
+        let vector = ctx.ty_vecf(lanes);
         let ptr_byte = ctx.ty_ptr(StorageClass::StorageBuffer, byte);
-        let ptr_v4float = ctx.ty_ptr(StorageClass::StorageBuffer, v4float);
+        let ptr_vector = ctx.ty_ptr(StorageClass::StorageBuffer, vector);
         let left = ctx.module.fresh_id();
         let right = ctx.module.fresh_id();
         let base_phi = ctx.module.fresh_id();
@@ -1467,13 +1474,13 @@ mod byte_reinterpret_tests {
                 Instruction::new(Op::Undef, Some(ulong), Some(index), vec![]),
                 Instruction::new(
                     Op::InBoundsAccessChain,
-                    Some(ptr_v4float),
+                    Some(ptr_vector),
                     Some(chain_id),
                     vec![Operand::IdRef(base_phi), Operand::IdRef(index)],
                 ),
                 Instruction::new(
                     Op::Load,
-                    Some(v4float),
+                    Some(vector),
                     Some(load_id),
                     vec![Operand::IdRef(chain_id)],
                 ),
@@ -1483,7 +1490,7 @@ mod byte_reinterpret_tests {
             chain_id,
             load_id,
             byte,
-            v4float,
+            vector,
             base_phi,
             index,
             ulong,
@@ -1492,8 +1499,13 @@ mod byte_reinterpret_tests {
 
     #[test]
     fn raw_byte_pointer_wide_load_replays_vector_through_phi() {
+        check_raw_byte_vector_load(3);
+        check_raw_byte_vector_load(4);
+    }
+
+    fn check_raw_byte_vector_load(lanes: u32) {
         let mut ctx = Ctx::new(Module::new());
-        let fx = build_raw_byte_phi_wide_load(&mut ctx);
+        let fx = build_raw_byte_phi_wide_load(&mut ctx, lanes);
 
         rewrite_raw_byte_pointer_wide_loads(&mut ctx, 0);
 
@@ -1504,30 +1516,31 @@ mod byte_reinterpret_tests {
         );
         let result = find_inst(&ctx, fx.load_id);
         assert_eq!(result.class.opcode, Op::CompositeConstruct);
-        assert_eq!(result.result_type, Some(fx.v4float));
+        assert_eq!(result.result_type, Some(fx.vector));
         assert_eq!(
             block
                 .iter()
                 .filter(|inst| inst.class.opcode == Op::PtrAccessChain)
                 .count(),
-            16,
-            "four 32-bit lanes replay through sixteen byte pointers"
+            4 * lanes as usize,
+            "one pointer per payload byte"
         );
         assert_eq!(
             block
                 .iter()
                 .filter(|inst| inst.class.opcode == Op::Load && inst.result_type == Some(fx.byte))
                 .count(),
-            16,
-            "one byte load per byte of the float4"
+            4 * lanes as usize,
+            "padding must not be loaded"
         );
         assert!(
             block.iter().any(|inst| {
                 inst.class.opcode == Op::IMul
                     && inst.result_type == Some(fx.ulong)
-                    && inst.operands.contains(&Operand::IdRef(fx.index))
+                    && matches!(inst.operands.as_slice(), [Operand::IdRef(index), Operand::IdRef(factor)]
+                        if *index == fx.index && const_u32(&ctx, *factor) == Some(16))
             }),
-            "the original 64-bit GEP index scales the whole float4"
+            "float3 and float4 both advance by 16 bytes"
         );
         assert!(
             block
@@ -2266,7 +2279,7 @@ mod byte_reinterpret_tests {
     #[test]
     fn raw_byte_pointer_wide_load_is_idempotent() {
         let mut ctx = Ctx::new(Module::new());
-        build_raw_byte_phi_wide_load(&mut ctx);
+        build_raw_byte_phi_wide_load(&mut ctx, 4);
 
         rewrite_raw_byte_pointer_wide_loads(&mut ctx, 0);
         let after_first = ctx.module.functions[0].blocks[0].instructions.clone();
@@ -2277,7 +2290,7 @@ mod byte_reinterpret_tests {
     #[test]
     fn raw_byte_pointer_wide_load_declines_pointer_escape() {
         let mut ctx = Ctx::new(Module::new());
-        let fx = build_raw_byte_phi_wide_load(&mut ctx);
+        let fx = build_raw_byte_phi_wide_load(&mut ctx, 4);
         let pointer_ty = find_inst(&ctx, fx.chain_id)
             .result_type
             .expect("fixture chain has a pointer result type");
@@ -2582,6 +2595,78 @@ mod byte_reinterpret_tests {
             Op::InBoundsAccessChain,
             "a Private-storage scalar chain is not turned into OpPtrAccessChain"
         );
+    }
+
+    #[test]
+    fn selected_pointer_can_step_back_one_element() {
+        let mut ctx = Ctx::new(Module::new());
+        let uint = ctx.ty_uint();
+        let ulong = ctx.ty_ulong();
+        let array = ctx.ty_runtime_array(uint);
+        let ptr_array = ctx.ty_ptr(StorageClass::StorageBuffer, array);
+        let ptr = ctx.ty_ptr(StorageClass::StorageBuffer, uint);
+        let root = storage_buffer_var(&mut ctx, ptr_array);
+        let null = pointer_constant_for_type(&mut ctx, Op::ConstantNull, ptr);
+        let seven = ctx.const_uint(7);
+        let back = ctx.const_int_of(ulong, -1);
+        let boolean = ctx.ty_bool();
+        let cond = ctx.module.fresh_id();
+        let arm = ctx.module.fresh_id();
+        let selected = ctx.module.fresh_id();
+        let result = ctx.module.fresh_id();
+        install_entry(&mut ctx, vec![
+            Instruction::new(Op::Undef, Some(boolean), Some(cond), vec![]),
+            Instruction::new(Op::AccessChain, Some(ptr), Some(arm),
+                vec![Operand::IdRef(root), Operand::IdRef(seven)]),
+            Instruction::new(Op::Select, Some(ptr), Some(selected),
+                vec![Operand::IdRef(cond), Operand::IdRef(arm), Operand::IdRef(null)]),
+            Instruction::new(Op::PtrAccessChain, Some(ptr), Some(result),
+                vec![Operand::IdRef(selected), Operand::IdRef(back)]),
+        ]);
+        compose_derived_access_chains(&mut ctx, 0);
+        let chain = find_inst(&ctx, result);
+        assert_eq!(chain.operands[0], Operand::IdRef(root));
+        let Operand::IdRef(index) = chain.operands[1] else { panic!("expected index") };
+        assert_eq!(const_u32(&ctx, index), Some(6));
+
+        let back32 = ctx.const_uint(u32::MAX);
+        let sum = compose_access_index(&mut ctx, back, back32, &mut Vec::new()).unwrap();
+        assert_eq!(const_i64_value(&ctx, sum), Some((-2i64) as u64));
+        let min = ctx.const_int_of(ulong, i64::MIN);
+        let sum = compose_access_index(&mut ctx, min, back, &mut Vec::new()).unwrap();
+        assert_eq!(const_i64_value(&ctx, sum), Some(i64::MAX as u64));
+    }
+
+    #[test]
+    fn wide_load_after_negative_word_index_uses_word_zero() {
+        for op in [Op::PtrAccessChain, Op::AccessChain] {
+            let mut ctx = Ctx::new(Module::new());
+            let uint = ctx.ty_uint();
+            let ulong = ctx.ty_ulong();
+            let ptr = ctx.ty_ptr(StorageClass::StorageBuffer, uint);
+            let base_ty = if op == Op::PtrAccessChain {
+                decorate_array_stride(&mut ctx, ptr, 4);
+                ptr
+            } else {
+                let array = ctx.ty_runtime_array(uint);
+                decorate_array_stride(&mut ctx, array, 4);
+                ctx.ty_ptr(StorageClass::StorageBuffer, array)
+            };
+            let base = storage_buffer_var(&mut ctx, base_ty);
+            let back = ctx.const_uint(u32::MAX);
+            let chain = ctx.module.fresh_id();
+            let value = ctx.module.fresh_id();
+            install_entry(&mut ctx, vec![
+                Instruction::new(op, Some(ptr), Some(chain),
+                    vec![Operand::IdRef(base), Operand::IdRef(back)]),
+                Instruction::new(Op::Load, Some(ulong), Some(value), vec![Operand::IdRef(chain)]),
+            ]);
+            rewrite_reinterpret_scalar_loads(&mut ctx, 0);
+            let sibling = ctx.module.functions[0].blocks[0].instructions.iter()
+                .find(|i| i.class.opcode == op && i.result_id != Some(chain)).unwrap();
+            let Operand::IdRef(index) = sibling.operands[1] else { panic!("expected index") };
+            assert_eq!(const_u32(&ctx, index), Some(0));
+        }
     }
 
     #[test]

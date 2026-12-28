@@ -1,9 +1,8 @@
 use super::*;
 
 impl LlModule {
-    pub(in crate::native) fn parse(ll: &str) -> Result<Self, String> {
-        let kern = meta::parse_air_kernel_meta(ll);
-        let entry_name = meta::entry_name(ll, "kernel");
+    pub(in crate::native) fn parse(ll: &str) -> Result<Rc<Self>, String> {
+        let (kern, entry_name) = meta::parse_air_kernel_meta_with_entry(ll, false);
         Self::parse_inner(ll, false, kern.as_ref(), entry_name.as_deref())
     }
 
@@ -11,14 +10,13 @@ impl LlModule {
         ll: &str,
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<Rc<Self>, String> {
         Self::parse_inner(ll, false, kern, entry_name)
     }
 
     #[cfg(test)]
-    pub(in crate::native) fn parse_with_primitive_phi_metadata(ll: &str) -> Result<Self, String> {
-        let kern = meta::parse_air_kernel_meta(ll);
-        let entry_name = meta::entry_name(ll, "kernel");
+    pub(in crate::native) fn parse_with_primitive_phi_metadata(ll: &str) -> Result<Rc<Self>, String> {
+        let (kern, entry_name) = meta::parse_air_kernel_meta_with_entry(ll, false);
         Self::parse_inner(ll, true, kern.as_ref(), entry_name.as_deref())
     }
 
@@ -26,7 +24,7 @@ impl LlModule {
         ll: &str,
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<Rc<Self>, String> {
         Self::parse_inner(ll, true, kern, entry_name)
     }
 
@@ -39,19 +37,19 @@ impl LlModule {
         primitive_phi_metadata: bool,
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
-    ) -> Result<Self, String> {
-        if !parse_cache::active() {
-            return Self::parse_inner_uncached(ll, primitive_phi_metadata, kern, entry_name);
+    ) -> Result<Rc<Self>, String> {
+        if !parse_cache::is_active() {
+            return Self::parse_inner_uncached(ll, primitive_phi_metadata, kern, entry_name).map(Rc::new);
         }
         // KernMeta has no equality; its debug text is the key. A map inside it may print in another order for an equal
         // value, which only misses the cache.
         let kern_key = kern.map(|k| format!("{k:?}"));
         if let Some(module) = parse_cache::get(ll, primitive_phi_metadata, kern_key.as_deref(), entry_name) {
-            return Ok(module);
+            return module;
         }
-        let module = Self::parse_inner_uncached(ll, primitive_phi_metadata, kern, entry_name)?;
+        let module = Self::parse_inner_uncached(ll, primitive_phi_metadata, kern, entry_name).map(Rc::new);
         parse_cache::put(ll, primitive_phi_metadata, kern_key, entry_name, &module);
-        Ok(module)
+        module
     }
 
     pub(super) fn parse_inner_uncached(
@@ -61,93 +59,126 @@ impl LlModule {
         entry_name: Option<&str>,
     ) -> Result<Self, String> {
         let mut types = HashMap::default();
-        let mut loop_metadata: HashMap<String, String> = HashMap::default();
-        let mut compile_option_ids: HashSet<String> = HashSet::default();
-        let mut fast_math_meta_ids: HashSet<String> = HashSet::default();
-        for raw_line in ll.lines() {
-            let line = strip_comment(raw_line).trim();
-            if let Some((lhs, rhs)) = line.split_once(" = ") {
-                if lhs.trim() == "!air.compile_options" {
+        let mut loop_metadata = HashMap::default();
+        let mut compile_option_ids: HashSet<&str> = HashSet::default();
+        let mut fast_math_meta_ids: HashSet<&str> = HashSet::default();
+        let mut lines = Vec::new();
+        let mut layout_line = None;
+        let mut has_dimensions = false;
+        // Keep the raw slices for switch rewriting and diagnostics. Aliases can follow their uses.
+        for raw in ll.lines() {
+            lines.push(raw);
+            let line = raw.trim_start();
+            if line.starts_with('!') {
+                has_dimensions |= line.starts_with("!apv.imageblock_dimensions = !{!");
+                let line = strip_comment(line).trim_end();
+                let Some((id, rhs)) = line.split_once(" = ") else { continue };
+                let id = id.trim_end();
+                if id == "!air.compile_options" {
                     if let Some((_, list)) = rhs.split_once("!{") {
-                        let list = list.trim_end_matches('}');
-                        for item in list.split(',') {
-                            let item = item.trim();
-                            if item.starts_with('!') {
-                                compile_option_ids.insert(item.to_string());
+                        compile_option_ids.extend(list.trim_end_matches('}').split(',')
+                            .map(str::trim).filter(|item| item.starts_with('!')));
+                    }
+                    continue;
+                }
+                let node = rhs.trim();
+                let body = node.strip_prefix("distinct ").unwrap_or(node);
+                if body == "!{!\"air.compile.fast_math_enable\"}" {
+                    fast_math_meta_ids.insert(id);
+                }
+                if line.contains("\"llvm.loop.") || line.contains(" = distinct !{") {
+                    loop_metadata.insert(id, node);
+                }
+            } else if line.starts_with('%') {
+                if let Some((name, body)) = strip_comment(line).trim_end().split_once(" = type ") {
+                    let body = body.trim();
+                    if body != "opaque" {
+                        types.insert(name.trim_end().to_string(), parse_type(body)?);
+                    }
+                }
+            } else if layout_line.is_none() && line.starts_with("target datalayout") {
+                layout_line = Some(line);
+            }
+        }
+        crate::layout::check_type_expansion(&types)?;
+        // LLVM gives a union the type of one member. A vector of three there has room for a fourth lane that another
+        // member can own: give the union that lane, or a copy of it loses those bytes. A union that is also built or
+        // taken apart as a value keeps its type, which the values' types have to match.
+        for (name, ty) in &mut types {
+            if name.trim_start_matches(['%', '"']).starts_with("union.") {
+                if let LlType::Struct(fields) = ty {
+                    for field in fields {
+                        if let LlType::Vector(_, lanes @ 3) = field {
+                            let value = format!("value {name} ");
+                            if !lines.iter().any(|line| line.contains(&value)) {
+                                *lanes = 4;
                             }
                         }
                     }
-                    continue;
                 }
-            }
-            if line.starts_with('!') {
-                if let Some((id, node)) = line.split_once(" = ") {
-                    let id = id.trim();
-                    let node = node.trim();
-                    let body = node.strip_prefix("distinct ").unwrap_or(node);
-                    if body == "!{!\"air.compile.fast_math_enable\"}" {
-                        fast_math_meta_ids.insert(id.to_string());
-                    }
-                    if line.contains("\"llvm.loop.") || line.contains(" = distinct !{") {
-                        loop_metadata.insert(id.to_string(), node.to_string());
-                    }
-                }
-                continue;
-            }
-            if line.starts_with('%') && line.contains(" = type ") {
-                let (name, body) = line
-                    .split_once(" = type ")
-                    .ok_or_else(|| format!("native emitter: malformed type alias: {line}"))?;
-                if body.trim() == "opaque" {
-                    continue;
-                }
-                types.insert(name.trim().to_string(), parse_type(body.trim())?);
             }
         }
         let air_fast_math_enable = compile_option_ids
             .iter()
-            .any(|id| fast_math_meta_ids.contains(id));
+            .any(|id| fast_math_meta_ids.contains(*id));
         let mut functions = Vec::new();
         let mut declarations = Vec::new();
         let mut globals = Vec::new();
-        let mut lines = ll.lines();
-        while let Some(raw_line) = lines.next() {
-            let line = strip_comment(raw_line).trim();
-            if line.starts_with('%') && line.contains(" = type ") {
+        let mut remaining = lines.as_slice();
+        while let Some((&raw_line, rest)) = remaining.split_first() {
+            remaining = rest;
+            let raw = raw_line.trim_start();
+            if !raw.starts_with('d') && !raw.starts_with('@') {
                 continue;
             }
+            let line = strip_comment(raw).trim_end();
             if line.starts_with("define ") {
                 let mut func = parse_function_header(line)?;
-                let mut body = Vec::new();
-                let mut terminated = false;
-                for body_line in lines.by_ref() {
-                    if strip_comment(body_line).trim() == "}" {
-                        terminated = true;
-                        break;
-                    }
-                    body.push(body_line);
-                }
-                if !terminated {
+                let mut has_switch = false;
+                let Some(end) = remaining.iter().position(|raw| {
+                    let line = raw.trim_start();
+                    has_switch |= line.starts_with("switch ");
+                    line.starts_with('}') && strip_comment(line).trim_end() == "}"
+                }) else {
                     return Err(format!(
                         "native emitter: unterminated function {}",
                         func.name
                     ));
-                }
+                };
+                let body = &remaining[..end];
+                remaining = &remaining[end + 1..];
                 let entry = crate::native::cfg::implicit_entry_block_name(&func);
-                let entry_label = entry.clone();
-                let threaded = thread_switch_fanin(&body, &entry_label);
-                let body: Vec<&str> = match &threaded {
-                    Some(lines) => lines.iter().map(String::as_str).collect(),
-                    None => body,
+                let threaded = if has_switch {
+                    thread_switch_fanin(body, &entry)
+                } else {
+                    None
+                };
+                let rewritten;
+                let body = if let Some(lines) = &threaded {
+                    rewritten = lines.iter().map(String::as_str).collect::<Vec<_>>();
+                    &rewritten[..]
+                } else {
+                    body
+                };
+                let spelled;
+                let respelled;
+                let body = if let Some(lines) = crate::native::tir::spell_pointer_member_steps(body, &types) {
+                    spelled = lines;
+                    respelled = spelled.iter().map(String::as_str).collect::<Vec<_>>();
+                    &respelled[..]
+                } else {
+                    body
                 };
                 func.blocks = crate::native::cfg::split_source_body_blocks(
-                    &body,
-                    entry,
+                    body,
+                    &entry,
                     &types,
                     air_fast_math_enable,
                 )?;
                 func.loop_controls =
-                    source_loop_controls(&body, &entry_label, &func.blocks, &loop_metadata);
+                    source_loop_controls(body, &entry, &func.blocks, &loop_metadata);
+                crate::native::tir::fold_self_phis(&mut func);
+                crate::native::tir::forward_stack_reloads(&mut func, &types);
                 functions.push(func);
                 continue;
             }
@@ -180,7 +211,21 @@ impl LlModule {
             infer_metadata_primitive_buffer_pointees(kern, entry_name, &functions);
         let metadata_fc_buffer_locations =
             infer_metadata_fc_buffer_locations(kern, entry_name, &functions);
-        let imageblock_dimensions = infer_apv_imageblock_dimensions(ll);
+        let metadata_disabled_buffer_params = kern
+            .zip(functions.iter().find(|function| Some(function.name.as_str()) == entry_name))
+            .into_iter()
+            .flat_map(|(kern, entry)| {
+                kern.disabled_buffer_params.iter().filter_map(|index| {
+                    let (name, _) = entry.params.get(*index as usize)?;
+                    Some((entry.name.clone(), name.clone()))
+                })
+            })
+            .collect();
+        let imageblock_dimensions = if has_dimensions {
+            infer_apv_imageblock_dimensions(ll)
+        } else {
+            None
+        };
         let cross_coordinate_imageblock =
             infer_cross_coordinate_imageblock(&functions, &entry_functions);
         let imageblock_threads_per_threadgroup_param = kern
@@ -255,12 +300,12 @@ impl LlModule {
             }
         }
         let mut module = Self {
-            air_data_layout: crate::layout::AirDataLayout::from_ir(ll)?,
+            air_data_layout: crate::layout::AirDataLayout::from_ir(layout_line.unwrap_or(""))?,
             types,
             functions,
             declarations,
             globals,
-            static_init_globals: meta::static_init_foldable_global_values(ll),
+            static_init_globals: imageblock_statics,
             entry_name: entry_name.map(str::to_string),
             preinlined_static_initializers: HashSet::default(),
             preinlined_helper_pointer_loads: HashSet::default(),
@@ -280,40 +325,314 @@ impl LlModule {
             metadata_byte_buffer_params,
             metadata_data_buffer_params,
             has_kernel_metadata: kern.is_some(),
+            fragment: kern.is_none() && ll.contains("!air.fragment = "),
             metadata_primitive_buffer_pointees,
             metadata_fc_buffer_locations,
+            metadata_disabled_buffer_params,
             raw_buffer_params: HashSet::default(),
             byte_addressed_raw_params: HashSet::default(),
+            byte_storage_roots: HashSet::default(),
+            packed_roots: HashSet::default(),
             call_connected_raw_params: HashSet::default(),
             param_connected_raw_params: HashSet::default(),
         };
+        module.normalize_packed_structs();
+        module.split_member_copies();
+        module.name_first_elements_in_phis();
+        module.name_walked_rows();
         module.infer_metadata_buffer_pointees(kern, entry_name);
         module.infer_pointer_pointees();
         if primitive_phi_metadata {
             module.infer_metadata_primitive_buffer_pointees(kern, entry_name);
         }
         module.infer_local_alloca_pointees();
+        module.infer_byte_storage_roots(kern, entry_name);
         module.infer_raw_buffer_params();
         module.infer_call_connected_raw_buffer_params();
         module.propagate_raw_buffer_params();
         module.propagate_data_buffer_params();
         Ok(module)
     }
+
+    fn normalize_packed_structs(&mut self) {
+        let mut has_packed = self.types.values().any(type_has_packed_struct);
+        if !has_packed {
+            self.visit_module_types_mut(&mut |ty| {
+                if type_has_packed_struct(ty) {
+                    has_packed = true;
+                }
+            });
+        }
+        if !has_packed {
+            return;
+        }
+
+        let original_types = self.types.clone();
+        let data_layout = self.air_data_layout.clone();
+        let data_layout_ref = data_layout.as_ref();
+
+        let mut normalized_types = original_types.clone();
+        for _ in 0..=normalized_types.len() {
+            let mut changed = false;
+            for (name, orig_ty) in &original_types {
+                let cand = normalize_type_candidate(
+                    orig_ty,
+                    &original_types,
+                    &normalized_types,
+                    data_layout_ref,
+                );
+                if normalized_types.get(name) != Some(&cand) {
+                    normalized_types.insert(name.clone(), cand);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut literal_types = Vec::new();
+        self.visit_module_types_mut(&mut |ty| {
+            if matches!(
+                ty,
+                LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _)
+            ) {
+                literal_types.push(ty.clone());
+            }
+        });
+
+        loop {
+            let mut to_revert: HashSet<String> = HashSet::default();
+            for (name, orig_ty) in &original_types {
+                let cand_ty = &normalized_types[name];
+                if !layout_matches(
+                    orig_ty,
+                    cand_ty,
+                    &original_types,
+                    &normalized_types,
+                    data_layout_ref,
+                ) {
+                    collect_named_types(orig_ty, &original_types, &mut to_revert, 0);
+                }
+            }
+            for lit_ty in &literal_types {
+                if !layout_matches(
+                    lit_ty,
+                    lit_ty,
+                    &original_types,
+                    &normalized_types,
+                    data_layout_ref,
+                ) {
+                    collect_named_types(lit_ty, &original_types, &mut to_revert, 0);
+                }
+            }
+            let mut reverted_any = false;
+            for name in to_revert {
+                if let Some(orig_ty) = original_types.get(&name) {
+                    if normalized_types.get(&name) != Some(orig_ty) {
+                        normalized_types.insert(name, orig_ty.clone());
+                        reverted_any = true;
+                    }
+                }
+            }
+            if !reverted_any {
+                break;
+            }
+        }
+
+        self.types = normalized_types;
+        let final_types = self.types.clone();
+        self.visit_module_types_mut(&mut |ty| {
+            if type_has_packed_struct(ty) {
+                *ty = normalize_type_candidate(ty, &original_types, &final_types, data_layout_ref);
+            }
+        });
+    }
+
+    fn visit_module_types_mut(&mut self, rewrite: &mut impl FnMut(&mut LlType)) {
+        for global in &mut self.globals {
+            rewrite(&mut global.ty);
+            if let Some(init) = &mut global.initializer {
+                crate::native::tir::rewrite_typed_value_types(init, rewrite);
+            }
+        }
+        for decl in &mut self.declarations {
+            rewrite(&mut decl.ret);
+            for param in &mut decl.params {
+                rewrite(param);
+            }
+        }
+        for func in &mut self.functions {
+            rewrite(&mut func.ret);
+            for (_, param_ty) in &mut func.params {
+                rewrite(param_ty);
+            }
+            for pointee in &mut func.byval_param_pointees {
+                if let Some(ty) = pointee {
+                    rewrite(ty);
+                }
+            }
+            for block in &mut func.blocks {
+                if let Some(typed) = block.typed_mut() {
+                    for inst in &mut typed.insts {
+                        inst.rewrite_types(rewrite);
+                    }
+                    if let crate::native::tir::RetEmit::Value(value) = &mut typed.ret {
+                        crate::native::tir::rewrite_typed_value_types(value, rewrite);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn type_has_packed_struct(ty: &LlType) -> bool {
+    match ty {
+        LlType::PackedStruct(_) => true,
+        LlType::Struct(fields) => fields.iter().any(type_has_packed_struct),
+        LlType::Array(elem, _) | LlType::Vector(elem, _) => type_has_packed_struct(elem),
+        _ => false,
+    }
+}
+
+fn collect_named_types(
+    ty: &LlType,
+    types: &HashMap<String, LlType>,
+    out: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    match ty {
+        LlType::Named(name) => {
+            if out.insert(name.clone()) {
+                if let Some(def) = types.get(name) {
+                    collect_named_types(def, types, out, depth + 1);
+                }
+            }
+        }
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+            for field in fields {
+                collect_named_types(field, types, out, depth + 1);
+            }
+        }
+        LlType::Array(elem, _) | LlType::Vector(elem, _) => {
+            collect_named_types(elem, types, out, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+fn layout_matches(
+    orig_ty: &LlType,
+    cand_ty: &LlType,
+    orig_types: &HashMap<String, LlType>,
+    cand_types: &HashMap<String, LlType>,
+    data_layout: Option<&crate::layout::AirDataLayout>,
+) -> bool {
+    match (orig_ty, cand_ty) {
+        (
+            LlType::Struct(orig_fields) | LlType::PackedStruct(orig_fields),
+            LlType::Struct(cand_fields) | LlType::PackedStruct(cand_fields),
+        ) => {
+            let orig_packed = matches!(orig_ty, LlType::PackedStruct(_));
+            let cand_packed = matches!(cand_ty, LlType::PackedStruct(_));
+            let Some((orig_offsets, orig_size, _)) =
+                crate::layout::struct_layout_in(orig_fields, orig_packed, orig_types, data_layout, 0)
+            else {
+                return false;
+            };
+            let Some((cand_offsets, cand_size, _)) =
+                crate::layout::struct_layout_in(cand_fields, cand_packed, cand_types, data_layout, 0)
+            else {
+                return false;
+            };
+            orig_offsets == cand_offsets && orig_size == cand_size
+        }
+        (LlType::Array(orig_elem, orig_len), LlType::Array(cand_elem, cand_len)) => {
+            if orig_len != cand_len {
+                return false;
+            }
+            let Some((orig_size, orig_align)) =
+                crate::layout::type_size_align_in(orig_elem, orig_types, data_layout, 0)
+            else {
+                return false;
+            };
+            let Some((cand_size, cand_align)) =
+                crate::layout::type_size_align_in(cand_elem, cand_types, data_layout, 0)
+            else {
+                return false;
+            };
+            round_up_u64(orig_size, orig_align) == round_up_u64(cand_size, cand_align)
+        }
+        _ => true,
+    }
+}
+
+fn normalize_type_candidate(
+    orig_ty: &LlType,
+    original_types: &HashMap<String, LlType>,
+    cand_types: &HashMap<String, LlType>,
+    data_layout: Option<&crate::layout::AirDataLayout>,
+) -> LlType {
+    match orig_ty {
+        LlType::Array(elem, len) => {
+            let norm_elem =
+                normalize_type_candidate(elem, original_types, cand_types, data_layout);
+            let cand = LlType::Array(Box::new(norm_elem), *len);
+            if layout_matches(orig_ty, &cand, original_types, cand_types, data_layout) {
+                cand
+            } else {
+                orig_ty.clone()
+            }
+        }
+        LlType::Vector(elem, lanes) => {
+            let norm_elem =
+                normalize_type_candidate(elem, original_types, cand_types, data_layout);
+            LlType::Vector(Box::new(norm_elem), *lanes)
+        }
+        LlType::Struct(fields) => {
+            let norm_fields: Vec<LlType> = fields
+                .iter()
+                .map(|f| normalize_type_candidate(f, original_types, cand_types, data_layout))
+                .collect();
+            let cand = LlType::Struct(norm_fields);
+            if layout_matches(orig_ty, &cand, original_types, cand_types, data_layout) {
+                cand
+            } else {
+                orig_ty.clone()
+            }
+        }
+        LlType::PackedStruct(fields) => {
+            let norm_fields: Vec<LlType> = fields
+                .iter()
+                .map(|f| normalize_type_candidate(f, original_types, cand_types, data_layout))
+                .collect();
+            let as_struct = LlType::Struct(norm_fields.clone());
+            if layout_matches(orig_ty, &as_struct, original_types, cand_types, data_layout) {
+                as_struct
+            } else {
+                let as_packed = LlType::PackedStruct(norm_fields);
+                if layout_matches(orig_ty, &as_packed, original_types, cand_types, data_layout) {
+                    as_packed
+                } else {
+                    orig_ty.clone()
+                }
+            }
+        }
+        _ => orig_ty.clone(),
+    }
 }
 
 fn thread_switch_fanin(body: &[&str], entry_label: &str) -> Option<Vec<String>> {
-    let mut lines: Vec<String> = body.iter().map(|line| line.to_string()).collect();
-    let mut threaded = 0usize;
-    while threaded < 64 {
-        match thread_one_switch_fanin(&lines, entry_label, threaded) {
-            Some(next) => {
-                lines = next;
-                threaded += 1;
-            }
-            None => break,
-        }
+    let mut lines = thread_one_switch_fanin(body, entry_label, 0)?;
+    for k in 1..64 {
+        let text = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        let Some(next) = thread_one_switch_fanin(&text, entry_label, k) else { break };
+        lines = next;
     }
-    (threaded > 0).then_some(lines)
+    Some(lines)
 }
 
 struct SourceBlock {
@@ -323,7 +642,7 @@ struct SourceBlock {
     has_label_line: bool,
 }
 
-fn source_blocks(lines: &[String], entry_label: &str) -> Vec<SourceBlock> {
+fn source_blocks(lines: &[&str], entry_label: &str) -> Vec<SourceBlock> {
     let mut blocks = Vec::new();
     let mut current = SourceBlock {
         label: entry_label.to_string(),
@@ -348,10 +667,10 @@ fn source_blocks(lines: &[String], entry_label: &str) -> Vec<SourceBlock> {
     blocks
 }
 
-fn source_block_instructions(lines: &[String], block: &SourceBlock) -> Vec<usize> {
+fn source_block_instructions(lines: &[&str], block: &SourceBlock) -> Vec<usize> {
     (block.start..block.end)
         .filter(|&i| {
-            !strip_comment(&lines[i]).trim().is_empty()
+            !strip_comment(lines[i]).trim().is_empty()
                 && !(block.has_label_line && i == block.start)
         })
         .collect()
@@ -497,8 +816,7 @@ fn parse_fanin_switch(joined: &str) -> Option<(Vec<i128>, String, String, String
     })
 }
 
-fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Option<Vec<String>> {
-    let text: Vec<&str> = lines.iter().map(String::as_str).collect();
+fn thread_one_switch_fanin(lines: &[&str], entry_label: &str, k: usize) -> Option<Vec<String>> {
     let blocks = source_blocks(lines, entry_label);
     let index: HashMap<&str, usize> = blocks
         .iter()
@@ -513,7 +831,7 @@ fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Opt
         .iter()
         .map(|ins| {
             ins.iter()
-                .flat_map(|&i| label_operands(strip_comment(&lines[i])))
+                .flat_map(|&i| label_operands(strip_comment(lines[i])))
                 .collect()
         })
         .collect();
@@ -524,15 +842,15 @@ fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Opt
         let ins = &insts[si];
         let Some(first_other) = ins
             .iter()
-            .position(|&i| phi_result_name(&lines[i]).is_none())
+            .position(|&i| phi_result_name(lines[i]).is_none())
         else {
             continue;
         };
         let sw_at = ins[first_other];
-        if !strip_comment(&lines[sw_at]).trim().starts_with("switch ") {
+        if !strip_comment(lines[sw_at]).trim().starts_with("switch ") {
             continue;
         }
-        let Ok((joined, next)) = crate::native::parse::collect_switch(&text, sw_at) else {
+        let Ok((joined, next)) = crate::native::parse::collect_switch(lines, sw_at) else {
             continue;
         };
         if ins.iter().any(|&i| i >= next) {
@@ -551,11 +869,11 @@ fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Opt
         let phis = &ins[..first_other];
         let Some(&sel_at) = phis
             .iter()
-            .find(|&&i| phi_result_name(&lines[i]) == Some(selector.as_str()))
+            .find(|&&i| phi_result_name(lines[i]) == Some(selector.as_str()))
         else {
             continue;
         };
-        let Some((_, sel_entries, _)) = phi_parts(&lines[sel_at]) else {
+        let Some((_, sel_entries, _)) = phi_parts(lines[sel_at]) else {
             continue;
         };
         let (mut to_target, mut to_default): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -577,14 +895,14 @@ fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Opt
         }
         if (0..lines.len())
             .filter(|&i| i < s.start || i >= s.end)
-            .any(|i| !token_positions(strip_comment(&lines[i]), &selector).is_empty())
+            .any(|i| !token_positions(strip_comment(lines[i]), &selector).is_empty())
         {
             continue;
         }
         let sd = format!("%metal2vulkan.swthread.{k}");
         let mut others = Vec::new();
         for &i in phis.iter().filter(|&&i| i != sel_at) {
-            let (Some(name), Some(parts)) = (phi_result_name(&lines[i]), phi_parts(&lines[i]))
+            let (Some(name), Some(parts)) = (phi_result_name(lines[i]), phi_parts(lines[i]))
             else {
                 continue 'blocks;
             };
@@ -604,7 +922,7 @@ fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Opt
                     .filter_map(|label| index.get(label.as_str()).copied()),
             );
         }
-        let mut out: Vec<String> = lines.to_vec();
+        let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
         let names_any = |line: &str| {
             others
                 .iter()
@@ -612,7 +930,7 @@ fn thread_one_switch_fanin(lines: &[String], entry_label: &str, k: usize) -> Opt
         };
         for b in (0..blocks.len()).filter(|&b| reach[b]) {
             for &i in &insts[b] {
-                let line = strip_comment(&lines[i]);
+                let line = strip_comment(lines[i]);
                 if b == di && phi_result_name(line).is_some() {
                     let Some((head, mut entries, tail)) = phi_parts(line) else {
                         continue 'blocks;
@@ -721,7 +1039,7 @@ fn source_loop_controls(
     body: &[&str],
     entry_label: &str,
     blocks: &[crate::native::cfg::BodyBlock],
-    loop_metadata: &HashMap<String, String>,
+    loop_metadata: &HashMap<&str, &str>,
 ) -> HashMap<String, (spirv::LoopControl, Option<u32>)> {
     let mut controls = HashMap::default();
     if loop_metadata.is_empty() {
@@ -767,7 +1085,7 @@ fn source_loop_controls(
 
 fn unroll_hint(
     id: &str,
-    loop_metadata: &HashMap<String, String>,
+    loop_metadata: &HashMap<&str, &str>,
 ) -> Option<(spirv::LoopControl, Option<u32>)> {
     let node = loop_metadata.get(id)?;
     let inner = node.split_once('{')?.1.rsplit_once('}')?.0;
@@ -803,6 +1121,61 @@ fn unroll_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undefined_symbols_are_linked_and_their_list_is_not_a_shader_global() {
+        let entry = r#"@air.dyld_flat_table = hidden global [1 x ptr] [ptr @_Z4stepj], section "air.dyld_flat_table"
+@llvm.used = appending global [1 x ptr] [ptr @air.dyld_flat_table], section "llvm.metadata"
+define i32 @run(i32 %x) {
+  %y = tail call i32 @_Z4stepj(i32 noundef %x)
+  ret i32 %y
+}
+declare i32 @_Z4stepj(i32 noundef) local_unnamed_addr
+"#;
+        assert!(crate::linked_functions::visible_function_reference_symbols(entry).unwrap() == ["step"]);
+        assert!(LlModule::parse(entry).unwrap().globals.is_empty());
+        let linkage = crate::linked_functions::LinkedFunctionLinkage {
+            visible_references: vec![crate::linked_functions::LinkedFunctionReference {
+                symbol: "step".into(),
+                module_ll: "define i32 @step(i32 %x) {\n  ret i32 %x\n}\n".into(),
+            }],
+            ..Default::default()
+        };
+        let ll = crate::linked_functions::specialize_visible_function_references(entry, &linkage)
+            .unwrap();
+        assert!(ll.contains("call i32 @step("), "{ll}");
+        assert!(!ll.contains("declare i32 @step("), "{ll}");
+        let parsed = LlModule::parse(&ll).unwrap();
+        assert!(parsed.functions.iter().any(|f| f.name == "step"));
+        assert!(parsed.globals.is_empty());
+        let bad = entry.replace("@_Z4stepj(i32 noundef) local", "@_Z4stepj(float) local");
+        let err = crate::linked_functions::specialize_visible_function_references(&bad, &linkage)
+            .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn source_blocks_keep_comments_out_of_labels_and_instructions() {
+        let lines = [
+            "  entry: ; first",
+            "  ; ignored:",
+            "  %sum = add i24 1, 2, !dbg !7 ; extra",
+            "  switch i24 %sum, label %end [",
+            "    i24 3, label %end ] ; done",
+            "  end:",
+            "  ret void  ",
+        ];
+        let blocks = crate::native::cfg::split_source_body_blocks(
+            &lines, "%0", &HashMap::default(), false,
+        ).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].name, "%entry");
+        let entry = blocks[0].typed.as_ref().unwrap();
+        assert_eq!(entry.insts.len(), 1);
+        assert_eq!(entry.insts[0].result_ty, Some(LlType::Int(24)));
+        assert_eq!(entry.switch.as_ref().unwrap().cases.len(), 1);
+        assert_eq!(blocks[1].name, "%end");
+    }
 
     #[test]
     fn threaded_stage_meta_preserves_kernel_inference() {

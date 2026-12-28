@@ -12,6 +12,13 @@ pub enum Link {
     Indirect,
 }
 
+/// The user semantic of the flat vertex output that carries a written `[[primitive_id]]`. A vertex stage has no such
+/// built-in, so the driver moves the PrimitiveId input of the fragment stage to the location of this output. The dot
+/// keeps it apart from every name that a Metal program can use.
+const PRIMITIVE_ID_SEMANTIC: &str = "user(m2v.primitive_id)";
+/// Locations between two stages (Vulkan guarantees 128 components, Mesa has no more slots).
+const MAX_VARYINGS: usize = 32;
+
 pub fn record_stride(payload_len: u32) -> u32 {
     16 + ((payload_len + 15) & !15)
 }
@@ -25,6 +32,8 @@ pub struct MeshLayout {
     pub ps: u32,
     pub idx_off: u32,
     pub block: u32,
+    pub cap: u32,
+    pub writes_primitive_id: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,12 +44,28 @@ pub struct LoweredMesh {
     pub tr: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy, PartialEq)]
+enum Output {
+    Varying(u32),
+    PointSize,
+    ClipDistance,
+    Viewport,
+    Layer,
+    PrimitiveId,
+    Culled,
+}
+
+impl Output {
+    fn has_default(self) -> bool {
+        !matches!(self, Output::Varying(_) | Output::PrimitiveId)
+    }
+}
+
 struct Attr {
-    generated: String,
-    type_name: String,
-    arg_name: String,
-    slot: u32,
+    kind: Output,
+    offset: u32,
+    ty: String,
+    md: String,
 }
 
 fn node_lines(ll: &str) -> BTreeMap<u32, String> {
@@ -377,6 +402,7 @@ pub fn lower_mesh_linked(
         .ok_or("mesh lowering: entry node has no argument list")?;
     let args: Vec<u32> = refs(&nodes[&arg_list]);
     let mut mesh_arg = None;
+    let mut tid = None;
     let mut held: [Option<(u32, usize, String)>; 2] = [None, None];
     let mut payload: Option<(u32, usize)> = None;
     for a in &args {
@@ -388,11 +414,12 @@ pub fn lower_mesh_linked(
                 Link::Indirect => return Err("mesh lowering: a mesh function with a [[payload]] cannot be drawn without its object stage".into()),
             }
         }
-        if linked
+        // an indirect draw dispatches the mesh grid itself; behind an object stage the dispatch is one row per object
+        if link == Link::Object
             && (b.contains("!\"air.thread_position_in_grid\"")
                 || b.contains("!\"air.threads_per_grid\""))
         {
-            return Err(format!("mesh lowering: [[thread_position_in_grid]] / [[threads_per_grid]] in a mesh stage behind an object stage or an indirect draw is not lowered ({entry})"));
+            return Err(format!("mesh lowering: [[thread_position_in_grid]] / [[threads_per_grid]] in a mesh stage behind an object stage is not lowered ({entry})"));
         }
         if b.contains("!\"air.buffer\"") && b.contains("!\"air.location_index\"") {
             let loc = b
@@ -400,7 +427,7 @@ pub fn lower_mesh_linked(
                 .nth(1)
                 .and_then(|r| r.split(',').next())
                 .and_then(|n| n.trim().parse::<u32>().ok());
-            if loc == Some(MESH_OUT_BUFFER) || (linked && loc == Some(PAYLOAD_BUFFER)) {
+            if loc == Some(MESH_OUT_BUFFER) || (link == Link::Object && loc == Some(PAYLOAD_BUFFER)) {
                 return Err(format!(
                     "mesh lowering: the mesh function binds buffer {}, which the lowering owns",
                     loc.unwrap()
@@ -429,6 +456,9 @@ pub fn lower_mesh_linked(
                     tn,
                 ));
             }
+        }
+        if b.contains("!\"air.thread_index_in_threadgroup\"") {
+            tid = first_int(b);
         }
         if b.contains("!\"air.mesh\"") {
             mesh_arg = Some((
@@ -467,62 +497,97 @@ pub fn lower_mesh_linked(
     } else {
         return Err(format!("mesh lowering: unknown topology in {tbody}"));
     };
-    let mut vattrs = Vec::new();
-    let mut have_pos = false;
-    for r in refs(&nodes[&vlist]) {
-        let b = &nodes[&r];
-        if b.starts_with("!{!\"air.position\"") {
-            have_pos = true;
-        } else if b.starts_with("!{!\"air.mesh_vertex_data\"") {
-            vattrs.push(Attr {
-                slot: first_int(b).ok_or("mesh lowering: vertex attribute without slot")?,
-                generated: b
-                    .split("!\"generated(")
-                    .nth(1)
-                    .map(|r| format!("generated({}", &r[..r.find('"').unwrap_or(0)]))
-                    .ok_or("mesh lowering: vertex attribute without generated name")?,
-                type_name: quoted_after(b, "air.arg_type_name")
-                    .ok_or("mesh lowering: vertex attribute without type")?
-                    .to_string(),
-                arg_name: quoted_after(b, "air.arg_name")
-                    .unwrap_or("attr")
-                    .to_string(),
+    let mut position = None;
+    let mut clip_count = 0;
+    let mut has_primitive_id = false;
+    let writes_primitive_id = ll
+        .lines()
+        .any(|l| l.contains("call ") && l.contains("@air.set_primitive_id_mesh("));
+    let (mut vattrs, mut pattrs) = (Vec::new(), Vec::new());
+    let (mut vs, mut ps) = (16u32, 0u32);
+    for (vertex, list, attrs, stride) in [
+        (true, vlist, &mut vattrs, &mut vs),
+        (false, plist, &mut pattrs, &mut ps),
+    ] {
+        for r in refs(&nodes[&list]) {
+            let b = &nodes[&r];
+            let role = b.split('"').nth(1).unwrap_or("");
+            let mut md = b.clone();
+            let (kind, ty, size) = match (vertex, role) {
+                (true, "air.position") => {
+                    position = Some(b);
+                    continue;
+                }
+                (true, "air.point_size") => (Output::PointSize, "float".into(), 4),
+                (true, "air.clip_distance") => {
+                    clip_count = b
+                        .split_once("!\"air.clip_distance_array_size\"")
+                        .and_then(|(_, tail)| first_int(tail))
+                        .filter(|n| *n > 0 && *n <= 8)
+                        .ok_or("mesh lowering: invalid clip distance array size")?;
+                    (Output::ClipDistance, format!("[{clip_count} x float]"), 4 * clip_count)
+                }
+                (false, "air.primitive_id") => {
+                    has_primitive_id = true;
+                    continue;
+                }
+                (false, "air.primitive_culled") => (Output::Culled, "i32".into(), 4),
+                (false, "air.viewport_array_index" | "air.render_target_array_index") => {
+                    let kind = if role == "air.viewport_array_index" {
+                        Output::Viewport
+                    } else {
+                        Output::Layer
+                    };
+                    let tn = quoted_after(b, "air.arg_type_name").unwrap_or("uint");
+                    if !matches!(tn, "uchar" | "ushort" | "uint") {
+                        return Err(format!("mesh lowering: unsupported {role} type {tn}"));
+                    }
+                    md = b.replacen(&format!("!\"{tn}\""), "!\"uint\"", 1);
+                    (kind, "i32".into(), 4)
+                }
+                (true, "air.mesh_vertex_data") | (false, "air.mesh_primitive_data") => {
+                    let slot = first_int(b).ok_or("mesh lowering: attribute without slot")?;
+                    let semantic = b
+                        .split('"')
+                        .find(|s| s.starts_with("generated(") || s.starts_with("user("))
+                        .filter(|s| s.ends_with(')'))
+                        .ok_or("mesh lowering: attribute without a varying name")?;
+                    let tn = quoted_after(b, "air.arg_type_name")
+                        .ok_or("mesh lowering: attribute without type")?;
+                    let arg = quoted_after(b, "air.arg_name").unwrap_or("attr");
+                    md = format!("!{{!\"air.vertex_output\", !\"{semantic}\", !\"air.arg_type_name\", !\"{tn}\", !\"air.arg_name\", !\"{arg}\"}}");
+                    (Output::Varying(slot), llvm_type(tn)?.0, 16)
+                }
+                _ => return Err(format!("mesh lowering: output {b} is not lowered")),
+            };
+            attrs.push(Attr {
+                kind,
+                offset: *stride,
+                ty,
+                md,
             });
-        } else {
-            return Err(format!("mesh lowering: vertex output {b} is not lowered (point size / clip distance / invariant)"));
+            *stride += size;
         }
+        *stride = (*stride + 15) & !15;
     }
-    if !have_pos {
-        return Err("mesh lowering: the mesh vertex has no [[position]]".into());
+    // Without a write the fragment keeps the number that the hardware counts. Without a free location the driver
+    // refuses a fragment that reads the ID.
+    let varyings = vattrs.iter().chain(&pattrs).filter(|a| matches!(a.kind, Output::Varying(_))).count();
+    let forwards_primitive_id = has_primitive_id && writes_primitive_id && varyings < MAX_VARYINGS;
+    if forwards_primitive_id {
+        // last, so that the other outputs keep their locations
+        let end = pattrs.last().map_or(0, |a| a.offset + if matches!(a.kind, Output::Varying(_)) { 16 } else { 4 });
+        pattrs.push(Attr {
+            kind: Output::PrimitiveId,
+            offset: end,
+            ty: "i32".into(),
+            md: format!("!{{!\"air.vertex_output\", !\"{PRIMITIVE_ID_SEMANTIC}\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"primitive_id\"}}"),
+        });
+        ps = (end + 4 + 15) & !15;
     }
-    let mut pattrs = Vec::new();
-    for r in refs(&nodes[&plist]) {
-        let b = &nodes[&r];
-        if b.starts_with("!{!\"air.mesh_primitive_data\"") {
-            pattrs.push(Attr {
-                slot: first_int(b).ok_or("mesh lowering: primitive attribute without slot")?,
-                generated: b
-                    .split("!\"generated(")
-                    .nth(1)
-                    .map(|r| format!("generated({}", &r[..r.find('"').unwrap_or(0)]))
-                    .ok_or("mesh lowering: primitive attribute without generated name")?,
-                type_name: quoted_after(b, "air.arg_type_name")
-                    .ok_or("mesh lowering: primitive attribute without type")?
-                    .to_string(),
-                arg_name: quoted_after(b, "air.arg_name")
-                    .unwrap_or("prim")
-                    .to_string(),
-            });
-        } else {
-            return Err(format!("mesh lowering: primitive output {b} is not lowered (primitive id / layer / viewport / culled)"));
-        }
-    }
-    for a in vattrs.iter().chain(pattrs.iter()) {
-        llvm_type(&a.type_name)?;
-    }
-    let vs = 16 * (1 + vattrs.len() as u32);
-    let ps = 16 * pattrs.len() as u32;
-    let idx_off = 16 + nv * vs + np * ps;
+    let position = position.ok_or("mesh lowering: the mesh vertex has no [[position]]")?;
+    let prim_off = 16 + nv * vs;
+    let idx_off = prim_off + np * ps;
     let block = (idx_off + np * k * 4 + 15) & !15;
     let layout = MeshLayout {
         nv,
@@ -532,20 +597,14 @@ pub fn lower_mesh_linked(
         ps,
         idx_off,
         block,
+        cap,
+        writes_primitive_id,
     };
-    let vpos = |slot: u32| {
-        vattrs
-            .iter()
-            .position(|a| a.slot == slot)
-            .map(|p| 16 * (1 + p as u32))
-    };
-    let ppos = |slot: u32| {
-        pattrs
-            .iter()
-            .position(|a| a.slot == slot)
-            .map(|p| 16 * p as u32)
-    };
-
+    let init = vattrs
+        .iter()
+        .chain(&pattrs)
+        .any(|a| a.kind.has_default());
+    let add_tid = init && tid.is_none();
     let tr = if linked { HEADER_BYTES + block } else { 0 };
     let pk = np * k;
 
@@ -586,16 +645,28 @@ pub fn lower_mesh_linked(
         let t = line.trim_start();
         let ind = &line[..line.len() - t.len()];
         if let Some(p) = prologue.take() {
-            let label =
-                !t.starts_with(';') && t.split(';').next().unwrap_or("").trim_end().ends_with(':');
-            if label {
-                out.push_str(line);
-                out.push('\n');
+            let label = t.split(';').next().unwrap_or("").trim_end().strip_suffix(':');
+            let implicit = entry_num.to_string();
+            let dest = label.unwrap_or(&implicit);
+            // behind an object stage the dispatch is one row of the largest grid per object: a group past its
+            // object's grid runs none of the function, whose buffer writes would otherwise happen
+            let skip = link == Link::Object;
+            if init || skip {
+                // Leave the original entry label on the body so phi predecessors still match.
+                out.push_str(&format!("m2v.start:\n{p}"));
+                if skip {
+                    out.push_str(&format!("  br i1 %m2v.dead, label %m2v.out, label %{dest}\nm2v.out:\n  ret void\n"));
+                } else {
+                    out.push_str(&format!("  br label %{dest}\n"));
+                }
+            }
+            out.push_str(&format!("{dest}:\n"));
+            if !init && !skip {
                 out.push_str(&p);
+            }
+            if label.is_some() {
                 continue;
             }
-            out.push_str(&format!("{entry_num}:\n"));
-            out.push_str(&p);
         }
         if t.starts_with("declare ")
             && t.contains("@air.set_")
@@ -658,6 +729,9 @@ pub fn lower_mesh_linked(
                     )
                 };
             }
+            if add_tid {
+                ps.push("i32 noundef %m2v.tid".into());
+            }
             let def = format!("{}{}{}", &t[..open + 1], ps.join(", "), &t[close..]);
             out.push_str(&format!("{ind}{def}\n"));
             let gep = if opaque {
@@ -670,19 +744,20 @@ pub fn lower_mesh_linked(
                        %m2v.n1 = extractelement <3 x i32> GRID, i32 1\n  %m2v.l0 = mul i32 %m2v.t2, %m2v.n1\n  \
                        %m2v.l1 = add i32 %m2v.l0, %m2v.t1\n  %m2v.l2 = mul i32 %m2v.l1, %m2v.n0\n  %m2v.lin = add i32 %m2v.l2, %m2v.t0\n";
             let mv = mesh_value.as_str();
-            prologue = Some(match link {
+            let mut p = match link {
                 Link::Direct => format!("{narrow}{}  %m2v.boff = mul i32 %m2v.lin, {block}\n{gep}", lin.replace("GRID", "%m2v.ntg")),
                 Link::Object => format!(
                     "  %m2v.j = extractelement <3 x i32> %m2v.tgp, i32 0\n  %m2v.o = extractelement <3 x i32> %m2v.tgp, i32 1\n\
                      {}{}  %m2v.big = icmp ugt i32 %m2v.mx0, {cap}\n  %m2v.mx = select i1 %m2v.big, i32 {cap}, i32 %m2v.mx0\n  \
                      %m2v.r0 = mul i32 %m2v.o, {rs}\n  %m2v.rec = add i32 %m2v.r0, {tr}\n  %m2v.plo = add i32 %m2v.rec, 16\n\
                      {}  %m2v.gx = extractelement <3 x i32> %m2v.g, i32 0\n  %m2v.gy = extractelement <3 x i32> %m2v.g, i32 1\n  \
-                     %m2v.gz = extractelement <3 x i32> %m2v.g, i32 2\n  %m2v.pr0 = mul i32 %m2v.gx, %m2v.gy\n  %m2v.prod = mul i32 %m2v.pr0, %m2v.gz\n  \
-                     %m2v.dd0 = icmp uge i32 %m2v.j, %m2v.prod\n  %m2v.dd1 = icmp uge i32 %m2v.j, %m2v.mx\n  %m2v.dead = or i1 %m2v.dd0, %m2v.dd1\n  \
-                     %m2v.gx0 = icmp eq i32 %m2v.gx, 0\n  %m2v.gx1 = select i1 %m2v.gx0, i32 1, i32 %m2v.gx\n  \
+                     %m2v.gz = extractelement <3 x i32> %m2v.g, i32 2\n  %m2v.gx0 = icmp eq i32 %m2v.gx, 0\n  %m2v.gx1 = select i1 %m2v.gx0, i32 1, i32 %m2v.gx\n  \
                      %m2v.gy0 = icmp eq i32 %m2v.gy, 0\n  %m2v.gy1 = select i1 %m2v.gy0, i32 1, i32 %m2v.gy\n  \
-                     %m2v.jj = select i1 %m2v.dead, i32 0, i32 %m2v.j\n  %m2v.lx = urem i32 %m2v.jj, %m2v.gx1\n  %m2v.q = udiv i32 %m2v.jj, %m2v.gx1\n  \
-                     %m2v.ly = urem i32 %m2v.q, %m2v.gy1\n  %m2v.lz = udiv i32 %m2v.q, %m2v.gy1\n  \
+                     %m2v.row = udiv i32 %m2v.j, %m2v.gx1\n  %m2v.slice = udiv i32 %m2v.row, %m2v.gy1\n  \
+                     %m2v.empty = or i1 %m2v.gx0, %m2v.gy0\n  %m2v.past = icmp uge i32 %m2v.slice, %m2v.gz\n  \
+                     %m2v.dd0 = or i1 %m2v.empty, %m2v.past\n  %m2v.dd1 = icmp uge i32 %m2v.j, %m2v.mx\n  %m2v.dead = or i1 %m2v.dd0, %m2v.dd1\n  \
+                     %m2v.jj = select i1 %m2v.dead, i32 0, i32 %m2v.j\n  %m2v.lx = urem i32 %m2v.jj, %m2v.gx1\n  %m2v.q = select i1 %m2v.dead, i32 0, i32 %m2v.row\n  \
+                     %m2v.ly = urem i32 %m2v.q, %m2v.gy1\n  %m2v.lz = select i1 %m2v.dead, i32 0, i32 %m2v.slice\n  \
                      %m2v.lt0 = insertelement <3 x i32> undef, i32 %m2v.lx, i32 0\n  %m2v.lt1 = insertelement <3 x i32> %m2v.lt0, i32 %m2v.ly, i32 1\n  \
                      %m2v.ltgp = insertelement <3 x i32> %m2v.lt1, i32 %m2v.lz, i32 2\n  \
                      %m2v.m0 = mul i32 %m2v.no, {rs}\n  %m2v.moff = add i32 %m2v.m0, {tr}\n  %m2v.tt0 = mul i32 %m2v.o, %m2v.mx\n  \
@@ -702,7 +777,53 @@ pub fn lower_mesh_linked(
                     emit_atomic_max(opaque, "  ", "%m2v.ax", mv, 0, "%m2v.lp"),
                     emit_atomic_max(opaque, "  ", "%m2v.av", mv, 16, "%m2v.vc"),
                 ),
-            });
+            };
+            if init {
+                // One thread initializes every declared built-in before any conditional setters.
+                let (ty, id) = match tid {
+                    Some(i) => ty_val(
+                        params
+                            .get(i as usize)
+                            .ok_or("mesh lowering: thread index past the parameters")?,
+                    ),
+                    None => ("i32".into(), "%m2v.tid".into()),
+                };
+                p.push_str(&format!("  %m2v.first = icmp eq {ty} {id}, 0\n  br i1 %m2v.first, label %m2v.init, label %m2v.ready\nm2v.init:\n"));
+                let mut prev = "m2v.init".to_string();
+                for (tag, attrs, count, base, stride) in [
+                    ("m2v.iv", &vattrs, nv, 16, vs),
+                    ("m2v.ip", &pattrs, np, prim_off, layout.ps),
+                ] {
+                    if count == 0 || !attrs.iter().any(|a| a.kind.has_default()) {
+                        continue;
+                    }
+                    p.push_str(&format!(
+                        "  br label %{tag}\n{tag}:\n  %{tag}.i = phi i32 [ 0, %{prev} ], [ %{tag}.next, %{tag} ]\n  \
+                         %{tag}.off = mul i32 %{tag}.i, {stride}\n"
+                    ));
+                    for a in attrs {
+                        let (n, ty, val) = match a.kind {
+                            _ if !a.kind.has_default() => continue,
+                            Output::PointSize => (1, "float", "1.000000e+00"),
+                            Output::ClipDistance => (clip_count, "float", "1.000000e+00"),
+                            _ => (1, "i32", "0"),
+                        };
+                        for j in 0..n {
+                            c += 1;
+                            let off = base + a.offset + 4 * j;
+                            p.push_str(&format!("  %m2v.di{c} = add i32 %{tag}.off, {off}\n"));
+                            store(&mut p, "  ", c, "%m2v.mesh", &format!("%m2v.di{c}"), ty, val);
+                        }
+                    }
+                    p.push_str(&format!(
+                        "  %{tag}.next = add i32 %{tag}.i, 1\n  %{tag}.more = icmp ult i32 %{tag}.next, {count}\n  \
+                         br i1 %{tag}.more, label %{tag}, label %{tag}.end\n{tag}.end:\n"
+                    ));
+                    prev = format!("{tag}.end");
+                }
+                p.push_str("  br label %m2v.ready\nm2v.ready:\n  call void @air.wg.barrier(i32 1, i32 1)\n");
+            }
+            prologue = Some(p);
             in_entry = true;
             continue;
         }
@@ -748,73 +869,130 @@ pub fn lower_mesh_linked(
                 .iter()
                 .map(|s| ty_val(s))
                 .collect();
-            let h = a[0].1.clone();
-            let lit = |v: &str| {
-                v.parse::<u32>()
-                    .map_err(|_| format!("mesh lowering: {name} slot {v} is not a constant"))
-            };
+            let bad = || format!("mesh lowering: unexpected @{name} arguments: {lt}");
+            if a.len() < 2 || a[1].0 != "i32" {
+                return Err(bad());
+            }
+            let h = &a[0].1;
             c += 1;
-            if name == "air.set_position_mesh" {
-                out.push_str(&format!("{ind}%m2v.mo{c} = mul i32 {}, {vs}\n{ind}%m2v.mq{c} = add i32 %m2v.mo{c}, 16\n", a[1].1));
-                store(
-                    &mut out,
-                    ind,
-                    c,
-                    &h,
-                    &format!("%m2v.mq{c}"),
-                    &a[2].0,
-                    &a[2].1,
-                );
-            } else if name.starts_with("air.set_vertex_data_mesh") {
-                let off = vpos(lit(&a[1].1)?).ok_or_else(|| {
-                    format!(
-                        "mesh lowering: vertex attribute slot {} is not declared",
-                        a[1].1
-                    )
-                })?;
-                out.push_str(&format!("{ind}%m2v.mo{c} = mul i32 {}, {vs}\n{ind}%m2v.mq{c} = add i32 %m2v.mo{c}, {}\n", a[2].1, 16 + off));
-                store(
-                    &mut out,
-                    ind,
-                    c,
-                    &h,
-                    &format!("%m2v.mq{c}"),
-                    &a[3].0,
-                    &a[3].1,
-                );
-            } else if name.starts_with("air.set_primitive_data_mesh") {
-                let off = ppos(lit(&a[1].1)?).ok_or_else(|| {
-                    format!(
-                        "mesh lowering: primitive attribute slot {} is not declared",
-                        a[1].1
-                    )
-                })?;
-                out.push_str(&format!("{ind}%m2v.mo{c} = mul i32 {}, {ps}\n{ind}%m2v.mq{c} = add i32 %m2v.mo{c}, {}\n", a[2].1, 16 + nv * vs + off));
-                store(
-                    &mut out,
-                    ind,
-                    c,
-                    &h,
-                    &format!("%m2v.mq{c}"),
-                    &a[3].0,
-                    &a[3].1,
-                );
-            } else if name == "air.set_index_mesh" {
-                let (ity, iv) = (&a[2].0, &a[2].1);
-                let wide = if ity == "i32" {
-                    iv.clone()
-                } else {
-                    out.push_str(&format!("{ind}%m2v.mx{c} = zext {ity} {iv} to i32\n"));
-                    format!("%m2v.mx{c}")
-                };
-                out.push_str(&format!("{ind}%m2v.mo{c} = mul i32 {}, 4\n{ind}%m2v.mq{c} = add i32 %m2v.mo{c}, {idx_off}\n", a[1].1));
-                store(&mut out, ind, c, &h, &format!("%m2v.mq{c}"), "i32", &wide);
-            } else if name == "air.set_primitive_count_mesh" {
-                store(&mut out, ind, c, &h, "0", "i32", &a[1].1);
+            if name == "air.set_primitive_count_mesh" && a.len() == 2 {
+                store(&mut out, ind, c, h, "0", "i32", &a[1].1);
+                continue;
+            }
+            if name == "air.set_primitive_id_mesh"
+                && a.len() == 3
+                && a[2].0 == "i32"
+                && has_primitive_id
+                && !forwards_primitive_id
+            {
+                continue;
+            }
+            let (ty, val) = a.last().unwrap();
+            let field = |attrs: &[Attr], kind: Output| -> Result<u32, String> {
+                let f = attrs.iter().find(|f| f.kind == kind)
+                    .ok_or_else(|| format!("mesh lowering: @{name} output is not declared"))?;
+                if matches!(kind, Output::Varying(_)) && ty != &f.ty {
+                    return Err(bad());
+                }
+                Ok(f.offset)
+            };
+            let mut index = &a[1].1;
+            let mut element = None;
+            let (stride, off, wide) = match name {
+                "air.set_position_mesh" if a.len() == 3 && ty == "<4 x float>" => (vs, 16, false),
+                "air.set_point_size_mesh" if a.len() == 3 && ty == "float" => {
+                    (vs, 16 + field(&vattrs, Output::PointSize)?, false)
+                }
+                "air.set_clip_distance_mesh" if ty == "float" => {
+                    if a.len() != 4 || a[2].0 != "i32" {
+                        return Err(bad());
+                    }
+                    // Metal emits (constant element, vertex). Also accept (vertex, element).
+                    let (x, y) = (&a[1].1, &a[2].1);
+                    let in_range = |s: &str, n: u32| {
+                        s.starts_with('%') || s.parse::<u32>().is_ok_and(|i| i < n)
+                    };
+                    let (vertex, lane) = if !x.starts_with('%')
+                        && in_range(x, clip_count) && in_range(y, nv)
+                    {
+                        (y, x)
+                    } else {
+                        (x, y)
+                    };
+                    if !in_range(vertex, nv) || !in_range(lane, clip_count) {
+                        return Err(bad());
+                    }
+                    index = vertex;
+                    element = Some(lane);
+                    (vs, 16 + field(&vattrs, Output::ClipDistance)?, false)
+                }
+                "air.set_index_mesh" if a.len() == 3 => (4, idx_off, true),
+                // `set_indices(I, uchar2/uchar4)`: consecutive indices from I on, one word each
+                "air.set_indices_mesh.v2i8" | "air.set_indices_mesh.v4i8"
+                    if a.len() == 3 && *ty == format!("<{} x i8>", &name[name.len() - 3..name.len() - 2]) =>
+                {
+                    let lanes = if ty.starts_with("<2") { 2 } else { 4 };
+                    out.push_str(&format!("{ind}%m2v.mo{c} = mul i32 {index}, 4\n{ind}%m2v.mq{c} = add i32 %m2v.mo{c}, {idx_off}\n"));
+                    let first = c;
+                    for lane in 0..lanes {
+                        c += 1;
+                        out.push_str(&format!("{ind}%m2v.mw{c} = add i32 %m2v.mq{first}, {}\n{ind}%m2v.my{c} = extractelement {ty} {val}, i32 {lane}\n{ind}%m2v.mx{c} = zext i8 %m2v.my{c} to i32\n", lane * 4));
+                        store(&mut out, ind, c, h, &format!("%m2v.mw{c}"), "i32", &format!("%m2v.mx{c}"));
+                    }
+                    continue;
+                }
+                "air.set_primitive_id_mesh" if a.len() == 3 && ty == "i32" => {
+                    (ps, prim_off + field(&pattrs, Output::PrimitiveId)?, false)
+                }
+                "air.set_primitive_culled_mesh" if a.len() == 3 && ty == "i1" => {
+                    (ps, prim_off + field(&pattrs, Output::Culled)?, true)
+                }
+                _ if name.starts_with("air.set_viewport_array_index_mesh.")
+                    || name.starts_with("air.set_render_target_array_index_mesh.") => {
+                    if a.len() != 3 || !matches!(ty.as_str(), "i8" | "i16" | "i32")
+                        || !name.ends_with(&format!(".{ty}"))
+                    {
+                        return Err(bad());
+                    }
+                    let kind = if name.starts_with("air.set_viewport_array_index_mesh.") {
+                        Output::Viewport
+                    } else {
+                        Output::Layer
+                    };
+                    (ps, prim_off + field(&pattrs, kind)?, true)
+                }
+                _ if name.starts_with("air.set_vertex_data_mesh.")
+                    || name.starts_with("air.set_primitive_data_mesh.") => {
+                    if a.len() != 4 || a[2].0 != "i32" {
+                        return Err(bad());
+                    }
+                    let slot = a[1].1.parse::<u32>().map_err(|_| {
+                        format!("mesh lowering: {name} slot {} is not a constant", a[1].1)
+                    })?;
+                    let (attrs, base, stride) = if name.starts_with("air.set_vertex_data_mesh.") {
+                        (&vattrs, 16, vs)
+                    } else {
+                        (&pattrs, prim_off, ps)
+                    };
+                    index = &a[2].1;
+                    (stride, base + field(attrs, Output::Varying(slot))?, false)
+                }
+                _ => return Err(format!("mesh lowering: mesh intrinsic @{name} is not lowered")),
+            };
+            out.push_str(&format!("{ind}%m2v.mo{c} = mul i32 {index}, {stride}\n{ind}%m2v.mq{c} = add i32 %m2v.mo{c}, {off}\n"));
+            let mut addr = format!("%m2v.mq{c}");
+            if let Some(lane) = element {
+                out.push_str(&format!("{ind}%m2v.ce{c} = mul i32 {lane}, 4\n{ind}%m2v.ca{c} = add i32 {addr}, %m2v.ce{c}\n"));
+                addr = format!("%m2v.ca{c}");
+            }
+            if wide && ty != "i32" {
+                if !matches!(ty.as_str(), "i1" | "i8" | "i16") {
+                    return Err(bad());
+                }
+                out.push_str(&format!("{ind}%m2v.mx{c} = zext {ty} {val} to i32\n"));
+                store(&mut out, ind, c, h, &addr, "i32", &format!("%m2v.mx{c}"));
             } else {
-                return Err(format!(
-                    "mesh lowering: mesh intrinsic @{name} is not lowered"
-                ));
+                store(&mut out, ind, c, h, &addr, ty, val);
             }
             continue;
         }
@@ -846,10 +1024,9 @@ pub fn lower_mesh_linked(
         ));
     }
 
-    let mut next = nodes.keys().next_back().copied().unwrap_or(0) + 1;
+    let next = nodes.keys().next_back().copied().unwrap_or(0) + 1;
     let (buf_n, tgp_n, ntg_n, list_n, pay_n) = (next, next + 1, next + 2, next + 3, next + 4);
-    next += 5;
-    let _ = next;
+    let tid_n = next + 5;
     let grid_nodes = [tgp_n, ntg_n];
     let mut added = 0usize;
     let mut grid_index = [0usize; 2];
@@ -862,7 +1039,7 @@ pub fn lower_mesh_linked(
             }
         };
     }
-    let new_args: Vec<String> = args
+    let mut new_args: Vec<String> = args
         .iter()
         .map(|a| {
             if *a == mesh_node {
@@ -881,6 +1058,9 @@ pub fn lower_mesh_linked(
                 .map(|h| format!("!{}", grid_nodes[h])),
         )
         .collect();
+    if add_tid {
+        new_args.push(format!("!{tid_n}"));
+    }
     let mut kernel = String::with_capacity(out.len() + 1024);
     for line in out.lines() {
         if line.starts_with("!air.mesh = ") {
@@ -906,6 +1086,9 @@ pub fn lower_mesh_linked(
                         }
                         None => tys.push("<3 x i32>".into()),
                     }
+                }
+                if add_tid {
+                    tys.push("i32".into());
                 }
                 l.replace_range(ft_open + 1..fp, &tys.join(", "));
             }
@@ -939,6 +1122,15 @@ pub fn lower_mesh_linked(
             "!{pay_n} = !{{i32 {pi}, !\"air.buffer\", !\"air.location_index\", i32 {PAYLOAD_BUFFER}, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 1, !\"air.arg_type_align_size\", i32 1, !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"m2v_payload\"}}\n"
         ));
     }
+    if add_tid {
+        kernel.push_str(&format!(
+            "!{tid_n} = !{{i32 {}, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"m2v_tid\"}}\n",
+            nparams + added
+        ));
+    }
+    if init && !kernel.contains("declare void @air.wg.barrier(") {
+        kernel.push_str("declare void @air.wg.barrier(i32, i32)\n");
+    }
     if link == Link::Indirect && !kernel.contains("declare i32 @air.atomic.global.max.u.i32(") {
         let at = kernel.find("\n!").map(|i| i + 1).unwrap_or(kernel.len());
         kernel.insert_str(at, atomic_max_decl(opaque));
@@ -954,9 +1146,18 @@ pub fn lower_mesh_linked(
         let n = *refs(l).first()?;
         Some(nodes.get(&n)?.clone())
     };
-    let mut ret_tys = vec!["<4 x float>".to_string()];
-    for a in vattrs.iter().chain(pattrs.iter()) {
-        ret_tys.push(llvm_type(&a.type_name)?.0);
+    let mut ret_tys = vec!["<4 x float>"];
+    let mut outs = vec![position.as_str()];
+    for a in vattrs.iter().chain(&pattrs) {
+        if a.kind != Output::Culled {
+            ret_tys.push(&a.ty);
+            outs.push(&a.md);
+        }
+    }
+    let default_point = k == 1 && !vattrs.iter().any(|a| a.kind == Output::PointSize);
+    if default_point {
+        ret_tys.push("float");
+        outs.push(r#"!{!"air.point_size", !"air.arg_type_name", !"float", !"air.arg_name", !"size"}"#);
     }
     let ret = format!("<{{ {} }}>", ret_tys.join(", "));
     let hb = if linked { "%2" } else { "%1" };
@@ -1000,25 +1201,47 @@ pub fn lower_mesh_linked(
         "  %m.iok = icmp ult i32 %m.idx, {nv}\n  %m.ok = and i1 %m.live, %m.iok\n  %m.lv = select i1 %m.ok, i32 %m.idx, i32 0\n  \
          %m.vo = mul i32 %m.lv, {vs}\n  %m.vb = add i32 %m.vo, 16\n  %m.vb2 = add i32 %m.vb, %m.blk\n  \
          %m.po = mul i32 %m.p, {ps}\n  %m.pb = add i32 %m.po, {}\n  %m.pb2 = add i32 %m.pb, %m.blk\n",
-        16 + nv * vs
+        prim_off
     ));
     load(&mut v, "m.pos0", "%m.vb2", "<4 x float>");
-    v.push_str("  %m.pos = select i1 %m.ok, <4 x float> %m.pos0, <4 x float> <float 2.000000e+00, float 2.000000e+00, float 2.000000e+00, float 1.000000e+00>\n");
-    let mut vals = vec![("<4 x float>".to_string(), "%m.pos".to_string())];
-    for (j, a) in vattrs.iter().enumerate() {
-        let ty = llvm_type(&a.type_name)?.0;
-        v.push_str(&format!("  %m.va{j}o = add i32 %m.vb2, {}\n", 16 * (1 + j)));
-        load(&mut v, &format!("m.va{j}"), &format!("%m.va{j}o"), &ty);
-        vals.push((ty, format!("%m.va{j}")));
+    let visible = if let Some(a) = pattrs.iter().find(|a| a.kind == Output::Culled) {
+        v.push_str(&format!("  %m.co = add i32 %m.pb2, {}\n", a.offset));
+        load(&mut v, "m.cull", "%m.co", "i32");
+        v.push_str("  %m.keep = icmp eq i32 %m.cull, 0\n  %m.visible = and i1 %m.ok, %m.keep\n");
+        "%m.visible"
+    } else {
+        "%m.ok"
+    };
+    v.push_str(&format!("  %m.pos = select i1 {visible}, <4 x float> %m.pos0, <4 x float> <float 2.000000e+00, float 2.000000e+00, float 0.000000e+00, float 1.000000e+00>\n"));
+    let mut vals = vec!["%m.pos".to_string()];
+    for (prefix, base, attrs) in [("va", "%m.vb2", &vattrs), ("pa", "%m.pb2", &pattrs)] {
+        for (j, a) in attrs.iter().enumerate() {
+            if a.kind == Output::Culled {
+                continue;
+            }
+            let name = format!("m.{prefix}{j}");
+            if a.kind == Output::ClipDistance {
+                let mut array = "undef".to_string();
+                for i in 0..clip_count {
+                    let off = a.offset + 4 * i;
+                    v.push_str(&format!("  %{name}o{i} = add i32 {base}, {off}\n"));
+                    load(&mut v, &format!("{name}d{i}"), &format!("%{name}o{i}"), "float");
+                    v.push_str(&format!("  %{name}a{i} = insertvalue {} {array}, float %{name}d{i}, {i}\n", a.ty));
+                    array = format!("%{name}a{i}");
+                }
+                vals.push(array);
+            } else {
+                v.push_str(&format!("  %{name}o = add i32 {base}, {}\n", a.offset));
+                load(&mut v, &name, &format!("%{name}o"), &a.ty);
+                vals.push(format!("%{name}"));
+            }
+        }
     }
-    for (j, a) in pattrs.iter().enumerate() {
-        let ty = llvm_type(&a.type_name)?.0;
-        v.push_str(&format!("  %m.pa{j}o = add i32 %m.pb2, {}\n", 16 * j));
-        load(&mut v, &format!("m.pa{j}"), &format!("%m.pa{j}o"), &ty);
-        vals.push((ty, format!("%m.pa{j}")));
+    if default_point {
+        vals.push("1.000000e+00".into());
     }
     let mut prev = "undef".to_string();
-    for (j, (ty, val)) in vals.iter().enumerate() {
+    for (j, (ty, val)) in ret_tys.iter().zip(&vals).enumerate() {
         v.push_str(&format!(
             "  %m.s{j} = insertvalue {ret} {prev}, {ty} {val}, {j}\n"
         ));
@@ -1027,13 +1250,6 @@ pub fn lower_mesh_linked(
     v.push_str(&format!("  ret {ret} {prev}\n}}\n\n"));
     v.push_str("!air.vertex = !{!0}\n");
     let mut md = Vec::new();
-    let mut outs = vec![
-        "!{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"pos\"}"
-            .to_string(),
-    ];
-    for a in vattrs.iter().chain(pattrs.iter()) {
-        outs.push(format!("!{{!\"air.vertex_output\", !\"{}\", !\"air.arg_type_name\", !\"{}\", !\"air.arg_name\", !\"{}\"}}", a.generated, a.type_name, a.arg_name));
-    }
     let first_out = 6u32;
     let bi = if linked { 2 } else { 1 };
     if linked {
@@ -1101,6 +1317,7 @@ pub fn lower_object(
         "i8 addrspace(1)*"
     };
     let pk = mesh.np * mesh.k;
+    let cap = mesh.cap;
     let nodes = node_lines(ll);
     let list = ll
         .lines()
@@ -1310,10 +1527,17 @@ pub fn lower_object(
                      {ind}store <3 x i32> {g}, <3 x i32> addrspace(1)* %m2v.gp{c}, align 4\n"
                 ));
             }
+            // Compare z to cap / x / y so even a wrapped product cannot escape the cap.
             out.push_str(&format!(
                 "{ind}%m2v.gx{c} = extractelement <3 x i32> {g}, i32 0\n{ind}%m2v.gy{c} = extractelement <3 x i32> {g}, i32 1\n\
                  {ind}%m2v.gz{c} = extractelement <3 x i32> {g}, i32 2\n{ind}%m2v.gq{c} = mul i32 %m2v.gx{c}, %m2v.gy{c}\n\
-                 {ind}%m2v.gr{c} = mul i32 %m2v.gq{c}, %m2v.gz{c}\n{ind}%m2v.gv{c} = mul i32 %m2v.gr{c}, {pk}\n"
+                 {ind}%m2v.raw{c} = mul i32 %m2v.gq{c}, %m2v.gz{c}\n\
+                 {ind}%m2v.x0{c} = icmp eq i32 %m2v.gx{c}, 0\n{ind}%m2v.y0{c} = icmp eq i32 %m2v.gy{c}, 0\n\
+                 {ind}%m2v.x1{c} = select i1 %m2v.x0{c}, i32 1, i32 %m2v.gx{c}\n{ind}%m2v.y1{c} = select i1 %m2v.y0{c}, i32 1, i32 %m2v.gy{c}\n\
+                 {ind}%m2v.empty{c} = or i1 %m2v.x0{c}, %m2v.y0{c}\n{ind}%m2v.z{c} = select i1 %m2v.empty{c}, i32 0, i32 %m2v.gz{c}\n\
+                 {ind}%m2v.rows{c} = udiv i32 {cap}, %m2v.x1{c}\n{ind}%m2v.slices{c} = udiv i32 %m2v.rows{c}, %m2v.y1{c}\n\
+                 {ind}%m2v.over{c} = icmp ugt i32 %m2v.z{c}, %m2v.slices{c}\n{ind}%m2v.gr{c} = select i1 %m2v.over{c}, i32 {cap}, i32 %m2v.raw{c}\n\
+                 {ind}%m2v.gv{c} = mul i32 %m2v.gr{c}, {pk}\n"
             ));
             out.push_str(&emit_atomic_max(
                 opaque,
@@ -1417,6 +1641,17 @@ pub fn lower_object(
                 "object lowering: the entry node's reference [1] is not its argument list",
             )?;
             l.replace_range(a0..a1, &format!("!{list_n}"));
+            // The driver applied this object-only limit before lowering the compute entry.
+            for n in refs(&fbody).into_iter().skip(2) {
+                if nodes.get(&n).is_some_and(|b| b.starts_with("!{!\"air.max_mesh_work_groups\", i32 ")) {
+                    let attr = format!(", !{n}");
+                    if let Some(pos) = l.match_indices(&attr).find_map(|(i, _)|
+                        l[i + attr.len()..].starts_with([',', '}']).then_some(i))
+                    {
+                        l.replace_range(pos..pos + attr.len(), "");
+                    }
+                }
+            }
             kernel.push_str(&l);
             kernel.push('\n');
             continue;
@@ -1585,6 +1820,21 @@ mod mesh_lower_tests {
     }
 
     #[test]
+    fn object_grid_limit_is_consumed_only_on_the_object_and_bounds_both_counts() {
+        let ll = with_attr(&with_attr(OBJ, "o_quads", 999), "o_quads", 9999)
+            .replace("!999 = !{!\"air.max_work_group_size\"", "!999 = !{!\"air.max_mesh_work_groups\"");
+        let m = lower_mesh_linked(&ll, "m_quad", Link::Object, 32, 7).unwrap();
+        let o = lower_object(&ll, "o_quads", &m.layout, m.tr, 32).unwrap();
+        let entry = o.lines().find(|l| l.starts_with("!9 = ")).unwrap();
+        assert!(entry.ends_with(", !9999}") && !entry.contains(", !999,"));
+        assert!(o.contains("!999 = !{!\"air.max_mesh_work_groups\", i32 32}"));
+        assert!(o.contains("%m2v.rows1 = udiv i32 7, %m2v.x11"));
+        assert!(o.contains("%m2v.gr1 = select i1 %m2v.over1, i32 7, i32 %m2v.raw1"));
+        assert!(o.contains("%m2v.gm1.p, i32 %m2v.gr1,"));
+        assert!(o.contains("%m2v.gv1 = mul i32 %m2v.gr1, 12"));
+    }
+
+    #[test]
     fn an_object_grid_spelled_as_a_splat_constant_lowers_like_the_bracketed_vector() {
         let (m, _) = obj_pair();
         let rs = record_stride(payload_len(OBJ, "o_quads").unwrap());
@@ -1659,7 +1909,9 @@ mod mesh_lower_tests {
                 vs: 32,
                 ps: 16,
                 idx_off: 336,
-                block: 384
+                block: 384,
+                cap: 0,
+                writes_primitive_id: false,
             }
         );
     }
@@ -1886,6 +2138,14 @@ mod mesh_lower_tests {
     }
 
     #[test]
+    fn an_indirect_mesh_without_a_payload_can_bind_slot_29() {
+        let ll = OBJ.replace("!\"air.location_index\", i32 0,", "!\"air.location_index\", i32 29,");
+        let m = lower_mesh_linked(&ll, "m_only", Link::Indirect, 16, 64).unwrap();
+        assert!(m.kernel_ll.contains("!\"air.location_index\", i32 29,"));
+        assert!(lower_mesh_linked(&ll, "m_quad", Link::Object, 32, 64).is_err());
+    }
+
+    #[test]
     fn an_indirect_mesh_reads_its_grid_from_record_zero_and_raises_the_draw_itself() {
         let m = lower_mesh_linked(M42, "m_cols", Link::Indirect, 16, 4096).expect("lowers");
         let k = &m.kernel_ll;
@@ -1904,6 +2164,16 @@ mod mesh_lower_tests {
         );
         assert!(k.contains("declare i32 @air.atomic.global.max.u.i32("));
         assert!(k.contains("extractelement <3 x i32> %m2v.g, i32 0\n"));
+    }
+
+    #[test]
+    fn a_linked_mesh_group_past_its_objects_grid_returns_before_the_function() {
+        let (m, _) = obj_pair();
+        let k = &m.kernel_ll;
+        let skip = k.find("br i1 %m2v.dead, label %m2v.out,").expect("the dead groups leave");
+        assert!(k[skip..].contains("m2v.out:\n  ret void\n"), "{k}");
+        let direct = lower_mesh(M42, "m_cols").unwrap();
+        assert!(!direct.kernel_ll.contains("m2v.out:"));
     }
 
     #[test]
@@ -1937,6 +2207,13 @@ mod mesh_lower_tests {
     }
 
     #[test]
+    fn an_indirect_mesh_may_ask_for_its_grid_thread_position() {
+        let ll = M42.replace("!\"air.thread_index_in_threadgroup\"", "!\"air.thread_position_in_grid\"");
+        assert_ne!(ll, M42, "the anchor must exist");
+        lower_mesh_linked(&ll, "m_cols", Link::Indirect, 16, 4096).expect("the dispatch is the mesh grid");
+    }
+
+    #[test]
     fn a_linked_mesh_that_asks_for_its_grid_thread_position_is_refused() {
         let bad = OBJ.replace(
             "!\"air.thread_index_in_threadgroup\"",
@@ -1953,14 +2230,27 @@ mod mesh_lower_tests {
     }
 
     #[test]
+    fn set_indices_stores_one_word_per_index() {
+        let call = "@air.set_index_mesh(%struct._mesh_t addrspace(7)* nocapture %0, i32 %28, i8 2)";
+        assert!(M42.contains(call), "the anchor must exist");
+        let ll = M42.replacen(call, "@air.set_indices_mesh.v4i8(%struct._mesh_t addrspace(7)* nocapture %0, i32 %28, <4 x i8> <i8 0, i8 1, i8 2, i8 2>)", 1);
+        let (one, four) = (lower_mesh(M42, "m_cols").expect("single"), lower_mesh(&ll, "m_cols").expect("four at once"));
+        let stores = |text: &str| text.matches("store i32").count();
+        assert_eq!(stores(&four.kernel_ll), stores(&one.kernel_ll) + 3);
+        assert_eq!(four.kernel_ll.matches("extractelement <4 x i8> <i8 0, i8 1, i8 2, i8 2>").count(), 4);
+        let bad = ll.replacen("@air.set_indices_mesh.v4i8(", "@air.set_indices_mesh.v2i8(", 1);
+        assert!(lower_mesh(&bad, "m_cols").is_err(), "the name and the vector must agree");
+    }
+
+    #[test]
     fn an_unknown_mesh_intrinsic_is_refused_by_name() {
         let bad = M42.replacen(
             "@air.set_primitive_count_mesh(",
-            "@air.set_primitive_culled_mesh(",
+            "@air.set_unknown_mesh(",
             1,
         );
         let e = lower_mesh(&bad, "m_cols").expect_err("must refuse");
-        assert!(e.contains("set_primitive_culled_mesh"), "{e}");
+        assert!(e.contains("set_unknown_mesh"), "{e}");
     }
 
     #[test]
@@ -2019,5 +2309,285 @@ mod mesh_lower_tests {
             m.kernel_ll
         );
         assert!(!m.kernel_ll.contains("ptr addrspace(7)"));
+    }
+
+    fn mesh_air(vertex: &[&str], primitive: &[&str], calls: &str) -> String {
+        let mut ll = format!(r#"define void @draw(ptr addrspace(7) %m, i32 %i) {{
+entry:
+{calls}
+  ret void
+}}
+!air.mesh = !{{!0}}
+!0 = !{{ptr @draw, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !8}}
+!3 = !{{i32 0, !"air.mesh", !4}}
+!4 = !{{!"air.mesh_type_info", !5, !6, i32 5, i32 2, !"air.line"}}
+!7 = !{{!"air.position", !"air.arg_type_name", !"float4"}}
+!8 = !{{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint"}}
+"#);
+        let mut n = 9;
+        for (list, fields) in [(5, vertex), (6, primitive)] {
+            let mut ids = Vec::new();
+            if list == 5 {
+                ids.push("!7".to_string());
+            }
+            for field in fields {
+                ll.push_str(&format!("!{n} = !{{{field}}}\n"));
+                ids.push(format!("!{n}"));
+                n += 1;
+            }
+            ll.push_str(&format!("!{list} = !{{{}}}\n", ids.join(", ")));
+        }
+        ll
+    }
+
+    #[test]
+    fn user_names_survive_on_both_sides_of_the_mesh() {
+        let ll = mesh_air(
+            &[r#"!"air.mesh_vertex_data", i32 3, !"user(uv_7)", !"air.arg_type_name", !"float2", !"air.arg_name", !"a""#],
+            &[r#"!"air.mesh_primitive_data", i32 3, !"user(Key)", !"air.arg_type_name", !"uint", !"air.arg_name", !"b""#],
+            "  call void @air.set_vertex_data_mesh.v2f32(ptr addrspace(7) %m, i32 3, i32 %i, <2 x float> zeroinitializer)
+  call void @air.set_primitive_data_mesh.i32(ptr addrspace(7) %m, i32 3, i32 1, i32 42)",
+        );
+        let m = lower_mesh(&ll, "draw").unwrap();
+        assert!(m.vertex_ll.contains(r#"!"air.vertex_output", !"user(uv_7)""#));
+        assert!(m.vertex_ll.contains(r#"!"air.vertex_output", !"user(Key)""#));
+        assert!(m.vertex_ll.contains("i32 %m.vb2, 16"));
+        assert!(m.vertex_ll.contains("i32 %m.pb2, 0"));
+        assert!(m.kernel_ll.contains("store i32 42,"));
+        assert!(!m.kernel_ll.contains("@air.wg.barrier"));
+    }
+
+    #[test]
+    fn point_size_reaches_the_vertex_function() {
+        let ll = mesh_air(
+            &[r#"!"air.point_size", !"air.arg_type_name", !"float""#],
+            &[],
+            "  call void @air.set_point_size_mesh(ptr addrspace(7) %m, i32 3, float 5.000000e+00)",
+        ).replace("air.thread_index_in_threadgroup", "air.thread_position_in_threadgroup")
+            .replace("air.line", "air.point");
+        let m = lower_mesh(&ll, "draw").unwrap();
+        let (init, body) = m.kernel_ll.split_once("call void @air.wg.barrier").unwrap();
+        assert!(init.contains("icmp eq i32 %m2v.tid, 0"));
+        assert!(init.contains("icmp ult i32 %m2v.iv.next, 5"));
+        assert!(init.contains("store float 1.000000e+00,"));
+        assert!(body.contains(r#"i32 4, !"air.thread_index_in_threadgroup""#));
+        assert!(body.contains("mul i32 3, 32"));
+        assert!(body.contains("store float 5.000000e+00,"));
+        assert!(m.vertex_ll.contains("!{!\"air.point_size\""));
+        assert!(m.vertex_ll.contains("%m.va0 = load float,"));
+        assert!(m.vertex_ll.contains("float %m.va0, 1"));
+
+        let plain = mesh_air(&[], &[], "").replace("air.line", "air.point");
+        let m = lower_mesh(&plain, "draw").unwrap();
+        assert_eq!(m.layout.vs, 16);
+        assert!(m.vertex_ll.contains("air.point_size"));
+        assert!(m.vertex_ll.contains("float 1.000000e+00, 1"));
+    }
+
+    #[test]
+    fn clip_elements_form_one_float_array() {
+        let ll = mesh_air(
+            &[r#"!"air.clip_distance", !"air.clip_distance_array_size", i32 5, !"air.arg_type_name", !"float""#],
+            &[],
+            "  call void @air.set_clip_distance_mesh(ptr addrspace(7) %m, i32 4, i32 %i, float -1.000000e+00)
+  call void @air.set_clip_distance_mesh(ptr addrspace(7) %m, i32 %i, i32 2, float 3.000000e+00)",
+        );
+        let m = lower_mesh(&ll, "draw").unwrap();
+        assert_eq!(m.layout.vs, 48);
+        let (init, body) = m.kernel_ll.split_once("call void @air.wg.barrier").unwrap();
+        assert_eq!(init.matches("store float 1.000000e+00,").count(), 5);
+        assert_eq!(body.matches("mul i32 %i, 48").count(), 2);
+        assert!(body.contains("mul i32 4, 4") && body.contains("mul i32 2, 4"));
+        assert!(body.contains("store float -1.000000e+00,"));
+        assert!(m.vertex_ll.contains(r#"!"air.clip_distance_array_size", i32 5"#));
+        assert_eq!(m.vertex_ll.matches("insertvalue [5 x float]").count(), 5);
+        assert!(m.vertex_ll.contains("%m.va0o4 = add i32 %m.vb2, 32"));
+        assert!(m.vertex_ll.contains("[5 x float] %m.va0a4, 1"));
+    }
+
+    #[test]
+    fn position_keeps_invariant_only_when_declared() {
+        let ll = mesh_air(&[], &[],
+            "  call void @air.set_position_mesh(ptr addrspace(7) %m, i32 %i, <4 x float> zeroinitializer)");
+        assert!(!lower_mesh(&ll, "draw").unwrap().vertex_ll.contains("air.invariant"));
+        let ll = ll.replace(r#"!"air.position""#, r#"!"air.position", !"air.invariant""#);
+        let m = lower_mesh(&ll, "draw").unwrap();
+        assert!(m.vertex_ll.contains(r#"!6 = !{!"air.position", !"air.invariant","#));
+        assert_eq!(m.layout.vs, 16);
+    }
+
+    #[test]
+    fn viewport_and_layer_use_unsigned_primitive_indices() {
+        for (tn, ty) in [("uchar", "i8"), ("ushort", "i16"), ("uint", "i32")] {
+            let ll = mesh_air(&[], &[
+                &format!(r#"!"air.viewport_array_index", !"air.arg_type_name", !"{tn}""#),
+                &format!(r#"!"air.render_target_array_index", !"air.arg_type_name", !"{tn}""#),
+            ], &format!("  call void @air.set_viewport_array_index_mesh.{ty}(ptr addrspace(7) %m, i32 %i, {ty} 7)
+  call void @air.set_render_target_array_index_mesh.{ty}(ptr addrspace(7) %m, i32 %i, {ty} 9)"));
+            let m = lower_mesh(&ll, "draw").unwrap();
+            let (init, body) = m.kernel_ll.split_once("call void @air.wg.barrier").unwrap();
+            assert_eq!(init.matches("store i32 0,").count(), 2);
+            assert_eq!(body.matches("mul i32 %i, 16").count(), 2);
+            assert_eq!(body.matches("store i32 ").count(), 2);
+            if ty == "i32" {
+                assert!(body.contains("store i32 7,") && body.contains("store i32 9,"));
+            } else {
+                assert!(body.contains(&format!("zext {ty} 7 to i32")));
+                assert!(body.contains(&format!("zext {ty} 9 to i32")));
+            }
+            assert!(m.vertex_ll.contains("i32 %m.pb2, 0"));
+            assert!(m.vertex_ll.contains("i32 %m.pb2, 4"));
+            assert!(m.vertex_ll.contains(r#"!"air.viewport_array_index", !"air.arg_type_name", !"uint""#));
+            assert!(m.vertex_ll.contains(r#"!"air.render_target_array_index", !"air.arg_type_name", !"uint""#));
+        }
+    }
+
+    #[test]
+    fn culled_primitives_move_every_corner_outside() {
+        let ll = mesh_air(&[], &[r#"!"air.primitive_culled", !"air.arg_type_name", !"bool""#],
+            "  %skip = icmp eq i32 %i, 1
+  call void @air.set_primitive_culled_mesh(ptr addrspace(7) %m, i32 %i, i1 %skip)");
+        let m = lower_mesh(&ll, "draw").unwrap();
+        assert!(m.kernel_ll.contains("store i32 0,"));
+        assert!(m.kernel_ll.contains("zext i1 %skip to i32"));
+        assert!(m.vertex_ll.contains("%m.po = mul i32 %m.p, 16"));
+        assert!(m.vertex_ll.contains("%m.keep = icmp eq i32 %m.cull, 0"));
+        assert!(m.vertex_ll.contains("%m.visible = and i1 %m.ok, %m.keep"));
+        assert!(m.vertex_ll.contains("select i1 %m.visible, <4 x float> %m.pos0, <4 x float> <float 2.000000e+00, float 2.000000e+00, float 0.000000e+00, float 1.000000e+00>"));
+        assert!(!m.vertex_ll.contains("air.primitive_culled"));
+    }
+
+    const PID: &str = r#"!"air.primitive_id", !"air.arg_type_name", !"uint""#;
+    const SET_PID: &str = "  call void @air.set_primitive_id_mesh(ptr addrspace(7) %m, i32 %i, i32 101)";
+
+    /// The location of the ID as the driver reads it from the reflection; the module has to validate too.
+    fn primitive_id_location(m: &LoweredMesh) -> Option<u32> {
+        let tmp = std::env::temp_dir();
+        let spv = crate::translate_sanitized_native(&m.vertex_ll, crate::passes::Stage::Vertex, &tmp).unwrap();
+        crate::tools::spirv_val_bytes(&spv, &tmp).unwrap();
+        let meta = crate::meta::parse_air_vertex_meta(&m.vertex_ll).unwrap();
+        let mut found = meta.output_varying_user_semantics.iter();
+        found.find(|(_, s)| *s == PRIMITIVE_ID_SEMANTIC).map(|(l, _)| *l)
+    }
+
+    #[test]
+    fn a_written_primitive_id_reaches_a_flat_vertex_output() {
+        let m = lower_mesh(&mesh_air(&[], &[PID], SET_PID), "draw").unwrap();
+        assert!(m.layout.writes_primitive_id);
+        assert_eq!(m.layout.ps, 16);
+        assert!(m.kernel_ll.contains("store i32 101,") && !m.kernel_ll.contains("@air.set_"));
+        assert!(!m.kernel_ll.contains("@air.wg.barrier"), "a plain store needs no default");
+        assert!(m.vertex_ll.contains(r#"!"air.vertex_output", !"user(m2v.primitive_id)", !"air.arg_type_name", !"uint""#));
+        assert!(!m.vertex_ll.contains("!\"air.primitive_id\""), "a vertex stage has no such built-in");
+        assert_eq!(primitive_id_location(&m), Some(0));
+    }
+
+    #[test]
+    fn a_primitive_id_without_a_write_changes_nothing() {
+        let m = lower_mesh(&mesh_air(&[], &[PID], ""), "draw").unwrap();
+        assert!(!m.layout.writes_primitive_id);
+        assert_eq!(m.layout.ps, 0);
+        assert_eq!(m.vertex_ll, lower_mesh(&mesh_air(&[], &[], ""), "draw").unwrap().vertex_ll);
+        assert!(lower_mesh(&mesh_air(&[], &[], SET_PID), "draw").is_err(), "written but not declared");
+    }
+
+    #[test]
+    fn a_primitive_id_comes_after_the_other_primitive_outputs() {
+        let layer = r#"!"air.render_target_array_index", !"air.arg_type_name", !"uint""#;
+        let key = r#"!"air.mesh_primitive_data", i32 0, !"user(key)", !"air.arg_type_name", !"uint", !"air.arg_name", !"key""#;
+        let calls = format!("{SET_PID}
+  call void @air.set_render_target_array_index_mesh.i32(ptr addrspace(7) %m, i32 %i, i32 3)
+  call void @air.set_primitive_data_mesh.i32(ptr addrspace(7) %m, i32 0, i32 %i, i32 42)");
+        let m = lower_mesh(&mesh_air(&[], &[PID, layer, key], &calls), "draw").unwrap();
+        // layer at 0, key at 4 to 19, the ID at 20
+        assert_eq!(m.layout.ps, 32);
+        assert!(m.vertex_ll.contains("%m.pa0o = add i32 %m.pb2, 0"));
+        assert!(m.vertex_ll.contains("%m.pa1o = add i32 %m.pb2, 4"));
+        assert!(m.vertex_ll.contains("%m.pa2o = add i32 %m.pb2, 20"));
+        let at = |s: &str| m.vertex_ll.find(s).unwrap();
+        assert!(at("user(key)") < at("user(m2v.primitive_id)"), "the key keeps its location");
+        // only the layer has a default
+        assert_eq!(m.kernel_ll.matches("store i32 0,").count(), 1);
+        assert_eq!(primitive_id_location(&m), Some(1));
+    }
+
+    #[test]
+    fn a_primitive_id_without_a_free_location_is_reported() {
+        let fields: Vec<String> = (0..MAX_VARYINGS)
+            .map(|i| format!(r#"!"air.mesh_primitive_data", i32 {i}, !"user(k{i})", !"air.arg_type_name", !"uint", !"air.arg_name", !"k{i}""#))
+            .collect();
+        let mut fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+        fields.push(PID);
+        let full = lower_mesh(&mesh_air(&[], &fields, SET_PID), "draw").unwrap();
+        assert!(full.layout.writes_primitive_id && !full.vertex_ll.contains(PRIMITIVE_ID_SEMANTIC));
+        assert!(!full.kernel_ll.contains("@air.set_"));
+        let fits = lower_mesh(&mesh_air(&[], &fields[1..], SET_PID), "draw").unwrap();
+        assert!(fits.vertex_ll.contains(PRIMITIVE_ID_SEMANTIC));
+    }
+
+    #[test]
+    fn varying_stores_and_loads_keep_every_lane_width() {
+        for (base, scalar, suffix, bytes) in [
+            ("char", "i8", "i8", 1),
+            ("uchar", "i8", "i8", 1),
+            ("short", "i16", "i16", 2),
+            ("ushort", "i16", "i16", 2),
+            ("int", "i32", "i32", 4),
+            ("uint", "i32", "i32", 4),
+            ("half", "half", "f16", 2),
+            ("float", "float", "f32", 4),
+        ] {
+            for n in 1u32..=4 {
+                let (tn, ty, ext) = if n == 1 {
+                    (base.to_string(), scalar.to_string(), suffix.to_string())
+                } else {
+                    (format!("{base}{n}"), format!("<{n} x {scalar}>"), format!("v{n}{suffix}"))
+                };
+                assert_eq!(llvm_type(&tn).unwrap(), (ty.clone(), n * bytes));
+                let ll = mesh_air(
+                    &[&format!(r#"!"air.mesh_vertex_data", i32 1, !"user(x)", !"air.arg_type_name", !"{tn}""#)],
+                    &[&format!(r#"!"air.mesh_primitive_data", i32 2, !"generated(y)", !"air.arg_type_name", !"{tn}""#)],
+                    &format!("  call void @air.set_vertex_data_mesh.{ext}(ptr addrspace(7) %m, i32 1, i32 %i, {ty} zeroinitializer)
+  call void @air.set_primitive_data_mesh.{ext}(ptr addrspace(7) %m, i32 2, i32 1, {ty} zeroinitializer)"),
+                );
+                let m = lower_mesh(&ll, "draw").unwrap();
+                assert_eq!(m.kernel_ll.matches(&format!("store {ty} zeroinitializer,")).count(), 2);
+                assert!(m.vertex_ll.contains(&format!("%m.va0 = load {ty}, {ty} addrspace(1)*")));
+                assert!(m.vertex_ll.contains(&format!("%m.pa0 = load {ty}, {ty} addrspace(1)*")));
+                assert!(m.vertex_ll.contains(&format!("define <{{ <4 x float>, {ty}, {ty} }}>")));
+            }
+        }
+    }
+
+    #[test]
+    fn linked_outputs_use_the_same_offsets_and_move_the_payload_records() {
+        let mut ll = OBJ
+            .replace("!21 = !{!22, !23}", "!21 = !{!22, !901, !23}")
+            .replace("!24 = !{!25}", "!24 = !{!902, !25}");
+        ll.push_str(r#"
+!901 = !{!"air.clip_distance", !"air.clip_distance_array_size", i32 4, !"air.arg_type_name", !"float"}
+!902 = !{!"air.render_target_array_index", !"air.arg_type_name", !"ushort"}
+"#);
+        let direct = lower_mesh(&ll, "m_only").unwrap();
+        let linked = lower_mesh_linked(&ll, "m_quad", Link::Object, 32, 7).unwrap();
+        let indirect = lower_mesh_linked(&ll, "m_only", Link::Indirect, 16, 7).unwrap();
+        for m in [&direct, &linked, &indirect] {
+            let l = &m.layout;
+            assert_eq!((l.vs, l.ps, l.idx_off, l.block), (48, 32, 528, 576));
+            assert!(m.kernel_ll.contains("add i32 %m2v.iv.off, 44"));
+            assert!(m.kernel_ll.contains("add i32 %m2v.ip.off, 400"));
+            assert!(m.kernel_ll.lines().any(|l| l.contains("add i32 %m2v.mo") && l.ends_with(", 404")));
+            assert!(m.kernel_ll.lines().any(|l| l.contains("add i32 %m2v.mo") && l.ends_with(", 528")));
+            assert!(m.vertex_ll.contains("%m.va1o = add i32 %m.vb2, 32"));
+            assert!(m.vertex_ll.contains("%m.pa1o = add i32 %m.pb2, 4"));
+            assert!(m.vertex_ll.contains("%m.io2 = add i32 %m.io, 528"));
+        }
+        assert_eq!(linked.tr, 640);
+        assert!(linked.kernel_ll.contains("add i32 %m2v.r0, 640"));
+        assert!(linked.vertex_ll.contains("add i32 %m.mo0, 640"));
+        let object = lower_object(&ll, "o_quads", &linked.layout, linked.tr, 32).unwrap();
+        assert!(object.contains("add i32 %m2v.r0, 640"));
     }
 }

@@ -153,16 +153,28 @@ pub(in crate::passes) fn lower_quad_shuffle(
     Ok(insts)
 }
 
-pub(in crate::passes) fn lower_quad_shuffle_rotate_down(
+pub(in crate::passes) fn lower_quad_shuffle_rotate(
     ctx: &mut Ctx,
+    up: bool,
     result: Word,
     result_type: Word,
     args: &[Word],
 ) -> Result<Vec<Instruction>, String> {
     let scope = ctx.const_uint(Scope::Subgroup as u32);
     let mut insts = Vec::new();
-    let delta = subgroup_shuffle_index_u32(ctx, args[1], &mut insts)?;
+    let mut delta = subgroup_shuffle_index_u32(ctx, args[1], &mut insts)?;
     let uint = ctx.ty_uint();
+    if up {
+        // the sum wraps, so rotating up by delta is rotating down by its negation
+        let down = ctx.module.fresh_id();
+        insts.push(Instruction::new(
+            Op::ISub,
+            Some(uint),
+            Some(down),
+            vec![Operand::IdRef(ctx.const_uint(0)), Operand::IdRef(delta)],
+        ));
+        delta = down;
+    }
     let subgroup_lane = subgroup_lane_index_u32(ctx, &mut insts);
     let quad_base = ctx.module.fresh_id();
     insts.push(Instruction::new(
@@ -221,16 +233,28 @@ pub(in crate::passes) fn lower_quad_shuffle_rotate_down(
     Ok(insts)
 }
 
-pub(in crate::passes) fn lower_simd_shuffle_rotate_down(
+pub(in crate::passes) fn lower_simd_shuffle_rotate(
     ctx: &mut Ctx,
+    up: bool,
     result: Word,
     result_type: Word,
     args: &[Word],
 ) -> Result<Vec<Instruction>, String> {
     let scope = ctx.const_uint(Scope::Subgroup as u32);
     let mut insts = Vec::new();
-    let delta = subgroup_shuffle_index_u32(ctx, args[1], &mut insts)?;
+    let mut delta = subgroup_shuffle_index_u32(ctx, args[1], &mut insts)?;
     let uint = ctx.ty_uint();
+    if up {
+        // the sum wraps, so rotating up by delta is rotating down by its negation
+        let down = ctx.module.fresh_id();
+        insts.push(Instruction::new(
+            Op::ISub,
+            Some(uint),
+            Some(down),
+            vec![Operand::IdRef(ctx.const_uint(0)), Operand::IdRef(delta)],
+        ));
+        delta = down;
+    }
     let subgroup_lane = subgroup_lane_index_u32(ctx, &mut insts);
     let simd_lane = metal_simd_lane_local_u32(ctx, subgroup_lane, &mut insts);
     let simd_base = metal_simd_lane_base_u32(ctx, subgroup_lane, simd_lane, &mut insts);
@@ -397,8 +421,10 @@ pub(in crate::passes) fn lower_simd_shuffle_up(
     Ok(insts)
 }
 
-pub(in crate::passes) fn lower_quad_shuffle_up(
+/// `quad_shuffle_up` and `quad_shuffle_down`: a lane whose source is outside the quad keeps its own value.
+pub(in crate::passes) fn lower_quad_shuffle_shift(
     ctx: &mut Ctx,
+    up: bool,
     result: Word,
     result_type: Word,
     args: &[Word],
@@ -429,19 +455,20 @@ pub(in crate::passes) fn lower_quad_shuffle_up(
             Operand::IdRef(ctx.const_uint(3)),
         ],
     ));
-    let in_bounds = ctx.module.fresh_id();
+    let shifted = ctx.module.fresh_id();
     insts.push(Instruction::new(
-        Op::UGreaterThanEqual,
-        Some(bool_ty),
-        Some(in_bounds),
+        if up { Op::ISub } else { Op::IAdd },
+        Some(uint),
+        Some(shifted),
         vec![Operand::IdRef(local), Operand::IdRef(delta)],
     ));
-    let lowered = ctx.module.fresh_id();
+    // Going up, a lane below zero wraps to a large number.
+    let in_bounds = ctx.module.fresh_id();
     insts.push(Instruction::new(
-        Op::ISub,
-        Some(uint),
-        Some(lowered),
-        vec![Operand::IdRef(local), Operand::IdRef(delta)],
+        Op::ULessThan,
+        Some(bool_ty),
+        Some(in_bounds),
+        vec![Operand::IdRef(shifted), Operand::IdRef(ctx.const_uint(4))],
     ));
     let source_local = ctx.module.fresh_id();
     insts.push(Instruction::new(
@@ -450,7 +477,7 @@ pub(in crate::passes) fn lower_quad_shuffle_up(
         Some(source_local),
         vec![
             Operand::IdRef(in_bounds),
-            Operand::IdRef(lowered),
+            Operand::IdRef(shifted),
             Operand::IdRef(local),
         ],
     ));

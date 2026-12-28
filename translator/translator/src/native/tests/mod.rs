@@ -3,16 +3,60 @@ use crate::spirv_module::Operand;
 use crate::spirv_module::{load_bytes, Module};
 use spirv::{Decoration, Op, StorageClass, Word};
 
+mod arena;
 mod bounded_work;
 mod buffers;
+mod cast_atomics;
 mod byte_image;
+mod byte_locals;
+mod constant_tables;
 mod control_flow;
+mod helper_indices;
 mod interface;
 mod intrinsics;
+mod local_slot_reaching;
 mod misc;
+mod odd_widths;
+mod packed_access;
+mod padding_copies;
+mod placeholders;
+mod pointer_merges;
+mod precise_math;
+mod raster_order;
+mod record_copies;
+mod record_padding;
+mod texture_arguments;
 mod textures;
 mod threadgroup;
 mod types;
+
+/// `passes::transform` with what the emitter noted beside the module, as translation has it.
+fn transform_as_translated(ll: &str) -> Module {
+    let kern = crate::meta::parse_air_kernel_meta(ll);
+    let entry = crate::meta::entry_name(ll, "kernel");
+    let emitted = crate::native::emit_vulkan_spirv_with_sidecar(
+        ll,
+        kern.as_ref(),
+        entry.as_deref(),
+        kern.as_ref().map(|meta| &meta.buffer_layouts),
+    )
+    .expect("native emit");
+    crate::passes::transform_with_options_and_sidecar(
+        emitted.module,
+        emitted.sidecar,
+        crate::passes::Stage::Kernel,
+        None,
+        None,
+        None,
+        Some("main"),
+        crate::passes::TransformOptions {
+            kernel_dispatch: Some(crate::reflect::KernelDispatch::Workgroups),
+            ..Default::default()
+        },
+    )
+    .expect("interface transform")
+    .module
+}
 
 fn asm_has_line(asm: &str, needle: &str) -> bool {
     asm.lines().any(|line| line.trim() == needle)

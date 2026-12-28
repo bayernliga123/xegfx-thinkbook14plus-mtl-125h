@@ -1,4 +1,6 @@
 use super::*;
+pub(super) mod constant_table;
+mod array_walk;
 mod gep_linearize;
 mod phi_compare;
 mod phi_merge;
@@ -45,7 +47,7 @@ fn pointer_arithmetic_access_chain_op_for_storage(
     pointee: &LlType,
     indices: &[TypedValue],
 ) -> Op {
-    let scalar_pointee = !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_));
+    let scalar_pointee = !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_));
     if scalar_pointee
         && ptr_access_chain_allowed_storage(storage)
         && !base_is_indexed_container
@@ -70,7 +72,7 @@ fn structural_pointer_index(
     if position == 0 && const_index(Some(index)) == Some(0) {
         return Some(true);
     }
-    if let LlType::Struct(fields) = selected_ty {
+    if let LlType::Struct(fields) | LlType::PackedStruct(fields) = selected_ty {
         let member = const_index(Some(index))? as usize;
         *selected_ty = fields.get(member)?.clone();
         return Some(true);

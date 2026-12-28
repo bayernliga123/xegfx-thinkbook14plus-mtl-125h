@@ -782,8 +782,12 @@ pub(in crate::passes) fn rooted_pointee_stride_plan(
     if op != Op::PtrAccessChain || operands.len() != 2 {
         return None;
     }
+    // The index counts elements of the type the step had before its base got another one, whatever that type is.
     let old_pointee = pointer_pointee_including_new(ctx, types, old_ptr_ty)?;
-    if types.get(&old_pointee)?.class.opcode != Op::TypeVector {
+    if !matches!(
+        types.get(&old_pointee)?.class.opcode,
+        Op::TypeInt | Op::TypeFloat | Op::TypeVector | Op::TypeStruct | Op::TypeArray
+    ) {
         return None;
     }
     if !matches!(

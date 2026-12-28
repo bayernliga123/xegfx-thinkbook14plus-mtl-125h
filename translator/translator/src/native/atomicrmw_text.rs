@@ -96,13 +96,6 @@ pub(crate) fn lower_raw_atomicrmw(san_ll: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub(crate) fn lower_raw_atomicrmw_owned(san_ll: String) -> String {
-    match lower_raw_atomicrmw(&san_ll) {
-        Cow::Borrowed(_) => san_ll,
-        Cow::Owned(owned) => owned,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

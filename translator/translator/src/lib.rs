@@ -4,6 +4,8 @@ pub mod air_intrinsics;
 pub(crate) mod air_static_init;
 pub mod as_shadow;
 mod b78_tcg;
+mod chosen_pointer;
+mod large_memo;
 mod construction;
 mod dominators;
 mod emission_order;
@@ -23,6 +25,7 @@ pub mod native;
 pub mod passes;
 mod passthrough;
 pub mod reflect;
+pub(crate) mod slot_reaching;
 mod spirv_binary;
 mod spirv_module;
 mod spirv_operand;
@@ -40,7 +43,7 @@ pub use passthrough::{
 };
 
 use crate::spirv_module::{load_bytes as load_owned_module, Module};
-use std::borrow::Cow;
+use native::ir::parse_cache::{same_text, ParseScope, Text};
 use std::path::Path;
 
 pub fn detect_stage(src: &str, tmp: &Path) -> Result<passes::Stage, String> {
@@ -92,11 +95,18 @@ pub fn rewrite_tile_kernel(san_ll: &str, tile: [u32; 2], samples: u32) -> Result
 }
 pub const TILE_TEXTURE_BASE: u32 = native::tile_imageblock::TILE_TEXTURE_BASE;
 
-fn lower_air_text_if_enabled(san_ll: &str) -> Cow<'_, str> {
+/// The module in the one form that the passes on the text read; every entry from outside begins with it.
+pub fn canonical_text(ll: &str) -> std::borrow::Cow<'_, str> {
+    native::canonical::canonical(ll)
+}
+
+fn lower_air_text_if_enabled(san_ll: &str) -> Text<'_> {
     native::lower_air_text(san_ll)
 }
 
 fn reject_unsupported_metal_linked_functions(san_ll: &str) -> Result<(), String> {
+    // Reads of a function table are refused by the emitter, not here: a shader whose table is optional keeps the
+    // read in a block that its constants switch off.
     if san_ll.contains(".MTL_VISIBLE_FN_REF") || san_ll.contains("!air.visible_function_references")
     {
         return Err(
@@ -115,7 +125,14 @@ fn reject_function_constant_erased_effects(san_ll: &str, module: &Module) -> Res
     if emitted_effects::module_has_an_observable_effect(module) {
         return Ok(());
     }
-    let unsupplied = meta::function_constants_without_a_supplied_value(san_ll);
+    let mut unsupplied = meta::function_constants_without_a_supplied_value(san_ll);
+    // one the shader asks about with `is_function_constant_defined` may stay unset: Metal then writes nothing too
+    let asked: std::collections::HashSet<u32> = san_ll
+        .lines()
+        .filter(|line| line.contains("@air.is_function_constant_defined("))
+        .filter_map(fc_specialize::fc_init_index)
+        .collect();
+    unsupplied.retain(|constant| !asked.contains(&constant.index));
     if unsupplied.is_empty() {
         return Ok(());
     }
@@ -185,6 +202,16 @@ thread_local! {
 }
 
 fn parse_stage_meta(san_ll: &str, stage: passes::Stage) -> StageMeta {
+    // a very large module's is kept from its translation for its reflection (large_memo)
+    static LARGE: large_memo::LargeMemo<passes::Stage, StageMeta> = large_memo::LargeMemo::new();
+    if large_memo::LargeMemo::<passes::Stage, StageMeta>::keeps(san_ll) {
+        if let Some(m) = LARGE.get(san_ll, &stage) {
+            return m;
+        }
+        let m = parse_stage_meta_uncached(san_ll, stage);
+        LARGE.put(san_ll, stage, m.clone());
+        return m;
+    }
     if !native::ir::parse_cache::is_active() {
         return parse_stage_meta_uncached(san_ll, stage);
     }
@@ -192,7 +219,7 @@ fn parse_stage_meta(san_ll: &str, stage: passes::Stage) -> StageMeta {
         cache
             .borrow()
             .iter()
-            .find(|(text, s, _)| *s == stage && text == san_ll)
+            .find(|(text, s, _)| *s == stage && same_text(text, san_ll))
             .map(|(_, _, m)| m.clone())
     });
     if let Some(m) = hit {
@@ -201,9 +228,6 @@ fn parse_stage_meta(san_ll: &str, stage: passes::Stage) -> StageMeta {
     let m = parse_stage_meta_uncached(san_ll, stage);
     STAGE_META.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() == 2 {
-            cache.remove(0);
-        }
         cache.push((san_ll.to_owned(), stage, m.clone()));
     });
     m
@@ -230,7 +254,7 @@ fn parse_stage_meta_uncached(san_ll: &str, stage: passes::Stage) -> StageMeta {
             }
         }
         passes::Stage::Kernel => {
-            let (kern, _, entry_name) = meta::parse_air_kernel_meta_variants(san_ll);
+            let (kern, entry_name) = meta::parse_air_kernel_meta_with_entry(san_ll, false);
             StageMeta {
                 frag: None,
                 vert: None,
@@ -560,42 +584,11 @@ pub fn specialize_runtime_table_module(
     };
     let entry_name = meta::entry_name(san_ll, stage_name)
         .ok_or_else(|| format!("runtime-table link found no AIR {stage_name} entry"))?;
-    let indices: Vec<u32> = if matches!(stage, passes::Stage::Kernel) {
-        let kmeta = meta::parse_air_kernel_meta(san_ll)
-            .ok_or_else(|| "runtime-table link: kernel metadata did not parse".to_string())?;
-        kmeta
-            .roles
-            .iter()
-            .filter(|(_, r)| matches!(r, meta::KernRole::VisibleFunctionTable(_)))
-            .map(|(i, _)| *i)
-            .collect()
+    let mut text = if san_ll.contains("@air.intersect.") || san_ll.contains("@air.intersect(") {
+        ift_runtime::rewrite_runtime_intersection_tables(san_ll, &entry_name, candidates)?
     } else {
-        let mut v: Vec<u32> = san_ll
-            .lines()
-            .map(str::trim_start)
-            .filter(|l| l.starts_with('!') && l.contains("!\"air.visible_function_table\""))
-            .filter_map(|l| {
-                l.split("!{i32 ")
-                    .nth(1)?
-                    .split(',')
-                    .next()?
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            })
-            .collect();
-        v.sort_unstable();
-        v.dedup();
-        v
+        san_ll.to_owned()
     };
-    // A table with no argument of its own: Apple's shader converter loads it out of the dispatch-rays
-    // argument struct, so the kernel's argument metadata names none and the intrinsic is the only trace of it.
-    let from_body = indices.is_empty()
-        && san_ll.contains("@air.get_function_pointer_visible_function_table(");
-    let rewritten =
-        linked_functions::rewrite_runtime_table_lookups(san_ll, &entry_name, &indices, from_body)?;
-    let rewritten =
-        ift_runtime::rewrite_runtime_intersection_tables(&rewritten, &entry_name, candidates)?;
     let entries: Vec<linked_functions::LinkedFunction> = candidates
         .iter()
         .enumerate()
@@ -607,57 +600,34 @@ pub fn specialize_runtime_table_module(
             },
         )
         .collect();
-    if entries.is_empty() && (!indices.is_empty() || from_body) {
-        return Err(
-            "the kernel reads a visible function table but the pipeline links no functions".into(),
-        );
-    }
+    // All runtime tables in this stage use the same function numbers. The pointer alone
+    // selects the storage, even when direct and argument-buffer tables are mixed.
     let linkage = linked_functions::LinkedFunctionLinkage {
         visible_references: references,
-        visible_tables: indices
-            .iter()
-            .copied()
-            .chain(from_body.then_some(linked_functions::TABLE_FROM_BODY))
-            .map(|parameter_index| linked_functions::LinkedFunctionTable {
-                parameter_index,
+        visible_tables: (!entries.is_empty())
+            .then(|| linked_functions::LinkedFunctionTable {
+                parameter_index: linked_functions::TABLE_FROM_BODY,
                 size: entries.len() as u32 + 1,
-                entries: entries.clone(),
+                entries,
             })
+            .into_iter()
             .collect(),
         intersection_tables: Vec::new(),
     };
     let _dedupe = linked_functions::DedupeDependencies::on();
-    let mut text = specialize_linked_module(&rewritten, stage, &linkage)?;
-    // A function the table dispatches can itself dispatch from the table - the shader converter's any-hit
-    // wrapper looks up the any-hit shader exactly that way. Its body only joins the module once the first pass
-    // has appended it, so specialize again until no lookup is left. A module already appended is skipped, so a
-    // later round adds nothing twice, and a round that changes nothing ends the loop.
-    const ROUNDS: usize = 8;
-    // A declaration of the intrinsic is not a use of it: only a CALL still needs specializing, and the
-    // declaration is left behind unused once the last call is gone.
-    let lookup = |t: &str| {
-        t.lines().any(|l| {
-            l.contains("@air.get_function_pointer_visible_function_table(") && l.contains("call ")
-        })
-    };
-    let mut rounds = 0;
-    while lookup(&text) && rounds < ROUNDS {
-        rounds += 1;
-        let again =
-            linked_functions::rewrite_runtime_table_lookups(&text, &entry_name, &indices, from_body)?;
-        let next = specialize_linked_module(&again, stage, &linkage)?;
-        if next == text {
-            break;
+    // Direct references are closed in one pass. Each further round must reach a new candidate.
+    for _ in 0..=candidates.len() + 1 {
+        let rewritten =
+            linked_functions::rewrite_runtime_table_lookups(&text)?;
+        text = specialize_linked_module(&rewritten, stage, &linkage)?;
+        // Without linked functions the look-ups stay: the emitter refuses them, except in a block that never runs.
+        // A shader with an optional table has such blocks, and its constants are not known here.
+        if candidates.is_empty() || !linked_functions::has_visible_table_read(&text) {
+            linked_functions::reject_runtime_recursion(&text, &entry_name)?;
+            return Ok(text);
         }
-        text = next;
     }
-    if lookup(&text) {
-        return Err(format!(
-            "a visible function-table lookup is still live after {rounds} specialization round(s): \
-             the function it reaches dispatches from the table in a way this pass does not follow"
-        ));
-    }
-    Ok(text)
+    Err("could not link all visible function-table reads".into())
 }
 
 pub fn translate_sanitized_native_linked_specialized_with_options(
@@ -729,12 +699,14 @@ pub fn translate_reflected_with_options(
 pub fn reflect_sanitized(
     san_ll: &str,
     stage: passes::Stage,
-    options: passes::TransformOptions,
+    requested: passes::TransformOptions,
 ) -> Result<reflect::ShaderReflection, String> {
+    let _scope = ParseScope::enter();
+    let input = san_ll;
     let lowered = lower_air_text_if_enabled(san_ll);
     let san_ll = lowered.as_ref();
     let stage_meta = parse_stage_meta(san_ll, stage);
-    let options = options_for_air(san_ll, options)?;
+    let options = options_for_air(san_ll, requested)?;
     let mut reflection = build_reflection(
         stage,
         stage_meta.frag.as_ref(),
@@ -747,17 +719,55 @@ pub fn reflect_sanitized(
     reflection.function_constants = meta::parse_function_constants(san_ll);
     reflection.refine_buffer_access_from_entry(san_ll);
     reflection.add_static_samplers(san_ll)?;
-    if stage == passes::Stage::Kernel
+    let queries_structure = reflection
+        .bindings
+        .iter()
+        .any(|b| b.kind == reflect::ResourceKind::AccelerationStructureShadow)
+        && san_ll.lines().any(|line| {
+            line.contains("call ")
+                && (line.contains("@air.intersect")
+                    || (line.contains("@air.reset_") && line.contains("_intersection_query")))
+        });
+    let needs_device_addresses = stage == passes::Stage::Kernel
         && native::requires_device_address_model_for_pre_lowered_source(
             san_ll,
             stage_meta.kern.as_ref(),
             stage_meta.entry_name.as_deref(),
-        )
-    {
+        );
+    if queries_structure || needs_device_addresses {
         reflection.add_buffer_address_table()?;
+    } else if pointer_table_retry_may_run(
+        san_ll,
+        stage_meta.kern.as_ref(),
+        stage_meta.entry_name.as_deref(),
+    ) {
+        // Only emission knows whether the first pass refuses the module and the retry takes it, so ask the emitter.
+        // A module it cannot translate keeps the metadata answer.
+        if let Ok((_, translated)) =
+            translate_sanitized_native_reflected(input, stage, Path::new(""), requested)
+        {
+            reflection.bindings.extend(
+                translated
+                    .bindings
+                    .into_iter()
+                    .filter(|b| b.kind == reflect::ResourceKind::BufferAddressTable),
+            );
+        }
     }
     reflection.validate_descriptor_abi()?;
     Ok(reflection)
+}
+
+/// The modules `local_table_bda_retry` can turn to device addresses.
+fn pointer_table_retry_may_run(
+    san_ll: &str,
+    kern: Option<&meta::KernMeta>,
+    entry_name: Option<&str>,
+) -> bool {
+    san_ll.contains("alloca")
+        && native::classify_local_device_pointer_table(san_ll, kern, entry_name).is_some_and(|t| {
+            t.has_table && !t.stores_non_device_pointer && (t.requires_bda || t.has_helpers)
+        })
 }
 
 /// Fast metadata-only scan returning sorted, deduplicated Metal indices of float storage-image /
@@ -950,16 +960,460 @@ fn ray_query_inline_retry<T>(san_ll: &str, first: Result<T, String>, again: impl
     }
 }
 
+/// Refusals about what the caller supplies (linked functions, constant values). No rewrite of the text helps, and each
+/// retry of a large module costs seconds.
+fn needs_the_caller(error: &str) -> bool {
+    // No rewrite removes a live call, so a later attempt that got as far as this ends the chain too.
+    if ["is called on a live path but no linked function supplies it", "unlinked Metal visible function table call"]
+        .iter().any(|msg| error.contains(msg))
+    {
+        return true;
+    }
+    // Later attempts append their own errors. Only the original refusal matters here.
+    let primary = error.split_once("; ").map_or(error, |(first, _)| first);
+    [
+        "unsupported Metal visible function reference", ".MTL_UNRESOLVED_VISIBLE_FN",
+        "no write survived folding", "the module has no MTL_FC_INIT global",
+    ].iter().any(|msg| primary.contains(*msg))
+}
+
+/// A pointer phi can survive emission and fail only when the final CFG is checked, so this goes last.
+fn indexed_merge_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    // Later construction attempts append their own errors. Only the original refusal matters here.
+    let primary = error.split_once("; ").map_or(error.as_str(), |(first, _)| first);
+    if [
+        "unterminated function", "unterminated switch", "unterminated quoted symbol",
+        "unmatched params in ", "without function name", "no function definitions found",
+        "malformed parameter name", "parameter has no SSA name", "unmatched byval type",
+        "malformed global:", "malformed quoted symbol", "malformed metadata", "parse error",
+        "unresolved external function", "unresolved external shader function", "unknown callee @",
+        "unknown metadata", "unknown AIR metadata", "unknown LLVM metadata",
+    ].iter().any(|msg| primary.contains(*msg)) {
+        return Err(error);
+    }
+    let pass = if all_bda_on() { "offset_merges_bda" } else { "offset_merges" };
+    let Some(indexed) = native::ir::parse_cache::rewrite_pass(pass, san_ll, native::offset_pointer_merges) else { return Err(error) };
+    again(&indexed).map_err(|retry| format!("{error}; with indexed pointer merges: {retry}"))
+}
+
+/// Two rewrites that only refused modules need: byte addressing for a store narrower than its pointer's step, and
+/// pointer slots chosen at run time read arm by arm. Tried first they would slow down modules that translate without them.
+fn wider_memory_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if wider_memory_on()
+        || !["owned Store violates its pointer-pointee", "has no unique reaching store", "pointer placeholder from a local slot", "needs distinct access paths",
+            "unresolved external shader function: llvm.memcpy.p1."]
+            .iter()
+            .any(|msg| error.contains(msg))
+    {
+        return Err(error);
+    }
+    // The added line keeps the caches, which are keyed by text, from serving the first attempt's answers.
+    with_wider_memory(|| again(&format!("{san_ll}\n; wider memory\n")))
+        .map_err(|retry| format!("{error}; with wider memory: {retry}"))
+}
+
+/// A pointer chosen between separate thread variables has no one variable to be an offset into. Only refused modules
+/// pay: the variables a choice names become elements of one array and translation runs once more. A choice inside a
+/// helper, on its parameters, is seen once the helpers are inlined.
+fn chosen_local_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    let legacy = [
+        "needs distinct access paths", "has differing structural sources", "pointer placeholder",
+        "pointer icmp lacks a common base", "has another root than an earlier pointer phi", "pointer merge pointee mismatch",
+    ].iter().any(|msg| error.contains(msg));
+    let table = error.contains("cannot reinterpret load to non-bitcastable result Ptr(0)") && san_ll.contains(" x ptr]");
+    let copy = error.contains("word pointer requested for byte storage") && san_ll.contains("@llvm.memcpy.");
+    let group = error.contains("violates its access-chain contract") && san_ll.contains("ptr addrspace(3)")
+        && san_ll.contains("@llvm.memcpy.");
+    if needs_the_caller(&error) || !(legacy || table || copy || group) {
+        return Err(error);
+    }
+    // Keep even the old retry's successful modules byte-stable, including its inlined variant.
+    let inlined = std::cell::OnceCell::new();
+    let mut failure = error;
+    for indexed in [false, true] {
+        if !indexed && !legacy { continue; }
+        let attempt = |ll: &str| native::join_chosen_locals(ll, indexed).map(|joined| again(&joined));
+        let result = match attempt(san_ll) {
+            Some(Ok(done)) => return Ok(done),
+            first => inlined.get_or_init(|| native::inline_all_internal_calls_ungated(san_ll))
+                .as_deref().and_then(attempt).or(first),
+        };
+        match result {
+            Some(Ok(done)) => return Ok(done),
+            Some(Err(retry)) => failure.push_str(&format!("; with chosen locals joined: {retry}")),
+            None => {}
+        }
+    }
+    Err(failure)
+}
+
+/// An index range that leaves its struct member (emitter/functions.rs).
+pub(crate) const MEMBER_WALK: &str = "past struct member length";
+
+/// The range of an index is what it could be, not what it is. When no attempt accepts the shader, refuse only the
+/// walks that a loop certainly makes.
+fn loose_walks_retry<T>(run: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    let first = run();
+    match &first {
+        Err(error) if error.contains(MEMBER_WALK) && !needs_the_caller(error) && !loose_walks_on() => with_loose_walks(run).or(first),
+        _ => first,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LargeTrees {
+    Plan,
+    Skip,
+    Skipped,
+}
+
+/// Planning a construct tree over thousands of blocks takes minutes and seldom ends in one that keeps a SIMD group
+/// together, while the nest relooper takes such a function in seconds. The tree is planned only when no attempt does
+/// without.
+fn large_trees_retry<T>(run: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    struct Guard(LargeTrees);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = LARGE_TREES.try_with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(LARGE_TREES.with(|c| c.replace(LargeTrees::Skip)));
+    let first = run();
+    if first.as_ref().map_or_else(|error| needs_the_caller(error), |_| true) || LARGE_TREES.with(|c| c.get()) != LargeTrees::Skipped {
+        return first;
+    }
+    LARGE_TREES.with(|c| c.set(LargeTrees::Plan));
+    run()
+}
+
+/// Whether the construct tree of a large function with a convergent call is planned; asked only for such a function.
+pub(crate) fn plans_large_trees() -> bool {
+    LARGE_TREES.with(|c| {
+        if c.get() != LargeTrees::Plan {
+            c.set(LargeTrees::Skipped);
+        }
+        c.get() == LargeTrees::Plan
+    })
+}
+
+/// A helper compiled for a `constant` buffer that is given a table of the program: in its caller the table is visible.
+fn helper_table_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if !error.contains("violates its access-chain contract") {
+        return Err(error);
+    }
+    let Some(ll) = native::inline_all_internal_calls_ungated(san_ll) else { return Err(error) };
+    again(&ll).map_err(|second| {
+        if env_vars::retry_debug() {
+            eprintln!("[retry-debug] table read in the caller: {second}");
+        }
+        error
+    })
+}
+
+/// Records copied as one integer, and constant tables of padded records: see `native/padded_copies.rs`.
+fn padded_copies_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if needs_the_caller(&error)
+        || !["non-bitcastable", "violates its access-chain contract", "owned Load violates its pointer-pointee",
+            "steps out of a struct member", "escapes a load", "constant table GEP type mismatch", "index can reach", "struct GEP index",
+            "unresolved external shader function: llvm.memcpy.", "is called with conflicting constant byte offsets"]
+            .iter()
+            .any(|msg| error.contains(msg))
+    {
+        return Err(error);
+    }
+    let rewritten = native::ir::parse_cache::rewrite_pass("padded_copies", san_ll, native::padded_copies);
+    let ll = rewritten.as_deref().unwrap_or(san_ll);
+    let attempt = |ll: &str| {
+        // No cache that is keyed by the text holds an answer that depends on this mode.
+        with_record_words(|| {
+            let next = wider_memory_retry(ll, again(ll), &again);
+            byte_locals_retry(ll, next, &again)
+        })
+    };
+    attempt(ll)
+        // Only what is still refused has its constant tables read member by member.
+        .or_else(|second| match native::ir::parse_cache::rewrite_pass("constant_reads", ll, native::constant_reads) {
+            Some(ll) => attempt(&ll).map_err(|third| format!("{second}; with constant reads by member: {third}")),
+            None => Err(second),
+        })
+        // A helper that got two places of one buffer, or a chosen table: in its caller both are visible.
+        .or_else(|third| match native::inline_all_internal_calls_ungated(ll) {
+            Some(ll) => attempt(&ll).map_err(|fourth| format!("{third}; with the helpers inlined: {fourth}")),
+            None => Err(third),
+        })
+        .map_err(|retry| format!("{error}; with records copied by member: {retry}"))
+}
+
+/// Samplers read from a table, a record or a local array: see `native/sampler_memory.rs`.
+fn sampler_memory_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if needs_the_caller(&error) {
+        return Err(error);
+    }
+    let attempt = |ll: &str| native::resolve_sampler_memory(ll).map(|ll| again(&ll));
+    let as_written = attempt(san_ll);
+    if let Some(Ok(done)) = as_written {
+        return Ok(done);
+    }
+    // A sampler or a record handed to a helper: in its caller the table is visible.
+    let inlined = native::inline_all_internal_calls_ungated(san_ll);
+    match inlined.as_deref().and_then(attempt).or(as_written) {
+        Some(Ok(done)) => Ok(done),
+        Some(Err(retry)) => Err(format!("{error}; with samplers read from memory: {retry}")),
+        None => Err(error),
+    }
+}
+
+/// Last: local memory read through another type, or walked by a pointer, becomes an array of one integer type.
+fn byte_locals_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if needs_the_caller(&error) {
+        return Err(error);
+    }
+    // An address in the padding of a record: without the copies of padding the variable can keep its type.
+    let mut bare = None;
+    if error.contains(MEMBER_WALK) {
+        let live = |retry: String| Err(format!("{error}; without the copies of padding: {retry}"));
+        bare = native::without_padding_copies(san_ll);
+        match bare.as_deref().map(&again) {
+            Some(Ok(done)) => return Ok(done),
+            Some(Err(retry)) if needs_the_caller(&retry) => return live(retry),
+            _ => {}
+        }
+        let inlined = native::inline_all_internal_calls_ungated(bare.as_deref().unwrap_or(san_ll));
+        let inlined = inlined.and_then(|ll| native::without_padding_copies(&ll).or_else(|| bare.is_some().then_some(ll)));
+        match inlined.as_deref().map(&again) {
+            Some(Ok(done)) => return Ok(done),
+            Some(Err(retry)) if needs_the_caller(&retry) => return live(retry),
+            _ => {}
+        }
+    }
+    let san_ll = bare.as_deref().unwrap_or(san_ll);
+    let attempt = |ll: &str| native::byte_addressed_locals(ll).map(|ll| again(&ll));
+    let first = attempt(san_ll);
+    match first {
+        Some(Ok(done)) => return Ok(done),
+        Some(Err(retry)) if needs_the_caller(&retry) => return Err(format!("{error}; with integer locals: {retry}")),
+        _ => {}
+    }
+    let inlined = native::inline_all_internal_calls_ungated(san_ll);
+    let result = inlined.as_deref().and_then(attempt).or(first);
+    if let Some(Ok(done)) = result {
+        return Ok(done);
+    }
+    // Copied variables too, for what is refused even so.
+    if let Some(Ok(done)) = native::byte_addressed_copies(inlined.as_deref().unwrap_or(san_ll)).map(|ll| again(&ll)) {
+        return Ok(done);
+    }
+    match result {
+        Some(Ok(done)) => Ok(done),
+        Some(Err(retry)) => Err(format!("{error}; with integer locals: {retry}")),
+        None => Err(error),
+    }
+}
+
+fn local_table_bda_retry<T>(
+    san_ll: &str,
+    kern: Option<&meta::KernMeta>,
+    entry_name: Option<&str>,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(first_err) = first else {
+        return first;
+    };
+    if local_table_bda_on() {
+        return Err(first_err);
+    }
+    let Some(info) = native::classify_local_device_pointer_table(san_ll, kern, entry_name) else {
+        return Err(first_err);
+    };
+    if !info.has_table {
+        return Err(first_err);
+    }
+    if info.stores_non_device_pointer {
+        return Err(format!(
+            "{first_err}; no local pointer-table BDA: a non-device pointer may reach a local pointer table"
+        ));
+    }
+    if info.requires_bda {
+        return with_local_table_bda(|| again(san_ll))
+            .map_err(|bda_err| format!("{first_err}; with local pointer-table BDA: {bda_err}"));
+    }
+    let Some(inlined) = info
+        .has_helpers
+        .then(|| with_local_table_bda(|| native::inline_all_internal_calls_ungated(san_ll)))
+        .flatten()
+    else {
+        return Err(first_err);
+    };
+    let lowered = lower_air_text_if_enabled(&inlined);
+    let candidate = lowered.as_ref();
+    let last_err = match again(candidate) {
+        Ok(ok) => return Ok(ok),
+        Err(err) => err,
+    };
+    let Some(candidate_info) =
+        native::classify_local_device_pointer_table(candidate, kern, entry_name)
+    else {
+        return Err(last_err);
+    };
+    if !candidate_info.requires_bda {
+        return Err(last_err);
+    }
+    with_local_table_bda(|| again(candidate))
+        .map_err(|bda_err| format!("{last_err}; with local pointer-table BDA: {bda_err}"))
+}
+
 pub fn translate_native_no_retry_constructed_with_options(
     san_ll: &str,
     stage: passes::Stage,
     options: passes::TransformOptions,
 ) -> Result<Vec<u8>, String> {
-    let first = translate_native_no_retry_constructed_once(san_ll, stage, options);
-    ray_query_inline_retry(san_ll, first, |inlined| translate_native_no_retry_constructed_once(inlined, stage, options))
+    let _scope = ParseScope::enter();
+    large_trees_retry(|| loose_walks_retry(|| {
+        let first = translate_native_no_retry_constructed_once(san_ll, stage, options);
+        let after_inline = ray_query_inline_retry(san_ll, first, |inlined| {
+            translate_native_no_retry_constructed_once(inlined, stage, options)
+        });
+        if after_inline.as_ref().map_or_else(|error| needs_the_caller(error), |_| true) {
+            return after_inline;
+        }
+        let lowered = lower_air_text_if_enabled(san_ll);
+        let stage_meta = parse_stage_meta(lowered.as_ref(), stage);
+        let again = |candidate: &str| translate_native_no_retry_constructed_once(candidate, stage, options);
+        let first = after_inline.map_err(|error| {
+            match native::live_call_without_function(&lowered, stage_meta.kern.as_ref(), stage_meta.entry_name.as_deref()) {
+                Some(live) => format!("{error}; {live}"),
+                None => error,
+            }
+        });
+        if first.as_ref().is_err_and(|error| needs_the_caller(error)) {
+            return first;
+        }
+        let first = local_table_bda_retry(
+            lowered.as_ref(),
+            stage_meta.kern.as_ref(),
+            stage_meta.entry_name.as_deref(),
+            first,
+            again,
+        );
+        let first = indexed_merge_retry(lowered.as_ref(), first, again);
+        let first = wider_memory_retry(lowered.as_ref(), first, again);
+        let first = chosen_local_retry(lowered.as_ref(), first, again);
+        let first = byte_locals_retry(lowered.as_ref(), first, again);
+        let first = helper_table_retry(lowered.as_ref(), first, again);
+        let first = padded_copies_retry(lowered.as_ref(), first, again);
+        sampler_memory_retry(lowered.as_ref(), first, again)
+    }))
+}
+
+/// Everything besides the text that decides how an attempt ends.
+#[derive(Clone, Copy, PartialEq)]
+struct Attempt {
+    stage: passes::Stage,
+    options: passes::TransformOptions,
+    modes: [bool; 8],
+    dead_branches: Option<bool>,
+}
+
+struct Refused {
+    text: std::rc::Rc<String>,
+    attempt: Attempt,
+    error: String,
+    skipped_large_tree: bool,
+}
+
+thread_local! {
+    /// The attempts of the translation in progress (`with_parse_cache`) that were refused. The chains of retries meet
+    /// the same text in the same modes again, and it would be refused again.
+    static REFUSED: std::cell::RefCell<Vec<Refused>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn translate_native_no_retry_constructed_once(
+    san_ll: &str,
+    stage: passes::Stage,
+    options: passes::TransformOptions,
+) -> Result<Vec<u8>, String> {
+    if !native::ir::parse_cache::is_active() {
+        return translate_native_no_retry_constructed_afresh(san_ll, stage, options);
+    }
+    let trees = LARGE_TREES.with(|c| c.get());
+    let attempt = Attempt {
+        stage,
+        options,
+        modes: [
+            argument_buffer_samplers_on(), raw_buffers_first_on(), local_table_bda_on(), wider_memory_on(),
+            record_words_on(), all_bda_on(), loose_walks_on(), trees == LargeTrees::Plan,
+        ],
+        dead_branches: dead_branch_removal(),
+    };
+    let known = REFUSED.with(|refused| {
+        refused.borrow().iter()
+            .find(|r| r.attempt == attempt && same_text(&r.text, san_ll))
+            .map(|r| (r.error.clone(), r.skipped_large_tree))
+    });
+    if let Some((error, skipped)) = known {
+        if skipped {
+            LARGE_TREES.with(|c| c.set(LargeTrees::Skipped));
+        }
+        return Err(error);
+    }
+    // Whether this attempt asks for a large tree must be its own answer, not that of an earlier one.
+    if trees == LargeTrees::Skipped {
+        LARGE_TREES.with(|c| c.set(LargeTrees::Skip));
+    }
+    let started = env_vars::retry_debug().then(std::time::Instant::now);
+    let result = translate_native_no_retry_constructed_afresh(san_ll, stage, options);
+    let skipped_large_tree = LARGE_TREES.with(|c| c.get()) == LargeTrees::Skipped;
+    if trees == LargeTrees::Skipped {
+        LARGE_TREES.with(|c| c.set(trees));
+    }
+    if let Some(started) = started {
+        eprintln!("[retry-debug] attempt {:?} {:?}: {} after {:?}", attempt.modes, attempt.dead_branches,
+            result.as_ref().map_or_else(|e| e.chars().take(160).collect(), |_| "ok".to_owned()), started.elapsed());
+    }
+    if let Err(error) = &result {
+        let refused = Refused { text: native::ir::parse_cache::kept_text(san_ll), attempt, error: error.clone(), skipped_large_tree };
+        REFUSED.with(|all| all.borrow_mut().push(refused));
+    }
+    result
+}
+
+fn translate_native_no_retry_constructed_afresh(
     san_ll: &str,
     stage: passes::Stage,
     options: passes::TransformOptions,
@@ -1300,7 +1754,6 @@ fn finish_module(
     native::construct_physical_atomic_pointer_lvalues_module(&mut out);
     native::construct_composite_atomic_pointer_lvalues_module(&mut out);
     native::split_mismatched_copy_memory_module(&mut out);
-    native::lower_stencil_export_module(&mut out);
     passes::drop_unreferenced_global_variables(&mut out);
     native::prune_unused_null_and_undef_constants_module(&mut out);
     if construction == FinishConstruction::RawRelooper {
@@ -1313,6 +1766,9 @@ fn finish_module(
     let _ = b78_tcg::state_readonly_psb(&mut out, kern, options.descriptor_layout);
     native::decay_short_access_chains_module(&mut out);
     native::retype_punned_access_chains_module(&mut out);
+    if frag.is_some_and(|meta| meta.raster_order_groups) {
+        passes::order_raster_groups(&mut out)?;
+    }
     if let Some(failure) = native::owned_module_failure(&out) {
         if let Some(path) = env_vars::retry_dump() {
             let _ = std::fs::write(path, assemble_finished_module(&out));
@@ -1467,6 +1923,7 @@ fn translate_sanitized_with_meta(
     options: passes::TransformOptions,
     datalayout: Option<layout::AirDataLayout>,
 ) -> Result<Vec<u8>, String> {
+    let _scope = ParseScope::enter();
     passes::validate_kernel_dispatch_options(stage, options)?;
     let first = translate_sanitized_with_meta_prevalidated_carrier(
         san_ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
@@ -1479,6 +1936,111 @@ fn translate_sanitized_with_meta(
 }
 
 fn translate_sanitized_with_meta_prevalidated_carrier(
+    san_ll: &str,
+    stage: passes::Stage,
+    frag: Option<&meta::FragMeta>,
+    vert: Option<&meta::VertMeta>,
+    kern: Option<&meta::KernMeta>,
+    entry_name: Option<&str>,
+    tmp: &Path,
+    options: passes::TransformOptions,
+    datalayout: Option<layout::AirDataLayout>,
+) -> Result<FinishedModule, String> {
+    let _scope = ParseScope::enter();
+    let translate = |candidate: &str| {
+        translate_sanitized_with_meta_prevalidated_carrier_once(
+            candidate, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
+        )
+    };
+    large_trees_retry(|| loose_walks_retry(|| {
+        let first = translate(san_ll);
+        if first.as_ref().is_err_and(|error| needs_the_caller(error)) {
+            return first;
+        }
+        let first = local_table_bda_retry(san_ll, kern, entry_name, first, &translate);
+        let first = indexed_merge_retry(san_ll, first, &translate);
+        let first = wider_memory_retry(san_ll, first, &translate);
+        let first = chosen_local_retry(san_ll, first, &translate);
+        let first = byte_locals_retry(san_ll, first, &translate);
+        let first = helper_table_retry(san_ll, first, &translate);
+        let first = padded_copies_retry(san_ll, first, &translate);
+        sampler_memory_retry(san_ll, first, &translate)
+    }))
+}
+
+/// A descriptor's words have no float pointer; an address has one.
+pub(crate) const FLOAT_ATOMIC_ON_WORDS: &str = "atomic f32 on a buffer kept as words";
+
+/// Last resort after descriptor translation fails. Choices, local slots and pointer arithmetic
+/// use device addresses. Retry with internal helpers inlined if a slot crosses a call.
+pub fn chosen_pointer_bda_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if needs_the_caller(&error) {
+        return Err(error);
+    }
+    if !chosen_pointer::chooses_between_buffer_pointers(san_ll) && !error.contains(FLOAT_ATOMIC_ON_WORDS) {
+        return Err(error);
+    }
+    let attempt = |ll: &str| {
+        let ll = chosen_pointer::choose_between_addresses(ll)?;
+        with_all_bda(|| again(&ll))
+    };
+    attempt(san_ll)
+        .or_else(|bda| match native::inline_all_internal_calls_ungated(san_ll) {
+            Some(inlined) => attempt(&inlined)
+                .map_err(|retry| format!("{bda}; with helpers inlined: {retry}")),
+            None => Err(bda),
+        })
+        .map_err(|bda| format!("{error}; with device addresses: {bda}"))
+}
+
+/// A matrix whose memory was declared with another type: every element by an ordinary load or store.
+pub fn matrix_memory_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if needs_the_caller(&error) {
+        return Err(error);
+    }
+    match native::matrix_memory_by_element(san_ll) {
+        Some(ll) => again(&ll).map_err(|retry| format!("{error}; with matrices by element: {retry}")),
+        None => Err(error),
+    }
+}
+
+/// The end of the chain: thread, threadgroup and table pointers become numbers (native/arena.rs), with the helpers inlined.
+pub fn numbered_pointer_retry<T>(
+    san_ll: &str,
+    first: Result<T, String>,
+    again: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let Err(error) = first else { return first };
+    if needs_the_caller(&error) {
+        return Err(error);
+    }
+    let lowered = lower_air_text_if_enabled(san_ll);
+    let inlined = native::inline_all_internal_calls_ungated(&lowered);
+    let retry = match native::number_pointers(inlined.as_deref().unwrap_or(&lowered)) {
+        Ok(None) => return Err(error),
+        Err(why) => Err(why),
+        Ok(Some((ll, addresses))) => {
+            let plain = if addresses { Err(None) } else { again(&ll).map_err(Some) };
+            plain.or_else(|plain| {
+                let bda = chosen_pointer::choose_between_addresses(&ll).and_then(|ll| with_all_bda(|| again(&ll)));
+                bda.map_err(|bda| plain.map_or(String::new(), |plain| format!("{plain}; ")) + &bda)
+            })
+        }
+    };
+    retry.map_err(|retry| format!("{error}; with pointers as numbers: {retry}"))
+}
+
+fn translate_sanitized_with_meta_prevalidated_carrier_once(
     san_ll: &str,
     stage: passes::Stage,
     frag: Option<&meta::FragMeta>,
@@ -1931,6 +2493,35 @@ thread_local! {
 pub fn reset_retry_thread_state() {
     let _ = ARGBUF_SAMPLERS.try_with(|c| c.set(false));
     let _ = RAW_BUFFERS_FIRST.try_with(|c| c.set(false));
+    let _ = LOCAL_TABLE_BDA.try_with(|c| c.set(false));
+    let _ = WIDER_MEMORY.try_with(|c| c.set(false));
+    let _ = ALL_BDA.try_with(|c| c.set(false));
+    let _ = LOOSE_WALKS.try_with(|c| c.set(false));
+    let _ = LARGE_TREES.try_with(|c| c.set(LargeTrees::Plan));
+    let _ = RECORD_WORDS.try_with(|c| c.set(false));
+    let _ = DEAD_BRANCH_REMOVAL.try_with(|c| c.set(None));
+}
+
+thread_local! {
+    static DEAD_BRANCH_REMOVAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn dead_branch_removal() -> Option<bool> {
+    DEAD_BRANCH_REMOVAL.with(|c| c.get())
+}
+
+/// Runs `f` with the blocks that cannot run removed before emission, as the retry of a module refused for what such a
+/// block holds does. `constants_are_final`: no function constant gets a value after this translation, so one without a
+/// value is unset. False for the specialization-constant module, whose branches on constants must all stay.
+pub fn with_dead_branches_removed<R>(constants_are_final: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = DEAD_BRANCH_REMOVAL.try_with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(DEAD_BRANCH_REMOVAL.with(|c| c.replace(Some(constants_are_final))));
+    f()
 }
 
 /// Runs `f` with samplers held in argument buffers read through the sampler heap (the plugin's binding 1), as the retry of
@@ -1956,6 +2547,12 @@ pub fn with_argument_buffer_samplers<R>(f: impl FnOnce() -> R) -> R {
 
 thread_local! {
     static RAW_BUFFERS_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCAL_TABLE_BDA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WIDER_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORD_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALL_BDA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LARGE_TREES: std::cell::Cell<LargeTrees> = const { std::cell::Cell::new(LargeTrees::Plan) };
+    static LOOSE_WALKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Inside the inline retry (with_argument_buffer_samplers), every buffer is built raw before the typed construction is
@@ -1964,20 +2561,144 @@ pub(crate) fn raw_buffers_first_on() -> bool {
     RAW_BUFFERS_FIRST.with(|c| c.get())
 }
 
-/// Runs one translation `f` with a parse cache: each text it parses more than once (the module as written, then again by
-/// every construction tier and by reflection) is parsed once on this thread and handed out as a clone. Emptied when `f`
-/// returns, so nothing parsed in one translation reaches the next.
-pub fn with_parse_cache<R>(f: impl FnOnce() -> R) -> R {
-    struct ClearStageMeta;
-    impl Drop for ClearStageMeta {
+/// An integer loaded from a record is put together from its members: only on the retry of a refused module.
+pub(crate) fn record_words_on() -> bool {
+    RECORD_WORDS.with(|c| c.get())
+}
+
+fn with_record_words<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
         fn drop(&mut self) {
-            if !native::ir::parse_cache::is_active() {
-                STAGE_META.with(|cache| cache.borrow_mut().clear());
-            }
+            let _ = RECORD_WORDS.try_with(|c| c.set(self.0));
         }
     }
-    let _clear = ClearStageMeta;
-    let _scope = native::ir::parse_cache::ParseScope::enter();
+    let _guard = Guard(RECORD_WORDS.with(|c| c.replace(true)));
+    f()
+}
+
+pub(crate) fn wider_memory_on() -> bool {
+    WIDER_MEMORY.with(|c| c.get())
+}
+
+pub(crate) fn with_wider_memory<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = WIDER_MEMORY.try_with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(WIDER_MEMORY.with(|c| c.replace(true)));
+    f()
+}
+
+pub(crate) fn loose_walks_on() -> bool {
+    LOOSE_WALKS.with(|c| c.get())
+}
+
+fn with_loose_walks<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = LOOSE_WALKS.try_with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(LOOSE_WALKS.with(|c| c.replace(true)));
+    f()
+}
+
+pub(crate) fn all_bda_on() -> bool {
+    ALL_BDA.with(|c| c.get())
+}
+
+/// Runs `f` with every device buffer addressed by its 64-bit address.
+fn with_all_bda<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ALL_BDA.try_with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(ALL_BDA.with(|c| c.replace(true)));
+    f()
+}
+
+pub(crate) fn local_table_bda_on() -> bool {
+    LOCAL_TABLE_BDA.with(|c| c.get())
+}
+
+fn with_local_table_bda<R>(f: impl FnOnce() -> R) -> R {
+    struct LocalTableBdaGuard(bool);
+    impl Drop for LocalTableBdaGuard {
+        fn drop(&mut self) {
+            let _ = LOCAL_TABLE_BDA.try_with(|c| c.set(self.0));
+        }
+    }
+    let _guard = LocalTableBdaGuard(LOCAL_TABLE_BDA.with(|c| c.replace(true)));
+    f()
+}
+
+#[cfg(test)]
+mod pointer_table_retry_cache_tests {
+    use super::*;
+
+    // Both caches are asked for the same text by the first pass and by the retry.
+    #[test]
+    fn the_large_module_memo_does_not_serve_the_first_pass_to_the_retry() {
+        let ll = format!(
+            r#"
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {{
+entry:
+  %t = alloca [2 x ptr addrspace(1)], align 8
+  %s1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 1
+  store ptr addrspace(1) %a, ptr %t, align 8
+  store ptr addrspace(1) %b, ptr %s1, align 8
+  %si = getelementptr inbounds [2 x ptr addrspace(1)], ptr %t, i32 0, i32 %i
+  %p = load ptr addrspace(1), ptr %si, align 8
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}}
+{}"#,
+            "; padding\n".repeat(large_memo::MIN_TEXT / 8)
+        );
+        let ask = || native::requires_device_address_model_for_pre_lowered_source(&ll, None, Some("k"));
+        assert!(!ask());
+        assert!(with_local_table_bda(ask), "the retry was served the first pass's answer");
+        assert!(!ask(), "the first pass was served the retry's answer");
+    }
+
+    #[test]
+    fn the_lowered_text_cache_does_not_serve_the_first_pass_to_the_retry() {
+        let ll = r#"
+%S = type { ptr addrspace(1) }
+define private %S @make(ptr addrspace(1) %a, i32 %n) {
+entry:
+  %s = insertvalue %S undef, ptr addrspace(1) %a, 0
+  ret %S %s
+}
+define void @k(ptr addrspace(1) %a) {
+entry:
+  %s = call %S @make(ptr addrspace(1) %a, i32 0)
+  %p = extractvalue %S %s, 0
+  store i32 7, ptr addrspace(1) %p, align 4
+  ret void
+}
+"#;
+        let expected = with_local_table_bda(|| native::lower_air_text(ll).to_string());
+        assert_ne!(expected, ll, "the retry forwards the field of a private builder");
+        with_parse_cache(|| {
+            assert_eq!(native::lower_air_text(ll).as_ref(), ll);
+            assert_eq!(with_local_table_bda(|| native::lower_air_text(ll).to_string()), expected);
+        });
+    }
+}
+
+/// Runs one translation `f` with a parse cache: each text it parses more than once (the module as written, then again by
+/// every construction tier and by reflection) is parsed once on this thread and shared until mutation. Emptied when `f`
+/// returns, so nothing parsed in one translation reaches the next.
+pub fn with_parse_cache<R>(f: impl FnOnce() -> R) -> R {
+    let _scope = ParseScope::enter();
     f()
 }
 
@@ -1988,6 +2709,38 @@ pub(crate) fn argument_buffer_samplers_on() -> bool {
 
 #[cfg(test)]
 mod helper_inline_retry_tests {
+    #[test]
+    fn a_large_tree_is_planned_only_when_nothing_else_translates() {
+        let runs = std::cell::Cell::new(0);
+        let run = |needs_tree: bool| {
+            crate::large_trees_retry(|| {
+                runs.set(runs.get() + 1);
+                (crate::plans_large_trees() || !needs_tree).then_some(()).ok_or_else(|| "refused".to_string())
+            })
+        };
+        assert_eq!((run(false), runs.replace(0)), (Ok(()), 1));
+        assert_eq!((run(true), runs.replace(0)), (Ok(()), 2));
+        assert_eq!(crate::large_trees_retry(|| { runs.set(runs.get() + 1); Err::<(), _>("other".into()) }), Err("other".to_string()));
+        assert_eq!(runs.get(), 1, "a refusal that skipped no tree is not run again");
+        assert!(crate::plans_large_trees(), "outside a retry the tree is planned");
+    }
+
+    #[test]
+    fn a_refusal_that_needs_the_caller_is_not_retried() {
+        let ll = "%p = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b";
+        let error = "native emitter: visible function \"f\" is called on a live path but no linked function supplies it";
+        for error in [error.to_string(), format!("{error}; raw construction failed: has no unique reaching store"),
+            format!("GEP %1 index can reach any element; with integer locals: {error}"),
+            "native emitter: unlinked Metal visible function table call @air.get_function_pointer_visible_function_table".to_string(),
+            "native emitter: unknown global value @f.MTL_UNRESOLVED_VISIBLE_FN".to_string()]
+        {
+            let got = crate::chosen_pointer_bda_retry::<()>(ll, Err(error.clone()), |_| panic!("retried"));
+            assert_eq!(got, Err(error));
+        }
+        assert!(!crate::needs_the_caller("unresolved external shader function: llvm.memcpy.p1.p1.i64"));
+        assert!(!crate::needs_the_caller("pointer phi; no write survived folding"));
+    }
+
     use super::{
         argument_buffer_samplers_on, needs_helper_inline, raw_buffers_first_on,
         ray_query_inline_retry, with_argument_buffer_samplers,

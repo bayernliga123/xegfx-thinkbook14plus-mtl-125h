@@ -1,4 +1,5 @@
 use crate::fxhash::HashSet;
+use crate::meta::{AirIntersectionFamily, AirIntersectionInstancing};
 
 pub const OPAQUE_TRIANGLE_ID: u64 = 0x8000_0000_0000_0001;
 pub const TABLE_BUFFERS: u64 = 31;
@@ -129,7 +130,9 @@ fn intersection_functions(
         let Some(list) = nodes.get("!air.intersection") else {
             continue;
         };
-        let at = format!("@{symbol},");
+        // a function in a namespace has a quoted name: @"ns::f"
+        let global = crate::linked_functions::llvm_global(symbol)?;
+        let at = format!("{global},");
         let entry = node_refs(list)
             .into_iter()
             .filter_map(|r| nodes.get(&r).cloned())
@@ -139,7 +142,7 @@ fn intersection_functions(
         if !bounding_box && !entry.contains("!\"air.triangle\"") {
             return Err(format!("intersection function {symbol}: only bounding_box and triangle functions are carried"));
         }
-        for want in tags.split('.') {
+        for want in tags.split('.').filter(|t| !t.is_empty()) {
             if !entry.contains(&format!("!\"air.{want}\"")) {
                 return Err(format!(
                     "intersection function {symbol} does not declare the query's tag {want}"
@@ -148,12 +151,12 @@ fn intersection_functions(
         }
         let def = module
             .lines()
-            .find(|l| l.trim_start().starts_with("define ") && l.contains(&format!("@{symbol}(")))
+            .find(|l| l.trim_start().starts_with("define ") && l.contains(&format!("{global}(")))
             .ok_or_else(|| {
                 format!("intersection function {symbol}: no definition in its module")
             })?;
         let head = def.trim_start().trim_start_matches("define ");
-        let at_sym = head.find(&format!("@{symbol}(")).unwrap();
+        let at_sym = head.find(&format!("{global}(")).unwrap();
         let ret_part = &head[..at_sym];
         let result_ty = ret_part
             .split_whitespace()
@@ -263,7 +266,7 @@ fn intersection_functions(
         }
         out.push(IsectFn {
             id: k as u64 + 1,
-            symbol: symbol.clone(),
+            symbol: global[1..].to_string(),
             bounding_box,
             result_ty,
             params,
@@ -333,13 +336,44 @@ fn defining_line<'a>(entry_body: &'a str, value: &str) -> Option<&'a str> {
         .find(|l| l.trim_start().starts_with(&key))
 }
 
+/// The operand that holds the table: only a query with instancing has a mask in front of it.
+fn table_operand(args: &[String]) -> Option<&str> {
+    args.get(if args.len() == 20 { 6 } else { 5 })?.split_whitespace().last()
+}
+
+/// Whether a function other than the entry makes a query with a table.
+fn helper_queries_a_table(ll: &str, entry: &str) -> bool {
+    let mut helper = false;
+    ll.lines().any(|line| {
+        if line.starts_with("define ") {
+            helper = !line.contains(&format!("{entry}("));
+        }
+        let Some(at) = line.find("@air.intersect.").or_else(|| line.find("@air.intersect(")) else { return false };
+        let (Some(open), Some(close)) = (line[at..].find('('), line.rfind(')')) else { return false };
+        helper && line.contains("call ") && at + open < close
+            && table_operand(&split_top(&line[at + open + 1..close])).is_some_and(|table| table != "null")
+    })
+}
+
 pub fn rewrite_runtime_intersection_tables(
     ll: &str,
     entry: &str,
     candidates: &[(String, String)],
 ) -> Result<String, String> {
+    let entry = &crate::linked_functions::llvm_global(entry)?;
+    // Without intersection functions a table holds opaque triangles at most, which a plain query accepts.
+    let functions = candidates.iter().any(|(_, module)| module.contains("!air.intersection = "));
+    // The query loop needs the table's address, which a helper has only as a parameter.
+    let mut inlined = None;
+    if functions && ll.contains("!\"air.intersection_function_table\"") && helper_queries_a_table(ll, entry) {
+        inlined = crate::native::inline_all_internal_calls_ungated(ll);
+        if inlined.as_deref().is_none_or(|ll| helper_queries_a_table(ll, entry)) {
+            return Err("intersection tables: a ray query with a table in a helper function is not carried yet".into());
+        }
+    }
+    let ll = inlined.as_deref().unwrap_or(ll);
     let def_at = ll
-        .find(&format!("@{entry}("))
+        .find(&format!("{entry}("))
         .and_then(|at| ll[..at].rfind("define "))
         .ok_or_else(|| format!("intersection tables: entry {entry} has no definition"))?;
     let body_end = ll[def_at..]
@@ -353,7 +387,7 @@ pub fn rewrite_runtime_intersection_tables(
     let mut i = 1usize;
     while i < lines.len() {
         let line = lines[i].clone();
-        let Some(call_at) = line.find("@air.intersect.") else {
+        let Some(call_at) = line.find("@air.intersect.").or_else(|| line.find("@air.intersect(")) else {
             i += 1;
             continue;
         };
@@ -365,7 +399,7 @@ pub fn rewrite_runtime_intersection_tables(
             .find('(')
             .map(|e| call_at + e)
             .ok_or("air.intersect call without arguments")?;
-        let tags = line[call_at + "@air.intersect.".len()..name_end].to_string();
+        let tags = line[call_at + "@air.intersect".len()..name_end].trim_start_matches('.').to_string();
         if tags.contains("motion") || tags.contains("curve") {
             return Err(format!(
                 "intersection tables: air.intersect.{tags} (motion / curve) is not carried yet"
@@ -373,13 +407,7 @@ pub fn rewrite_runtime_intersection_tables(
         }
         let close = line.rfind(')').ok_or("air.intersect call unterminated")?;
         let args = split_top(&line[name_end + 1..close]);
-        if args.len() != 20 {
-            return Err(format!(
-                "intersection tables: air.intersect.{tags} has {} operands, expected 20",
-                args.len()
-            ));
-        }
-        let table_value = args[6].split_whitespace().last().unwrap_or("").to_string();
+        let table_value = table_operand(&args).unwrap_or("").to_string();
         let body_text = lines.join("\n");
         let is_null = defining_line(&body_text, &table_value)
             .is_some_and(|d| d.contains("@air.get_null_intersection_function_table"));
@@ -387,12 +415,28 @@ pub fn rewrite_runtime_intersection_tables(
             i += 1;
             continue;
         }
+        if args.len() != 20 && !functions {
+            i += 1;
+            continue;
+        }
+        let family = AirIntersectionFamily::parse(line[call_at + 1..name_end].trim_matches('"'))?
+            .ok_or("air.intersect call without a family")?;
+        if family.instancing == AirIntersectionInstancing::MultiLevel || family.intersection_function_buffer {
+            return Err(format!("intersection tables: air.intersect.{tags} is not carried yet"));
+        }
+        if args.len() != family.argument_count() {
+            return Err(format!(
+                "intersection tables: air.intersect.{tags} has {} operands, expected {}",
+                args.len(),
+                family.argument_count()
+            ));
+        }
         let fns = intersection_functions(candidates, &tags)?;
         // The payload is the ray's own scratch: the caller allocates it, every intersection function reads and
         // writes it, and the shading afterwards reads what they left. A ray that passes none is legal only when
         // no function asks for one - carrying a null pointer into a function that writes through it would
         // corrupt whatever address zero resolves to on the device.
-        if args[7].split_whitespace().last() == Some("null")
+        if args[family.intersection_table_argument_index() + 1].split_whitespace().last() == Some("null")
             && fns
                 .iter()
                 .any(|f| f.params.iter().any(|(_, r)| *r == Role::Payload))
@@ -402,11 +446,14 @@ pub fn rewrite_runtime_intersection_tables(
                     .to_string(),
             );
         }
-        if let Some(n) = table_value
-            .strip_prefix('%')
-            .and_then(|v| v.parse::<u32>().ok())
-        {
-            table_params.insert(n);
+        // Metadata counts parameters by position; compiled source names them, so the name is no number.
+        let define = &lines[0];
+        let entry_params = split_top(&define[define.find('(').map_or(0, |at| at + 1)..define.rfind(')').unwrap_or(define.len())])
+            .iter()
+            .filter_map(|p| p.split_whitespace().last().map(str::to_string))
+            .collect::<Vec<String>>();
+        if let Some(at) = entry_params.iter().position(|p| *p == table_value) {
+            table_params.insert(at as u32);
         }
         let (res, _) = line
             .split_once(" = ")
@@ -443,7 +490,7 @@ pub fn rewrite_runtime_intersection_tables(
         let members = result_members(ll, &ret_ty)?;
         let mut prologue = Vec::new();
         let inline = emit_inline(
-            &prefix, &res, &ret_ty, &members, &tags, &args, &fns, &mut declares, &mut prologue,
+            &prefix, &res, &ret_ty, &members, &tags, &family, &args, &entry_params, &fns, &mut declares, &mut prologue,
         )?;
         if !prologue.is_empty() {
             // After the define, and after a leading label if the body has one: an instruction placed BEFORE
@@ -572,8 +619,8 @@ pub fn rewrite_runtime_intersection_tables(
 }
 
 fn append_module_dedupe(output: &mut String, module: &str) {
-    // Two candidates can define different types under one name - see disambiguate_named_types().
-    let module = &crate::linked_functions::disambiguate_named_types(output, module);
+    // Two candidates can define different types under one name - see disambiguate_module().
+    let module = &crate::linked_functions::disambiguate_module(output, module);
     let already: HashSet<String> = output
         .lines()
         .filter_map(|l| {
@@ -656,7 +703,9 @@ fn emit_inline(
     ret_ty: &str,
     members: &[String],
     tags: &str,
+    family: &AirIntersectionFamily,
     args: &[String],
+    entry_params: &[String],
     fns: &[IsectFn],
     declares: &mut Vec<String>,
     // Lines the caller puts at the top of the function's first block. A slot has to be declared there: an
@@ -664,10 +713,12 @@ fn emit_inline(
     // its OpVariable where it finds it, which is not where SPIR-V allows one.
     prologue: &mut Vec<String>,
 ) -> Result<String, String> {
-    let q = |f: &str| format!("@air.{f}_intersection_query.{tags}");
+    // `intersector<>` has no tags, and its query functions no suffix.
+    let dot_tags = &if tags.is_empty() { String::new() } else { format!(".{tags}") };
+    let q = |f: &str| format!("@air.{f}_intersection_query{dot_tags}");
     let get = |what: &str, ty: &str, committed: bool, decl: &mut Vec<String>| -> String {
         let g = format!(
-            "@air.get_{}_{what}_intersection_query.{tags}",
+            "@air.get_{}_{what}_intersection_query{dot_tags}",
             if committed { "committed" } else { "candidate" }
         );
         decl.push(format!("declare {ty} {g}(ptr)"));
@@ -691,34 +742,39 @@ fn emit_inline(
     }
     let named = |i: usize| -> String { format!("{} {}", names[i].0, names[i].1) };
     declares.push(format!("declare ptr {}()", q("allocate")));
-    // The acceleration structure goes in as its 64-bit device address, not as a pointer: the converter hands
-    // the shader an address out of the dispatch-rays arguments, and the ray-query lowering turns an integer
-    // operand into a structure with OpConvertUToAccelerationStructureKHR. Passing the pointer instead left a
-    // value the emitter models only as a raw address, so the reset call referenced an id defined nowhere.
+    // A structure that is a parameter of the entry goes in as that pointer, like in a call without a table.
+    // The shader converter instead hands the shader an address out of the dispatch-rays arguments: that one
+    // goes in as its 64-bit value, because passing the loaded pointer left a value the emitter models only as
+    // a raw address, so the reset call referenced an id defined nowhere.
+    let direct = entry_params.contains(&names[4].1);
+    let structure = if direct { names[4].0.clone() } else { "i64".to_string() };
+    // origin, direction, range, structure and, with instancing, the mask; then the table, the payload and its size, which
+    // the query does not take; then the options, one flag more with instancing.
+    let table = family.intersection_table_argument_index();
+    let (masks, flags) = if family.instancing == AirIntersectionInstancing::None { ("", "") } else { ("i32, ", ", i1") };
     declares.push(format!(
-        "declare void {}(ptr, <3 x float>, <3 x float>, float, float, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i1, i1)",
+        "declare void {}(ptr, <3 x float>, <3 x float>, float, float, {structure}, {masks}i32, i32, i32, i32, i32, i32, i32, i32, i32, i1{flags})",
         q("reset")
     ));
     declares.push(format!("declare i1 {}(ptr)", q("next")));
     declares.push(format!(
-        "declare void @air.commit_triangle_intersection_intersection_query.{tags}(ptr)"
+        "declare void @air.commit_triangle_intersection_intersection_query{dot_tags}(ptr)"
     ));
     declares.push(format!(
-        "declare void @air.commit_bounding_box_intersection_intersection_query.{tags}(ptr, float)"
+        "declare void @air.commit_bounding_box_intersection_intersection_query{dot_tags}(ptr, float)"
     ));
     let mut s = String::new();
     s.push_str(&format!(
         "{p}.entry:\n  %{p}.q = call ptr {}()\n",
         q("allocate")
     ));
-    s.push_str(&format!(
-        "  %{p}.asaddr = ptrtoint {} to i64\n",
-        named(4)
-    ));
-    let reset_args: Vec<String> = (0..=5)
-        .chain(9..=19)
+    if !direct {
+        s.push_str(&format!("  %{p}.asaddr = ptrtoint {} to i64\n", named(4)));
+    }
+    let reset_args: Vec<String> = (0..table)
+        .chain(table + 3..args.len())
         .map(|i| {
-            if i == 4 {
+            if i == 4 && !direct {
                 format!("i64 %{p}.asaddr")
             } else {
                 named(i)
@@ -761,7 +817,7 @@ fn emit_inline(
     ));
     s.push_str(&format!(
         "  {} = getelementptr i64, ptr addrspace(1) {}, i64 {}\n  {} = load i64, ptr addrspace(1) {}, align 8\n",
-        x("idp"), names[6].1, x("slot64"), x("fid"), x("idp")
+        x("idp"), names[table].1, x("slot64"), x("fid"), x("idp")
     ));
     s.push_str(&format!(
         "  {} = icmp eq i32 {}, 2\n  br i1 {}, label %{p}.box, label %{p}.tri\n",
@@ -788,7 +844,7 @@ fn emit_inline(
     }
     s.push_str(" ]\n");
     s.push_str(&format!(
-        "{p}.tri_commit:\n  call void @air.commit_triangle_intersection_intersection_query.{tags}(ptr %{p}.q)\n  br label %{p}.loop\n"
+        "{p}.tri_commit:\n  call void @air.commit_triangle_intersection_intersection_query{dot_tags}(ptr %{p}.q)\n  br label %{p}.loop\n"
     ));
     for f in boxes.iter().chain(tris.iter()) {
         let lbl = format!("{p}.{}{}", if f.bounding_box { "box" } else { "tri" }, f.id);
@@ -816,22 +872,22 @@ fn emit_inline(
                 Role::UserInstanceId => format!("  {v} = {}\n", get("user_instance_id", ty, false, declares)),
                 Role::WorldOrigin | Role::WorldDirection => {
                     let g = if *role == Role::WorldOrigin { "world_space_ray_origin" } else { "world_space_ray_direction" };
-                    declares.push(format!("declare {ty} @air.get_{g}_intersection_query.{tags}(ptr)"));
-                    format!("  {v} = call {ty} @air.get_{g}_intersection_query.{tags}(ptr %{p}.q)\n")
+                    declares.push(format!("declare {ty} @air.get_{g}_intersection_query{dot_tags}(ptr)"));
+                    format!("  {v} = call {ty} @air.get_{g}_intersection_query{dot_tags}(ptr %{p}.q)\n")
                 }
                 Role::Barycentric => format!("  {v} = {}\n", get("triangle_barycentric_coord", ty, false, declares)),
                 Role::FrontFacing => format!("  {v} = {}\n", get("triangle_front_facing", ty, false, declares)),
                 Role::Distance => format!("  {v} = {}\n", get("triangle_distance", ty, false, declares)),
                 Role::Buffer(loc) => format!(
                     "  {v}.at = getelementptr ptr addrspace(1), ptr addrspace(1) {}, i64 {loc}\n  {v} = load {ty}, ptr addrspace(1) {v}.at, align 8\n",
-                    names[6].1
+                    names[table].1
                 ),
                 // The caller's payload pointer, passed straight through. The converter declares the parameter
                 // in AIR's ray-data space while the caller holds the payload in its own, and both map to the
                 // same storage, so the call names the callee's type and no cast is emitted: an address-space
                 // cast here would be a no-op the emitter has no reason to carry.
                 Role::Payload => {
-                    v = names[7].1.clone();
+                    v = names[table + 1].1.clone();
                     String::new()
                 }
                 // The instance transforms. The query reports a four-column matrix by value; the shader
@@ -875,7 +931,7 @@ fn emit_inline(
                 "  br i1 %{lbl}.ok, label %{lbl}.commit, label %{p}.loop\n{lbl}.commit:\n"
             ));
             s.push_str(&format!(
-                "  call void @air.commit_bounding_box_intersection_intersection_query.{tags}(ptr %{p}.q, float %{lbl}.t)\n  br label %{p}.loop\n"
+                "  call void @air.commit_bounding_box_intersection_intersection_query{dot_tags}(ptr %{p}.q, float %{lbl}.t)\n  br label %{p}.loop\n"
             ));
         } else if f.continue_search {
             s.push_str(&format!(
@@ -895,7 +951,7 @@ fn emit_inline(
                 "  br i1 %{lbl}.acc, label %{lbl}.commit, label %{lbl}.skip\n"
             ));
             s.push_str(&format!(
-                "{lbl}.commit:\n  call void @air.commit_triangle_intersection_intersection_query.{tags}(ptr %{p}.q)\n  br label %{lbl}.skip\n"
+                "{lbl}.commit:\n  call void @air.commit_triangle_intersection_intersection_query{dot_tags}(ptr %{p}.q)\n  br label %{lbl}.skip\n"
             ));
             s.push_str(&format!(
                 "{lbl}.skip:\n  br i1 %{lbl}.go, label %{p}.loop, label %{p}.done\n"
@@ -912,64 +968,46 @@ fn emit_inline(
         }
     }
     s.push_str(&format!("{p}.done:\n"));
-    // Nine members is the plain intersection_result. A query tagged triangle_data returns eight more, the
-    // columns of the two instance transforms: the shader converter names them itself in the kernels this was
-    // read from - world_to_object[0..3] at 9..12, then object_to_world[0..3] at 13..16.
-    const TRANSFORMS: [(&str, usize); 2] = [("world_to_object_transform", 9), ("object_to_world_transform", 13)];
-    if members.len() != 9 && members.len() != 17 {
-        return Err(format!(
-            "intersection tables: result {ret_ty} has {} members, not the 9 of intersection_result or the 17 of one carrying both instance transforms",
-            members.len()
-        ));
+    use crate::meta::AirIntersectionResultField as Field;
+    let fields = family.result_fields();
+    if fields.len() != members.len() || fields.iter().zip(members).any(|(f, m)| f.llvm_type() != m.trim()) {
+        return Err(format!("intersection tables: result {ret_ty} is not the one of air.intersect.{tags}"));
     }
-    if members.len() == 17 {
-        if let Some(bad) = members[9..].iter().find(|m| m.trim() != "<3 x float>") {
-            return Err(format!(
-                "intersection tables: result {ret_ty} member {bad} is not a transform column"
-            ));
-        }
-    }
-    let comm = [
-        ("intersection_type", 0usize),
-        ("distance", 1),
-        ("primitive_id", 2),
-        ("geometry_id", 3),
-        ("instance_id", 5),
-        ("user_instance_id", 6),
-        ("triangle_barycentric_coord", 7),
-        ("triangle_front_facing", 8),
-    ];
     let mut agg = "undef".to_string();
-    for (k, (what, slot)) in comm.iter().enumerate() {
-        s.push_str(&format!(
-            "  %{p}.c{k} = {}\n",
-            get(what, &members[*slot], true, declares)
-        ));
-        s.push_str(&format!(
-            "  %{p}.agg{k} = insertvalue {ret_ty} {agg}, {} %{p}.c{k}, {slot}\n",
-            members[*slot]
-        ));
-        agg = format!("%{p}.agg{k}");
-    }
-    if members.len() == 17 {
-        let column = members[9].trim().to_string();
-        let four = format!("{{ {column}, {column}, {column}, {column} }}");
-        for (t, (what, first)) in TRANSFORMS.iter().enumerate() {
-            s.push_str(&format!(
-                "  %{p}.m{t} = {}\n",
-                get(what, &four, true, declares)
-            ));
-            for c in 0..4usize {
-                s.push_str(&format!(
-                    "  %{p}.m{t}c{c} = extractvalue {four} %{p}.m{t}, {c}\n"
-                ));
-                s.push_str(&format!(
-                    "  %{p}.tagg{t}{c} = insertvalue {ret_ty} {agg}, {column} %{p}.m{t}c{c}, {}\n",
-                    first + c
-                ));
-                agg = format!("%{p}.tagg{t}{c}");
+    // the columns of both instance transforms: world_to_object first
+    const TRANSFORMS: [&str; 2] = ["world_to_object_transform", "object_to_world_transform"];
+    let four = "{ <3 x float>, <3 x float>, <3 x float>, <3 x float> }";
+    for (slot, field) in fields.iter().enumerate() {
+        let what = match field {
+            Field::IntersectionType => "intersection_type",
+            Field::Distance => "distance",
+            Field::PrimitiveId => "primitive_id",
+            Field::GeometryId => "geometry_id",
+            Field::OpaquePointer => continue, // set to null below
+            Field::InstanceId => "instance_id",
+            Field::UserInstanceId => "user_instance_id",
+            Field::Barycentrics => "triangle_barycentric_coord",
+            Field::FrontFacing => "triangle_front_facing",
+            Field::WorldSpaceVector(k) => {
+                let (t, c) = (k / 4, k % 4);
+                if c == 0 {
+                    s.push_str(&format!("  %{p}.m{t} = {}\n", get(TRANSFORMS[t as usize], four, true, declares)));
+                }
+                s.push_str(&format!("  %{p}.c{slot} = extractvalue {four} %{p}.m{t}, {c}\n"));
+                ""
             }
+            Field::InstanceLevel | Field::CurveParameter => {
+                return Err(format!("intersection tables: air.intersect.{tags} is not carried yet"));
+            }
+        };
+        if !what.is_empty() {
+            s.push_str(&format!("  %{p}.c{slot} = {}\n", get(what, field.llvm_type(), true, declares)));
         }
+        s.push_str(&format!(
+            "  %{p}.agg{slot} = insertvalue {ret_ty} {agg}, {} %{p}.c{slot}, {slot}\n",
+            field.llvm_type()
+        ));
+        agg = format!("%{p}.agg{slot}");
     }
     s.push_str(&format!(
         "  {res} = insertvalue {ret_ty} {agg}, {} null, 4\n  br label %{p}.cont\n",
@@ -1059,6 +1097,21 @@ mod tests {
     }
 
     #[test]
+    fn a_named_table_parameter_is_rebound_and_a_bound_structure_goes_in_as_a_pointer() {
+        // Compiled source names its parameters; the metadata still counts them by position.
+        let k = KERNEL
+            .replace("%0", "%a.coerce")
+            .replace("%1", "%o")
+            .replace("%2", "%t.coerce");
+        let k = format!("{k}!0 = !{{i32 2, !\"air.intersection_function_table\", !\"air.location_index\", i32 3, i32 1, !\"air.read_write\", !\"air.arg_type_name\", !\"intersection_function_table<instancing, triangle_data>\", !\"air.arg_name\", !\"t\"}}\n");
+        let cands = vec![("sphereIntersection".to_string(), SPHERE.to_string())];
+        let out = rewrite_runtime_intersection_tables(&k, "k", &cands).unwrap();
+        assert!(out.contains("!0 = !{i32 2, !\"air.buffer\""), "{out}");
+        assert!(out.contains("float 1.000000e+01, ptr addrspace(1) %a.coerce, i32 255"), "{out}");
+        assert!(!out.contains("ptrtoint"), "{out}");
+    }
+
+    #[test]
     fn a_null_table_intersect_is_left_alone() {
         let k = KERNEL.replace(
             "ptr addrspace(1) readonly %2, ptr null",
@@ -1117,5 +1170,58 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("payload but the ray passes none"), "{err}");
+    }
+
+    #[test]
+    fn an_intersection_function_in_a_namespace_is_called() {
+        let sphere = SPHERE.replace("@sphereIntersection", "@\"ns::sphere\"");
+        let out = rewrite_runtime_intersection_tables(KERNEL, "k", &[("ns::sphere".into(), sphere)]).unwrap();
+        assert!(out.contains("i64 1, label %ift0.box1"), "{out}");
+        assert!(out.contains("call <{ i1, float }> @\"ns::sphere\"("), "{out}");
+    }
+
+    // `intersector<>`: no tags, no mask operand
+    const UNTAGGED: &str = r#"define void @k(ptr addrspace(1) %0, ptr addrspace(1) %1, ptr addrspace(1) %2) {
+  %4 = tail call { i32, float, i32, i32, ptr addrspace(1) } @air.intersect(<3 x float> zeroinitializer, <3 x float> <float 0.000000e+00, float 0.000000e+00, float 1.000000e+00>, float 0.000000e+00, float 1.000000e+01, ptr addrspace(1) readonly %0, ptr addrspace(1) readonly %2, ptr null, i64 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 3, i32 -1, i32 -1, i32 0, i1 false)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !1}
+!1 = !{}
+"#;
+
+    #[test]
+    fn a_query_without_tags_does_not_ignore_its_table() {
+        let link = |ll: &str| {
+            crate::specialize_runtime_table_module(ll, crate::passes::Stage::Kernel, vec![], &[("sphereIntersection".into(), SPHERE.into())])
+        };
+        let linked = link(UNTAGGED).unwrap();
+        assert!(!linked.contains("@air.intersect("), "{linked}");
+        assert!(linked.contains("@air.reset_intersection_query(ptr %ift0.q"), "{linked}");
+        assert!(!linked.contains("instance_id_intersection_query"), "{linked}");
+        assert!(linked.contains("call <{ i1, float }> @sphereIntersection("), "{linked}");
+        let null = UNTAGGED.replace("ptr addrspace(1) readonly %2", "ptr addrspace(1) null");
+        assert!(link(&null).unwrap().contains("@air.intersect("));
+        let none = crate::specialize_runtime_table_module(UNTAGGED, crate::passes::Stage::Kernel, vec![], &[]).unwrap();
+        assert!(none.contains("@air.intersect("), "a table of opaque triangles needs no function");
+    }
+
+    #[test]
+    fn a_table_query_in_a_helper_is_inlined_first() {
+        let helper = KERNEL.replace("define void @k(", "define internal void @trace(");
+        let ll = format!(
+            "{helper}define void @k(ptr addrspace(1) %a, ptr addrspace(1) %o, ptr addrspace(1) %t) {{\nentry:\n  \
+             call void @trace(ptr addrspace(1) %a, ptr addrspace(1) %o, ptr addrspace(1) %t)\n  ret void\n}}\n\
+             !0 = !{{i32 2, !\"air.intersection_function_table\", !\"air.location_index\", i32 3, i32 1, !\"air.read_write\", \
+             !\"air.arg_type_name\", !\"intersection_function_table<instancing, triangle_data>\", !\"air.arg_name\", !\"t\"}}\n"
+        );
+        let cands = [("sphereIntersection".to_string(), SPHERE.to_string())];
+        let out = rewrite_runtime_intersection_tables(&ll, "k", &cands).unwrap();
+        assert!(out.contains("call <{ i1, float }> @sphereIntersection("), "{out}");
+        assert!(out.contains("!0 = !{i32 2, !\"air.buffer\""), "{out}");
+        let plain = rewrite_runtime_intersection_tables(&ll.replace("define internal void @trace(", "define void @trace("), "k", &cands);
+        assert!(plain.unwrap().contains("call <{ i1, float }> @sphereIntersection("));
+        let own = ll.replace("define internal void @trace(", "define weak void @trace(");
+        assert!(rewrite_runtime_intersection_tables(&own, "k", &cands).unwrap_err().contains("helper function"));
     }
 }

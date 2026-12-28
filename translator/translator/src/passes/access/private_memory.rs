@@ -79,6 +79,162 @@ pub(in crate::passes) fn neutralize_null_access_chains(ctx: &mut Ctx, entry_idx:
     }
 }
 
+fn guard_local_pointer_accesses(
+    ctx: &Ctx,
+    entry_idx: usize,
+    placeholders: &HashSet<Word>,
+) -> Result<(), String> {
+    use crate::slot_reaching::{SlotLoadResult, SpirvSlotQuery};
+
+    let facts = &ctx.emit_sidecar;
+    if facts.local_pointer_field_loads.is_empty() && facts.local_pointer_origins.is_empty() {
+        return Ok(());
+    }
+    let instructions = || {
+        ctx.module.functions[entry_idx].blocks.iter().flat_map(|b| &b.instructions)
+    };
+    // Forwarded real pointers also have load facts. Only copies of the private zero are placeholders.
+    let copies: HashSet<_> = instructions()
+        .filter(|inst| inst.class.opcode == Op::CopyObject)
+        .filter(|inst| matches!(inst.operands.first(), Some(Operand::IdRef(id)) if placeholders.contains(id)))
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let mut access_keys = HashMap::default();
+    for inst in instructions() {
+        if let Some((id, key)) = local_pointer_field_access_key(ctx, &access_keys, inst) {
+            access_keys.insert(id, key);
+        }
+    }
+    let mut queries = HashMap::default();
+    for fact in &facts.local_pointer_field_loads {
+        if copies.contains(&fact.id) {
+            let mut root = fact.root;
+            let mut slot = fact.indices.clone();
+            if let Some(base) = access_keys.get(&root) {
+                root = base.root;
+                slot.splice(..0, base.indices.iter().copied());
+            }
+            queries.insert(fact.id, SpirvSlotQuery::Const { root, slot });
+        }
+    }
+    let analysis = analyze_sidecar_local_pointer_slots(ctx, entry_idx, &queries);
+    let unwritten_or_null = |id: Word| match analysis.loads.get(&(id as usize)) {
+        Some(SlotLoadResult::Unwritten | SlotLoadResult::Unreached) => true,
+        Some(SlotLoadResult::Unique(source)) => is_constant_null_id(ctx, *source),
+        _ => is_constant_null_id(ctx, id),
+    };
+    let mut unresolved: HashSet<_> = queries.keys().copied()
+        .filter(|&id| !unwritten_or_null(id))
+        .collect();
+    // A collapsed merge still names the private zero even if recovery replaced its inputs.
+    let derived: HashSet<_> = facts.local_pointer_origins.iter().map(|&(id, _)| id).collect();
+    let mut written = HashSet::default();
+    loop {
+        let before = written.len();
+        for &(id, input) in &facts.local_pointer_origins {
+            if written.contains(&input) || (!derived.contains(&input) && !unwritten_or_null(input)) {
+                written.insert(id);
+            }
+        }
+        if written.len() == before {
+            break;
+        }
+    }
+    unresolved.extend(written.intersection(&copies).copied());
+    if unresolved.is_empty() {
+        return Ok(());
+    }
+
+    // One unresolved arm suffices, even when the other arm is a real buffer or a loop backedge.
+    loop {
+        let before = unresolved.len();
+        for inst in instructions() {
+            let Some(result) = inst.result_id else { continue };
+            let suspect = |op: &Operand| matches!(op, Operand::IdRef(id) if unresolved.contains(id));
+            let derived = match inst.class.opcode {
+                Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain
+                | Op::InBoundsPtrAccessChain | Op::CopyObject | Op::Bitcast => {
+                    inst.operands.first().is_some_and(suspect)
+                }
+                Op::Select => inst.operands.iter().skip(1).any(suspect),
+                Op::Phi => inst.operands.iter().step_by(2).any(suspect),
+                _ => false,
+            };
+            if derived {
+                unresolved.insert(result);
+            }
+        }
+        if unresolved.len() == before {
+            break;
+        }
+    }
+    for inst in instructions().filter(|i| matches!(i.class.opcode, Op::Load | Op::Store)) {
+        if let Some(Operand::IdRef(ptr)) = inst.operands.first() {
+            if unresolved.contains(ptr) {
+                return Err(format!(
+                    "{:?} through %{ptr}, an unmodeled pointer placeholder from a local slot",
+                    inst.class.opcode
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A pointer merge with no lowering falls back to a private zero. Refuse the module where it is read or written.
+fn guard_lost_pointer_merges(ctx: &Ctx, entry_idx: usize) -> Result<(), String> {
+    let facts = &ctx.emit_sidecar;
+    let mut lost: HashSet<Word> = facts.lost_pointer_roots.iter().copied().collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let instructions = || {
+        ctx.module.functions[entry_idx].blocks.iter().flat_map(|b| &b.instructions)
+    };
+    loop {
+        let before = lost.len();
+        for &(result, input) in &facts.lost_pointer_links {
+            if lost.contains(&input) {
+                lost.insert(result);
+            }
+        }
+        for inst in instructions() {
+            let Some(result) = inst.result_id else { continue };
+            let suspect = |op: &Operand| matches!(op, Operand::IdRef(id) if lost.contains(id));
+            let derived = match inst.class.opcode {
+                Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain
+                | Op::InBoundsPtrAccessChain | Op::CopyObject | Op::Bitcast => {
+                    inst.operands.first().is_some_and(suspect)
+                }
+                Op::Select => inst.operands.iter().skip(1).any(suspect),
+                Op::Phi => inst.operands.iter().step_by(2).any(suspect),
+                _ => false,
+            };
+            if derived {
+                lost.insert(result);
+            }
+        }
+        if lost.len() == before {
+            break;
+        }
+    }
+    let accessed = instructions()
+        .filter(|i| matches!(i.class.opcode, Op::Load | Op::Store | Op::CopyMemory))
+        .filter_map(|i| match i.operands.first() {
+            Some(Operand::IdRef(ptr)) => Some(*ptr),
+            _ => None,
+        });
+    match accessed.chain(facts.lost_pointer_reads.iter().copied()).find(|ptr| lost.contains(ptr)) {
+        Some(ptr) => Err(format!(
+            "native emitter: access through %{ptr}, an unmodeled pointer placeholder from a pointer merge"
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(in crate::passes) fn neutralize_private_placeholder_access_chains(
     ctx: &mut Ctx,
     entry_idx: usize,
@@ -101,9 +257,6 @@ pub(in crate::passes) fn neutralize_private_placeholder_access_chains(
         .filter(|inst| inst.class.opcode == Op::Variable)
         .filter_map(|inst| {
             let result = inst.result_id?;
-            if named_ids.contains(&result) {
-                return None;
-            }
             if !matches!(
                 inst.operands.first(),
                 Some(Operand::StorageClass(StorageClass::Private))
@@ -125,6 +278,9 @@ pub(in crate::passes) fn neutralize_private_placeholder_access_chains(
         })
         .collect();
 
+    guard_local_pointer_accesses(ctx, entry_idx, &roots)?;
+    guard_lost_pointer_merges(ctx, entry_idx)?;
+    roots.retain(|root| !named_ids.contains(root));
     let mut dependencies = Vec::<(Word, Vec<Word>)>::new();
     for inst in ctx.module.functions[entry_idx]
         .blocks
@@ -199,6 +355,17 @@ pub(in crate::passes) fn neutralize_private_placeholder_access_chains(
         return Ok(());
     }
 
+    // An element of a switched-off texture array gets a placeholder that other elements of its type share, so the
+    // element's own id is what has to keep the fact that it is absent.
+    let mut absent = roots
+        .iter()
+        .copied()
+        .filter(|root| ctx.variant_absent_texture_values.contains(root))
+        .collect::<HashSet<_>>();
+    absent = crate::passes::resources::rewrites::close_over_aliases(ctx, absent);
+
+    // taken before the loop takes the blocks apart: a pointer may reach its placeholder through copies
+    let origins = super::placeholder_derived_pointers(ctx);
     let n_blocks = ctx.module.functions[entry_idx].blocks.len();
     for bi in 0..n_blocks {
         let insts = std::mem::take(&mut ctx.module.functions[entry_idx].blocks[bi].instructions);
@@ -227,7 +394,29 @@ pub(in crate::passes) fn neutralize_private_placeholder_access_chains(
             if neutralize {
                 if let (Some(result_type), Some(result)) = (inst.result_type, inst.result_id) {
                     if private_pointer_pointee(ctx, result_type).is_some() {
+                        let from_absent = match inst.class.opcode {
+                            Op::Select => inst.operands[1..3]
+                                .iter()
+                                .all(|arm| matches!(arm, Operand::IdRef(id) if absent.contains(id))),
+                            Op::Phi => inst.operands.chunks_exact(2).all(
+                                |pair| matches!(pair.first(), Some(Operand::IdRef(id)) if absent.contains(id)),
+                            ),
+                            _ => matches!(inst.operands.first(), Some(Operand::IdRef(id)) if absent.contains(id)),
+                        };
+                        if from_absent {
+                            absent.insert(result);
+                            ctx.variant_absent_texture_values.insert(result);
+                        }
                         let placeholder = private_zero_pointer_for_type(ctx, result_type)?;
+                        // a new variable in place of a placeholder is one too
+                        if let Some(&origin) = inst.operands.iter().find_map(|operand| match operand {
+                            Operand::IdRef(id) => origins.get(id),
+                            _ => None,
+                        }) {
+                            let named = &ctx.emit_sidecar.placeholder_pointers;
+                            let name = named.iter().find(|(id, _)| *id == origin).map(|(_, name)| name.clone());
+                            ctx.emit_sidecar.placeholder_pointers.push((placeholder, name.unwrap_or_default()));
+                        }
                         out.push(Instruction::new(
                             Op::CopyObject,
                             Some(result_type),

@@ -1,0 +1,261 @@
+; ModuleID = 'nvmtl-air'
+source_filename = "z0"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+%struct.T100_0 = type { [5 x i8], i32, [3 x i16], [5 x i32], i16 }
+
+; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite)
+define void @z0(ptr addrspace(1) nocapture noundef readonly "air-buffer-no-alias" %s, ptr addrspace(2) nocapture noundef readonly "air-buffer-no-alias" %k, ptr addrspace(1) nocapture noundef writeonly "air-buffer-no-alias" %o, ptr addrspace(2) nocapture noundef readonly align 4 dereferenceable(4) "air-buffer-no-alias" %c) local_unnamed_addr #0 {
+entry:
+  %l0b = alloca %struct.T100_0, align 4
+  %l0a.sroa.0.0.copyload = load i8, ptr addrspace(1) %s, align 4, !tbaa.struct !21, !alias.scope !29, !noalias !32
+  %0 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 1
+  %l0a.sroa.4.0.copyload = load i8, ptr addrspace(1) %0, align 1, !tbaa.struct !36, !alias.scope !29, !noalias !32
+  %1 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 2
+  %l0a.sroa.5.0.copyload = load i8, ptr addrspace(1) %1, align 2, !tbaa.struct !37, !alias.scope !29, !noalias !32
+  %2 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 3
+  %l0a.sroa.6.0.copyload = load i8, ptr addrspace(1) %2, align 1, !tbaa.struct !38, !alias.scope !29, !noalias !32
+  %3 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 4
+  %l0a.sroa.7.0.copyload = load i8, ptr addrspace(1) %3, align 4, !tbaa.struct !39, !alias.scope !29, !noalias !32
+  %l0a.sroa.8196.0..sroa_idx197 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 8
+  %4 = bitcast ptr addrspace(1) %l0a.sroa.8196.0..sroa_idx197 to ptr addrspace(1)
+  %l0a.sroa.8196.0.copyload = load i32, ptr addrspace(1) %4, align 4, !tbaa.struct !40, !alias.scope !29, !noalias !32
+  %l0a.sroa.9.0..sroa_idx199 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 12
+  %5 = bitcast ptr addrspace(1) %l0a.sroa.9.0..sroa_idx199 to ptr addrspace(1)
+  %l0a.sroa.9.0.copyload = load i16, ptr addrspace(1) %5, align 4, !tbaa.struct !41, !alias.scope !29, !noalias !32
+  %l0a.sroa.10.0..sroa_idx201 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 14
+  %6 = bitcast ptr addrspace(1) %l0a.sroa.10.0..sroa_idx201 to ptr addrspace(1)
+  %l0a.sroa.10.0.copyload = load i16, ptr addrspace(1) %6, align 2, !tbaa.struct !42, !alias.scope !29, !noalias !32
+  %l0a.sroa.11.0..sroa_idx203 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 16
+  %7 = bitcast ptr addrspace(1) %l0a.sroa.11.0..sroa_idx203 to ptr addrspace(1)
+  %l0a.sroa.11.0.copyload = load i16, ptr addrspace(1) %7, align 4, !tbaa.struct !43, !alias.scope !29, !noalias !32
+  %l0a.sroa.12207.0..sroa_idx208 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 20
+  %8 = bitcast ptr addrspace(1) %l0a.sroa.12207.0..sroa_idx208 to ptr addrspace(1)
+  %l0a.sroa.12207.0.copyload = load i32, ptr addrspace(1) %8, align 4, !tbaa.struct !44, !alias.scope !29, !noalias !32
+  %l0a.sroa.13.0..sroa_idx210 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 24
+  %9 = bitcast ptr addrspace(1) %l0a.sroa.13.0..sroa_idx210 to ptr addrspace(1)
+  %l0a.sroa.13.0.copyload = load i32, ptr addrspace(1) %9, align 4, !tbaa.struct !45, !alias.scope !29, !noalias !32
+  %l0a.sroa.14.0..sroa_idx212 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 28
+  %10 = bitcast ptr addrspace(1) %l0a.sroa.14.0..sroa_idx212 to ptr addrspace(1)
+  %l0a.sroa.14.0.copyload = load i32, ptr addrspace(1) %10, align 4, !tbaa.struct !46, !alias.scope !29, !noalias !32
+  %l0a.sroa.15.0..sroa_idx214 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 32
+  %11 = bitcast ptr addrspace(1) %l0a.sroa.15.0..sroa_idx214 to ptr addrspace(1)
+  %l0a.sroa.15.0.copyload = load i32, ptr addrspace(1) %11, align 4, !tbaa.struct !47, !alias.scope !29, !noalias !32
+  %l0a.sroa.16.0..sroa_idx216 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 36
+  %12 = bitcast ptr addrspace(1) %l0a.sroa.16.0..sroa_idx216 to ptr addrspace(1)
+  %l0a.sroa.16.0.copyload = load i32, ptr addrspace(1) %12, align 4, !tbaa.struct !48, !alias.scope !29, !noalias !32
+  %l0a.sroa.17.0..sroa_idx218 = getelementptr inbounds i8, ptr addrspace(1) %s, i64 40
+  %13 = bitcast ptr addrspace(1) %l0a.sroa.17.0..sroa_idx218 to ptr addrspace(1)
+  %l0a.sroa.17.0.copyload = load i16, ptr addrspace(1) %13, align 4, !tbaa.struct !49, !alias.scope !29, !noalias !32
+  %14 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 0, i64 0
+  call void @llvm.lifetime.start.p0(i64 44, ptr nonnull %14) #3
+  %15 = load i32, ptr addrspace(2) %c, align 4, !tbaa !25, !alias.scope !50, !noalias !51
+  %mul4 = mul i32 %15, 40503
+  %arrayidx5 = getelementptr inbounds i8, ptr addrspace(2) %k, i64 44
+  call void @llvm.memcpy.p0.p2.i64(ptr noundef nonnull align 4 dereferenceable(44) %14, ptr addrspace(2) noundef align 4 dereferenceable(44) %arrayidx5, i64 44, i1 false), !tbaa.struct !21
+  %rem = urem i32 %mul4, 5
+  %idxprom = zext i32 %rem to i64
+  %arrayidx6 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 3, i64 %idxprom
+  store i32 %15, ptr %arrayidx6, align 4, !tbaa !25
+  %16 = mul i32 %15, 149885
+  %mul13 = add i32 %16, 103881
+  %add14 = add i32 %mul13, %mul4
+  %mul15 = mul i32 %add14, 31
+  %17 = and i8 %l0a.sroa.0.0.copyload, 1
+  %18 = zext i8 %17 to i32
+  %add17 = add i32 %mul15, %18
+  %mul18 = mul i32 %add17, 31
+  %19 = and i8 %l0a.sroa.4.0.copyload, 1
+  %20 = zext i8 %19 to i32
+  %add23 = add i32 %mul18, %20
+  %mul24 = mul i32 %add23, 31
+  %21 = and i8 %l0a.sroa.5.0.copyload, 1
+  %22 = zext i8 %21 to i32
+  %add29 = add i32 %mul24, %22
+  %mul30 = mul i32 %add29, 31
+  %23 = and i8 %l0a.sroa.6.0.copyload, 1
+  %24 = zext i8 %23 to i32
+  %add35 = add i32 %mul30, %24
+  %mul36 = mul i32 %add35, 31
+  %25 = and i8 %l0a.sroa.7.0.copyload, 1
+  %26 = zext i8 %25 to i32
+  %add41 = add i32 %mul36, %26
+  %mul42 = mul i32 %add41, 31
+  %add43 = add i32 %mul42, %l0a.sroa.8196.0.copyload
+  %mul44 = mul i32 %add43, 31
+  %conv46 = zext i16 %l0a.sroa.9.0.copyload to i32
+  %add47 = add i32 %mul44, %conv46
+  %mul48 = mul i32 %add47, 31
+  %conv51 = zext i16 %l0a.sroa.10.0.copyload to i32
+  %add52 = add i32 %mul48, %conv51
+  %mul53 = mul i32 %add52, 31
+  %conv56 = zext i16 %l0a.sroa.11.0.copyload to i32
+  %add57 = add i32 %mul53, %conv56
+  %mul58 = mul i32 %add57, 31
+  %add61 = add i32 %mul58, %l0a.sroa.12207.0.copyload
+  %mul62 = mul i32 %add61, 31
+  %add65 = add i32 %mul62, %l0a.sroa.13.0.copyload
+  %mul66 = mul i32 %add65, 31
+  %add69 = add i32 %mul66, %l0a.sroa.14.0.copyload
+  %mul70 = mul i32 %add69, 31
+  %add73 = add i32 %mul70, %l0a.sroa.15.0.copyload
+  %mul74 = mul i32 %add73, 31
+  %add77 = add i32 %mul74, %l0a.sroa.16.0.copyload
+  %mul78 = mul i32 %add77, 31
+  %conv79 = zext i16 %l0a.sroa.17.0.copyload to i32
+  %add80 = add i32 %mul78, %conv79
+  %mul81 = mul i32 %add80, 31
+  %27 = load i8, ptr %14, align 4, !tbaa !52, !range !54
+  %28 = zext i8 %27 to i32
+  %add86 = add i32 %mul81, %28
+  %mul87 = mul i32 %add86, 31
+  %arrayidx89 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 0, i64 1
+  %29 = load i8, ptr %arrayidx89, align 1, !tbaa !52, !range !54
+  %30 = zext i8 %29 to i32
+  %add92 = add i32 %mul87, %30
+  %mul93 = mul i32 %add92, 31
+  %arrayidx95 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 0, i64 2
+  %31 = load i8, ptr %arrayidx95, align 2, !tbaa !52, !range !54
+  %32 = zext i8 %31 to i32
+  %add98 = add i32 %mul93, %32
+  %mul99 = mul i32 %add98, 31
+  %arrayidx101 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 0, i64 3
+  %33 = load i8, ptr %arrayidx101, align 1, !tbaa !52, !range !54
+  %34 = zext i8 %33 to i32
+  %add104 = add i32 %mul99, %34
+  %mul105 = mul i32 %add104, 31
+  %arrayidx107 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 0, i64 4
+  %35 = load i8, ptr %arrayidx107, align 4, !tbaa !52, !range !54
+  %36 = zext i8 %35 to i32
+  %add110 = add i32 %mul105, %36
+  %mul111 = mul i32 %add110, 31
+  %m1112 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 1
+  %37 = load i32, ptr %m1112, align 4, !tbaa !55
+  %add113 = add i32 %mul111, %37
+  %mul114 = mul i32 %add113, 31
+  %arrayidx116 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 2, i64 0
+  %38 = load i16, ptr %arrayidx116, align 4, !tbaa !27
+  %conv117 = zext i16 %38 to i32
+  %add118 = add i32 %mul114, %conv117
+  %mul119 = mul i32 %add118, 31
+  %arrayidx121 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 2, i64 1
+  %39 = load i16, ptr %arrayidx121, align 2, !tbaa !27
+  %conv122 = zext i16 %39 to i32
+  %add123 = add i32 %mul119, %conv122
+  %mul124 = mul i32 %add123, 31
+  %arrayidx126 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 2, i64 2
+  %40 = load i16, ptr %arrayidx126, align 4, !tbaa !27
+  %conv127 = zext i16 %40 to i32
+  %add128 = add i32 %mul124, %conv127
+  %mul129 = mul i32 %add128, 31
+  %arrayidx131 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 3, i64 0
+  %41 = load i32, ptr %arrayidx131, align 4, !tbaa !25
+  %add132 = add i32 %mul129, %41
+  %mul133 = mul i32 %add132, 31
+  %arrayidx135 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 3, i64 1
+  %42 = load i32, ptr %arrayidx135, align 4, !tbaa !25
+  %add136 = add i32 %mul133, %42
+  %mul137 = mul i32 %add136, 31
+  %arrayidx139 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 3, i64 2
+  %43 = load i32, ptr %arrayidx139, align 4, !tbaa !25
+  %add140 = add i32 %mul137, %43
+  %mul141 = mul i32 %add140, 31
+  %arrayidx143 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 3, i64 3
+  %44 = load i32, ptr %arrayidx143, align 4, !tbaa !25
+  %add144 = add i32 %mul141, %44
+  %mul145 = mul i32 %add144, 31
+  %arrayidx147 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 3, i64 4
+  %45 = load i32, ptr %arrayidx147, align 4, !tbaa !25
+  %add148 = add i32 %mul145, %45
+  %mul149 = mul i32 %add148, 31
+  %m4150 = getelementptr inbounds %struct.T100_0, ptr %l0b, i64 0, i32 4
+  %46 = load i16, ptr %m4150, align 4, !tbaa !57
+  %conv151 = zext i16 %46 to i32
+  %add152 = add i32 %mul149, %conv151
+  store i32 %add152, ptr addrspace(1) %o, align 4, !tbaa !25, !alias.scope !58, !noalias !59
+  call void @llvm.lifetime.end.p0(i64 44, ptr nonnull %14) #3
+  ret void
+}
+
+; Function Attrs: nocallback nofree nosync nounwind willreturn memory(argmem: readwrite)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) #1
+
+; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)
+declare void @llvm.memcpy.p0.p2.i64(ptr noalias nocapture writeonly, ptr addrspace(2) noalias nocapture readonly, i64, i1 immarg) #2
+
+; Function Attrs: nocallback nofree nosync nounwind willreturn memory(argmem: readwrite)
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) #1
+
+attributes #0 = { mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
+attributes #1 = { nocallback nofree nosync nounwind willreturn memory(argmem: readwrite) }
+attributes #2 = { nocallback nofree nounwind willreturn memory(argmem: readwrite) }
+attributes #3 = { nounwind }
+
+!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7}
+!llvm.ident = !{!8}
+!air.version = !{!9}
+!air.language_version = !{!10}
+!air.compile_options = !{!11, !12, !13}
+!air.kernel = !{!14}
+
+!0 = !{i32 1, !"wchar_size", i32 4}
+!1 = !{i32 7, !"frame-pointer", i32 2}
+!2 = !{i32 7, !"air.max_device_buffers", i32 31}
+!3 = !{i32 7, !"air.max_constant_buffers", i32 31}
+!4 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
+!5 = !{i32 7, !"air.max_textures", i32 128}
+!6 = !{i32 7, !"air.max_read_write_textures", i32 8}
+!7 = !{i32 7, !"air.max_samplers", i32 16}
+!8 = !{!"Apple metal version 32023.886 (metalfe-32023.886.1)"}
+!9 = !{i32 2, i32 8, i32 0}
+!10 = !{!"Metal", i32 4, i32 0, i32 0}
+!11 = !{!"air.compile.denorms_disable"}
+!12 = !{!"air.compile.fast_math_enable"}
+!13 = !{!"air.compile.framebuffer_fetch_enable"}
+!14 = !{ptr @z0, !15, !16}
+!15 = !{}
+!16 = !{!17, !18, !19, !20}
+!17 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"s"}
+!18 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"k"}
+!19 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!20 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}
+!21 = !{i64 0, i64 5, !22, i64 8, i64 4, !25, i64 12, i64 6, !22, i64 20, i64 20, !22, i64 40, i64 2, !27}
+!22 = !{!23, !23, i64 0}
+!23 = !{!"omnipotent char", !24, i64 0}
+!24 = !{!"Simple C++ TBAA"}
+!25 = !{!26, !26, i64 0}
+!26 = !{!"int", !23, i64 0}
+!27 = !{!28, !28, i64 0}
+!28 = !{!"short", !23, i64 0}
+!29 = !{!30}
+!30 = distinct !{!30, !31, !"air-alias-scope-arg(0)"}
+!31 = distinct !{!31, !"air-alias-scopes(z0)"}
+!32 = !{!33, !34, !35}
+!33 = distinct !{!33, !31, !"air-alias-scope-arg(1)"}
+!34 = distinct !{!34, !31, !"air-alias-scope-arg(2)"}
+!35 = distinct !{!35, !31, !"air-alias-scope-arg(3)"}
+!36 = !{i64 0, i64 4, !22, i64 7, i64 4, !25, i64 11, i64 6, !22, i64 19, i64 20, !22, i64 39, i64 2, !27}
+!37 = !{i64 0, i64 3, !22, i64 6, i64 4, !25, i64 10, i64 6, !22, i64 18, i64 20, !22, i64 38, i64 2, !27}
+!38 = !{i64 0, i64 2, !22, i64 5, i64 4, !25, i64 9, i64 6, !22, i64 17, i64 20, !22, i64 37, i64 2, !27}
+!39 = !{i64 0, i64 1, !22, i64 4, i64 4, !25, i64 8, i64 6, !22, i64 16, i64 20, !22, i64 36, i64 2, !27}
+!40 = !{i64 0, i64 4, !25, i64 4, i64 6, !22, i64 12, i64 20, !22, i64 32, i64 2, !27}
+!41 = !{i64 0, i64 6, !22, i64 8, i64 20, !22, i64 28, i64 2, !27}
+!42 = !{i64 0, i64 4, !22, i64 6, i64 20, !22, i64 26, i64 2, !27}
+!43 = !{i64 0, i64 2, !22, i64 4, i64 20, !22, i64 24, i64 2, !27}
+!44 = !{i64 0, i64 20, !22, i64 20, i64 2, !27}
+!45 = !{i64 0, i64 16, !22, i64 16, i64 2, !27}
+!46 = !{i64 0, i64 12, !22, i64 12, i64 2, !27}
+!47 = !{i64 0, i64 8, !22, i64 8, i64 2, !27}
+!48 = !{i64 0, i64 4, !22, i64 4, i64 2, !27}
+!49 = !{i64 0, i64 2, !27}
+!50 = !{!35}
+!51 = !{!30, !33, !34}
+!52 = !{!53, !53, i64 0}
+!53 = !{!"bool", !23, i64 0}
+!54 = !{i8 0, i8 2}
+!55 = !{!56, !26, i64 8}
+!56 = !{!"_ZTS6T100_0", !23, i64 0, !26, i64 8, !23, i64 12, !23, i64 20, !28, i64 40}
+!57 = !{!56, !28, i64 40}
+!58 = !{!34}
+!59 = !{!30, !33, !35}

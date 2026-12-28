@@ -63,6 +63,75 @@ declare i64 @llvm.usub.sat.i64(i64, i64)
     assert!(!asm.contains("llvm.usub.sat"), "{asm}");
 }
 
+/// clang turns addsat/subsat idioms into LLVM's saturating intrinsics, at every width and for vectors.
+#[test]
+fn native_llvm_saturating_add_sub_lowers_at_every_width_and_for_vectors() {
+    for (name, ty, check) in [
+        ("uadd.sat.i8", "i8", "OpULessThan"),
+        ("uadd.sat.i64", "i64", "OpULessThan"),
+        ("usub.sat.v3i16", "<3 x i16>", "OpULessThan"),
+        ("sadd.sat.i16", "i16", "OpShiftRightArithmetic"),
+        ("sadd.sat.v4i8", "<4 x i8>", "OpShiftRightArithmetic"),
+        ("ssub.sat.i64", "i64", "OpShiftRightArithmetic"),
+    ] {
+        let ll = format!(
+            r#"
+target triple = "spirv-unknown-vulkan1.2"
+define {ty} @main({ty} %a, {ty} %b) {{
+entry:
+  %m = tail call {ty} @llvm.{name}({ty} %a, {ty} %b)
+  ret {ty} %m
+}}
+
+declare {ty} @llvm.{name}({ty}, {ty})
+"#
+        );
+        let asm = disassemble(&emit_vulkan_spirv(&ll).expect(name)).expect("disassemble");
+        assert!(asm.contains(check), "{name}: {asm}");
+        assert!(asm.contains("OpSelect"), "{name}: {asm}");
+        assert!(!asm.contains("OpFunctionCall"), "{name}: {asm}");
+    }
+}
+
+#[test]
+fn native_llvm_bswap_lowers_at_16_32_and_64_bits_and_for_vectors() {
+    for (name, ty, exchanges) in [
+        ("i16", "i16", 1),
+        ("i32", "i32", 2),
+        ("i64", "i64", 3),
+        ("v2i16", "<2 x i16>", 2),
+    ] {
+        let ll = format!(
+            r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k({ty} %v, ptr addrspace(1) %out) {{
+entry:
+  %r = tail call {ty} @llvm.bswap.{name}({ty} %v)
+  store {ty} %r, ptr addrspace(1) %out, align 2
+  ret void
+}}
+
+declare {ty} @llvm.bswap.{name}({ty})
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3}}
+!3 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*", !"air.arg_name", !"out"}}
+"#
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_bswap_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect(name);
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(asm.matches("OpBitwiseOr").count(), exchanges, "{name}: {asm}");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}
+
 #[test]
 fn native_parse_type_skips_leading_fast_math_flags() {
     assert_eq!(
@@ -421,6 +490,50 @@ declare i16 @air.pack.unorm.rgb565.v3f16(<3 x half>)
 }
 
 #[test]
+fn signed_10a2_and_565_formats_translate_for_both_precisions() {
+    // (call, operand type, result type, what the module must hold)
+    let cases = [
+        ("air.unpack.unorm.rgb565.v3f32", "i16", "<3 x float>", "OpUConvert"),
+        ("air.unpack.unorm.rgb565.v3f16", "i16", "<3 x half>", "OpFConvert"),
+        ("air.unpack.snorm.rgb10a2.v4f32", "i32", "<4 x float>", "OpBitFieldSExtract"),
+        ("air.unpack.snorm.rgb10a2.v4f16", "i32", "<4 x half>", "OpBitFieldSExtract"),
+        ("air.pack.snorm.rgb10a2.v4f32", "<4 x float>", "i32", " FAbs "),
+        ("air.pack.snorm.rgb10a2.v4f16", "<4 x half>", "i32", " FAbs "),
+    ];
+    for (call, from, to, expected) in cases {
+        let ll = format!(
+            r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %out, ptr addrspace(1) %in) {{
+entry:
+  %v = load {from}, ptr addrspace(1) %in, align 16
+  %p = call {to} @{call}({from} %v)
+  store {to} %p, ptr addrspace(1) %out, align 16
+  ret void
+}}
+declare {to} @{call}({from})
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4*", !"air.arg_name", !"out"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4*", !"air.arg_name", !"in"}}
+"#
+        );
+        let tmp = std::env::temp_dir().join(format!("m2v_{call}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)
+            .unwrap_or_else(|error| panic!("{call}: {error}"));
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(asm.contains(expected), "{call}: {asm}");
+        if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}
+
+#[test]
 fn native_air_pack_unorm_rgb10a2_rounds_the_exact_product() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -527,9 +640,11 @@ declare float @air.sinpi.f32(float)
         2,
         "argument is not reduced modulo 2 and then to a quadrant: {asm}"
     );
-    for opcode in ["Sin", "Cos", "OpSelect", "OpFOrdEqual"] {
+    for opcode in ["OpSelect", "OpConvertFToS"] {
         assert!(asm.contains(opcode), "missing {opcode}: {asm}");
     }
+    // Polynomials, not the hardware instruction.
+    assert!(!asm.contains(" Sin "), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -881,55 +996,40 @@ declare void @air.discard_fragment()
 }
 
 #[test]
-fn native_visible_function_table_indirect_group_call_is_noop() {
+fn unlinked_visible_table_group_call_is_refused() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @main() {
 entry:
   %table = inttoptr i64 0 to ptr addrspace(1)
-  %size = tail call i32 @air.get_size_visible_function_table(ptr addrspace(1) %table)
-  %fp = tail call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %table, i32 %size)
+  %fp = tail call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %table, i32 0)
   %cast = bitcast ptr %fp to ptr
   tail call void %cast(ptr addrspace(2) null) #1, !air.function_groups !0
   ret void
 }
 
-declare i32 @air.get_size_visible_function_table(ptr addrspace(1))
 declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32)
 
 attributes #1 = { convergent nobuiltin nounwind "no-builtins" }
 !air.function_groups = !{!0}
 !0 = !{!"air.function_group", !"rayGen"}
 "#;
-    let tmp = std::env::temp_dir().join(format!(
-        "metal2vulkan_native_visible_function_group_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&tmp);
-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
-    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect("interface transform")
-        .assemble()
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect::<Vec<_>>();
-    let asm = disassemble(&out).expect("disassemble transformed");
-    assert!(!asm.contains("OpFunctionCall"), "{asm}");
-    assert!(
-        !asm.contains("air.get_size_visible_function_table"),
-        "{asm}"
-    );
-    assert!(
-        !asm.contains("air.get_function_pointer_visible_function_table"),
-        "{asm}"
-    );
-    if std::process::Command::new("spirv-val")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
-    }
+    let err = emit_vulkan_spirv(ll).expect_err("an unlinked group call cannot be dropped");
+    assert!(err.contains("unlinked Metal visible function table"), "{err}");
+}
+
+// SwiftUI draws with such a shader: the lookup stays in the text when a constant switches the table off.
+#[test]
+fn an_optional_function_table_is_refused_only_when_it_is_read() {
+    let translate = |state: u32| {
+        let value = [0, 0, state, 0].iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+        let ll = crate::specialize_air_function_constants(include_str!("fixtures/optional_function_table.ll"), &[(0, value)])
+            .expect("specialize");
+        crate::translate_sanitized_native(&ll, crate::passes::Stage::Fragment, std::path::Path::new(""))
+    };
+    translate(0).expect("the table is switched off");
+    let err = translate(1 << 15).expect_err("the pipeline links no functions");
+    assert!(err.contains("unlinked Metal visible function table"), "{err}");
 }
 
 #[test]
@@ -977,23 +1077,19 @@ declare i1 @air.all.v2i1(<2 x i1>)
 }
 
 #[test]
-fn native_visible_function_table_value_call_reports_indirect_function_pointer() {
+fn native_value_call_reports_indirect_function_pointer() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define <4 x float> @main() {
 entry:
-  %table = inttoptr i64 0 to ptr addrspace(1)
-  %fp = tail call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %table, i32 0)
-  %cast = bitcast ptr %fp to ptr
-  %result = call fast <4 x float> %cast(ptr addrspace(2) null)
+  %fp = alloca i32, align 4
+  %result = call fast <4 x float> %fp(ptr addrspace(2) null)
   ret <4 x float> %result
 }
-
-declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32)
 "#;
     let err = emit_vulkan_spirv(ll).expect_err("indirect value call should be unsupported");
     assert!(err.contains("unsupported indirect call"), "{err}");
-    assert!(err.contains("function pointer %cast"), "{err}");
+    assert!(err.contains("function pointer %fp"), "{err}");
     assert!(!err.contains("graph_walk_unmigrated_opcode"), "{err}");
 }
 
@@ -1140,6 +1236,93 @@ fn native_patch_without_a_control_point_count_is_refused() {
 }
 
 #[test]
+fn native_patch_without_a_count_that_reads_no_control_points_is_accepted() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <{ <4 x float> }> @main(<2 x float> %uv, i32 %pid) {
+entry:
+  %f = uitofp i32 %pid to float
+  %v = insertelement <4 x float> zeroinitializer, float %f, i64 0
+  %pos = insertvalue <{ <4 x float> }> undef, <4 x float> %v, 0
+  ret <{ <4 x float> }> %pos
+}
+!air.vertex = !{!0}
+!0 = !{ptr @main, !1, !2, !7}
+!1 = !{!3}
+!2 = !{!4, !5}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.position_in_patch", !"air.arg_type_name", !"float2"}
+!5 = !{i32 1, !"air.patch_id", !"air.arg_type_name", !"uint"}
+!7 = !{!"air.patch", !"quad"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_native_patch_no_count_{}", std::process::id()));
+    let out = crate::translate_sanitized_native(ll, Stage::Vertex, &tmp).expect("translate");
+    let asm = disassemble(&out).expect("disassemble");
+    assert!(asm.contains("Quads"), "{asm}");
+}
+
+/// The driver's control stage writes 32-bit components, and a tessellation evaluation stage has no BaseInstance builtin.
+#[test]
+fn native_narrow_patch_fields_and_base_instance_become_32_bit_inputs() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <{ <4 x float> }> @main(ptr %patch, half %h, <2 x float> %uv, i16 %iid, i16 %base) {
+entry:
+  %cp = tail call { <3 x i8>, half } @control.MTL_CONTROL_POINT_FN(i32 0, ptr %patch)
+  %c = extractvalue { <3 x i8>, half } %cp, 0
+  %d = extractvalue { <3 x i8>, half } %cp, 1
+  %e = extractelement <3 x i8> %c, i64 2
+  %n = sub i16 %iid, %base
+  %x = sitofp i8 %e to float
+  %y = uitofp i16 %n to float
+  %s = fadd half %d, %h
+  %z = fpext half %s to float
+  %v0 = insertelement <4 x float> zeroinitializer, float %x, i64 0
+  %v1 = insertelement <4 x float> %v0, float %y, i64 1
+  %v2 = insertelement <4 x float> %v1, float %z, i64 2
+  %pos = insertvalue <{ <4 x float> }> undef, <4 x float> %v2, 0
+  ret <{ <4 x float> }> %pos
+}
+
+declare { <3 x i8>, half } @control.MTL_CONTROL_POINT_FN(i32, ptr) section "air.externally_defined"
+!air.vertex = !{!0}
+!0 = !{ptr @main, !1, !2, !7}
+!1 = !{!3}
+!2 = !{!4, !8, !9, !10, !11}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.patch_control_point_input", !5, !6, !12}
+!5 = !{!"air.patch_control_point_function", ptr @control.MTL_CONTROL_POINT_FN}
+!6 = !{!"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"char3"}
+!7 = !{!"air.patch", !"quad", !"air.patch_control_point", i32 4}
+!8 = !{i32 1, !"air.patch_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"half"}
+!9 = !{i32 2, !"air.position_in_patch", !"air.arg_type_name", !"float2"}
+!10 = !{i32 3, !"air.instance_id", !"air.arg_type_name", !"ushort"}
+!11 = !{i32 4, !"air.base_instance", !"air.arg_type_name", !"ushort"}
+!12 = !{!"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"half"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_native_narrow_patch_{}", std::process::id()));
+    let out = crate::translate_sanitized_native(ll, Stage::Vertex, &tmp).expect("translate");
+    let asm = disassemble(&out).expect("disassemble");
+    assert!(!asm.contains("BaseInstance"), "{asm}");
+    let id_of = |line: &str| line.split_whitespace().next().unwrap_or("").to_string();
+    let narrow: Vec<String> = asm
+        .lines()
+        .filter(|line| line.contains("OpTypeInt 8 ") || line.contains("OpTypeInt 16 ") || line.contains("OpTypeFloat 16"))
+        .map(id_of)
+        .collect();
+    let vectors: Vec<String> = asm
+        .lines()
+        .filter(|line| line.contains("OpTypeVector") && line.split_whitespace().any(|word| narrow.iter().any(|ty| ty == word)))
+        .map(id_of)
+        .collect();
+    for line in asm.lines().filter(|line| line.contains("OpTypePointer Input") || line.contains("OpTypeArray")) {
+        assert!(!line.split_whitespace().skip(1).any(|word| narrow.iter().chain(&vectors).any(|ty| ty == word)), "{line}\n{asm}");
+    }
+    // locations: 0 1 control point, 2 patch, 3 instance_id, 6 base_instance
+    assert!(asm.contains("Location 3") && asm.contains("Location 6"), "{asm}");
+}
+
+#[test]
 fn native_patch_node_is_found_by_its_marker_not_its_position() {
     let ll = PATCH_CONTROL_POINT_LL
         .replace("!0 = !{ptr @main, !1, !2, !7}", "!0 = !{ptr @main, !1, !2, !9, !7}")
@@ -1200,7 +1383,7 @@ declare {ty} @llvm.bitreverse.{symbol}({ty})
 }
 
 #[test]
-fn native_llvm_bitreverse_rejects_unimplemented_width() {
+fn native_llvm_bitreverse_of_64_bits_uses_two_words() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @main() {
@@ -1210,8 +1393,10 @@ entry:
 }
 declare i64 @llvm.bitreverse.i64(i64)
 "#;
-    let error = emit_vulkan_spirv(ll).expect_err("64-bit reverse needs a separate lowering");
-    assert!(error.contains("requires matching 32-bit"), "{error}");
+    let ll = crate::native::lower_bit_reversal(ll);
+    let spv = emit_vulkan_spirv(&ll).expect("64-bit reverse through two words");
+    let module = load_bytes(&spv).expect("load");
+    assert_eq!(module.all_inst_iter().filter(|inst| inst.class.opcode == Op::BitReverse).count(), 2);
 }
 
 #[test]
@@ -1359,8 +1544,8 @@ declare i32 @air.rotate.i32(i32, i32)
 }
 
 #[test]
-fn native_llvm_fshl_lowers_every_spirv_integer_width() {
-    let ll = r#"
+fn native_llvm_funnel_shifts_lower_every_spirv_integer_width() {
+    let left = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @main() {
 entry:
@@ -1376,6 +1561,12 @@ declare i16 @llvm.fshl.i16(i16, i16, i16)
 declare i32 @llvm.fshl.i32(i32, i32, i32)
 declare i64 @llvm.fshl.i64(i64, i64, i64)
 "#;
+    for ll in [left.to_string(), left.replace("fshl", "fshr")] {
+        check_funnel_shifts(&ll);
+    }
+}
+
+fn check_funnel_shifts(ll: &str) {
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_llvm_fshl_widths_{}",
         std::process::id()
@@ -1392,7 +1583,7 @@ declare i64 @llvm.fshl.i64(i64, i64, i64)
     assert!(asm.matches("OpShiftLeftLogical").count() >= 4, "{asm}");
     assert!(asm.matches("OpShiftRightLogical").count() >= 4, "{asm}");
     assert!(asm.matches("OpBitwiseOr").count() >= 4, "{asm}");
-    assert!(!asm.contains("llvm_fshl"), "{asm}");
+    assert!(!asm.contains("llvm_fsh"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -2051,6 +2242,42 @@ declare float @air.fast_sin.f32(float)
 }
 
 #[test]
+fn native_nextafter_and_sign_all_float_shapes() {
+    for (scalar, bits) in [("half", 16), ("float", 32)] {
+        for n in 1..=4 {
+            let (ty, suffix) = if n == 1 {
+                (scalar.to_string(), format!("f{bits}"))
+            } else {
+                (format!("<{n} x {scalar}>"), format!("v{n}f{bits}"))
+            };
+            for prefix in ["", "fast_"] {
+                let ll = format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @main({ty} %x, {ty} %y) {{
+entry:
+  %v = call {ty} @air.{prefix}nextafter.{suffix}({ty} %x, {ty} %y)
+  %s = call {ty} @air.{prefix}sign.{suffix}({ty} %v)
+  ret void
+}}
+
+declare {ty} @air.{prefix}nextafter.{suffix}({ty}, {ty})
+declare {ty} @air.{prefix}sign.{suffix}({ty})
+"#);
+                let module = load_bytes(emit_vulkan_spirv(&ll).expect("native emit")).expect("load");
+                let asm = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
+                    .expect("interface transform")
+                    .disassemble();
+                assert!(!asm.contains("OpFunctionCall"), "{asm}");
+                assert!(!asm.contains("OpFOrd") && !asm.contains("OpFUnord"), "{asm}");
+                assert!(asm.contains("OpULessThan") && asm.contains("OpIAdd"), "{asm}");
+                assert!(asm.contains("OpBitcast") && asm.contains("OpSelect"), "{asm}");
+                assert_eq!(asm.contains(" FSign "), bits == 32, "{asm}");
+            }
+        }
+    }
+}
+
+#[test]
 fn native_fast_ldexp_lowers_to_the_glsl_ldexp() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -2217,8 +2444,8 @@ declare float @air.rint.f32(float)
         .collect::<Vec<_>>();
     let asm = disassemble(&out).expect("disassemble transformed");
     assert!(
-        asm.contains(" Round "),
-        "air.fast_round uses native GLSL Round: {asm}"
+        !asm.contains(" Round "),
+        "GLSL Round leaves .5 to the device (Intel: to even), Metal rounds away from zero in fast math too: {asm}"
     );
     assert!(
         asm.contains(" RoundEven "),
@@ -2226,16 +2453,16 @@ declare float @air.rint.f32(float)
     );
     assert_eq!(
         asm.matches(" Trunc ").count(),
-        1,
-        "precise air.round still breaks .5 ties away from zero via Trunc+Select: {asm}"
+        2,
+        "air.round and air.fast_round break .5 ties away from zero via Trunc+Select: {asm}"
     );
     assert_eq!(
         asm.matches("OpFOrdLessThanEqual").count(),
-        1,
-        "one lower edge compare for precise air.round: {asm}"
+        2,
+        "one lower edge compare per round: {asm}"
     );
-    assert_eq!(asm.matches("OpFOrdGreaterThanEqual").count(), 2, "{asm}");
-    assert_eq!(asm.matches("OpSelect").count(), 2, "{asm}");
+    assert_eq!(asm.matches("OpFOrdGreaterThanEqual").count(), 3, "{asm}");
+    assert_eq!(asm.matches("OpSelect").count(), 4, "{asm}");
     assert!(asm.contains("OpFSub"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -2326,14 +2553,9 @@ declare float @air.powr.f32(float, float)
     let asm = disassemble(&out).expect("disassemble transformed");
     assert_eq!(asm.matches(" Pow ").count(), 2, "{asm}");
     assert_eq!(
-        asm.matches(" FAbs ").count(),
+        asm.matches(" Trunc ").count(),
         2,
-        "only air.pow takes a magnitude: {asm}"
-    );
-    assert_eq!(
-        asm.matches("OpFNegate").count(),
-        1,
-        "only air.pow reapplies the parity sign: {asm}"
+        "only air.pow looks at the parity of the exponent: {asm}"
     );
     assert!(!asm.contains("OpFConvert"), "f32 needs no widening: {asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
@@ -3290,4 +3512,262 @@ declare float @air.convert.f.f32.f.f8e5m2(i8)
         !error.contains("FConvert"),
         "the refusal must not be the downstream shape complaint, got {error}"
     );
+}
+
+const PTRTOINT_SUB_CASE_LL: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx14.0.0"
+
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %m1 = and i32 %i, 15
+  %x = add i32 %m1, 8
+  %x64 = sext i32 %x to i64
+  %p1 = getelementptr i32, ptr addrspace(1) %a, i64 %x64
+  %m2 = and i32 %i, 7
+  %m264 = sext i32 %m2 to i64
+  %p2 = getelementptr i32, ptr addrspace(1) %a, i64 %m264
+  %q1 = ptrtoint ptr addrspace(1) %p1 to i64
+  %q2 = ptrtoint ptr addrspace(1) %p2 to i64
+  %diff = sub i64 %q1, %q2
+  %d = sdiv i64 %diff, 4
+  %idx32 = trunc i64 %d to i32
+  %idx = and i32 %idx32, 31
+  %idx64 = zext i32 %idx to i64
+  %p = getelementptr i32, ptr addrspace(1) %b, i64 %idx64
+  %v = load i32, ptr addrspace(1) %p, align 4
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!3}
+!air.language_version = !{!4}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!10, !11, !12, !90}
+!3 = !{i32 2, i32 6, i32 0}
+!4 = !{!"Metal", i32 3, i32 1, i32 0}
+!10 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"a"}
+!11 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"b"}
+!12 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!90 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+
+fn assert_binary_op_uses_two_different_non_constants(spv: &[u8], opcode: Op) {
+    let module = load_bytes(spv).expect("load spv");
+    let mut constants: HashSet<Word> = module
+        .types_global_values
+        .iter()
+        .filter(|inst| matches!(inst.class.opcode, Op::Constant | Op::ConstantNull))
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    let copies: Vec<(Word, Word)> = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter(|inst| inst.class.opcode == Op::CopyObject)
+        .filter_map(|inst| match (inst.result_id, inst.operands.first()) {
+            (Some(dst), Some(Operand::IdRef(src))) => Some((dst, *src)),
+            _ => None,
+        })
+        .collect();
+    loop {
+        let before = constants.len();
+        for &(dst, src) in &copies {
+            if constants.contains(&src) {
+                constants.insert(dst);
+            }
+        }
+        if constants.len() == before {
+            break;
+        }
+    }
+    let op = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .find(|inst| inst.class.opcode == opcode)
+        .unwrap_or_else(|| panic!("expected {opcode:?} in emitted SPIR-V"));
+    let [Operand::IdRef(lhs), Operand::IdRef(rhs)] = op.operands.as_slice() else {
+        panic!("expected two IdRef operands on {opcode:?}, got {:?}", op.operands);
+    };
+    assert_ne!(lhs, rhs, "{opcode:?} must use two different operands");
+    assert!(
+        !constants.contains(lhs) && !constants.contains(rhs),
+        "{opcode:?} operands ({lhs}, {rhs}) must both be non-constant"
+    );
+}
+
+#[test]
+fn native_ptrtoint_sub_same_buffer_uses_byte_offsets() {
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_ptrtoint_sub_same_buffer_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(PTRTOINT_SUB_CASE_LL, Stage::Kernel, &tmp)
+        .expect("translate");
+    assert_binary_op_uses_two_different_non_constants(&spv, Op::ISub);
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_ptrtoint_icmp_ult_same_buffer_uses_byte_offsets() {
+    let ll = PTRTOINT_SUB_CASE_LL.replace(
+        "  %diff = sub i64 %q1, %q2\n  %d = sdiv i64 %diff, 4\n  %idx32 = trunc i64 %d to i32\n  %idx = and i32 %idx32, 31\n  %idx64 = zext i32 %idx to i64",
+        "  %lt = icmp ult i64 %q1, %q2\n  %idx64 = zext i1 %lt to i64",
+    );
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_ptrtoint_icmp_ult_same_buffer_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv =
+        crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect("translate");
+    assert_binary_op_uses_two_different_non_constants(&spv, Op::ULessThan);
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn native_ptrtoint_different_buffers_is_refused() {
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_ptrtoint_different_buffers_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let sub_diff = PTRTOINT_SUB_CASE_LL.replace(
+        "%p2 = getelementptr i32, ptr addrspace(1) %a, i64 %m264",
+        "%p2 = getelementptr i32, ptr addrspace(1) %b, i64 %m264",
+    );
+    let err = crate::translate_sanitized_native(&sub_diff, Stage::Kernel, &tmp)
+        .expect_err("sub across two different buffers must be refused");
+    assert!(err.contains("sub"), "expected error naming sub, got: {err}");
+
+    let icmp_diff = sub_diff.replace(
+        "  %diff = sub i64 %q1, %q2\n  %d = sdiv i64 %diff, 4\n  %idx32 = trunc i64 %d to i32\n  %idx = and i32 %idx32, 31\n  %idx64 = zext i32 %idx to i64",
+        "  %lt = icmp ult i64 %q1, %q2\n  %idx64 = zext i1 %lt to i64",
+    );
+    let err = crate::translate_sanitized_native(&icmp_diff, Stage::Kernel, &tmp)
+        .expect_err("icmp across two different buffers must be refused");
+    assert!(err.contains("icmp"), "expected error naming icmp, got: {err}");
+}
+
+#[test]
+fn native_ptrtoint_unsupported_consumers_are_refused() {
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_ptrtoint_unsupported_consumers_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let with_and = PTRTOINT_SUB_CASE_LL.replace("%diff = sub i64 %q1, %q2", "%diff = and i64 %q1, 15");
+    let err = crate::translate_sanitized_native(&with_and, Stage::Kernel, &tmp)
+        .expect_err("and on symbolic buffer address must be refused");
+    assert!(err.contains("and"), "expected error naming and, got: {err}");
+
+    let with_trunc = PTRTOINT_SUB_CASE_LL.replace(
+        "  %diff = sub i64 %q1, %q2\n  %d = sdiv i64 %diff, 4\n  %idx32 = trunc i64 %d to i32",
+        "  %idx32 = trunc i64 %q1 to i32",
+    );
+    let err = crate::translate_sanitized_native(&with_trunc, Stage::Kernel, &tmp)
+        .expect_err("trunc on symbolic buffer address must be refused");
+    assert!(err.contains("trunc"), "expected error naming trunc, got: {err}");
+
+    let with_store = PTRTOINT_SUB_CASE_LL.replace(
+        "  %diff = sub i64 %q1, %q2\n  %d = sdiv i64 %diff, 4\n  %idx32 = trunc i64 %d to i32\n  %idx = and i32 %idx32, 31\n  %idx64 = zext i32 %idx to i64\n  %p = getelementptr i32, ptr addrspace(1) %b, i64 %idx64\n  %v = load i32, ptr addrspace(1) %p, align 4\n  store i32 %v, ptr addrspace(1) %out, align 4",
+        "  store i64 %q1, ptr addrspace(1) %out, align 8",
+    );
+    let err = crate::translate_sanitized_native(&with_store, Stage::Kernel, &tmp)
+        .expect_err("store of symbolic buffer address must be refused");
+    assert!(err.contains("store"), "expected error naming store, got: {err}");
+
+    let with_call = PTRTOINT_SUB_CASE_LL
+        .replace(
+            "%diff = sub i64 %q1, %q2",
+            "%diff = call i64 @llvm.umax.i64(i64 %q1, i64 0)",
+        )
+        .replace(
+            "!air.kernel = !{!0}",
+            "declare i64 @llvm.umax.i64(i64, i64)\n\n!air.kernel = !{!0}",
+        );
+    let err = crate::translate_sanitized_native(&with_call, Stage::Kernel, &tmp)
+        .expect_err("call taking symbolic buffer address must be refused");
+    assert!(err.contains("call"), "expected error naming call, got: {err}");
+}
+
+fn barycentric_fragment(ty: &str, name: &str) -> Result<String, String> {
+    let ll = format!(
+        r#"target triple = "air64_v28-apple-macosx26.5.0"
+define <4 x float> @frag({ty} %bary) {{
+entry:
+  %p = alloca {ty}, align 16
+  store {ty} %bary, ptr %p, align 16
+  %x = load float, ptr %p, align 16
+  %v = insertelement <4 x float> zeroinitializer, float %x, i32 0
+  ret <4 x float> %v
+}}
+!air.fragment = !{{!0}}
+!0 = !{{ptr @frag, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
+!3 = !{{!4}}
+!4 = !{{i32 0, !"air.barycentric_coord", !"air.center", !"air.perspective", !"air.arg_type_name", !"{name}", !"air.arg_name", !"bary"}}
+"#
+    );
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_bary_{name}_{}", std::process::id()));
+    let out = crate::translate_sanitized_native(&ll, Stage::Fragment, &tmp)?;
+    disassemble(&out)
+}
+
+#[test]
+fn a_barycentric_input_may_have_one_two_or_three_components() {
+    for (ty, name) in [("float", "float"), ("<2 x float>", "float2"), ("<3 x float>", "float3")] {
+        let asm = barycentric_fragment(ty, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(asm.contains("BuiltIn BaryCoordKHR"), "{name}:\n{asm}");
+    }
+    let err = barycentric_fragment("<4 x float>", "float4").expect_err("four components are not a barycentric input");
+    assert!(err.contains("barycentric_coord"), "{err}");
+}
+
+#[test]
+fn unsigned_multiply_reports_the_high_half_as_overflow() {
+    for bits in [8, 16, 32, 64] {
+        let pair = format!("{{ i{bits}, i1 }}");
+        let ll = format!(r#"
+define i{bits} @k(i{bits} %a, i{bits} %b) {{
+entry:
+  %p = tail call {pair} @llvm.umul.with.overflow.i{bits}(i{bits} %a, i{bits} %b)
+  %low = extractvalue {pair} %p, 0
+  %overflow = extractvalue {pair} %p, 1
+  %v = select i1 %overflow, i{bits} -1, i{bits} %low
+  ret i{bits} %v
+}}
+declare {pair} @llvm.umul.with.overflow.i{bits}(i{bits}, i{bits})
+"#);
+        let module = load_bytes(&emit_vulkan_spirv(&ll).unwrap()).unwrap();
+        let find = |op| module.all_inst_iter().find(|i| i.class.opcode == op).unwrap();
+        let product = find(Op::UMulExtended).result_id.unwrap();
+        let test = find(Op::INotEqual);
+        let high = id_ref_operand(&test.operands[0]).unwrap();
+        let extract = module.all_inst_iter().find(|i| i.result_id == Some(high)).unwrap();
+        assert_eq!(extract.class.opcode, Op::CompositeExtract);
+        assert_eq!(extract.operands, [Operand::IdRef(product), Operand::LiteralBit32(1)]);
+        assert!(!module.all_inst_iter().any(|i| i.class.opcode == Op::FunctionCall));
+    }
 }

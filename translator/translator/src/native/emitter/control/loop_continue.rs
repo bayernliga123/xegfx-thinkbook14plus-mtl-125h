@@ -153,6 +153,15 @@ impl Emitter {
         switch: &crate::native::parse::LlSwitch,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self
+            .symbolic_buffer_address_for_value(&switch.selector.value)
+            .is_some()
+        {
+            return Err(
+                "native emitter: switch cannot branch on a symbolic buffer address placeholder without a device address"
+                    .to_string(),
+            );
+        }
         let selector_ty = self.resolve_type(&switch.selector.ty)?;
         let selector_id = self.value_id_in(&switch.selector.value, &selector_ty, instructions)?;
         let block = self

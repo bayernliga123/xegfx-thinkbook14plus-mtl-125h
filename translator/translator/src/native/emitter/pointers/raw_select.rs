@@ -1,28 +1,47 @@
 use super::*;
 
 impl Emitter {
+    fn replay_direct_access(
+        &mut self,
+        selected: &SelectedPointer,
+        ty: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<SelectedAccessTree>, String> {
+        if !self.emit_sidecar.all_device_buffers_raw || !matches!(selected.ty, LlType::Ptr(1 | 2)) {
+            return Ok(None);
+        }
+        // A nested select has no pointer ID. Resolve its leaves only at the access.
+        let tree = self.build_selected_access_tree(
+            selected, ty, &[], &mut HashSet::default(), instructions,
+        )?;
+        if !tree.has_raw_arms() {
+            return Err("native emitter: missing raw arm for selected buffer access".into());
+        }
+        Ok(Some(tree))
+    }
+
     pub(in crate::native::emitter) fn emit_selected_pointer_direct_load(
         &mut self,
         result: Word,
         result_ty: &LlType,
         selected: &SelectedPointer,
         access_align: Option<u64>,
+        memo: &mut HashMap<String, Word>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let LlType::Ptr(addrspace) = self.resolve_type(&selected.ty)? else {
             return Err("native emitter: selected load source is not a pointer".to_string());
         };
+        if let Some(tree) = self.replay_direct_access(selected, result_ty, instructions)? {
+            return self.emit_selected_access_tree_load(
+                result, result_ty, &tree, access_align, instructions,
+            );
+        }
         let true_is_null = matches!(selected.true_value, LlValue::Zero);
         let false_is_null = matches!(selected.false_value, LlValue::Zero);
-        let true_storage = (!true_is_null)
-            .then(|| self.pointer_storage_for(&selected.true_value, addrspace))
-            .transpose()?;
-        let false_storage = (!false_is_null)
-            .then(|| self.pointer_storage_for(&selected.false_value, addrspace))
-            .transpose()?;
-        let Some(storage) = true_storage.or(false_storage) else {
+        if true_is_null && false_is_null {
             return Err("native emitter: selected load has no concrete pointer arm".to_string());
-        };
+        }
         let result_ty = self.resolve_type(result_ty)?;
         let result_type = self.type_id(&result_ty)?;
         let true_value = if true_is_null {
@@ -31,9 +50,10 @@ impl Emitter {
             self.emit_selected_direct_load_arm_value(
                 &selected.true_value,
                 &selected.ty,
-                true_storage.unwrap_or(storage),
+                addrspace,
                 &result_ty,
                 access_align,
+                memo,
                 instructions,
             )?
         };
@@ -43,9 +63,10 @@ impl Emitter {
             self.emit_selected_direct_load_arm_value(
                 &selected.false_value,
                 &selected.ty,
-                false_storage.unwrap_or(storage),
+                addrspace,
                 &result_ty,
                 access_align,
+                memo,
                 instructions,
             )?
         };
@@ -66,9 +87,10 @@ impl Emitter {
         &mut self,
         value: &LlValue,
         pointer_ty: &LlType,
-        storage: StorageClass,
+        addrspace: u32,
         load_ty: &LlType,
         access_align: Option<u64>,
+        memo: &mut HashMap<String, Word>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
         if let LlValue::Local(name) = value {
@@ -76,14 +98,19 @@ impl Emitter {
                 return self.undef_id(load_ty);
             }
             if let Some(selected) = self.selected_pointers.get(name).cloned() {
+                if let Some(&loaded) = memo.get(name) {
+                    return Ok(loaded);
+                }
                 let loaded = self.fresh();
                 self.emit_selected_pointer_direct_load(
                     loaded,
                     load_ty,
                     &selected,
                     access_align,
+                    memo,
                     instructions,
                 )?;
+                memo.insert(name.clone(), loaded);
                 return Ok(loaded);
             }
             if let Some(raw) = self.raw_offsets.get(name).cloned() {
@@ -91,6 +118,16 @@ impl Emitter {
                 self.emit_raw_load(loaded, load_ty, &raw, access_align, instructions)?;
                 return Ok(loaded);
             }
+            if let Some(tree) = self.selected_access_trees.get(name) {
+                self.raw_selected_load_required = matches!(addrspace, 1 | 2) && tree.has_raw_arms();
+                return Err(format!("native emitter: nested selected load requires raw arms for {name}"));
+            }
+        }
+        let storage = self.pointer_storage_for(value, addrspace)?;
+        if contains_nonstandard_int(load_ty) {
+            self.raw_selected_load_required = matches!(addrspace, 1 | 2)
+                && !self.ir.type_contains_pointer(load_ty);
+            return Err(format!("native emitter: selected {load_ty:?} load requires byte storage"));
         }
         if let Some(pointee) = self.pointer_pointee_for_value(value)? {
             let pointee = self.resolve_type(&pointee)?;
@@ -161,6 +198,9 @@ impl Emitter {
             }
         }
         let pointee = self.pointer_pointee_for_value(value)?;
+        // A deferred buffer arm can have a Private placeholder until its GEPs are replayed.
+        self.raw_selected_load_required = matches!(pointer_ty, LlType::Ptr(1 | 2))
+            && !self.ir.type_contains_pointer(load_ty);
         Err(format!(
             "native emitter: selected direct load arm {value:?} with pointee {pointee:?} cannot address {load_ty:?}"
         ))
@@ -230,11 +270,17 @@ impl Emitter {
         object_ty: &LlType,
         object_id: Word,
         selected: &SelectedPointer,
+        access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let LlType::Ptr(addrspace) = self.resolve_type(&selected.ty)? else {
             return Err("native emitter: selected store target is not a pointer".to_string());
         };
+        if let Some(tree) = self.replay_direct_access(selected, object_ty, instructions)? {
+            return self.emit_selected_access_tree_store(
+                object_ty, object_id, &tree, access_align, instructions,
+            );
+        }
         let true_is_null = matches!(selected.true_value, LlValue::Zero);
         let false_is_null = matches!(selected.false_value, LlValue::Zero);
         let true_storage = (!true_is_null)
@@ -267,6 +313,11 @@ impl Emitter {
                 .to_string()
         })?;
         let object_ty = self.resolve_type(object_ty)?;
+        if contains_nonstandard_int(&object_ty) {
+            return Err(format!(
+                "native emitter: selected {object_ty:?} store requires byte-addressable storage"
+            ));
+        }
         if !types_compatible(&self.resolve_type(&pointee)?, &object_ty) {
             return Err(format!(
                 "native emitter: selected store type mismatch {pointee:?} vs {object_ty:?}"
@@ -326,13 +377,23 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
-        if !types_compatible(&self.resolve_type(&tree.pointee)?, result_ty) {
+        let replay = self.emit_sidecar.all_device_buffers_raw;
+        if replay && self.ir.type_contains_pointer(result_ty) {
+            return Err("native emitter: selected raw load cannot reconstruct a pointer".into());
+        }
+        if !types_compatible(&self.resolve_type(&tree.pointee)?, result_ty)
+            && !tree.is_table()
+            && !(replay && tree.has_raw_arms())
+        {
             return Err(format!(
                 "native emitter: selected access tree load type mismatch {:?} vs {result_ty:?}",
                 tree.pointee
             ));
         }
-        if matches!(tree.true_arm, SelectedAccessArm::Null)
+        // Guard the outer branches too. An unchosen subtree may have no readable address.
+        if (replay && !tree.is_table())
+            || tree.has_raw_arms()
+            || matches!(tree.true_arm, SelectedAccessArm::Null)
             || matches!(tree.false_arm, SelectedAccessArm::Null)
         {
             let true_label = self.fresh();
@@ -444,7 +505,17 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
         match arm {
+            SelectedAccessArm::Table(element) => {
+                let value = self.fresh();
+                self.emit_table_load(value, result_ty, element, instructions)?;
+                Ok(value)
+            }
             SelectedAccessArm::Typed { ptr, .. } => {
+                if contains_nonstandard_int(result_ty) {
+                    return Err(format!(
+                        "native emitter: selected {result_ty:?} load requires byte-addressable storage"
+                    ));
+                }
                 let value = self.fresh();
                 instructions.push(Self::inst(
                     Op::Load,
@@ -478,7 +549,9 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let object_ty = self.resolve_type(object_ty)?;
-        if !types_compatible(&self.resolve_type(&tree.pointee)?, &object_ty) {
+        if !(self.emit_sidecar.all_device_buffers_raw && tree.has_raw_arms())
+            && !types_compatible(&self.resolve_type(&tree.pointee)?, &object_ty)
+        {
             return Err(format!(
                 "native emitter: selected access tree store type mismatch {:?} vs {object_ty:?}",
                 tree.pointee
@@ -581,6 +654,11 @@ impl Emitter {
                 instructions,
             ),
             SelectedAccessArm::Typed { ptr, storage } => {
+                if contains_nonstandard_int(object_ty) {
+                    return Err(format!(
+                        "native emitter: selected {object_ty:?} store requires byte-addressable storage"
+                    ));
+                }
                 if !matches!(
                     storage,
                     StorageClass::StorageBuffer | StorageClass::UniformConstant
@@ -607,11 +685,26 @@ impl Emitter {
                     emitter.emit_raw_store(&object_ty, object, &raw, access_align, instructions)
                 })
             }
+            SelectedAccessArm::Table(_) => Err("native emitter: store through a constant table select".into()),
             SelectedAccessArm::Null => Ok(()),
         }
     }
 
     pub(in crate::native::emitter) fn materialize_selected_pointer_value(
+        &mut self,
+        name: &str,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        if !self.built_at_definition(name) {
+            return self.build_selected_pointer_value(name, instructions);
+        }
+        let mut code = Vec::new();
+        self.build_selected_pointer_value(name, &mut code)?;
+        self.at_definition.entry(name.to_string()).or_default().extend(code);
+        Ok(())
+    }
+
+    fn build_selected_pointer_value(
         &mut self,
         name: &str,
         instructions: &mut Vec<Instruction>,
@@ -676,8 +769,26 @@ impl Emitter {
         if !types_compatible(&pointee, &result_ty)
             && (selected.true_ptr.is_some() || selected.false_ptr.is_some())
         {
+            // A raw arm can have a private placeholder ID. Its offset still names the buffer.
+            self.raw_selected_load_required = [
+                (selected.true_storage, &selected.true_raw),
+                (selected.false_storage, &selected.false_raw),
+            ]
+            .into_iter()
+            .all(|(storage, raw)| match raw {
+                Some(offset) => !offset.unmodelable && matches!(offset.addrspace, 1 | 2),
+                None => matches!(storage, StorageClass::StorageBuffer
+                    | StorageClass::UniformConstant | StorageClass::PhysicalStorageBuffer),
+            });
             return Err(format!(
                 "native emitter: selected pointer load type mismatch {pointee:?} vs {result_ty:?}"
+            ));
+        }
+        if contains_nonstandard_int(&result_ty)
+            && (selected.true_ptr.is_some() || selected.false_ptr.is_some())
+        {
+            return Err(format!(
+                "native emitter: selected {result_ty:?} load requires byte-addressable storage"
             ));
         }
         let result_type = self.type_id(&result_ty)?;
@@ -747,6 +858,11 @@ impl Emitter {
                 instructions,
             );
         }
+        if contains_nonstandard_int(&object_ty) {
+            return Err(format!(
+                "native emitter: selected {object_ty:?} store requires byte-addressable storage"
+            ));
+        }
         if !types_compatible(&pointee, &object_ty) {
             return Err(format!(
                 "native emitter: selected pointer store type mismatch {pointee:?} vs {object_ty:?}"
@@ -789,12 +905,40 @@ impl Emitter {
         else {
             return Ok(false);
         };
+        let replay = self.emit_sidecar.all_device_buffers_raw && matches!(addrspace, 1 | 2);
         let (Some(true_raw), Some(false_raw)) = (
             self.raw_offsets.get(true_name).cloned(),
             self.raw_offsets.get(false_name).cloned(),
         ) else {
+            if replay {
+                return Err(format!("native emitter: missing raw arm for pointer select {name}"));
+            }
             return Ok(false);
         };
+        let pointee = if replay {
+            Some(LlType::Int(8))
+        } else if matches!(addrspace, 1 | 2)
+            && true_raw.root != false_raw.root
+            && self.tir_direct_load_pointers.contains(name)
+            && self.raw_byte_array_root_len(&true_raw).is_some()
+            && self.raw_byte_array_root_len(&false_raw).is_some()
+        {
+            self.tir_use_pointees.get(name).cloned()
+        } else {
+            None
+        };
+        if let Some(pointee) = pointee {
+            self.selected_access_trees.insert(
+                name.to_string(),
+                SelectedAccessTree {
+                    cond: cond_id,
+                    true_arm: SelectedAccessArm::Raw(true_raw),
+                    false_arm: SelectedAccessArm::Raw(false_raw),
+                    pointee,
+                },
+            );
+            return Ok(true);
+        }
         if true_raw.root != false_raw.root || true_raw.addrspace != false_raw.addrspace {
             return Ok(false);
         }

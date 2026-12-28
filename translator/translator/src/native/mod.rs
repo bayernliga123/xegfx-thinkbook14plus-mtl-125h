@@ -1,5 +1,19 @@
 mod air_text;
+mod arena;
+pub(crate) use arena::number_pointers;
 mod async_copy;
+mod byte_locals;
+mod constant_reads;
+pub(crate) use constant_reads::constant_reads;
+mod matrix_memory;
+pub(crate) use matrix_memory::matrix_memory_by_element;
+mod padded_copies;
+mod padding_copies;
+pub(crate) use padded_copies::padded_copies;
+pub(crate) use sampler_memory::resolve_sampler_memory;
+pub(crate) use byte_locals::{byte_addressed_copies, byte_addressed_locals};
+pub(crate) use padding_copies::without_padding_copies;
+pub(crate) mod canonical;
 mod cfg;
 #[cfg(test)]
 mod cfg_testkit;
@@ -7,9 +21,12 @@ mod constfold;
 mod atomicrmw_text;
 mod diagnostics;
 mod dynamic_memcpy;
+#[path = "../passes/wide_ints.rs"]
+mod wide_ints;
+mod wide_vectors;
 mod emitter;
 mod emit_tiers;
-mod icb_encode;
+pub(crate) mod icb_encode;
 mod imageblock;
 pub(crate) mod tile_imageblock;
 mod inline;
@@ -21,12 +38,19 @@ pub(crate) fn inline_all_internal_calls_for_retry(san_ll: &str) -> Option<String
     let out = inline::inline_all_internal_calls(san_ll)
         .or_else(|| inline::inline_all_internal_calls_ungated(san_ll))
         .map(|inlined| local_field_forward::forward_local_pointer_fields(&inlined).unwrap_or(inlined));
+    #[cfg(any(debug_assertions, feature = "diag-dump"))]
     if let (Some(path), Some(text)) = (std::env::var_os("NVMTL_INLINE_RETRY_DUMP"), out.as_ref()) {
         let _ = std::fs::write(path, text);
     }
     out
 }
 mod inline_sampler;
+mod bit_reverse;
+#[cfg(test)]
+use bit_reverse::lower_bit_reversal;
+mod chosen_sampler;
+mod chosen_texture;
+mod sampler_memory;
 mod sampler_table;
 pub(crate) mod ir;
 mod lex;
@@ -37,6 +61,8 @@ mod private_vector_word;
 mod psb;
 mod ptr_phi_load;
 mod ptr_table_offsets;
+pub(crate) use ptr_table_offsets::offset_pointer_merges;
+pub(crate) use tg_merge::join_chosen_locals;
 mod psb_value_select;
 pub(crate) mod ray_intersection;
 mod reloop_nest;
@@ -46,137 +72,70 @@ mod rewrites;
 mod vec_scalar_merge;
 mod atomic_image_format;
 mod copy_memory_logical;
-mod stencil_export;
 mod punned_access_chain;
 mod short_access_chain;
 mod wg_atomic;
 
 mod tir;
 mod cl_constant;
+mod const_ptrtoint;
+mod tg_merge;
 
 use crate::spirv_module::Instruction;
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
-pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    let pass = if std::env::var_os("NVMTL_NO_PTR_PHI_LOAD").is_some() {
-        "lower_air_text_no_ptr_phi"
-    } else {
-        "lower_air_text"
+use std::borrow::Cow;
+
+pub(crate) fn lower_air_text(san_ll: &str) -> ir::parse_cache::Text<'_> {
+    // the pointer-table retry also inlines `private` helpers, so its text is not the first pass's
+    let skip_phi = std::env::var_os("NVMTL_NO_PTR_PHI_LOAD").is_some();
+    let pass = match (skip_phi, crate::local_table_bda_on()) {
+        (false, false) => "lower_air_text",
+        (true, false) => "lower_air_text_no_ptr_phi",
+        (false, true) => "lower_air_text_bda",
+        (true, true) => "lower_air_text_no_ptr_phi_bda",
     };
-    match crate::native::ir::parse_cache::text_pass(pass, san_ll, |text| {
-        match lower_air_text_uncached(text) {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(out) => Some(out),
-        }
-    }) {
-        Some(out) => std::borrow::Cow::Owned(out),
-        None => std::borrow::Cow::Borrowed(san_ll),
-    }
+    ir::parse_cache::text_pass(pass, san_ll, |ll| lower_air_text_uncached(Cow::Borrowed(ll), !skip_phi))
 }
 
-fn lower_air_text_uncached(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    // first: older toolchains write a constexpr sampler as an integer in the call, which reflection and the sampler pass
-    // only know in the metadata form
-    let san_ll = sampler_table::lower_global_sampler_tables(san_ll);
-    match san_ll {
-        std::borrow::Cow::Borrowed(borrowed) => match inline_sampler::lower_inline_sampler_constants(borrowed) {
-            std::borrow::Cow::Borrowed(b2) => lower_air_text_rest(b2),
-            std::borrow::Cow::Owned(o2) => std::borrow::Cow::Owned(lower_air_text_rest(&o2).into_owned()),
-        },
-        std::borrow::Cow::Owned(owned) => match inline_sampler::lower_inline_sampler_constants(&owned) {
-            std::borrow::Cow::Borrowed(_) => match lower_air_text_rest(&owned) {
-                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(owned),
-                std::borrow::Cow::Owned(o3) => std::borrow::Cow::Owned(o3),
-            },
-            std::borrow::Cow::Owned(o2) => match lower_air_text_rest(&o2) {
-                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(o2),
-                std::borrow::Cow::Owned(o3) => std::borrow::Cow::Owned(o3),
-            },
-        },
+fn lower_air_text_uncached(mut text: Cow<'_, str>, sink_phi: bool) -> Cow<'_, str> {
+    // Borrowed means unchanged. Keep the previous allocation even after an earlier rewrite.
+    let mut apply = |pass: fn(&str) -> Cow<'_, str>| {
+        if let Cow::Owned(next) = pass(&text) {
+            text = Cow::Owned(next);
+        }
+    };
+    apply(canonical::canonical);
+    apply(wide_ints::lower);
+    apply(wide_vectors::lower);
+    // Older toolchains encode constexpr samplers as integers in the call.
+    apply(sampler_table::lower_global_sampler_tables);
+    apply(inline_sampler::lower_inline_sampler_constants);
+    apply(chosen_sampler::lower_chosen_samplers);
+    apply(chosen_texture::index_chosen_texture_elements);
+    apply(chosen_texture::choose_texture_pointers);
+    apply(crate::tools::drop_shader_logging);
+    apply(icb_encode::lower_command_encoders);
+    apply(cl_constant::lower_cl_constant_args);
+    apply(async_copy::lower_simdgroup_async_copy);
+    apply(dynamic_memcpy::lower_dynamic_length_memcpy);
+    apply(atomicrmw_text::lower_raw_atomicrmw);
+    apply(ptr_table_offsets::offset_pointer_tables);
+    if sink_phi {
+        apply(ptr_phi_load::sink_pointer_phi_loads);
     }
-}
-
-fn lower_air_text_rest(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    match icb_encode::lower_command_encoders(san_ll) {
-        std::borrow::Cow::Borrowed(same) => lower_air_text_rest_inner(same),
-        std::borrow::Cow::Owned(lowered) => std::borrow::Cow::Owned(lower_air_text_rest_inner(&lowered).into_owned()),
-    }
-}
-
-fn lower_air_text_rest_inner(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    let lowered = match cl_constant::lower_cl_constant_args(san_ll) {
-        std::borrow::Cow::Borrowed(borrowed) => async_copy::lower_simdgroup_async_copy(borrowed),
-        std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(async_copy::lower_simdgroup_async_copy_owned(owned)),
-    };
-    let lowered = match lowered {
-        std::borrow::Cow::Borrowed(borrowed) => {
-            dynamic_memcpy::lower_dynamic_length_memcpy(borrowed)
-        }
-        std::borrow::Cow::Owned(owned) => {
-            std::borrow::Cow::Owned(dynamic_memcpy::lower_dynamic_length_memcpy_owned(owned))
-        }
-    };
-    let lowered = match lowered {
-        std::borrow::Cow::Borrowed(borrowed) => atomicrmw_text::lower_raw_atomicrmw(borrowed),
-        std::borrow::Cow::Owned(owned) => {
-            std::borrow::Cow::Owned(atomicrmw_text::lower_raw_atomicrmw_owned(owned))
-        }
-    };
-    // a private table of pointers into one buffer cannot live in Function memory, so it keeps indices
-    let lowered = match lowered {
-        std::borrow::Cow::Borrowed(borrowed) => ptr_table_offsets::offset_pointer_tables(borrowed),
-        std::borrow::Cow::Owned(owned) => {
-            std::borrow::Cow::Owned(ptr_table_offsets::offset_pointer_tables_owned(owned))
-        }
-    };
-    // a Function-storage pointer phi has no legal form under Logical addressing, so the input is rewritten
-    // instead: the phi's single load is hoisted into each predecessor and the phi carries the VALUES
-    // NVMTL_NO_PTR_PHI_LOAD=1 skips this rewrite (diagnostic: it changes 46 Cyberpunk material shaders against the
-    // translator that renders the game correctly).
-    let lowered = if std::env::var_os("NVMTL_NO_PTR_PHI_LOAD").is_some() {
-        lowered
-    } else { match lowered {
-        std::borrow::Cow::Borrowed(borrowed) => ptr_phi_load::sink_pointer_phi_loads(borrowed),
-        std::borrow::Cow::Owned(owned) => {
-            std::borrow::Cow::Owned(ptr_phi_load::sink_pointer_phi_loads_owned(owned))
-        }
-    } };
-    match lowered {
-        std::borrow::Cow::Borrowed(borrowed) => inline::forward_builder_pointer_fields(borrowed),
-        std::borrow::Cow::Owned(owned) => match inline::forward_builder_pointer_fields(&owned) {
-            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(owned),
-            std::borrow::Cow::Owned(forwarded) => std::borrow::Cow::Owned(forwarded),
-        },
-    }
+    apply(inline::forward_builder_pointer_fields);
+    apply(const_ptrtoint::hoist_threadgroup_ptrtoint);
+    apply(tg_merge::merge_swapped_threadgroup_arrays);
+    apply(bit_reverse::lower_bit_reversal);
+    text
 }
 
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
-    let san_ll = match sampler_table::lower_global_sampler_tables(&san_ll) {
-        std::borrow::Cow::Borrowed(_) => san_ll,
-        std::borrow::Cow::Owned(lowered) => lowered,
-    };
-    let san_ll = match inline_sampler::lower_inline_sampler_constants(&san_ll) {
-        std::borrow::Cow::Borrowed(_) => san_ll,
-        std::borrow::Cow::Owned(lowered) => lowered,
-    };
-    let lowered_icb = match icb_encode::lower_command_encoders(&san_ll) {
-        std::borrow::Cow::Borrowed(_) => None,
-        std::borrow::Cow::Owned(lowered) => Some(lowered),
-    };
-    let san_ll = lowered_icb.unwrap_or(san_ll);
-    let lowered = ptr_phi_load::sink_pointer_phi_loads_owned(ptr_table_offsets::offset_pointer_tables_owned(atomicrmw_text::lower_raw_atomicrmw_owned(
-        dynamic_memcpy::lower_dynamic_length_memcpy_owned(async_copy::lower_simdgroup_async_copy_owned(
-            match cl_constant::lower_cl_constant_args(&san_ll) {
-                std::borrow::Cow::Borrowed(_) => san_ll,
-                std::borrow::Cow::Owned(lowered) => lowered,
-            },
-        )),
-    )));
-    match inline::forward_builder_pointer_fields(&lowered) {
-        std::borrow::Cow::Borrowed(_) => lowered,
-        std::borrow::Cow::Owned(forwarded) => forwarded,
-    }
+    // The owned path always sinks pointer phi loads, including in diagnostic mode.
+    lower_air_text_uncached(Cow::Owned(san_ll), true).into_owned()
 }
+
 pub use diagnostics::{
     cond_other_witness_report, irreducible_region_report, param_pointee_check,
     straddle_region_report, straddle_witness_report, structured_reject_loop_classes,
@@ -193,6 +152,7 @@ pub use emit_tiers::{
     emit_vulkan_spirv_with_primitive_phi_metadata,
 };
 pub(crate) use emit_tiers::{
+    live_call_without_function,
     emit_vulkan_spirv_all_buffers_raw_bda_with_sidecar,
     emit_vulkan_spirv_all_buffers_raw_relooper_feed_with_sidecar,
     emit_vulkan_spirv_all_buffers_raw_with_sidecar,
@@ -213,8 +173,15 @@ pub(crate) fn inline_direct_function_pointer_consumers(
 pub(crate) use owned_cfg::{
     owned_module_failure, owned_module_failures, scalar_width_capability, OwnedModuleFailure,
 };
+pub(crate) use inline::relabel_phi_preds;
+pub(crate) use lex::{
+    matching_paren, split_instruction_operands, split_top_level, split_top_level_whitespace,
+    strip_comment,
+};
+pub(crate) use local_field_forward::local_names;
 pub(crate) use parse::{
-    parse_return_type as parse_llvm_return_type, parse_type_prefix as parse_llvm_type_prefix,
+    dyld_imports, parse_return_type as parse_llvm_return_type,
+    parse_type_prefix as parse_llvm_type_prefix,
 };
 pub(crate) use rewrites::close_private_vector_word_views_module;
 #[cfg(test)]
@@ -296,20 +263,47 @@ pub(crate) fn requires_device_address_model_for_pre_lowered_source(
 ) -> bool {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
     let san_ll = inline::inline_pointer_select_consumers(&san_ll, entry).source;
-    ir::LlModule::parse_with_stage_meta(&san_ll, kern, entry)
-        .is_ok_and(|parsed| emit_tiers::requires_device_address_model(&parsed))
+    let key = emit_tiers::device_address_model_key(kern, entry);
+    if let Some(known) = emit_tiers::DEVICE_ADDRESS_MODEL.get(&san_ll, &key) {
+        return known;
+    }
+    ir::LlModule::parse_with_stage_meta(&san_ll, kern, entry).is_ok_and(|parsed| {
+        let requires = emit_tiers::requires_device_address_model(&parsed);
+        emit_tiers::DEVICE_ADDRESS_MODEL.put(&san_ll, key, requires);
+        requires
+    })
+}
+
+pub(crate) fn inline_all_internal_calls_ungated(san_ll: &str) -> Option<String> {
+    inline::inline_all_internal_calls_ungated(san_ll)
+}
+
+pub(crate) struct LocalDevicePointerTableInfo {
+    pub(crate) has_table: bool,
+    pub(crate) requires_bda: bool,
+    pub(crate) has_helpers: bool,
+    pub(crate) stores_non_device_pointer: bool,
+}
+
+pub(crate) fn classify_local_device_pointer_table(
+    san_ll: &str,
+    kern: Option<&crate::meta::KernMeta>,
+    entry_name: Option<&str>,
+) -> Option<LocalDevicePointerTableInfo> {
+    let parsed = ir::LlModule::parse_with_stage_meta(san_ll, kern, entry_name).ok()?;
+    let has_table = emit_tiers::has_local_device_pointer_table(&parsed);
+    let requires_bda = has_table && emit_tiers::local_pointer_table_requires_bda(&parsed);
+    Some(LocalDevicePointerTableInfo {
+        has_table,
+        requires_bda,
+        has_helpers: parsed.functions.len() > 1,
+        stores_non_device_pointer: emit_tiers::stores_non_device_pointer_in_table(&parsed),
+    })
 }
 
 /// See inline::inline_and_forward_object_fields: the retry form of a module that failed as written.
 pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
     inline::inline_and_forward_object_fields(san_ll)
-}
-
-/// See stencil_export: a fragment stencil export lowered to a per-bit discard the driver replays.
-pub(crate) fn lower_stencil_export_module(module: &mut crate::spirv_module::Module) -> bool {
-    // A module the per-bit lowering cannot take (it already has push constants, for one) still must not reach NAK with the
-    // stencil-export capability: NAK hard-asserts on it and the app hangs on its first frame (#193). Its stencil write is dropped.
-    stencil_export::lower_stencil_export(module) || stencil_export::drop_stencil_export(module)
 }
 
 /// See short_access_chain: an access chain that stops short of its result pointee by first-member descent only.
@@ -320,4 +314,45 @@ pub(crate) fn decay_short_access_chains_module(module: &mut crate::spirv_module:
 /// See punned_access_chain: a chain landing on a member whose scalar type differs from its result pointee.
 pub(crate) fn retype_punned_access_chains_module(module: &mut crate::spirv_module::Module) -> usize {
     punned_access_chain::retype_punned_access_chains(module)
+}
+
+#[cfg(test)]
+mod large_module_memo_tests {
+    use crate::passes::{Stage, TransformOptions};
+
+    #[test]
+    fn a_large_kernels_translation_answers_its_reflections_address_question() {
+        const SMALL: &str = r#"
+define void @k(ptr addrspace(1) %out) {
+entry:
+  store i32 7, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+        let large = format!("{SMALL}{}", "; padding\n".repeat(crate::large_memo::MIN_TEXT / 8));
+        let fresh = crate::reflect_sanitized(SMALL, Stage::Kernel, TransformOptions::default())
+            .expect("reflects");
+        crate::translate_native_no_retry_constructed_with_options(
+            &large,
+            Stage::Kernel,
+            TransformOptions::default(),
+        )
+        .expect("translates");
+        let kern = crate::meta::parse_air_kernel_meta(&large);
+        let key = super::emit_tiers::device_address_model_key(kern.as_ref(), Some("k"));
+        assert_eq!(
+            super::emit_tiers::DEVICE_ADDRESS_MODEL.get(&large, &key),
+            Some(false),
+            "translation must leave the answer under the key reflection asks with"
+        );
+        let reflected = crate::reflect_sanitized(&large, Stage::Kernel, TransformOptions::default())
+            .expect("reflects");
+        assert_eq!(format!("{reflected:?}"), format!("{fresh:?}"));
+    }
 }

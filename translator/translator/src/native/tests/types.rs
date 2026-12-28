@@ -465,6 +465,62 @@ declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addr
     assert!(err.contains("classic ABI expects"), "{err}");
 }
 
+/// Half tiles and a float result in one threadgroup array of words, as ggml keeps them.
+const MATRIX_IN_WORDS: &str = r#"
+@w = internal addrspace(3) global [512 x i32] undef, align 4
+
+define void @k(i32 %n) {
+entry:
+  %i = zext i32 %n to i64
+  %p = getelementptr inbounds half, ptr addrspace(3) @w, i64 %i
+  %a = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) nocapture readonly %p, <2 x i64> splat (i64 8), <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer) #7
+  %b = tail call fast <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) nocapture readonly %p, i64 %i, <2 x i64> <i64 3, i64 0>, i1 true)
+  %r = tail call fast <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %a, <64 x half> %b, <64 x float> zeroinitializer)
+  tail call void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float> %r, ptr addrspace(3) nocapture writeonly getelementptr inbounds (float, ptr addrspace(3) @w, i64 256), <2 x i64> splat (i64 8), <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)
+  ret void
+}
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p3f16(ptr addrspace(3) nocapture readonly, <2 x i64>, <2 x i64>, <2 x i64>)
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>)
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p3f32(<64 x float>, ptr addrspace(3) nocapture writeonly, <2 x i64>, <2 x i64>, <2 x i64>)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.simdgroup_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}
+"#;
+
+fn translate_matrix(ll: &str, no_cooperative_matrices: bool) -> Result<String, String> {
+    let options = passes::TransformOptions { no_cooperative_matrices, ..passes::TransformOptions::default() };
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_matrix_words_{}_{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native_with_options(ll, Stage::Kernel, &tmp, options)?;
+    if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+    disassemble(&spv)
+}
+
+#[test]
+fn simdgroup_matrices_in_memory_of_another_type_go_element_by_element() {
+    translate_matrix(MATRIX_IN_WORDS, true).expect_err("a word is no half");
+    let asm = crate::matrix_memory_retry(MATRIX_IN_WORDS, Err("refused".into()), |ll| translate_matrix(ll, true)).unwrap();
+    assert!(!asm.contains("simdgroup_matrix"), "{asm}");
+    // the variable is an array of ushort: two floats of a thread are four stores
+    assert_eq!(asm.matches("OpStore").count(), 4, "{asm}");
+    assert!(crate::native::matrix_memory_by_element("define void @k() {\n  ret void\n}\n").is_none());
+    // a call of another form is left to the refusal
+    assert!(crate::native::matrix_memory_by_element(&MATRIX_IN_WORDS.replace(", i1 true)", ")")).is_none());
+}
+
+#[test]
+fn half_products_use_cooperative_matrices_only_when_the_device_has_them() {
+    let ll = crate::native::matrix_memory_by_element(MATRIX_IN_WORDS).unwrap();
+    assert!(translate_matrix(&ll, false).unwrap().contains("OpCooperativeMatrixMulAddKHR"));
+    let shuffled = translate_matrix(&ll, true).unwrap();
+    assert!(!shuffled.contains("CooperativeMatrix") && shuffled.contains("OpGroupNonUniformShuffle"), "{shuffled}");
+}
+
 #[test]
 fn native_simdgroup_matrix_all_half_mac_accumulates_without_an_identity_fconvert() {
     let ll = r#"
@@ -714,6 +770,34 @@ declare bfloat @air.convert.f.bf16.s.{ty}({ty})
 }
 
 #[test]
+fn a_bitcast_to_a_vector_of_sixteen_bytes_takes_the_words_apart() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out) {
+entry:
+  %v = load <4 x float>, ptr addrspace(1) %in, align 16
+  %b = bitcast <4 x float> %v to <16 x i8>
+  %byte = extractelement <16 x i8> %b, i64 14
+  %half = bitcast <16 x i8> %b to <8 x i16>
+  %h = extractelement <8 x i16> %half, i64 7
+  %w = zext i8 %byte to i16
+  %sum = add i16 %h, %w
+  store i16 %sum, ptr addrspace(1) %out, align 2
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"ushort", !"air.arg_name", !"out"}
+"#;
+    crate::translate_native_no_retry_constructed_with_options(
+        ll, crate::passes::Stage::Kernel, whole_workgroup_options(),
+    ).unwrap();
+}
+
+#[test]
 fn native_wide_vector_convert_and_bitcast_run_one_lane_at_a_time() {
     let with_source = |lanes: u32, elem: &str, air_elem: &str, cast: &str, bits: &str| {
         let size = lanes * 2;
@@ -953,15 +1037,51 @@ declare <3 x half> @air.pow.v3f16(<3 x half>, <3 x half>)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains(" Pow "), "{asm}");
-    assert!(!asm.contains("OpSelect"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
-    if std::process::Command::new("spirv-val")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
-    }
+    // pow(0, 0) is 1: the outermost select, which the stored value is narrowed from, answers 1 for a zero exponent
+    let module = load_bytes(spv.clone()).expect("load");
+    let def = |id: u32| {
+        module
+            .types_global_values
+            .iter()
+            .chain(module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions))
+            .find(|i| i.result_id == Some(id))
+            .expect("definition")
+    };
+    let arg = |i: &crate::spirv_module::Instruction, k: usize| {
+        let Operand::IdRef(id) = i.operands[k] else { panic!("operand {k} is not an id: {asm}") };
+        def(id)
+    };
+    let splat_of = |i: &crate::spirv_module::Instruction, bits: u32| {
+        i.class.opcode == spirv::Op::ConstantComposite
+            && (0..3).all(|k| arg(i, k).operands[0] == Operand::LiteralBit32(bits))
+    };
+    let store = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .find(|i| i.class.opcode == spirv::Op::Store)
+        .expect("store");
+    let select = arg(arg(store, 1), 0);
+    assert_eq!(select.class.opcode, spirv::Op::Select, "{asm}");
+    let condition = arg(select, 0);
+    assert_eq!(condition.class.opcode, spirv::Op::FOrdEqual, "{asm}");
+    assert!(splat_of(arg(condition, 1), 0.0f32.to_bits()), "{asm}");
+    assert!(splat_of(arg(select, 1), 1.0f32.to_bits()), "{asm}");
+    // and the value compared with zero is the exponent the Pow takes
+    let pow = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .find(|i| {
+            i.class.opcode == spirv::Op::ExtInst
+                && i.operands[1] == Operand::LiteralExtInstInteger(26)
+        })
+        .expect("Pow");
+    assert_eq!(condition.operands[0], pow.operands[3], "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
 
 #[test]
@@ -1219,7 +1339,7 @@ declare i16 @air.convert.s.i16.u.i16(i16)
 }
 
 #[test]
-fn native_ptrtoint_lowers_to_zero_integer_placeholder() {
+fn native_ptrtoint_placeholder_must_not_reach_a_return() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define i64 @pointer_address(ptr addrspace(1) %p) {
@@ -1229,10 +1349,12 @@ entry:
   ret i64 %out
 }
 "#;
-    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
-    assert!(asm.contains("OpIAdd"), "{asm}");
-    assert!(!asm.contains("OpConvertPtrToU"), "{asm}");
-    assert!(!asm.contains("OpBitcast"), "{asm}");
+    let error = emit_vulkan_spirv(ll).expect_err("the caller would see a fabricated address");
+    assert!(error.contains("ptrtoint") && error.contains("addr"), "{error}");
+
+    let dead = ll.replace("ret i64 %out", "ret i64 42");
+    let asm = disassemble(&emit_vulkan_spirv(&dead).expect("dead address")).unwrap();
+    assert!(!asm.contains("OpConvertPtrToU") && !asm.contains("OpBitcast"), "{asm}");
 }
 
 #[test]
@@ -2472,11 +2594,13 @@ declare <4 x float> @air.fast_powr.v4f32(<4 x float>, <4 x float>)
     assert!(asm.contains(" Cosh "), "{asm}");
     assert!(!asm.contains(" Tanh "), "{asm}");
     assert!(asm.contains(" Exp2 "), "{asm}");
-    assert!(asm.contains(" Asinh "), "{asm}");
-    assert!(asm.contains(" Acosh "), "{asm}");
-    assert!(asm.contains(" Atanh "), "{asm}");
+    // The names without fast_ are the precise functions, whatever the call flags say.
+    assert!(!asm.contains(" Asinh "), "{asm}");
+    assert!(!asm.contains(" Acosh "), "{asm}");
+    assert!(!asm.contains(" Atanh "), "{asm}");
     assert!(asm.contains(" Log2 "), "{asm}");
-    assert!(!asm.contains(" Log "), "{asm}");
+    // The three precise ones keep the GPU logarithm for the arguments outside the normal numbers.
+    assert_eq!(asm.matches(" Log ").count(), 3, "fast_log10 is Log2: {asm}");
     assert!(asm.contains(" Pow "), "{asm}");
     assert!(asm.contains("OpFMul"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
@@ -2517,9 +2641,7 @@ declare <2 x float> @air.fast_exp10.v2f32(<2 x float>)
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
-    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect("interface transform")
+    let out = super::transform_as_translated(ll)
         .assemble()
         .iter()
         .flat_map(|w| w.to_le_bytes())
@@ -2598,9 +2720,7 @@ declare float @air.tanh.f32(float)
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
-    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect("interface transform")
+    let out = super::transform_as_translated(ll)
         .assemble()
         .iter()
         .flat_map(|w| w.to_le_bytes())
@@ -2626,7 +2746,8 @@ declare float @air.tanh.f32(float)
             .map(ext_inst_result_ty)
             .collect::<Vec<_>>()
     };
-    assert_eq!(widths(" Tanh "), vec![float_ty.clone(); 2], "{asm}");
+    // The float one is precise::tanh (no fast_ in its name), which is not the GPU instruction.
+    assert_eq!(widths(" Tanh "), vec![float_ty.clone()], "{asm}");
     let atan2 = widths(" Atan2 ");
     assert_eq!(atan2.len(), 2, "{asm}");
     assert!(atan2.contains(&float_ty), "precise atan2 widens: {asm}");
@@ -2727,9 +2848,9 @@ declare <4 x float> @air.fast_round.v4f32(<4 x float>)
         .flat_map(|w| w.to_le_bytes())
         .collect::<Vec<_>>();
     let asm = disassemble(&out).expect("disassemble transformed");
-    assert!(asm.contains(" Round "), "{asm}");
-    assert!(!asm.contains(" Trunc "), "{asm}");
-    assert!(!asm.contains("OpSelect"), "{asm}");
+    assert!(!asm.contains(" Round "), "{asm}");
+    assert!(asm.contains(" Trunc "), "{asm}");
+    assert_eq!(asm.matches("OpSelect").count(), 2, "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -3329,4 +3450,59 @@ define void @tp(ptr addrspace(1) readonly captures(none) %0, ptr addrspace(1) ca
     let from_opaque =
         crate::translate_sanitized_native(&opaque, Stage::Kernel, &tmp).expect("opaque pointers");
     assert_eq!(from_typed, from_opaque);
+}
+
+#[test]
+fn an_int_to_float_conversion_that_rounds_is_not_contracted() {
+    // Mesa cancels int -> float -> int unless the conversion is exact.
+    let ll = r#"
+define void @k(i32 %i, i16 %s, i32 addrspace(1)* %out) {
+  %b = trunc i16 %s to i8
+  %a = call fast float @air.convert.f.f32.s.i32(i32 %i)
+  %h = call fast half @air.convert.f.f16.u.i16(i16 %s)
+  %x = call fast half @air.convert.f.f16.u.i8(i8 %b)
+  %y = call fast float @air.convert.f.f32.u.i16(i16 %s)
+  %ia = call i32 @air.convert.s.i32.f.f32(float %a)
+  %ih = call i32 @air.convert.s.i32.f.f16(half %h)
+  %ix = call i32 @air.convert.s.i32.f.f16(half %x)
+  %iy = call i32 @air.convert.s.i32.f.f32(float %y)
+  %s0 = add i32 %ia, %ih
+  %s1 = add i32 %ix, %iy
+  %s2 = add i32 %s0, %s1
+  store i32 %s2, i32 addrspace(1)* %out, align 4
+  ret void
+}
+declare float @air.convert.f.f32.s.i32(i32)
+declare half @air.convert.f.f16.u.i16(i16)
+declare half @air.convert.f.f16.u.i8(i8)
+declare float @air.convert.f.f32.u.i16(i16)
+declare i32 @air.convert.s.i32.f.f32(float)
+declare i32 @air.convert.s.i32.f.f16(half)
+!air.kernel = !{!0}
+!0 = !{void (i32, i16, i32 addrspace(1)*)* @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !6}
+!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"ushort", !"air.arg_name", !"s"}
+!6 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_i2f_exact_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // i32 -> f32 and u16 -> f16 round; u8 -> f16 and u16 -> f32 do not
+    assert_eq!(asm.matches(" NoContraction").count(), 2, "{asm}");
+}
+
+#[test]
+fn a_bitcast_can_reference_a_constant_vector_without_local_instructions() {
+    let ll = r#"
+define i64 @k() {
+entry:
+  %bits = bitcast <2 x i32> <i32 7, i32 19> to i64
+  ret i64 %bits
+}
+"#;
+    let asm = disassemble(&emit_vulkan_spirv(ll).unwrap()).unwrap();
+    assert!(asm.contains("OpConstantComposite"), "{asm}");
 }

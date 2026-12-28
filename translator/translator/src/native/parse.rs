@@ -5,6 +5,7 @@ pub(super) use super::lex::{
     parse_i64_literal, parse_u32, parse_u64_literal, split_instruction_operands, split_top_level, split_top_level_whitespace,
     strip_comment,
 };
+use std::borrow::Cow;
 use crate::spirv_module::Operand;
 use spirv::Op;
 #[cfg(test)]
@@ -165,17 +166,31 @@ fn parse_quoted_global_symbol(s: &str, quote: usize) -> Result<(String, usize), 
     Err(format!("native emitter: unterminated quoted symbol: {s}"))
 }
 
+// AIR lists the symbols a module leaves undefined in `@air.dyld_flat_table`, for the linker.
+pub(crate) fn dyld_imports(line: &str) -> Option<Vec<String>> {
+    let line = line.trim_start();
+    if !line.starts_with("@air.dyld_flat_table") {
+        return None;
+    }
+    let LlValue::Array(items) = parse_global(line).ok()?.initializer?.value else { return None };
+    let names = items.into_iter().filter_map(|v| match v.value {
+        LlValue::Global(name) => Some(name),
+        _ => None,
+    });
+    Some(names.collect())
+}
+
 pub(super) fn parse_global(line: &str) -> Result<LlGlobal, String> {
     let (name, rest) = line
         .split_once(" = ")
         .ok_or_else(|| format!("native emitter: malformed global: {line}"))?;
     let addrspace = parse_addrspace(rest)?;
-    let typed_init = rest
+    let (is_constant, typed_init) = rest
         .split_once(" constant ")
-        .map(|(_, typed_init)| typed_init)
+        .map(|(_, typed_init)| (true, typed_init))
         .or_else(|| {
             rest.split_once(" global ")
-                .map(|(_, typed_init)| typed_init)
+                .map(|(_, typed_init)| (false, typed_init))
         })
         .ok_or_else(|| format!("native emitter: global is not a constant/global: {line}"))?;
     let typed_init = split_top_level(typed_init.trim(), ',')
@@ -186,6 +201,7 @@ pub(super) fn parse_global(line: &str) -> Result<LlGlobal, String> {
     Ok(LlGlobal {
         name: name.trim().to_string(),
         addrspace,
+        is_constant,
         ty: initializer.ty.clone(),
         initializer: Some(initializer),
     })
@@ -216,10 +232,18 @@ pub(super) fn parse_decl_params(s: &str) -> Result<Vec<LlType>, String> {
         .collect()
 }
 
+// Preserve the single-space normalization of multi-token types and values.
+fn joined<'a>(tokens: &[&'a str]) -> Cow<'a, str> {
+    match tokens {
+        [one] => Cow::Borrowed(one),
+        _ => Cow::Owned(tokens.join(" ")),
+    }
+}
+
 pub(crate) fn parse_return_type(prefix: &str) -> Result<LlType, String> {
     let toks = split_top_level_whitespace(prefix);
     for i in 0..toks.len() {
-        let candidate = toks[i..].join(" ");
+        let candidate = joined(&toks[i..]);
         if let Ok(ty) = parse_type(&candidate) {
             return Ok(ty);
         }
@@ -239,7 +263,6 @@ pub(super) fn parse_params(
         return Ok((out, byval_pointees));
     }
     for raw in split_top_level(s, ',') {
-        let raw = raw.trim();
         let pct = raw
             .rfind('%')
             .ok_or_else(|| format!("native emitter: parameter has no SSA name: {raw}"))?;
@@ -264,7 +287,7 @@ pub(super) fn parse_params(
 pub(crate) fn parse_type_prefix(s: &str) -> Result<LlType, String> {
     let toks = split_top_level_whitespace(s);
     for i in (1..=toks.len()).rev() {
-        let candidate = toks[..i].join(" ");
+        let candidate = joined(&toks[..i]);
         if let Ok(ty) = parse_type(&candidate) {
             return Ok(ty);
         }
@@ -279,8 +302,8 @@ pub(super) fn parse_typed_value(s: &str) -> Result<TypedValue, String> {
     let toks = split_top_level_whitespace(s);
     let mut last_value_err = None;
     for value_start in (1..toks.len()).rev() {
-        let value_text = toks[value_start..].join(" ");
-        let value = match parse_value(value_text.trim()) {
+        let value_text = joined(&toks[value_start..]);
+        let value = match parse_value(&value_text) {
             Ok(value) => value,
             Err(err) => {
                 last_value_err = Some(err);
@@ -289,7 +312,7 @@ pub(super) fn parse_typed_value(s: &str) -> Result<TypedValue, String> {
         };
         for ty_start in 0..value_start {
             for ty_end in ((ty_start + 1)..=value_start).rev() {
-                let ty_text = toks[ty_start..ty_end].join(" ");
+                let ty_text = joined(&toks[ty_start..ty_end]);
                 if let Ok(ty) = parse_type(&ty_text) {
                     return Ok(TypedValue { ty, value });
                 }
@@ -553,6 +576,16 @@ pub(super) fn float_compare_result_type(operand: &LlType) -> Result<LlType, Stri
     }
 }
 
+pub(super) fn umul_overflow_width(name: &str) -> Option<u32> {
+    match name.strip_prefix("llvm.umul.with.overflow.i")? {
+        "8" => Some(8),
+        "16" => Some(16),
+        "32" => Some(32),
+        "64" => Some(64),
+        _ => None,
+    }
+}
+
 pub(super) fn is_ignored_intrinsic(name: &str) -> bool {
     name.starts_with("llvm.lifetime.")
         || name.starts_with("llvm.umax.")
@@ -561,6 +594,10 @@ pub(super) fn is_ignored_intrinsic(name: &str) -> bool {
         || name.starts_with("llvm.smin.")
         || name.starts_with("llvm.abs.")
         || name.starts_with("llvm.usub.sat.")
+        || name.starts_with("llvm.uadd.sat.")
+        || umul_overflow_width(name).is_some()
+        || name.starts_with("llvm.sadd.sat.")
+        || name.starts_with("llvm.ssub.sat.")
 }
 
 fn is_empty_inline_asm_call(line: &str) -> bool {
@@ -654,6 +691,9 @@ pub(super) fn parse_call(s: &str) -> Result<LlCall, String> {
         let mut args = Vec::with_capacity(arg_texts.len());
         let mut arg_aligns = Vec::with_capacity(arg_texts.len());
         for arg_text in arg_texts {
+            if arg_text.contains("byval(") {
+                return Err(format!("native emitter: call with a `byval` argument, which needs a copy: {s}"));
+            }
             arg_aligns.push(parse_argument_align(arg_text));
             args.push(parse_typed_value(arg_text)?);
         }
@@ -778,15 +818,15 @@ pub(super) fn parse_phi(rest: &str) -> Result<(LlType, Vec<(LlValue, String)>), 
     Ok((phi_ty, incoming))
 }
 
-fn split_phi_type_and_incoming(rest: &str) -> Result<(LlType, String), String> {
+fn split_phi_type_and_incoming(rest: &str) -> Result<(LlType, Cow<'_, str>), String> {
     let tokens = split_top_level_whitespace(rest);
     for incoming_start in 1..tokens.len() {
         if !tokens[incoming_start].starts_with('[') {
             continue;
         }
-        let type_text = tokens[..incoming_start].join(" ");
+        let type_text = joined(&tokens[..incoming_start]);
         if let Ok(ty) = parse_type(&type_text) {
-            return Ok((ty, tokens[incoming_start..].join(" ")));
+            return Ok((ty, joined(&tokens[incoming_start..])));
         }
     }
     Err(format!("native emitter: malformed phi: {rest}"))
@@ -1022,7 +1062,21 @@ pub(super) fn parse_type(s: &str) -> Result<LlType, String> {
     if s.starts_with('<') && s.ends_with('>') {
         let inner = s[1..s.len() - 1].trim();
         if inner.starts_with('{') && inner.ends_with('}') {
-            return parse_struct_fields(&inner[1..inner.len() - 1]).map(LlType::Struct);
+            let fields = parse_struct_fields(&inner[1..inner.len() - 1])?;
+            // Byte-only aggregates already have alignment one and share the ordinary type.
+            fn bytes(ty: &LlType) -> bool {
+                match ty {
+                    LlType::Int(8) => true,
+                    LlType::Array(elem, _) => bytes(elem),
+                    LlType::Struct(fields) => fields.iter().all(bytes),
+                    _ => false,
+                }
+            }
+            return Ok(if fields.iter().all(bytes) {
+                LlType::Struct(fields)
+            } else {
+                LlType::PackedStruct(fields)
+            });
         }
         let (lanes, elem) = split_vector_type(inner)?;
         return Ok(LlType::Vector(Box::new(parse_type(elem)?), lanes));
@@ -1191,6 +1245,18 @@ mod indirect_call_tests {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    #[test]
+    fn call_with_attributed_vector_and_scalar_values() {
+        let call = parse_call(
+            "float @blend(<2 x float> noundef <float 1.5, float %x>, half noundef %h, i1 zeroext true)",
+        ).unwrap();
+        assert_eq!(call.args.len(), 3);
+        assert!(matches!(&call.args[0].value, LlValue::Vector(v) if v.len() == 2
+            && matches!(&v[1].value, LlValue::Local(name) if name == "%x")));
+        assert_eq!(call.args[1].ty, LlType::Half);
+        assert!(matches!(&call.args[2].value, LlValue::Bool(true)));
+    }
 
     #[test]
     fn parse_type_scalars_and_ints() {

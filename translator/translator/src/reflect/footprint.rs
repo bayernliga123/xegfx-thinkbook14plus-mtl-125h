@@ -137,7 +137,7 @@ pub(super) fn attach_buffer_footprints(
     reflection: &mut ShaderReflection,
     module: &Module,
 ) -> Result<(), String> {
-    let target_bindings = reflection
+    let mut target_bindings = reflection
         .bindings
         .iter()
         .filter(|binding| binding_supports_footprint(binding))
@@ -147,6 +147,16 @@ pub(super) fn attach_buffer_footprints(
         return Ok(());
     }
 
+    // A direct ray query reads the structure's address, leaving no access to its descriptor.
+    let tables = reflection.bindings.iter()
+        .filter(|b| b.kind == ResourceKind::BufferAddressTable)
+        .filter_map(|b| b.descriptor.map(DescriptorKey::from))
+        .collect::<Vec<_>>();
+    if !tables.is_empty() && reflection.bindings.iter()
+        .any(|b| b.kind == ResourceKind::AccelerationStructureShadow)
+    {
+        target_bindings.extend(tables.iter().copied());
+    }
     let mut analyzer = Analyzer::new(module, &target_bindings);
     let analysis = analyzer.analyze();
     let logical_addressing = addressing_is_logical(module);
@@ -159,6 +169,19 @@ pub(super) fn attach_buffer_footprints(
             continue;
         };
         let key = DescriptorKey::from(descriptor);
+        if binding.kind == ResourceKind::AccelerationStructureShadow {
+            let offset = u64::from(binding.metal_index) * std::mem::size_of::<u64>() as u64;
+            if tables.iter().filter_map(|t| analysis.footprints.get(t)).any(|table| {
+                table.static_ranges.iter().any(|r| (r.offset..r.offset + r.size).contains(&offset))
+            }) {
+                binding.access = Some(ResourceAccess::ReadOnly);
+                binding.footprint = Some(BufferFootprint {
+                    has_unbounded_access: true,
+                    ..BufferFootprint::default()
+                });
+                continue;
+            }
+        }
         let Some(footprint) = analysis.footprints.get(&key).cloned() else {
             if logical_addressing {
                 binding.access = Some(ResourceAccess::Unused);
@@ -745,12 +768,12 @@ impl<'a> Analyzer<'a> {
         let pointer = self.definitions.get(&pointer_ty).copied()?;
         let block_ty = pointer.operands.get(1).and_then(id_ref)?;
         let block = self.definitions.get(&block_ty).copied()?;
-        if block.class.opcode != Op::TypeStruct || block.operands.len() != 12 {
+        if block.class.opcode != Op::TypeStruct || block.operands.len() != crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS as usize {
             return None;
         }
         let first_offset = *self.decorations.member_offsets.get(&(block_ty, 0))?;
         let exact_layout = first_offset % 4 == 0
-            && (0..12).all(|index| {
+            && (0..crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS).all(|index| {
                 self.decorations.member_offsets.get(&(block_ty, index))
                     == Some(&(first_offset + u64::from(index) * 4))
             });

@@ -13,7 +13,7 @@ impl Emitter {
         }
         if let Some(value) = const_index(Some(index)) {
             let mut out = index.clone();
-            out.value = LlValue::Int((value * scale) as u64);
+            out.value = LlValue::Int(u64::from(value) * u64::from(scale));
             return Ok(out);
         }
         let index_ty = self.resolve_type(&index.ty)?;
@@ -32,7 +32,7 @@ impl Emitter {
             Some(result),
             vec![Operand::IdRef(index_id), Operand::IdRef(scale_id)],
         ));
-        let scaled_name = format!("%air.vecidx.{}", name.trim_start_matches('%'));
+        let scaled_name = format!("%air.vecidx.{}.{result}", name.trim_start_matches('%'));
         self.values
             .insert(scaled_name.clone(), (result, index_ty.clone()));
         self.record_int_alignment(
@@ -193,7 +193,7 @@ impl Emitter {
             }
             pointee.clone()
         };
-        if *lanes > 1 && !self.can_emit_gep_provenance_lane_ptrs(ptr_value, &slot_ty)? {
+        if *lanes > 1 && !self.can_emit_gep_provenance_lane_ptrs(ptr_value, &slot_ty, *lanes)? {
             return self.emit_scalar_pointer_vector_load(
                 result,
                 &elem,
@@ -281,7 +281,7 @@ impl Emitter {
             return Ok(false);
         }
         let word_count = *lanes / lanes_per_word;
-        if word_count > 1 && !self.can_emit_gep_provenance_lane_ptrs(ptr_value, pointee)? {
+        if word_count > 1 && !self.can_emit_gep_provenance_lane_ptrs(ptr_value, pointee, word_count)? {
             return Ok(false);
         }
 
@@ -372,7 +372,7 @@ impl Emitter {
         let slots_per_elem = result_elem_bits / pointee_bits;
         let total_slots = slots_per_elem * lanes;
         if !self.gep_provenance_strides_contiguous(ptr_value, pointee)?
-            || !self.can_emit_gep_provenance_lane_ptrs(ptr_value, pointee)?
+            || !self.can_emit_gep_provenance_lane_ptrs(ptr_value, pointee, total_slots)?
         {
             return Ok(false);
         }
@@ -749,7 +749,11 @@ impl Emitter {
         &self,
         ptr: &TypedValue,
         elem: &LlType,
+        count: u32,
     ) -> Result<bool, String> {
+        if self.run_leaves_member_array(ptr, count)? {
+            return Ok(false);
+        }
         let LlValue::Local(name) = &ptr.value else {
             return Ok(false);
         };
@@ -799,6 +803,9 @@ impl Emitter {
         let storage = self.pointer_storage_for(&ptr.value, provenance.addrspace)?;
         let ptr_ty = self.ptr_type_id(storage, &pointee)?;
         let result = self.fresh();
+        let memory = matches!(storage,
+            StorageClass::Function | StorageClass::Private | StorageClass::Workgroup);
+        let indices = self.carry_inner_index_overflow(&provenance.source_ty, &indices, memory, instructions)?;
         let mut ops = vec![Operand::IdRef(provenance.root)];
         for idx in gep_spirv_indices(&indices)? {
             ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));

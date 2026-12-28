@@ -7,6 +7,7 @@ use crate::spirv_module::Module;
 
 mod footprint;
 mod nonwritable;
+pub(crate) use nonwritable::unwritten_storage_buffers;
 
 pub(crate) fn decorate_unwritten_descriptors(module: &mut Module) {
     nonwritable::decorate_unwritten_descriptors(module);
@@ -16,7 +17,10 @@ pub const REFLECTION_VERSION: u32 = 56;
 
 pub const RAY_INSTANCE_USER_ID_TABLE_BINDING: u32 = 31;
 
-pub const KERNEL_DISPATCH_PUSH_CONSTANT_SIZE: u32 = 48;
+/// The dispatch block's words: threads_per_grid (0-2), thread base (3-5), threadgroup base (6-8), threadgroups_per_grid
+/// (9-11), the requested threadgroup size (12-14), the stage-in region's origin (15-17) and size (18-20).
+pub const KERNEL_DISPATCH_PUSH_CONSTANT_WORDS: u32 = 21;
+pub const KERNEL_DISPATCH_PUSH_CONSTANT_SIZE: u32 = KERNEL_DISPATCH_PUSH_CONSTANT_WORDS * 4;
 
 pub const KERNEL_LOCAL_SIZE_SPEC_IDS: [u32; 3] = [0, 1, 2];
 
@@ -125,16 +129,19 @@ pub struct KernelDispatchRegion {
 pub struct KernelDispatchPlan {
     pub threads_per_grid: [u32; 3],
     pub threadgroups_per_grid: [u32; 3],
+    pub requested_local_size: [u32; 3],
     pub regions: Vec<KernelDispatchRegion>,
 }
 
 impl KernelDispatchPlan {
-    pub fn push_constants(&self, region: KernelDispatchRegion) -> [u32; 12] {
-        let mut words = [0; 12];
+    pub fn push_constants(&self, region: KernelDispatchRegion) -> [u32; KERNEL_DISPATCH_PUSH_CONSTANT_WORDS as usize] {
+        let mut words = [0; KERNEL_DISPATCH_PUSH_CONSTANT_WORDS as usize];
         words[0..3].copy_from_slice(&self.threads_per_grid);
         words[3..6].copy_from_slice(&region.thread_base);
         words[6..9].copy_from_slice(&region.threadgroup_base);
         words[9..12].copy_from_slice(&self.threadgroups_per_grid);
+        words[12..15].copy_from_slice(&self.requested_local_size);
+        words[18..21].copy_from_slice(&self.threads_per_grid);   // no stage-in region: the whole grid from 0
         words
     }
 
@@ -176,6 +183,7 @@ impl KernelDispatchPlan {
         Ok(Self {
             threads_per_grid,
             threadgroups_per_grid,
+            requested_local_size: nominal_local_size,
             regions,
         })
     }
@@ -792,6 +800,7 @@ pub struct RuntimeSamplerSpecialization {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RuntimeStorageImageFormat {
+    A8Unorm,
     R8Unorm,
     Rgba8Unorm,
     Bgra8Unorm,
@@ -816,7 +825,8 @@ impl RuntimeStorageImageFormat {
     pub(crate) fn component(self) -> crate::meta::TextureComponent {
         use crate::meta::TextureComponent;
         match self {
-            Self::R8Unorm
+            Self::A8Unorm
+            | Self::R8Unorm
             | Self::Rgba8Unorm
             | Self::Bgra8Unorm
             | Self::R16Float
@@ -839,7 +849,7 @@ impl RuntimeStorageImageFormat {
     pub(crate) fn explicit_format(self) -> Option<crate::meta::TextureFormat> {
         use crate::meta::TextureFormat;
         match self {
-            Self::R8Unorm => Some(TextureFormat::R8),
+            Self::A8Unorm | Self::R8Unorm => Some(TextureFormat::R8),
             Self::Rgba8Unorm => Some(TextureFormat::Rgba8),
             Self::R16Float => Some(TextureFormat::R16f),
             Self::Rg16Float => Some(TextureFormat::Rg16f),
@@ -1023,12 +1033,27 @@ impl StaticSamplerState {
         self.min_filter == SamplerFilter::Linear && self.mag_filter == SamplerFilter::Linear
     }
 
+    /// Whether one sample can mix several texels.
+    pub(crate) fn blends_texels(self) -> bool {
+        self.min_filter != SamplerFilter::Nearest
+            || self.mag_filter != SamplerFilter::Nearest
+            || self.mip_filter == SamplerMipFilter::Linear
+            || self.max_anisotropy > 1
+    }
+
     pub(crate) fn uses_bicubic_filter(self) -> bool {
         self.min_filter == SamplerFilter::Bicubic && self.mag_filter == SamplerFilter::Bicubic
     }
 
     pub(crate) fn uses_pixel_coordinates(self) -> bool {
         self.coordinates == SamplerCoordinates::Pixel
+    }
+
+    pub(crate) fn uses_opaque_border(self) -> bool {
+        self.border_color != SamplerBorderColor::TransparentBlack
+            && (0..3).any(|dimension| {
+                self.spatial_address_mode(dimension) == Some(SamplerAddressMode::ClampToBorder)
+            })
     }
 
     pub(crate) fn spatial_clamps_to_border(self, dimension: usize) -> Option<SamplerBorderColor> {
@@ -1173,6 +1198,7 @@ pub struct TessellationInterface {
     pub control_point_attributes: Vec<TessellationAttribute>,
     pub patch_attributes: Vec<TessellationAttribute>,
     pub instance_id: Option<TessellationAttribute>,
+    pub base_instance: Option<TessellationAttribute>,
     pub amplification_id: Option<TessellationAttribute>,
     pub amplification_count: Option<TessellationAttribute>,
 }
@@ -2556,6 +2582,7 @@ impl ShaderReflection {
                         .collect(),
                     patch_attributes,
                     instance_id: tessellation_system_attribute(meta, &VertRole::InstanceId),
+                    base_instance: tessellation_system_attribute(meta, &VertRole::BaseInstance),
                     amplification_id: tessellation_system_attribute(
                         meta,
                         &VertRole::AmplificationId,
@@ -2811,7 +2838,10 @@ impl ShaderReflection {
         let mut occupied = self
             .bindings
             .iter()
-            .filter_map(|binding| binding.descriptor.map(|descriptor| descriptor.binding))
+            .filter_map(|binding| binding.descriptor.as_ref())
+            // an `array<sampler, N>` takes N bindings
+            .filter(|descriptor| (self.descriptor_layout.samplers.start..self.descriptor_layout.samplers.end).contains(&descriptor.binding))
+            .flat_map(|descriptor| descriptor.binding..descriptor.binding + descriptor.count.max(1))
             .collect::<std::collections::BTreeSet<_>>();
         for words in constants {
             let binding = (self.descriptor_layout.samplers.start
@@ -2934,6 +2964,9 @@ fn llvm_arg_has_attribute(arg: &str, attribute: &str) -> bool {
 }
 
 fn parse_static_sampler_constants(ll: &str) -> Result<Vec<[u64; 2]>, String> {
+    if !ll.contains("!air.sampler_states = !{") {
+        return Ok(Vec::new());
+    }
     let mut globals = crate::fxhash::HashMap::<String, [u64; 2]>::default();
     let mut nodes = crate::fxhash::HashMap::<u32, String>::default();
     let mut root = None;
@@ -3135,7 +3168,7 @@ fn append_embedded_resources(
             texture_shape: Some(TextureShape {
                 dimension: TextureDimension::from_spirv_dim(embedded.dim),
                 arrayed: embedded.arrayed,
-                multisampled: false,
+                multisampled: embedded.multisampled,
                 component: TextureComponent::from_image_comp(embedded.comp),
                 writable: embedded.storage_format.is_some(),
                 array_ref: embedded.array_length.is_some(),

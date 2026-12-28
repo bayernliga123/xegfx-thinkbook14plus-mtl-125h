@@ -32,7 +32,7 @@ fn kernel_dispatch_push_constant_range_is_exact_and_validated() {
         .push_constant_range(),
         Some(KernelDispatchPushConstantRange {
             offset: DEFAULT_KERNEL_DISPATCH_PUSH_CONSTANT_OFFSET,
-            size: 48,
+            size: 84,
         })
     );
 }
@@ -997,6 +997,7 @@ fn kernel_reflection_threadgroup_buffer_has_no_descriptor() {
         argument_index: 0,
         dim: spirv::Dim::Dim2D,
         arrayed: false,
+        multisampled: true,
         comp: crate::passes::ImageComp::Float,
         storage_format: None,
         array_length: Some(2),
@@ -1083,6 +1084,7 @@ fn kernel_reflection_threadgroup_buffer_has_no_descriptor() {
         })
     );
     let shape = emb.texture_shape.expect("embedded texture_shape");
+    assert!(shape.multisampled);
     assert_eq!(shape.dimension, crate::meta::TextureDimension::D2);
     assert_eq!(shape.component, crate::meta::TextureComponent::Float);
     assert!(!shape.writable);
@@ -1835,6 +1837,7 @@ fn runtime_storage_formats_have_complete_component_and_spirv_mappings() {
     use RuntimeStorageImageFormat as R;
 
     for (runtime, component, explicit) in [
+        (R::A8Unorm, C::Float, Some(F::R8)),
         (R::R8Unorm, C::Float, Some(F::R8)),
         (R::Rgba8Unorm, C::Float, Some(F::Rgba8)),
         (R::Bgra8Unorm, C::Float, None),
@@ -2201,4 +2204,99 @@ fn render_stage_acceleration_structure_shadow_reflects_at_the_buffer_descriptor(
         descriptor(vbuffer0),
         "the shadow takes buffer(0)'s descriptor"
     );
+}
+
+/// The driver binds a constexpr sampler where the reflection says; the module puts it behind the elements of an
+/// `array<sampler, N>` argument, not on the second one.
+#[test]
+fn a_constexpr_sampler_comes_after_every_element_of_a_sampler_array_argument() {
+    let ll = r#"
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601017929, i64 0], align 8
+define void @k(ptr addrspace(1) %tex, ptr readonly byval([4 x ptr addrspace(2)]) %ss, ptr addrspace(1) %out) {
+entry:
+  %p = getelementptr inbounds [4 x ptr addrspace(2)], ptr %ss, i64 0, i64 2
+  %s = load ptr addrspace(2), ptr %p, align 8
+  %a = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %b = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %av = extractvalue { <4 x float>, i8 } %a, 0
+  %bv = extractvalue { <4 x float>, i8 } %b, 0
+  %sum = fadd <4 x float> %av, %bv
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{!0}
+!air.sampler_states = !{!7}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"tex"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 4, !"air.arg_type_name", !"array<sampler, 4>", !"air.arg_name", !"ss"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!7 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_reflect_sampler_array_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (spv, reflection) = crate::translate_sanitized_native_reflected(
+        ll,
+        crate::passes::Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let fixed: Vec<_> = reflection.bindings.iter().filter(|binding| binding.kind == ResourceKind::StaticSampler).collect();
+    assert_eq!(fixed.len(), 1);
+    assert_eq!(fixed[0].metal_index, 4);
+    let binding = fixed[0].descriptor.expect("a binding").binding;
+    let asm = crate::disassemble(&spv).expect("disassemble");
+    assert!(asm.contains(&format!("Binding {binding}\n")), "{asm}");
+}
+
+/// The samplers of an argument buffer get their bindings behind every element of an `array<sampler, N>` argument, in the
+/// module and in the reflection.
+#[test]
+fn an_argument_buffer_sampler_comes_after_every_element_of_a_sampler_array_argument() {
+    let ll = r#"
+%ab = type { ptr addrspace(2) }
+define void @k(ptr addrspace(1) %tex, ptr readonly byval([4 x ptr addrspace(2)]) %ss, ptr addrspace(2) %ab, ptr addrspace(1) %out) {
+entry:
+  %p = getelementptr inbounds [4 x ptr addrspace(2)], ptr %ss, i64 0, i64 1
+  %s = load ptr addrspace(2), ptr %p, align 8
+  %q = getelementptr inbounds %ab, ptr addrspace(2) %ab, i64 0, i32 0
+  %u = load ptr addrspace(2), ptr addrspace(2) %q, align 8
+  %a = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %b = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %u, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %av = extractvalue { <4 x float>, i8 } %a, 0
+  %bv = extractvalue { <4 x float>, i8 } %b, 0
+  %sum = fadd <4 x float> %av, %bv
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !8}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"tex"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 4, !"air.arg_type_name", !"array<sampler, 4>", !"air.arg_name", !"ss"}
+!5 = !{i32 2, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !6, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"AB", !"air.arg_name", !"ab"}
+!6 = !{i32 0, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !7}
+!7 = !{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!8 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_reflect_heap_sampler_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (spv, reflection) = crate::translate_sanitized_native_reflected(
+        ll,
+        crate::passes::Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let index = |kind| reflection.bindings.iter().find(|binding| binding.kind == kind).map(|binding| binding.metal_index);
+    assert_eq!(index(ResourceKind::EmbeddedArgBufferSampler), Some(4));
+    let asm = crate::disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("Binding 161\n") && asm.contains("Binding 164\n"), "{asm}");
 }

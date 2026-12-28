@@ -35,6 +35,11 @@ impl Emitter {
                 .insert(name.to_string(), pointee.clone());
             return Ok(true);
         }
+        if matches!((&selected.true_value, &selected.false_value), (LlValue::Global(_), LlValue::Global(_)))
+            && addrspace == 2
+        {
+            return self.emit_selected_table_gep(name, selected, source_ty, &pointee, indices, instructions);
+        }
         let true_is_null = matches!(selected.true_value, LlValue::Zero);
         let false_is_null = matches!(selected.false_value, LlValue::Zero);
         let true_storage = (!true_is_null)
@@ -203,6 +208,50 @@ impl Emitter {
         Ok(true)
     }
 
+    /// The GEP of a choice of two constant tables as the choice of the GEPs, each lowered like any other.
+    fn emit_selected_table_gep(
+        &mut self,
+        name: &str,
+        selected: &SelectedPointer,
+        source_ty: &LlType,
+        pointee: &LlType,
+        indices: &[TypedValue],
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let mut arms = Vec::new();
+        for (arm, value) in [&selected.true_value, &selected.false_value].into_iter().enumerate() {
+            let arm_name = format!("{name}.metal2vulkan.arm{arm}");
+            let gep = LlGep {
+                inbounds: false,
+                source_ty: source_ty.clone(),
+                base: TypedValue { ty: selected.ty.clone(), value: value.clone() },
+                indices: indices.to_vec(),
+            };
+            self.emit_gep_result(&arm_name, &gep, instructions)?;
+            let ptr = self.values.get(&arm_name).map(|&(id, _)| id);
+            match ptr {
+                Some(ptr) if !self.unmodeled_pointers.contains(&arm_name) => arms.push(ptr),
+                _ => return Err(format!("native emitter: GEP {name} of a chosen table has no address")),
+            }
+        }
+        self.selected_load_pointers.insert(
+            name.to_string(),
+            SelectedLoadPointer {
+                cond: selected.cond,
+                true_ptr: Some(arms[0]),
+                false_ptr: Some(arms[1]),
+                true_storage: StorageClass::Private,
+                false_storage: StorageClass::Private,
+                pointee: pointee.clone(),
+                true_raw: None,
+                false_raw: None,
+            },
+        );
+        self.pointer_storage.insert(name.to_string(), StorageClass::Private);
+        self.pointer_pointees.insert(name.to_string(), pointee.clone());
+        Ok(true)
+    }
+
     fn selected_value_has_access_tree(&self, value: &LlValue) -> bool {
         matches!(value, LlValue::Local(name) if self.selected_pointers.contains_key(name) || self.selected_access_trees.contains_key(name))
     }
@@ -240,12 +289,12 @@ impl Emitter {
             visiting,
             instructions,
         )?;
-        Ok(SelectedAccessTree {
+        SelectedAccessTree {
             cond: selected.cond,
             true_arm,
             false_arm,
             pointee,
-        })
+        }.checked()
     }
 
     fn build_selected_access_arm(
@@ -315,12 +364,17 @@ impl Emitter {
         indices: &[TypedValue],
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if !types_compatible(&self.resolve_type(&tree.pointee)?, source_ty) {
+        if !tree.is_table() && !(self.emit_sidecar.all_device_buffers_raw && tree.has_raw_arms())
+            && !types_compatible(&self.resolve_type(&tree.pointee)?, source_ty)
+        {
             return Ok(false);
         }
         let tree = self.apply_selected_access_tree_gep(tree, source_ty, indices, instructions)?;
         self.pointer_pointees
             .insert(name.to_string(), tree.pointee.clone());
+        if tree.is_table() {
+            self.pointer_storage.insert(name.to_string(), StorageClass::Private);
+        }
         self.selected_access_trees.insert(name.to_string(), tree);
         Ok(true)
     }
@@ -364,6 +418,9 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<SelectedAccessArm, String> {
         match arm {
+            SelectedAccessArm::Table(element) => Ok(SelectedAccessArm::Table(
+                self.step_table_element(element.clone(), source_ty, indices, instructions)?,
+            )),
             SelectedAccessArm::Typed { ptr, storage } => {
                 let ptr_type = self.ptr_type_id(*storage, pointee)?;
                 let ptr = self.emit_selected_pointer_access_chain_from_id(
@@ -776,6 +833,20 @@ impl Emitter {
                 .and_then(|p| self.resolve_type(p).ok()),
             _ => None,
         };
+        if let Some(element) = base_pointee.as_ref() {
+            if matches!(storage, StorageClass::StorageBuffer | StorageClass::UniformConstant)
+                && indices.len() == 1
+                && const_index(indices.first()) != Some(0)
+                && is_scalar_pointee(element)
+                && element != source_ty
+                && !matches!(base_value, LlValue::Local(n) if self.raw_offsets.contains_key(n))
+                && self.raw_type_size_align(element)?.0 != self.raw_type_size_align(source_ty)?.0
+            {
+                return Err(format!(
+                    "native emitter: selected GEP arm {base_value:?} has {element:?} slots, cannot apply {source_ty:?} indices"
+                ));
+            }
+        }
         let already_at_scalar = is_scalar_pointee(&pointee_resolved)
             && indices.len() > 1
             && self.pointer_id_already_at_scalar(

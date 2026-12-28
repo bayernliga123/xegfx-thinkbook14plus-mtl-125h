@@ -21,11 +21,13 @@ use crate::spirv_module::{
     is_block_terminator, Block, Function, Instruction, Module, ModuleHeader,
 };
 use crate::types::TypeInterner;
+use std::rc::Rc;
 use spirv::{
     AddressingModel, Capability, FunctionControl, GlslStd450Op, LoopControl, MemoryAccess,
     MemoryModel, MemorySemantics, Op, Scope, SelectionControl, SourceLanguage, StorageClass, Word,
 };
 
+mod member_steps;
 mod air_struct_offsets;
 mod body;
 mod control;
@@ -33,7 +35,7 @@ pub(super) mod functions;
 mod helpers;
 mod memory;
 mod ops;
-mod pointer_network;
+pub(super) mod pointer_network;
 mod pointers;
 mod staged;
 mod types;
@@ -47,7 +49,7 @@ use staged::staged_emit;
 #[derive(Default)]
 struct PointerPointees {
     map: HashMap<String, LlType>,
-    i8_array_count: usize,
+    i8_arrays: HashSet<String>,
 }
 
 impl PointerPointees {
@@ -58,25 +60,23 @@ impl PointerPointees {
 
     #[inline]
     fn has_i8_array(&self) -> bool {
-        self.i8_array_count > 0
+        !self.i8_arrays.is_empty()
     }
 
     #[inline]
     fn insert(&mut self, key: String, value: LlType) -> Option<LlType> {
         if Self::is_i8_array(&value) {
-            self.i8_array_count += 1;
+            self.i8_arrays.insert(key.clone());
+        } else {
+            self.i8_arrays.remove(&key);
         }
-        let prev = self.map.insert(key, value);
-        if prev.as_ref().is_some_and(Self::is_i8_array) {
-            self.i8_array_count -= 1;
-        }
-        prev
+        self.map.insert(key, value)
     }
 
     #[inline]
     fn clear(&mut self) {
         self.map.clear();
-        self.i8_array_count = 0;
+        self.i8_arrays.clear();
     }
 
     #[inline]
@@ -93,9 +93,16 @@ impl std::ops::Deref for PointerPointees {
     }
 }
 
+struct ArgumentTexturePhi {
+    block: Word,
+    slot: Word,
+    name: String,
+    incoming: Vec<(LlValue, String)>,
+}
+
 pub(super) struct Emitter {
     module: Module,
-    ir: LlModule,
+    ir: Rc<LlModule>,
     emit_sidecar: crate::emit_sidecar::EmitSidecar,
     air_data_layout: Option<crate::layout::AirDataLayout>,
     interner: TypeInterner,
@@ -109,18 +116,31 @@ pub(super) struct Emitter {
     byte_view_reinterpret_globals: HashSet<String>,
     flat_scalar_reinterpret_globals: HashMap<String, LlType>,
     gep_provenance: HashMap<String, GepProvenance>,
+    table_bytes: HashMap<String, TableByte>,
+    guessed_provenance: Vec<(String, GepProvenance)>,
     workgroup_padding_byte_pointers: HashMap<String, WorkgroupPaddingBytePointer>,
     selected_pointers: HashMap<String, SelectedPointer>,
     selected_load_pointers: HashMap<String, SelectedLoadPointer>,
     selected_access_trees: HashMap<String, SelectedAccessTree>,
+    table_elements: HashMap<String, pointers::constant_table::TableElement>,
+    /// ptrtoint results whose source is a constant table element: only a difference can read them.
+    table_ptrtoints: HashMap<String, pointers::constant_table::TableElement>,
+    /// Loads from a local array that only ever holds constant tables, and the stores into such arrays.
+    table_arrays: pointers::constant_table::TableArrays,
     vector_word_roots: HashMap<Word, VectorWordRoot>,
     vector_word_pointers: HashMap<String, VectorWordPointer>,
     local_pointer_fields: HashMap<LocalPointerField, TypedValue>,
+    slot_params: crate::native::tir::SlotParams,
+    local_slot_reaching: crate::native::tir::TirSlotReaching,
     /// pointers loaded from a local pointer field whose stored value is resolved after emission (the sidecar's
     /// local_pointer_field_loads): a phi of such loads of one field is a load of that field too
     unresolved_local_field_loads: HashMap<String, LocalPointerField>,
     pointer_forward_values: HashMap<String, TypedValue>,
-    raw_memcpy_shadows: HashMap<String, Vec<(u64, Word)>>,
+    raw_memcpy_shadows: HashMap<(usize, usize), Vec<(u64, Word)>>,
+    raw_memcpy_shadow_reaching: HashMap<(usize, usize), (usize, usize)>,
+    current_tir_inst: (usize, usize),
+    /// The bytes each site looks at. See `note_padding_data_sites`.
+    padding_data_sites: HashMap<(usize, usize), u64>,
     imageblock_data_scratch: Option<(Word, LlType)>,
     dynamic_pointer_tables: HashMap<String, DynamicPointerTable>,
     forward_geps: HashMap<String, LlGep>,
@@ -129,6 +149,8 @@ pub(super) struct Emitter {
     pointer_storage: HashMap<String, StorageClass>,
     pointer_pointees: PointerPointees,
     local_alloca_pointees: HashMap<String, LlType>,
+    local_padding: HashMap<String, u64>,
+    local_array_elements: HashMap<Word, (String, LlType)>,
     pointer_nullness: HashMap<String, Word>,
     bda_inttoptr_sources: HashMap<String, TypedValue>,
     opaque_resource_payload_loads: HashMap<String, String>,
@@ -148,8 +170,9 @@ pub(super) struct Emitter {
     pointer_payload_words: HashMap<String, (Word, Word)>,
     pointer_payload_values: HashSet<String>,
     pointer_phi_values: HashSet<String>,
+    reserving_phis: HashSet<String>,
     pointer_phi_incoming_values: HashSet<String>,
-    tir_phi_incomings: HashMap<String, Vec<(LlValue, String)>>,
+    pub(super) tir_phi_incomings: HashMap<String, Vec<(LlValue, String)>>,
     function_param_pointees: HashMap<(String, usize), LlType>,
     function_param_nonnull: HashSet<(String, usize)>,
     function_param_nullness: HashSet<(String, usize)>,
@@ -158,6 +181,7 @@ pub(super) struct Emitter {
     param_values: HashSet<String>,
     current_parameter_types: HashMap<Word, Word>,
     raw_buffer_layout_required: bool,
+    raw_selected_load_required: bool,
     inline_parameter_substitutions: Vec<(Word, Word)>,
     raw_buffer_params: HashSet<String>,
     raw_call_param_offsets: HashMap<(String, String), RawBufferOffset>,
@@ -166,7 +190,13 @@ pub(super) struct Emitter {
     data_buffer_params: HashSet<String>,
     raw_offsets: HashMap<String, RawBufferOffset>,
     symbolic_buffer_addresses: HashMap<String, RawBufferOffset>,
+    variable_bases: HashMap<Word, i64>,
+    next_variable_base: u64,
+    unresolved_ptrtoints: HashMap<String, (Word, Option<Word>)>,
     int_alignments: HashMap<String, u64>,
+    buffer_index_alignments: HashMap<String, u64>,
+    index_bounds: HashMap<String, u64>,
+    zext_values: HashSet<String>,
     unmodeled_pointers: HashSet<String>,
     workgroup_i32_addresses: HashMap<(u64, u32), Word>,
     null_texture_values: HashSet<String>,
@@ -180,13 +210,30 @@ pub(super) struct Emitter {
     current_block: Option<String>,
     loop_controls: HashMap<String, (spirv::LoopControl, Option<u32>)>,
     phi_edge_instructions: HashMap<Word, Vec<Instruction>>,
+    /// Code for a value that is only built once something asks for it. The request can come from any block, so the
+    /// code goes where the value is defined (`place_at_definition`), which dominates every use.
+    at_definition: HashMap<String, Vec<Instruction>>,
+    /// Buffer parameter addresses first asked for by an instruction: they go in the entry block.
+    entry_address_instructions: Vec<Instruction>,
     phi_result_instructions: Vec<Instruction>,
+    /// Slot phis of argument-buffer texture phis, completed after the body.
+    argument_texture_phis: Vec<ArgumentTexturePhi>,
+    /// Values that reach a texture operand through phi and select (`texture_merge_values`).
+    argument_texture_names: HashSet<String>,
+    /// Where each TIR result of the current function is defined (block, instruction).
+    tir_inst_sites: HashMap<String, (usize, usize)>,
     tir_result_types: HashMap<String, crate::native::ir::LlType>,
     tir_predicates: HashMap<String, String>,
     tir_aligns: HashMap<String, Option<u64>>,
+    pointer_access_alignments: HashMap<String, u64>,
     tir_gep_source_types: HashMap<String, crate::native::ir::LlType>,
     tir_use_pointees: HashMap<String, crate::native::ir::LlType>,
+    /// Pointers that may name a struct member, with the fields of that struct and the member's index.
+    tir_member_pointers: HashMap<String, Vec<(Vec<LlType>, usize)>>,
     tir_direct_load_pointers: HashSet<String>,
+    /// Names read by anything but a load, a GEP base or a pointer difference from a constant table.
+    tir_other_uses: HashSet<String>,
+    tir_null_only_selects: HashSet<String>,
     byte_view_pointers: crate::fxhash::HashSet<String>,
     network_pointees: HashMap<String, crate::native::ir::LlType>,
     null_rooted_pointer_values: HashSet<String>,
@@ -195,6 +242,7 @@ pub(super) struct Emitter {
     known_ordinary_plan_rejections: HashSet<String>,
     ordinary_plan_rejected_shapes: HashSet<String>,
     known_ownership_plan_rejections: HashSet<String>,
+    convergent_calls: Rc<crate::native::cfg::ConvergentCalls>,
     relooper_feed: bool,
     capture_storage: bool,
     storage_snapshots: Vec<(String, HashMap<String, StorageClass>)>,
@@ -218,6 +266,17 @@ struct GepProvenance {
     indices: Vec<TypedValue>,
     root_indices: Option<Vec<TypedValue>>,
     root_is_indexed_container: bool,
+}
+
+enum Neighbour {
+    Member(Vec<TypedValue>),
+    Byte(TableByte),
+}
+
+#[derive(Clone)]
+struct TableByte {
+    parent: LlGep,
+    start: u64,
 }
 
 fn bda_address_name(name: &str) -> String {
@@ -258,8 +317,37 @@ struct SelectedAccessTree {
     pointee: LlType,
 }
 
+impl SelectedAccessTree {
+    // Guarded stores need separate paths even when the source selects share an arm.
+    fn checked(self) -> Result<Self, String> {
+        let mut pending = vec![&self];
+        let mut nodes = 0;
+        while let Some(tree) = pending.pop() {
+            nodes += 1;
+            if nodes > 4096 {
+                return Err("native emitter: selected access tree too large".into());
+            }
+            for arm in [&tree.true_arm, &tree.false_arm] {
+                if let SelectedAccessArm::Nested(child) = arm {
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    fn has_raw_arms(&self) -> bool {
+        [&self.true_arm, &self.false_arm].into_iter().all(|arm| match arm {
+            SelectedAccessArm::Raw(_) | SelectedAccessArm::Null => true,
+            SelectedAccessArm::Nested(tree) => tree.has_raw_arms(),
+            SelectedAccessArm::Typed { .. } | SelectedAccessArm::Table(_) => false,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 enum SelectedAccessArm {
+    Table(pointers::constant_table::TableElement),
     Typed { ptr: Word, storage: StorageClass },
     Raw(RawBufferOffset),
     Nested(Box<SelectedAccessTree>),
@@ -377,13 +465,12 @@ impl Emitter {
         ));
     }
 
-    pub(super) fn new(mut ir: LlModule) -> Self {
-        ir.inline_simple_static_initializers();
-        ir.fold_static_initializer_constants();
-        ir.prune_unreachable_function_bodies();
+    pub(super) fn new(mut ir: Rc<LlModule>) -> Self {
+        ir.fold_for_emission();
         ir.inline_ordinary_leaf_helpers();
         let opaque_resource_pointer_values =
             functions::opaque_resource_pointer_values_by_function(&ir);
+        let convergent_calls = Rc::new(crate::native::cfg::ConvergentCalls::of(&ir));
         let air_data_layout = ir.air_data_layout.clone();
         let mut module = Module::new();
         module.capabilities.push(Instruction::new(
@@ -412,6 +499,7 @@ impl Emitter {
         ));
         Self {
             module,
+            slot_params: crate::native::tir::readonly_slot_params(&ir.functions),
             ir,
             emit_sidecar: crate::emit_sidecar::EmitSidecar::default(),
             air_data_layout,
@@ -426,16 +514,25 @@ impl Emitter {
             byte_view_reinterpret_globals: HashSet::default(),
             flat_scalar_reinterpret_globals: HashMap::default(),
             gep_provenance: HashMap::default(),
+            table_bytes: HashMap::default(),
+            guessed_provenance: Vec::new(),
             workgroup_padding_byte_pointers: HashMap::default(),
             selected_pointers: HashMap::default(),
             selected_load_pointers: HashMap::default(),
             selected_access_trees: HashMap::default(),
+            table_elements: HashMap::default(),
+            table_ptrtoints: HashMap::default(),
+            table_arrays: Default::default(),
             vector_word_roots: HashMap::default(),
             vector_word_pointers: HashMap::default(),
             local_pointer_fields: HashMap::default(),
+            local_slot_reaching: crate::native::tir::TirSlotReaching::default(),
             unresolved_local_field_loads: HashMap::default(),
             pointer_forward_values: HashMap::default(),
             raw_memcpy_shadows: HashMap::default(),
+            raw_memcpy_shadow_reaching: HashMap::default(),
+            current_tir_inst: (0, 0),
+            padding_data_sites: HashMap::default(),
             imageblock_data_scratch: None,
             dynamic_pointer_tables: HashMap::default(),
             forward_geps: HashMap::default(),
@@ -444,6 +541,8 @@ impl Emitter {
             pointer_storage: HashMap::default(),
             pointer_pointees: PointerPointees::default(),
             local_alloca_pointees: HashMap::default(),
+            local_padding: HashMap::default(),
+            local_array_elements: HashMap::default(),
             pointer_nullness: HashMap::default(),
             bda_inttoptr_sources: HashMap::default(),
             opaque_resource_payload_loads: HashMap::default(),
@@ -463,6 +562,7 @@ impl Emitter {
             pointer_payload_words: HashMap::default(),
             pointer_payload_values: HashSet::default(),
             pointer_phi_values: HashSet::default(),
+            reserving_phis: HashSet::default(),
             pointer_phi_incoming_values: HashSet::default(),
             tir_phi_incomings: HashMap::default(),
             function_param_pointees: HashMap::default(),
@@ -473,6 +573,7 @@ impl Emitter {
             param_values: HashSet::default(),
             current_parameter_types: HashMap::default(),
             raw_buffer_layout_required: false,
+            raw_selected_load_required: false,
             inline_parameter_substitutions: Vec::new(),
             raw_buffer_params: HashSet::default(),
             raw_call_param_offsets: HashMap::default(),
@@ -481,7 +582,13 @@ impl Emitter {
             data_buffer_params: HashSet::default(),
             raw_offsets: HashMap::default(),
             symbolic_buffer_addresses: HashMap::default(),
+            variable_bases: HashMap::default(),
+            next_variable_base: 16,
+            unresolved_ptrtoints: HashMap::default(),
             int_alignments: HashMap::default(),
+            buffer_index_alignments: HashMap::default(),
+            index_bounds: HashMap::default(),
+            zext_values: HashSet::default(),
             unmodeled_pointers: HashSet::default(),
             workgroup_i32_addresses: HashMap::default(),
             null_texture_values: HashSet::default(),
@@ -495,13 +602,22 @@ impl Emitter {
             current_block: None,
             loop_controls: HashMap::default(),
             phi_edge_instructions: HashMap::default(),
+            at_definition: HashMap::default(),
+            entry_address_instructions: Vec::new(),
             phi_result_instructions: Vec::new(),
+            argument_texture_phis: Vec::new(),
+            argument_texture_names: HashSet::default(),
+            tir_inst_sites: HashMap::default(),
             tir_result_types: HashMap::default(),
             tir_predicates: HashMap::default(),
             tir_aligns: HashMap::default(),
+            pointer_access_alignments: HashMap::default(),
             tir_gep_source_types: HashMap::default(),
             tir_use_pointees: HashMap::default(),
+            tir_member_pointers: HashMap::default(),
             tir_direct_load_pointers: HashSet::default(),
+            tir_other_uses: HashSet::default(),
+            tir_null_only_selects: HashSet::default(),
             network_pointees: HashMap::default(),
             null_rooted_pointer_values: HashSet::default(),
             null_rooted_pointer_peers: HashMap::default(),
@@ -510,6 +626,7 @@ impl Emitter {
             known_ordinary_plan_rejections: HashSet::default(),
             ordinary_plan_rejected_shapes: HashSet::default(),
             known_ownership_plan_rejections: HashSet::default(),
+            convergent_calls,
             relooper_feed: false,
             capture_storage: false,
             storage_snapshots: Vec::new(),
@@ -524,6 +641,23 @@ impl Emitter {
             block_nonnull_bda_bases: HashSet::default(),
             used_device_address: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_forward_phi_root(&mut self, block: &super::tir::TirBlock, name: &str) -> Option<Word> {
+        for inst in &block.insts {
+            let Some(result) = &inst.result else { continue };
+            if let Some((ty, incoming)) = inst.phi_incoming() {
+                self.tir_phi_incomings.insert(result.clone(), incoming.clone());
+                self.pointer_phi_values.insert(result.clone());
+                self.tir_result_types.insert(result.clone(), ty.clone());
+            }
+            if let Some(gep) = inst.gep().as_deref() {
+                self.forward_geps.insert(result.clone(), gep.clone());
+            }
+        }
+        self.reserve_pointer_phi_provenance(name).unwrap();
+        self.gep_provenance.get(name).map(|p| p.root)
     }
 
     pub(super) fn with_bda_device_pointers(mut self) -> Self {
@@ -753,7 +887,12 @@ impl Emitter {
         let mut nonnull = HashSet::default();
         if self.ir.entry_functions.contains(&function.name) {
             for (param, ty) in &function.params {
-                if matches!(self.resolve_type(ty)?, LlType::Ptr(_)) {
+                if matches!(self.resolve_type(ty)?, LlType::Ptr(_))
+                    && !self
+                        .ir
+                        .metadata_disabled_buffer_params
+                        .contains(&(function.name.clone(), param.clone()))
+                {
                     nonnull.insert(param.clone());
                 }
             }
@@ -909,7 +1048,59 @@ impl Emitter {
                 types_compatible(local_pointee, call_pointee)
                     || padding_widened_vector(local_pointee, call_pointee)
                     || self.byte_image_receives_param_view(local_pointee, call_pointee)
+                    || self.record_receives_merged_access(
+                        callee_name, callee_param, local_pointee, call_pointee,
+                    )
             })
+    }
+
+    /// A helper that copies a record through an integer says nothing about the record: the parameter's
+    /// pointee came from that access. Take the caller's type when the integer is wider than its first
+    /// member and the helper never steps from the pointer.
+    fn record_receives_merged_access(
+        &self,
+        callee_name: &str,
+        callee_param: &str,
+        local_pointee: &LlType,
+        call_pointee: &LlType,
+    ) -> bool {
+        let LlType::Int(bits @ (32 | 64)) = *local_pointee else {
+            return false;
+        };
+        let record = self.ir.resolve_known_type(call_pointee);
+        let mut first = &record;
+        loop {
+            first = match first {
+                LlType::Struct(fields) | LlType::PackedStruct(fields) if !fields.is_empty() => &fields[0],
+                LlType::Array(elem, _) => elem,
+                _ => break,
+            };
+        }
+        if !matches!(record, LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(..))
+            || bitcast_width(first).is_none_or(|width| width >= bits)
+            || self.ir.type_contains_pointer(&record)
+            || self.ir.native_memcpy_type_size_align(&record)
+                .is_none_or(|(size, _)| size < u64::from(bits / 8))
+        {
+            return false;
+        }
+        let Some(callee) = self.ir.functions.iter().find(|f| f.name == callee_name) else {
+            return false;
+        };
+        let mut aliases = HashSet::default();
+        aliases.insert(callee_param.to_string());
+        for inst in callee.carrier_insts() {
+            if let Some((result, base)) = inst.identity_ptr_bitcast() {
+                if aliases.contains(base) {
+                    aliases.insert(result.to_string());
+                }
+            } else if let Some(gep) = &inst.gep() {
+                if matches!(&gep.base.value, LlValue::Local(name) if aliases.contains(name)) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(in crate::native::emitter) fn byte_image_leaf_array(&self, ty: &LlType) -> Option<LlType> {
@@ -997,14 +1188,10 @@ impl Emitter {
     }
 
     pub(super) fn emit_with_sidecar(
-        mut self,
+        self,
         buffer_layouts: Option<&HashMap<u32, crate::meta::AirType>>,
-        air_data_layout: Option<&crate::layout::AirDataLayout>,
     ) -> Result<(Module, crate::emit_sidecar::EmitSidecar), crate::emit_sidecar::EmissionFailure>
     {
-        if let Some(air_data_layout) = air_data_layout {
-            self.air_data_layout = Some(air_data_layout.clone());
-        }
         let mut this = self.emit_inner()?;
         this.module.sync_id_bound_from_instructions();
         this.remove_unreachable_functions();
@@ -2620,31 +2807,33 @@ impl Emitter {
                 }
             };
         }
-        let globals = self.ir.globals.clone();
-        let functions = self.ir.functions.clone();
-        let declarations = self.ir.declarations.clone();
+        attempt!(self.prepare_member_walks());
+        let ir = Rc::clone(&self.ir);
+        let globals = &ir.globals;
+        let functions = &ir.functions;
+        let declarations = &ir.declarations;
         self.int_atomic_reinterpret_globals =
-            Self::scan_int_atomic_reinterpret_globals(&globals, &functions);
+            Self::scan_int_atomic_reinterpret_globals(globals, functions);
         self.byte_view_reinterpret_globals = attempt!(self.scan_byte_view_reinterpret_globals());
         self.flat_scalar_reinterpret_globals =
             attempt!(self.scan_flat_scalar_reinterpret_globals());
-        for global in &globals {
+        for global in globals {
             attempt!(self.emit_global(global));
         }
-        for f in &functions {
+        for f in functions {
             let id = self.fresh();
             self.function_ids.insert(f.name.clone(), id);
         }
-        for decl in &declarations {
+        for decl in declarations {
             let id = self.fresh();
             self.function_ids.insert(decl.name.clone(), id);
         }
-        for decl in &declarations {
+        for decl in declarations {
             attempt!(self.emit_declaration(decl));
         }
-        attempt!(self.infer_function_param_pointees(&functions));
-        self.function_param_nonnull = attempt!(self.infer_function_param_nonnull(&functions));
-        self.function_param_nullness = attempt!(self.infer_function_param_nullness(&functions));
+        attempt!(self.infer_function_param_pointees(functions));
+        self.function_param_nonnull = attempt!(self.infer_function_param_nonnull(functions));
+        self.function_param_nullness = attempt!(self.infer_function_param_nullness(functions));
         let entry_name = self
             .ir
             .entry_name
@@ -2662,8 +2851,26 @@ impl Emitter {
             })
             .map(|function| function.name.clone())
             .collect::<Vec<_>>();
-        for f in raw_cursor_callees_after_callers(&self.ir, functions) {
-            attempt!(self.emit_function(&f));
+        for f in raw_cursor_callees_after_callers(&ir) {
+            if let Err(error) = self.emit_function(f) {
+                if !self.raw_selected_load_required || self.emit_sidecar.all_device_buffers_raw {
+                    return Err(self.emission_failure(error));
+                }
+                // Typed access chains have already lost the byte strides. Replay the original GEPs once.
+                let mut raw = Rc::clone(&ir);
+                super::emit_tiers::mark_all_device_buffers_raw(&mut raw, false);
+                let mut retry = Self::new(raw).with_known_plan_rejections(
+                    &self.known_ordinary_plan_rejections,
+                    &self.known_ownership_plan_rejections,
+                );
+                retry.bda_device_pointers = self.bda_device_pointers;
+                retry.relooper_feed = self.relooper_feed;
+                retry.capture_storage = self.capture_storage;
+                retry.capture_pointees = self.capture_pointees;
+                retry.emit_sidecar.all_device_buffers_raw = true;
+                retry.emit_sidecar.construct_cross_binding_addresses = true;
+                return retry.emit_inner();
+            }
         }
         let mut retained_type_capabilities = self
             .ir
@@ -2855,7 +3062,7 @@ impl Emitter {
                 let mut ii = 0usize;
                 while ii < self.module.functions[fi].blocks[bi].instructions.len() {
                     let inst = self.module.functions[fi].blocks[bi].instructions[ii].clone();
-                    if inst.class.opcode != Op::InBoundsAccessChain || inst.operands.len() != 2 {
+                    if inst.class.opcode != Op::InBoundsAccessChain {
                         ii += 1;
                         continue;
                     }
@@ -2869,13 +3076,14 @@ impl Emitter {
                         ii += 1;
                         continue;
                     };
-                    if !spirv_type_is_scalar(&defs, pointee_ty) {
-                        ii += 1;
-                        continue;
-                    }
-                    let Some(Operand::IdRef(base)) = inst.operands.first() else {
-                        ii += 1;
-                        continue;
+                    let (base, offset) = match inst.operands.as_slice() {
+                        [Operand::IdRef(base), Operand::IdRef(offset)] => (base, offset),
+                        [Operand::IdRef(base), Operand::IdRef(zero), Operand::IdRef(offset)]
+                            if const_int_value(&defs, *zero) == Some(0) => (base, offset),
+                        _ => {
+                            ii += 1;
+                            continue;
+                        }
                     };
                     let Some(base_def) = next_defs.get(base).cloned() else {
                         ii += 1;
@@ -2911,17 +3119,17 @@ impl Emitter {
                         };
                         cur_ty = next;
                     }
+                    // A same-typed step advances the array index. Member and lane accesses change type.
+                    let array_element = defs.get(&cur_ty).is_some_and(|t| t.class.opcode == Op::TypeArray);
+                    let scalar_step = inst.operands.len() == 2 && spirv_type_is_scalar(&defs, pointee_ty);
                     if cur_ty == 0
+                        || !(array_element || scalar_step)
                         || access_chain_step_type(&defs, cur_ty, base_def.operands.last().unwrap())
                             != Some(pointee_ty)
                     {
                         ii += 1;
                         continue;
                     }
-                    let Some(Operand::IdRef(offset)) = inst.operands.get(1) else {
-                        ii += 1;
-                        continue;
-                    };
                     let Some(Operand::IdRef(base_last)) = base_def.operands.last() else {
                         ii += 1;
                         continue;
@@ -3128,6 +3336,7 @@ fn const_int_value(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u64> {
     }
     match inst.operands.as_slice() {
         [Operand::LiteralBit32(value)] => Some(u64::from(*value)),
+        [Operand::LiteralBit64(value)] => Some(*value),
         [Operand::LiteralBit32(lo), Operand::LiteralBit32(hi)] => {
             Some(u64::from(*lo) | (u64::from(*hi) << 32))
         }
@@ -3208,14 +3417,15 @@ fn padding_widened_vector(declared: &LlType, call: &LlType) -> bool {
 /// because they are inlined as text first. Such helpers are now emitted after every function that
 /// calls them; the relative order of all other functions is unchanged, and a call cycle falls back
 /// to source order.
-fn raw_cursor_callees_after_callers(ir: &LlModule, functions: Vec<LlFunction>) -> Vec<LlFunction> {
+fn raw_cursor_callees_after_callers(ir: &LlModule) -> Vec<&LlFunction> {
+    let functions = &ir.functions;
     let late: HashSet<&str> = ir
         .raw_buffer_params
         .iter()
         .map(|(function, _)| function.as_str())
         .collect();
     if late.is_empty() {
-        return functions;
+        return functions.iter().collect();
     }
     let count = functions.len();
     let mut callers: Vec<HashSet<usize>> = vec![HashSet::default(); count];
@@ -3239,7 +3449,7 @@ fn raw_cursor_callees_after_callers(ir: &LlModule, functions: Vec<LlFunction>) -
         .enumerate()
         .all(|(callee, set)| set.iter().all(|&caller| caller < callee))
     {
-        return functions;
+        return functions.iter().collect();
     }
     let mut emitted = vec![false; count];
     let mut order = Vec::with_capacity(count);
@@ -3251,9 +3461,5 @@ fn raw_cursor_callees_after_callers(ir: &LlModule, functions: Vec<LlFunction>) -
         emitted[next] = true;
         order.push(next);
     }
-    let mut slots: Vec<Option<LlFunction>> = functions.into_iter().map(Some).collect();
-    order
-        .into_iter()
-        .map(|i| slots[i].take().expect("each function once"))
-        .collect()
+    order.into_iter().map(|i| &functions[i]).collect()
 }

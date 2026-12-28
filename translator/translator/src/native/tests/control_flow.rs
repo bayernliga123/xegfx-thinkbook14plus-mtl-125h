@@ -786,6 +786,34 @@ declare float @air.fast_fmedian3.f32(float, float, float)
     }
 }
 
+#[test]
+fn native_air_integer_median3_keeps_its_signedness() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @main(i32 %a, <2 x i32> %v) {
+entry:
+  %s = tail call i32 @air.median3.s.i32(i32 %a, i32 10, i32 5)
+  %u = tail call <2 x i32> @air.median3.u.v2i32(<2 x i32> %v, <2 x i32> %v, <2 x i32> %v)
+  ret void
+}
+
+declare i32 @air.median3.s.i32(i32, i32, i32)
+declare <2 x i32> @air.median3.u.v2i32(<2 x i32>, <2 x i32>, <2 x i32>)
+"#;
+    let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
+    let out = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
+        .expect("interface transform")
+        .assemble()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect::<Vec<_>>();
+    let asm = disassemble(&out).expect("disassemble transformed");
+    for op in [" SMin ", " SMax ", " UMin ", " UMax "] {
+        assert_eq!(asm.matches(op).count(), 2, "{op}: {asm}");
+    }
+    assert!(!asm.contains(" FMin ") && !asm.contains(" FMax "), "{asm}");
+}
+
 fn pure_latch_trampolines(module: &crate::spirv_module::Module) -> usize {
     let id_of = |operand: Option<&Operand>| match operand {
         Some(Operand::IdRef(id)) => Some(*id),
@@ -3072,6 +3100,7 @@ merge:
 }
 "#;
     let blocks = super::super::ir::LlModule::parse(ll)
+        .map(std::rc::Rc::unwrap_or_clone)
         .expect("parse")
         .functions
         .into_iter()
@@ -3096,6 +3125,43 @@ merge:
         !out_preds.iter().any(|pred| pred == "%c"),
         "merge phi %out must drop its direct %c incoming; preds {out_preds:?}"
     );
+}
+
+#[test]
+fn native_switch_bypass_never_runs_a_shared_case_that_does_work() {
+    let bypassed = |shared: &str, merge: &str| {
+        let ll = format!(
+            r#"
+target triple = "spirv-unknown-vulkan1.2"
+define i32 @pick(i32 %tag, i32 %x, i1 %cond, ptr addrspace(1) %out) {{
+entry:
+  switch i32 %tag, label %a [
+i32 5, label %shared
+  ]
+
+a:
+  %av = add i32 %x, 1
+  br i1 %cond, label %shared, label %merge
+
+shared:
+  %sv = phi i32 [ %x, %entry ], [ %av, %a ]
+{shared}  br label %merge
+
+merge:
+  %out1 = phi i32 [ %sv, %shared ], [ 7, %a ]
+{merge}  ret i32 %out1
+}}
+"#
+        );
+        let module = super::super::ir::LlModule::parse(&ll).expect("parse");
+        lower_unstructured_switches(&module.functions[0].blocks)
+            .iter()
+            .any(|block| block.name.contains("switch_bypass"))
+    };
+    assert!(bypassed("", ""), "a shared case that only hands on a phi");
+    assert!(!bypassed("  store i32 %sv, ptr addrspace(1) %out, align 4\n", ""));
+    // One phi of the shared case cannot hold the different values that two phis of the merge have on the bypass edge.
+    assert!(!bypassed("", "  %out2 = phi i32 [ %sv, %shared ], [ 8, %a ]\n  store i32 %out2, ptr addrspace(1) %out, align 4\n"));
 }
 
 #[test]
@@ -3135,6 +3201,7 @@ merge:
 }
 "#;
     let blocks = super::super::ir::LlModule::parse(ll)
+        .map(std::rc::Rc::unwrap_or_clone)
         .expect("parse")
         .functions
         .into_iter()
@@ -5552,6 +5619,7 @@ fn dense_small_cfg_keeps_complete_switch_merge_inference() {
     ll.push_str(&format!("n{DIAMONDS}:\n  ret void\n}}\n"));
 
     let blocks = super::super::ir::LlModule::parse(&ll)
+        .map(std::rc::Rc::unwrap_or_clone)
         .expect("parse")
         .functions
         .into_iter()
@@ -5605,6 +5673,7 @@ fn oversized_cfg_keeps_the_direct_switch_merge_subset() {
     ll.push_str(&format!("p{pad}:\n  ret void\n}}\n"));
 
     let blocks = super::super::ir::LlModule::parse(&ll)
+        .map(std::rc::Rc::unwrap_or_clone)
         .expect("parse")
         .functions
         .into_iter()
@@ -5650,6 +5719,7 @@ fn dense_diamond_chain(back_edge: bool) -> Vec<BodyBlock> {
         format!("n{DIAMONDS}:\n  ret void\n}}\n")
     });
     super::super::ir::LlModule::parse(&ll)
+        .map(std::rc::Rc::unwrap_or_clone)
         .expect("parse")
         .functions
         .into_iter()
@@ -5839,4 +5909,227 @@ cleanup73:
         .count();
     assert_eq!(switches, 0, "must not fall back to state-machine OpSwitch");
     assert_eq!(loops, 2, "must preserve both nested OpLoopMerge constructs");
+}
+
+/// The barriers and subgroup operations of the module, each with whether it is part of a loop.
+fn convergent_instructions(spv: &[u8]) -> Vec<(Op, bool)> {
+    let module = load_bytes(spv).expect("load spv");
+    let mut found = Vec::new();
+    for function in &module.functions {
+        let successors = function
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                let targets = block.instructions.last()?.operands.iter();
+                Some((
+                    block.label.as_ref()?.result_id?,
+                    targets.filter_map(id_ref_operand).collect::<Vec<_>>(),
+                ))
+            })
+            .collect::<HashMap<Word, Vec<Word>>>();
+        for block in &function.blocks {
+            let label = block.label.as_ref().and_then(|l| l.result_id).expect("label");
+            let mut seen = HashSet::default();
+            let mut stack = successors[&label].clone();
+            while let Some(next) = stack.pop() {
+                if seen.insert(next) {
+                    stack.extend(successors.get(&next).into_iter().flatten());
+                }
+            }
+            for op in block.instructions.iter().map(|i| i.class.opcode) {
+                if op == Op::ControlBarrier || format!("{op:?}").starts_with("GroupNonUniform") {
+                    found.push((op, seen.contains(&label)));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn translate_convergent_kernel(name: &str, body: &str) -> Result<Vec<(Op, bool)>, String> {
+    let ll = format!(
+        r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx15.0.0"
+
+declare i32 @air.simd_sum.u.i32(i32)
+declare i32 @air.quad_sum.u.i32(i32)
+declare void @air.wg.barrier(i32, i32)
+
+define void @{name}(ptr addrspace(1) %d, ptr addrspace(1) %out, i32 %x) {{
+{body}
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @{name}, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"d"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
+!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}}
+"#
+    );
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_{name}_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).map(|spv| {
+        crate::tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        convergent_instructions(&spv)
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+#[test]
+fn a_subgroup_function_after_a_loop_with_continue_and_break_runs_once_for_all_threads() {
+    let found = translate_convergent_kernel(
+        "continue_break_quad",
+        r#"entry:
+  %n = load i32, ptr addrspace(1) %d, align 4
+  %none = icmp eq i32 %n, 0
+  br i1 %none, label %for.end, label %for.ph
+
+for.ph:
+  br label %for.body
+
+for.body:
+  %i = phi i32 [ 0, %for.ph ], [ %inc, %for.inc ]
+  %skip = icmp ult i32 %x, %i
+  br i1 %skip, label %for.inc, label %if.end
+
+if.end:
+  %w = tail call i32 @air.simd_sum.u.i32(i32 %i)
+  %t = add i32 %w, %n
+  %stop = icmp ugt i32 %w, %x
+  br i1 %stop, label %break.edge, label %next.edge
+
+break.edge:
+  br label %for.end
+
+next.edge:
+  br label %for.inc
+
+for.inc:
+  %inc = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %inc, %n
+  br i1 %more, label %for.body, label %for.end
+
+for.end:
+  %r = phi i32 [ 0, %entry ], [ %t, %break.edge ], [ 1, %for.inc ]
+  %q = tail call i32 @air.quad_sum.u.i32(i32 %r)
+  store i32 %q, ptr addrspace(1) %out, align 4
+  ret void"#,
+    );
+    assert_eq!(
+        found,
+        Ok(vec![
+            (Op::GroupNonUniformIAdd, true),
+            (Op::GroupNonUniformIAdd, false)
+        ])
+    );
+}
+
+#[test]
+fn a_barrier_between_loops_with_break_is_outside_every_loop() {
+    let found = translate_convergent_kernel(
+        "break_then_barrier",
+        r#"entry:
+  br label %init
+
+init:
+  %j = phi i32 [ 0, %entry ], [ %j1, %init ]
+  %j1 = add nuw nsw i32 %j, 1
+  %jd = icmp eq i32 %j1, %x
+  br i1 %jd, label %init.end, label %init
+
+init.end:
+  %n = load i32, ptr addrspace(1) %d, align 4
+  %none = icmp eq i32 %n, 0
+  br i1 %none, label %skip.edge, label %for.ph
+
+skip.edge:
+  br label %for.end
+
+for.ph:
+  %odd = and i32 %x, 1
+  %even = icmp eq i32 %odd, 0
+  br label %for.body
+
+for.body:
+  %i = phi i32 [ 0, %for.ph ], [ %inc, %for.inc ]
+  %w = tail call i32 @air.simd_sum.u.i32(i32 %i)
+  br i1 %even, label %for.inc, label %break.edge
+
+for.inc:
+  %inc = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %inc, %n
+  br i1 %more, label %for.body, label %cond.edge
+
+break.edge:
+  br label %for.end
+
+cond.edge:
+  br label %for.end
+
+for.end:
+  %r = phi i32 [ 0, %skip.edge ], [ %inc, %cond.edge ], [ %w, %break.edge ]
+  tail call void @air.wg.barrier(i32 2, i32 1)
+  br label %out.body
+
+out.body:
+  %k = phi i32 [ 0, %for.end ], [ %k1, %out.body ]
+  %k1 = add nuw nsw i32 %k, 1
+  %kd = icmp eq i32 %k1, %x
+  br i1 %kd, label %out.end, label %out.body
+
+out.end:
+  store i32 %r, ptr addrspace(1) %out, align 4
+  ret void"#,
+    );
+    assert_eq!(
+        found,
+        Ok(vec![
+            (Op::GroupNonUniformIAdd, true),
+            (Op::ControlBarrier, false)
+        ])
+    );
+}
+
+#[test]
+fn a_subgroup_function_in_irreducible_flow_is_refused_by_name() {
+    let body = |call: &str| {
+        format!(
+            r#"entry:
+  %n = load i32, ptr addrspace(1) %d, align 4
+  %c = icmp ult i32 %n, %x
+  br i1 %c, label %left, label %right
+
+left:
+  %l = phi i32 [ 1, %entry ], [ %r1, %right ]
+  {call}
+  %l1 = add i32 %w, 3
+  %lc = icmp ugt i32 %l1, 90
+  br i1 %lc, label %done, label %right
+
+right:
+  %r = phi i32 [ 2, %entry ], [ %l1, %left ]
+  %r1 = mul i32 %r, 5
+  %rc = icmp ugt i32 %r1, 70
+  br i1 %rc, label %done, label %left
+
+done:
+  %v = phi i32 [ %l1, %left ], [ %r1, %right ]
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void"#
+        )
+    };
+    let refused = translate_convergent_kernel(
+        "irreducible_sum",
+        &body("%w = tail call i32 @air.simd_sum.u.i32(i32 %l)"),
+    )
+    .expect_err("a state machine would split the SIMD group");
+    assert!(refused.contains("split the threads of a SIMD group"), "{refused}");
+    assert_eq!(
+        translate_convergent_kernel("irreducible_plain", &body("%w = xor i32 %l, 9")),
+        Ok(vec![])
+    );
 }

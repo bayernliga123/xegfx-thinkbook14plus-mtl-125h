@@ -1,22 +1,30 @@
+use super::ir::parse_cache::{text_pass, Text};
 use super::lex::split_top_level;
 use crate::fxhash::{HashMap, HashSet};
+use crate::layout::{vector_stride_in_scalars, AirDataLayout};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub(super) fn lower_vector_scalar_pointer_merge(san_ll: &str) -> Cow<'_, str> {
-    // the primary emit, both raw construction tiers and reflection lower the same text: once per translation
-    match crate::native::ir::parse_cache::text_pass("vector_scalar_pointer_merge", san_ll, |text| {
-        match lower_impl(text, true) {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(out) => Some(out),
-        }
-    }) {
-        Some(out) => Cow::Owned(out),
-        None => Cow::Borrowed(san_ll),
+// Both mismatch inference and widening need a vector GEP, load or store.
+fn has_vector_memory(text: &str) -> bool {
+    text.match_indices('<').any(|(at, _)| {
+        let head = text[..at].trim_end();
+        head.ends_with("getelementptr") || head.ends_with("inbounds")
+            || head.ends_with("load") || head.ends_with("store")
+    })
+}
+
+pub(super) fn lower_vector_scalar_pointer_merge(san_ll: &str) -> Text<'_> {
+    if !has_vector_memory(san_ll) {
+        return Text::Borrowed(san_ll);
     }
+    text_pass("vector_scalar_pointer_merge", san_ll, |text| lower_impl(text, true))
 }
 
 fn lower_impl(san_ll: &str, widen: bool) -> Cow<'_, str> {
+    let Ok(layout) = AirDataLayout::from_ir(san_ll) else {
+        return Cow::Borrowed(san_ll);
+    };
     let lines: Vec<&str> = san_ll.lines().collect();
     let mut out: Option<Vec<String>> = None;
     let mut i = 0;
@@ -28,7 +36,8 @@ fn lower_impl(san_ll: &str, widen: bool) -> Cow<'_, str> {
             while j < lines.len() && lines[j] != "}" {
                 j += 1;
             }
-            if let Some(rewritten) = rewrite_function_body(&lines[start..j], widen) {
+            if let Some(rewritten) = rewrite_function_body(&lines[start..j], widen, layout.as_ref())
+            {
                 let output = out.get_or_insert_with(|| {
                     let mut prefix = Vec::with_capacity(lines.len());
                     prefix.extend(lines[..i].iter().map(|line| (*line).to_string()));
@@ -357,7 +366,7 @@ fn is_word_addressable_ptr(prefix: &str) -> bool {
     prefix.contains("addrspace(1)") || prefix.contains("addrspace(2)")
 }
 
-fn scalar_byte_width(elem: &str) -> Option<usize> {
+fn scalar_byte_width(elem: &str) -> Option<u64> {
     match elem {
         "i8" => Some(1),
         "i16" | "half" | "bfloat" => Some(2),
@@ -365,7 +374,7 @@ fn scalar_byte_width(elem: &str) -> Option<usize> {
         "i64" | "double" => Some(8),
         other => other
             .strip_prefix('i')
-            .and_then(|b| b.parse::<usize>().ok())
+            .and_then(|b| b.parse::<u64>().ok())
             .map(|bits| bits.div_ceil(8)),
     }
 }
@@ -421,6 +430,9 @@ fn use_widths(body: &[&str]) -> HashMap<String, UseWidths> {
 
 fn widen_targets(body: &[&str], defs: &BTreeMap<String, Def>) -> Vec<(HashSet<String>, String)> {
     let widths = use_widths(body);
+    if !widths.values().any(|w| !w.vectors.is_empty()) {
+        return Vec::new();
+    }
     let reloaded = memory_reloaded_pointers(body);
     let adj = pointer_adjacency(defs);
     let mut nodes: BTreeSet<String> = adj.keys().cloned().collect();
@@ -509,41 +521,53 @@ impl Rewriter {
         format!("%{VSM_NAME_PREFIX}{n}")
     }
 
-    fn rewrite_gep(&mut self, name: &str, g: &GepInfo, elem: &str, lanes: usize) -> Vec<String> {
+    fn rewrite_gep(&mut self, name: &str, g: &GepInfo, elem: &str, stride: u32) -> Vec<String> {
         let inbounds = if g.inbounds { "inbounds " } else { "" };
         let mut lines = Vec::new();
-        let i0 = parse_index(g.indices[0]).unwrap();
+        // Both vector and lane indices are signed offsets in the same address calculation.
+        let mut i0 = parse_index(g.indices[0]).unwrap();
+        let mut lane = g.indices.get(1).and_then(|s| parse_index(s));
+        let wide = matches!(&i0, Index::Dyn { ity, .. } if ity == "i64")
+            || matches!(&lane, Some(Index::Dyn { ity, .. }) if ity == "i64");
+        let width = if wide { "i64" } else { "i32" };
+        for idx in std::iter::once(&mut i0).chain(lane.iter_mut()) {
+            let Index::Dyn { value, ity } = idx else { continue };
+            if matches!(ity.as_str(), "i8" | "i16") || (wide && ity.as_str() == "i32") {
+                let extended = self.fresh();
+                lines.push(format!("  {extended} = sext {ity} {value} to {width}"));
+                *value = extended;
+                *ity = width.to_string();
+            }
+        }
         let (mut acc_const, mut acc_dyn): (i128, Option<(String, String)>) = match i0 {
-            Index::Const(c) => (c * lanes as i128, None),
+            Index::Const(c) => (c * i128::from(stride), None),
             Index::Dyn { value, ity } => {
                 let m = self.fresh();
-                lines.push(format!("  {m} = mul {ity} {value}, {lanes}"));
+                lines.push(format!("  {m} = mul {ity} {value}, {stride}"));
                 (0, Some((m, ity)))
             }
         };
-        if g.indices.len() >= 2 {
-            if let Some(i1) = parse_index(g.indices[1]) {
-                match i1 {
-                    Index::Const(c) => acc_const += c,
-                    Index::Dyn { value, ity } => {
-                        acc_dyn = Some(match acc_dyn {
-                            Some((acc, _)) => {
+        if let Some(i1) = lane {
+            match i1 {
+                Index::Const(c) => acc_const += c,
+                Index::Dyn { value, ity } => {
+                    acc_dyn = Some(match acc_dyn {
+                        Some((acc, _)) => {
+                            let a = self.fresh();
+                            lines.push(format!("  {a} = add {ity} {acc}, {value}"));
+                            (a, ity)
+                        }
+                        None => {
+                            if acc_const == 0 {
+                                (value, ity)
+                            } else {
                                 let a = self.fresh();
-                                lines.push(format!("  {a} = add {ity} {acc}, {value}"));
+                                lines.push(format!("  {a} = add {ity} {value}, {acc_const}"));
+                                acc_const = 0;
                                 (a, ity)
                             }
-                            None => {
-                                if acc_const == 0 {
-                                    (value, ity)
-                                } else {
-                                    let a = self.fresh();
-                                    lines.push(format!("  {a} = add {ity} {value}, {acc_const}"));
-                                    acc_const = 0;
-                                    (a, ity)
-                                }
-                            }
-                        });
-                    }
+                        }
+                    });
                 }
             }
         }
@@ -556,7 +580,6 @@ impl Rewriter {
             }
             None => ("i64".to_string(), acc_const.to_string()),
         };
-        let _ = elem;
         lines.push(format!(
             "  {name} = getelementptr {inbounds}{elem}, {base}, {idx_ty} {idx_val}",
             base = g.base_chunk
@@ -622,7 +645,14 @@ impl Rewriter {
     }
 }
 
-fn rewrite_function_body(body: &[&str], widen: bool) -> Option<Vec<String>> {
+fn rewrite_function_body(
+    body: &[&str],
+    widen: bool,
+    layout: Option<&AirDataLayout>,
+) -> Option<Vec<String>> {
+    if !body.iter().any(|line| has_vector_memory(line)) || body.iter().any(|l| l.contains(VSM_NAME_PREFIX)) {
+        return None;
+    }
     let defs: BTreeMap<String, Def> = body
         .iter()
         .filter_map(|line| parse_def(line))
@@ -648,13 +678,10 @@ fn rewrite_function_body(body: &[&str], widen: bool) -> Option<Vec<String>> {
     if comp_elem.is_empty() {
         return None;
     }
-    if body.iter().any(|l| l.contains(VSM_NAME_PREFIX)) {
-        return None;
-    }
     let mut rw = Rewriter { counter: 0 };
     let mut out: Vec<String> = Vec::with_capacity(body.len());
     for line in body {
-        if let Some(rewritten) = rewrite_line(line, &comp_elem, &mut rw) {
+        if let Some(rewritten) = rewrite_line(line, &comp_elem, &mut rw, layout) {
             out.extend(rewritten);
         } else {
             out.push(line.to_string());
@@ -683,6 +710,7 @@ fn rewrite_line(
     line: &str,
     comp_elem: &HashMap<String, String>,
     rw: &mut Rewriter,
+    layout: Option<&AirDataLayout>,
 ) -> Option<Vec<String>> {
     let trimmed = line.trim();
     if let Some(def) = parse_def(line) {
@@ -694,7 +722,12 @@ fn rewrite_line(
                 if &e != elem {
                     return None;
                 }
-                return Some(rw.rewrite_gep(def.name, &g, &e, lanes));
+                let stride = vector_stride_in_scalars(
+                    scalar_byte_width(&e)?,
+                    lanes.try_into().ok()?,
+                    layout,
+                )?;
+                return Some(rw.rewrite_gep(def.name, &g, &e, stride));
             }
             "load" => {
                 let chunks = split_top_level(def.rest, ',');
@@ -756,7 +789,8 @@ loop:
   br label %loop
 }
 ";
-        let out = lower_vector_scalar_pointer_merge(src);
+        let text = lower_vector_scalar_pointer_merge(src);
+        let out = text.as_ref();
         assert!(
             !out.contains("load <4 x float>"),
             "the mismatch fixpoint was not the one reached:\n{out}"
@@ -789,7 +823,8 @@ loop:
   br label %loop
 }
 ";
-        let out = lower_vector_scalar_pointer_merge(src);
+        let text = lower_vector_scalar_pointer_merge(src);
+        let out = text.as_ref();
         assert!(
             !out.contains("load <4 x float>"),
             "vector load not split:\n{out}"
@@ -820,6 +855,15 @@ loop:
     }
 
     #[test]
+    fn vector_guard_covers_widening_without_a_merge() {
+        let src = "define void @k(ptr addrspace(1) %p) {\n  %x = load\t<4 x float>, ptr addrspace(1) %p\n  %y = load float, ptr addrspace(1) %p\n  ret void\n}\n";
+        let expected = lower_impl(src, true);
+        assert_ne!(expected, src);
+        assert_eq!(lower_vector_scalar_pointer_merge(src).as_ref(), expected.as_ref());
+        assert!(!has_vector_memory("%v = fadd <4 x float> %x, %y"));
+    }
+
+    #[test]
     fn unrelated_module_is_untouched() {
         let src = "\
 define void @k(ptr addrspace(1) %src) {
@@ -829,7 +873,7 @@ entry:
   ret void
 }
 ";
-        assert_eq!(lower_vector_scalar_pointer_merge(src), src);
+        assert_eq!(lower_vector_scalar_pointer_merge(src).as_ref(), src);
     }
 
     #[test]
@@ -998,7 +1042,7 @@ entry:
 ";
         assert!(matches!(
             lower_vector_scalar_pointer_merge(src),
-            Cow::Borrowed(value) if std::ptr::eq(value, src)
+            Text::Borrowed(value) if std::ptr::eq(value, src)
         ));
     }
 }

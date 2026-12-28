@@ -1,6 +1,7 @@
 use super::blocks::{
     block_successors, conditional_branch_targets, index_branch_merges_by_header, synthetic_block,
 };
+use super::convergence::{has_convergent_call, keeps_convergence};
 use super::graph::block_dominators;
 use super::loopforest::{
     analyze, break_aware_selection_merges, selection_merges, LoopForest, Restructure,

@@ -1,109 +1,62 @@
 use super::*;
 
 pub(in crate::passes) fn buffer_pointer_aliases(func: &Function, pid: Word) -> HashSet<Word> {
+    let defs = func.blocks.iter().flat_map(|b| &b.instructions)
+        .filter_map(|i| Some((i.result_id?, i))).collect::<HashMap<_, _>>();
     let mut aliases = crate::fxhash::set_from([pid]);
-    let mut paths: HashMap<Word, HashMap<Vec<u32>, Word>> = HashMap::default();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for inst in func
-            .blocks
-            .iter()
-            .flat_map(|block| block.instructions.iter())
+    for (&id, inst) in &defs {
+        if matches!(inst.class.opcode, Op::CompositeExtract | Op::CopyObject | Op::Bitcast)
+            && resource_source(&defs, id, Vec::new(), true, |v, path| {
+                (v == pid && path.is_empty()).then_some(pid)
+            }).is_some()
         {
-            let Some(result) = inst.result_id else {
-                continue;
-            };
-            match inst.class.opcode {
-                Op::CompositeInsert => {
-                    let (Some(Operand::IdRef(object)), Some(Operand::IdRef(base))) =
-                        (inst.operands.first(), inst.operands.get(1))
-                    else {
-                        continue;
-                    };
-                    let mut result_paths = paths.get(base).cloned().unwrap_or_default();
-                    let path = literal_path(&inst.operands[2..]);
-                    if aliases.contains(object) {
-                        result_paths.insert(path.clone(), *object);
-                    }
-                    if let Some(object_paths) = paths.get(object) {
-                        for (suffix, alias) in object_paths {
-                            let mut full = path.clone();
-                            full.extend(suffix);
-                            result_paths.insert(full, *alias);
-                        }
-                    }
-                    if !result_paths.is_empty() && paths.get(&result) != Some(&result_paths) {
-                        paths.insert(result, result_paths);
-                        changed = true;
-                    }
-                }
-                Op::CompositeConstruct => {
-                    let mut result_paths = HashMap::default();
-                    for (index, operand) in inst.operands.iter().enumerate() {
-                        let Operand::IdRef(object) = operand else {
-                            continue;
-                        };
-                        let prefix = vec![index as u32];
-                        if aliases.contains(object) {
-                            result_paths.insert(prefix.clone(), *object);
-                        }
-                        if let Some(object_paths) = paths.get(object) {
-                            for (suffix, alias) in object_paths {
-                                let mut full = prefix.clone();
-                                full.extend(suffix);
-                                result_paths.insert(full, *alias);
-                            }
-                        }
-                    }
-                    if !result_paths.is_empty() && paths.get(&result) != Some(&result_paths) {
-                        paths.insert(result, result_paths);
-                        changed = true;
-                    }
-                }
-                Op::CompositeExtract => {
-                    let Some(Operand::IdRef(composite)) = inst.operands.first() else {
-                        continue;
-                    };
-                    let path = literal_path(&inst.operands[1..]);
-                    let Some(composite_paths) = paths.get(composite) else {
-                        continue;
-                    };
-                    if composite_paths.contains_key(&path) && aliases.insert(result) {
-                        changed = true;
-                    }
-                    let mut result_paths = HashMap::default();
-                    for (alias_path, alias) in composite_paths {
-                        if let Some(suffix) = path_suffix(alias_path, &path) {
-                            if !suffix.is_empty() {
-                                result_paths.insert(suffix.to_vec(), *alias);
-                            }
-                        }
-                    }
-                    if !result_paths.is_empty() && paths.get(&result) != Some(&result_paths) {
-                        paths.insert(result, result_paths);
-                        changed = true;
-                    }
-                }
-                Op::CopyObject | Op::Bitcast => {
-                    let Some(Operand::IdRef(source)) = inst.operands.first() else {
-                        continue;
-                    };
-                    if aliases.contains(source) && aliases.insert(result) {
-                        changed = true;
-                    }
-                    if let Some(source_paths) = paths.get(source).cloned() {
-                        if paths.get(&result) != Some(&source_paths) {
-                            paths.insert(result, source_paths);
-                            changed = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
+            aliases.insert(id);
         }
     }
     aliases
+}
+
+// Trace one requested field instead of enumerating the paths through a shared aggregate.
+pub(super) fn resource_source(
+    defs: &HashMap<Word, &Instruction>,
+    mut id: Word,
+    mut path: Vec<u32>,
+    follow_bitcasts: bool,
+    known: impl Fn(Word, &[u32]) -> Option<Word>,
+) -> Option<Word> {
+    let mut seen = HashSet::default();
+    while seen.insert(id) {
+        if let Some(root) = known(id, &path) {
+            return Some(root);
+        }
+        let inst = defs.get(&id)?;
+        let operand = |n: usize| match inst.operands.get(n)? {
+            Operand::IdRef(v) => Some(*v),
+            _ => None,
+        };
+        id = match inst.class.opcode {
+            Op::CopyObject => operand(0)?,
+            Op::Bitcast if follow_bitcasts => operand(0)?,
+            Op::CompositeExtract => {
+                path.splice(..0, literal_path(inst.operands.get(1..)?));
+                operand(0)?
+            }
+            Op::CompositeConstruct if !path.is_empty() => operand(path.remove(0) as usize)?,
+            Op::CompositeInsert => {
+                let prefix = literal_path(inst.operands.get(2..)?);
+                if path.starts_with(&prefix) {
+                    path.drain(..prefix.len());
+                    operand(0)?
+                } else if !prefix.starts_with(&path) {
+                    operand(1)?
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+    }
+    None
 }
 
 pub(in crate::passes) fn data_pointer_pointee(
@@ -475,7 +428,10 @@ pub(in crate::passes) fn texture_dims(
             let Some(name) = names.get(callee) else {
                 continue;
             };
-            if name.starts_with("air.sample_") || name.starts_with("air.gather_") {
+            if name.starts_with("air.sample_")
+                || name.starts_with("air.gather_")
+                || name.starts_with("air.calculate_")
+            {
                 if let Some(Operand::IdRef(tex)) = inst.operands.get(1) {
                     direction_sampled.insert(*tex);
                 }
@@ -489,6 +445,7 @@ pub(in crate::passes) fn texture_dims(
                 || name.starts_with("air.get_height_texture")
                 || name.starts_with("air.get_depth_texture")
                 || name.starts_with("air.get_array_size_texture")
+                || name.starts_with("air.get_array_size_depth")
                 || name.starts_with("air.get_width_depth")
                 || name.starts_with("air.get_height_depth")
                 || name.starts_with("air.get_depth_depth")
@@ -612,6 +569,7 @@ fn is_size_query(name: &str) -> bool {
         || name.starts_with("air.get_height_texture")
         || name.starts_with("air.get_depth_texture")
         || name.starts_with("air.get_array_size_texture")
+        || name.starts_with("air.get_array_size_depth")
         || name.starts_with("air.get_width_depth")
         || name.starts_with("air.get_height_depth")
         || name.starts_with("air.get_depth_depth")
@@ -699,7 +657,7 @@ pub(in crate::passes) fn texture_storage_hints(
         .collect()
 }
 
-fn texture_comp(name: &str) -> Option<ImageComp> {
+pub(super) fn texture_comp(name: &str) -> Option<ImageComp> {
     if name.contains(".u.") {
         Some(ImageComp::Uint)
     } else if name.contains(".s.") {

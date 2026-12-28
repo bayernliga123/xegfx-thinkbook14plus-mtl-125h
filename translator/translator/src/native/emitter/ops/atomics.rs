@@ -46,14 +46,6 @@ impl Emitter {
         }
     }
 
-    pub(in crate::native::emitter) fn atomic_i32_pointer_id(
-        &mut self,
-        ptr_arg: &TypedValue,
-        instructions: &mut Vec<Instruction>,
-    ) -> Result<Word, String> {
-        self.atomic_integer_pointer_id(ptr_arg, 32, instructions)
-    }
-
     pub(in crate::native::emitter) fn atomic_integer_pointer_id(
         &mut self,
         ptr_arg: &TypedValue,
@@ -89,6 +81,20 @@ impl Emitter {
         }
         if let LlValue::Local(name) = &ptr_arg.value {
             if let Some(raw) = self.raw_offsets.get(name).cloned() {
+                if width == 32 && raw.addrspace == 1 {
+                    if raw.unmodelable {
+                        return Err("native emitter: unmodelable device atomic offset".into());
+                    }
+                    // Trust Metal's dynamic alignment only if the variable terms can cancel the residue.
+                    if [2, 4].into_iter().any(|align| {
+                        raw.const_off % (align as i64) != 0
+                            && raw.dyn_terms.iter().all(|(index, stride)| {
+                                self.raw_dynamic_term_aligned_to(index, *stride, align)
+                            })
+                    }) {
+                        return Err("native emitter: atomic offset is not 4-byte aligned".into());
+                    }
+                }
                 if width == 64 && !self.raw_offset_aligned_to(&raw, 0, 8) {
                     return Err(
                         "native emitter: 64-bit atomic raw offset is not 8-byte aligned".into(),
@@ -118,9 +124,17 @@ impl Emitter {
                 return Ok(result);
             }
         }
+        if let LlValue::Local(name) = &ptr_arg.value {
+            if self.unmodeled_pointers.contains(name) {
+                self.refuse_placeholder_access(name)?;
+            }
+        }
         if matches!(&ptr_arg.value, LlValue::Local(name) if self.unmodeled_pointers.contains(name))
         {
             if width == 32 {
+                if let LlValue::Local(name) = &ptr_arg.value {
+                    self.emit_sidecar.lost_pointer_reads.extend(self.values.get(name).map(|&(id, _)| id));
+                }
                 return self.unmodeled_atomic_i32_pointer();
             }
             return Err("native emitter: unmodeled 64-bit atomic pointer".into());
@@ -140,42 +154,53 @@ impl Emitter {
             return self.bitcast_pointer_to_atomic_i32(ptr_arg, ptr, instructions);
         }
 
-        let LlType::Struct(fields) = pointee else {
+        if !matches!(pointee, LlType::Struct(_) | LlType::Array(..)) {
             return Err(format!(
                 "native emitter: atomic i{width} pointer targets {pointee:?}"
             ));
-        };
-        let mut field = LlType::Struct(fields);
+        }
+        let (pointer, leaf) = self.first_scalar_pointer(ptr_arg, ptr, pointee, instructions)?;
+        match leaf {
+            LlType::Int(bits) if bits == width => Ok(pointer),
+            LlType::Float if width == 32 => {
+                self.bitcast_pointer_to_atomic_i32(ptr_arg, pointer, instructions)
+            }
+            _ => Err(format!(
+                "native emitter: atomic i{width} pointer first-field chain targets {leaf:?}"
+            )),
+        }
+    }
+
+    /// An atomic pointer that names an aggregate means its first scalar: step down
+    /// first members and first elements, and return that pointer and its type.
+    fn first_scalar_pointer(
+        &mut self,
+        ptr_arg: &TypedValue,
+        ptr: Word,
+        mut ty: LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(Word, LlType), String> {
         let mut depth = 0usize;
         loop {
-            field = self.resolve_type(&field)?;
-            match field {
-                LlType::Int(bits) if bits == width => break,
-                LlType::Struct(ref fields) if !fields.is_empty() => {
-                    field = fields[0].clone();
-                    depth += 1;
-                }
-                LlType::Array(ref element, count) if count > 0 => {
-                    field = element.as_ref().clone();
-                    depth += 1;
-                }
-                _ => {
-                    return Err(format!(
-                        "native emitter: atomic i{width} pointer first-field chain targets {field:?}"
-                    ));
-                }
-            }
+            ty = self.resolve_type(&ty)?;
+            ty = match ty {
+                LlType::Struct(ref fields) if !fields.is_empty() => fields[0].clone(),
+                LlType::Array(ref element, count) if count > 0 => element.as_ref().clone(),
+                _ => break,
+            };
+            depth += 1;
+        }
+        if depth == 0 || !matches!(ty, LlType::Int(32 | 64) | LlType::Float) {
+            return Ok((ptr, ty));
         }
         let LlType::Ptr(addrspace) = self.resolve_type(&ptr_arg.ty)? else {
             return Err(format!(
-                "native emitter: atomic i{width} pointer argument has type {:?}",
+                "native emitter: atomic pointer argument has type {:?}",
                 ptr_arg.ty
             ));
         };
-        let ptr_type = self.ptr_type_id(
-            self.pointer_storage_for(&ptr_arg.value, addrspace)?,
-            &LlType::Int(width),
-        )?;
+        let storage = self.pointer_storage_for(&ptr_arg.value, addrspace)?;
+        let ptr_type = self.ptr_type_id(storage, &ty)?;
         let zero = self.const_uint(0)?;
         let result = self.fresh();
         instructions.push(Self::inst(
@@ -186,7 +211,7 @@ impl Emitter {
                 .chain(std::iter::repeat_n(Operand::IdRef(zero), depth))
                 .collect(),
         ));
-        Ok(result)
+        Ok((result, ty))
     }
 
     pub(in crate::native::emitter) fn bitcast_pointer_to_atomic_i32(
@@ -218,9 +243,30 @@ impl Emitter {
         ptr_arg: &TypedValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
-        if matches!(&ptr_arg.value, LlValue::Local(name) if self.unmodeled_pointers.contains(name))
-        {
-            return self.unmodeled_atomic_f32_pointer();
+        if let LlValue::Local(name) = &ptr_arg.value {
+            if self.raw_offsets.contains_key(name) {
+                let address = if crate::all_bda_on() {
+                    self.materialize_named_device_address(name, instructions)?
+                } else {
+                    None
+                }
+                .ok_or_else(|| format!("native emitter: {}", crate::FLOAT_ATOMIC_ON_WORDS))?;
+                self.used_device_address = true;
+                let ptr_type = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, &LlType::Float)?;
+                let result = self.fresh();
+                instructions.push(Self::inst(
+                    Op::ConvertUToPtr,
+                    Some(ptr_type),
+                    Some(result),
+                    vec![Operand::IdRef(address)],
+                ));
+                return Ok(result);
+            }
+            if self.unmodeled_pointers.contains(name) {
+                self.refuse_placeholder_access(name)?;
+                self.emit_sidecar.lost_pointer_reads.extend(self.values.get(name).map(|&(id, _)| id));
+                return self.unmodeled_atomic_f32_pointer();
+            }
         }
         let ptr = self.value_id_in(&ptr_arg.value, &ptr_arg.ty, instructions)?;
         let Some(pointee) = self.pointer_pointee_for_value(&ptr_arg.value)? else {
@@ -231,39 +277,22 @@ impl Emitter {
             return Ok(ptr);
         }
 
-        let LlType::Struct(fields) = pointee else {
+        // A device buffer of uints read as floats: the retry keeps it as words and takes the address.
+        if pointee == LlType::Int(32) && matches!(self.resolve_type(&ptr_arg.ty)?, LlType::Ptr(1)) {
+            return Err(format!("native emitter: {}", crate::FLOAT_ATOMIC_ON_WORDS));
+        }
+        if !matches!(pointee, LlType::Struct(_) | LlType::Array(..)) {
             return Err(format!(
                 "native emitter: atomic f32 pointer targets {pointee:?}"
             ));
-        };
-        let [field] = fields.as_slice() else {
+        }
+        let (pointer, leaf) = self.first_scalar_pointer(ptr_arg, ptr, pointee, instructions)?;
+        if leaf != LlType::Float {
             return Err(format!(
-                "native emitter: atomic f32 pointer targets struct with {} fields",
-                fields.len()
-            ));
-        };
-        let field = self.resolve_type(field)?;
-        if field != LlType::Float {
-            return Err(format!(
-                "native emitter: atomic f32 pointer targets struct field {field:?}"
+                "native emitter: atomic f32 pointer first-field chain targets {leaf:?}"
             ));
         }
-        let LlType::Ptr(addrspace) = self.resolve_type(&ptr_arg.ty)? else {
-            return Err(format!(
-                "native emitter: atomic f32 pointer argument has type {:?}",
-                ptr_arg.ty
-            ));
-        };
-        let ptr_type = self.ptr_type_id(llvm_pointer_storage(addrspace)?, &LlType::Float)?;
-        let zero = self.const_uint(0)?;
-        let result = self.fresh();
-        instructions.push(Self::inst(
-            Op::InBoundsAccessChain,
-            Some(ptr_type),
-            Some(result),
-            vec![Operand::IdRef(ptr), Operand::IdRef(zero)],
-        ));
-        Ok(result)
+        Ok(pointer)
     }
 
     pub(in crate::native::emitter) fn unmodeled_atomic_i32_pointer(
@@ -277,6 +306,7 @@ impl Emitter {
             Some(result),
             vec![Operand::StorageClass(StorageClass::Workgroup)],
         ));
+        self.emit_sidecar.placeholder_pointers.push((result, String::new()));
         Ok(result)
     }
 
@@ -329,6 +359,7 @@ impl Emitter {
             Some(result),
             vec![Operand::StorageClass(StorageClass::Workgroup)],
         ));
+        self.emit_sidecar.placeholder_pointers.push((result, String::new()));
         Ok(result)
     }
 }

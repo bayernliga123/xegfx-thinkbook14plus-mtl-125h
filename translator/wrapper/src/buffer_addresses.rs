@@ -74,9 +74,32 @@ fn kept_roots(m: &rspirv::dr::Module, defs: &HashMap<u32, Instruction>, sb_types
             _ => { bad.insert(root); }
         }
     }
+    // the pointer a loop brings back to its phi is defined below it
+    for i in m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == Op::Phi) {
+        bad.extend(i.operands.iter().filter_map(id).filter_map(|v| owner.get(&v).copied()));
+    }
     let kept: HashSet<u32> = needs.difference(&bad).copied().collect();
     let derived = owner.into_iter().filter(|(_, o)| kept.contains(o)).map(|(v, _)| v).collect();
     (kept, derived)
+}
+/// Decorates every writable buffer whose address the module takes from the translator's table with Aliased. SPIR-V promises
+/// that a variable without it shares its memory with no other pointer, and Mesa then moves accesses through the address
+/// past those through the variable. Returns whether there was one.
+fn mark_aliased(m: &mut rspirv::dr::Module, table: u32, roots: &[(u32, u32, u32)], nonwritable: &HashSet<u32>, defs: &HashMap<u32, Instruction>) -> bool {
+    let (mut live, mut taken) = (HashSet::<u32>::default(), HashSet::default());
+    for i in m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions).rev() {
+        // most addresses the translator reads are never used; only a phi, which counts as used, takes a value defined further down
+        if crate::wide_loads::is_pure(i.class.opcode) && !i.result_id.is_some_and(|r| live.contains(&r)) { continue; }
+        live.extend(i.operands.iter().filter_map(id));
+        if matches!(i.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) && i.operands.first() == Some(&Operand::IdRef(table)) {
+            taken.insert(i.operands.get(2).and_then(id).and_then(|n| defs.get(&n)).filter(|d| d.class.opcode == Op::Constant).and_then(|d| lit(&d.operands[0])));
+        }
+    }
+    let shared: Vec<_> = roots.iter().filter(|r| r.0 != table && !nonwritable.contains(&r.0) && (taken.contains(&Some(r.2)) || taken.contains(&None)))
+        .map(|r| inst(Op::Decorate, None, None, vec![Operand::IdRef(r.0), Operand::Decoration(Decoration::Aliased)])).collect();
+    let any = !shared.is_empty();
+    m.annotations.extend(shared);
+    any
 }
 /// Gives the variables in `seeds`, which stay StorageBuffer, and every pointer derived from them their own pointer
 /// types, so the types they shared with lowered buffers can become PhysicalStorageBuffer. Each new type is placed right
@@ -99,6 +122,14 @@ fn keep_on_storage_buffer(m: &mut rspirv::dr::Module, seeds: &[u32], sb_types: &
         inst(Op::TypePointer, None, Some(n), vec![Operand::StorageClass(StorageClass::StorageBuffer), Operand::IdRef(sb_types[&t])]))).collect();
     places.sort_by(|a, b| b.0.cmp(&a.0));
     for (pos, t) in places { m.types_global_values.insert(pos, t); }
+    // OpPtrAccessChain steps by the stride of its pointer type: without it every element lands on the first one.
+    let strides: Vec<Instruction> = m.annotations.iter().filter_map(|a| {
+        let n = *dup.get(&a.operands.first().and_then(id)?)?;
+        (a.class.opcode == Op::Decorate && a.operands.get(1) == Some(&Operand::Decoration(Decoration::ArrayStride))).then(|| {
+            let mut copy = a.clone(); copy.operands[0] = Operand::IdRef(n); copy
+        })
+    }).collect();
+    m.annotations.extend(strides);
 }
 
 fn keep_stated_align(scalar: u32, stated: Option<&Operand>, no_air_align: bool) -> u32 {
@@ -106,18 +137,29 @@ fn keep_stated_align(scalar: u32, stated: Option<&Operand>, no_air_align: bool) 
     match stated { Some(Operand::LiteralBit32(a)) if a.is_power_of_two() && *a <= 16 => scalar.max(*a), _ => scalar }
 }
 
+/// Buffer bindings (one bit each) that must start on a multiple of 2 and of 4 bytes for the lowered module to read them
+/// right: the alignment of their type, or 4 for a buffer that stays a descriptor.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Starts { pub by2: u32, pub by4: u32 }
+
 pub fn lower(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
-    if lower_module(&mut m)? {
+    if lower_module(&mut m, 0, &mut Starts::default())? {
         Ok(crate::words_to_le_bytes(&m.assemble()))
     } else {
         Ok(bytes.to_vec())
     }
 }
 
-pub(crate) fn lower_module(m: &mut rspirv::dr::Module) -> Result<bool, String> {
+/// `unit` 0 is the normal module. 1 and 2 give a slower one for buffers that start on any multiple of `unit` bytes.
+pub(crate) fn lower_module(m: &mut rspirv::dr::Module, unit: u32, starts: &mut Starts) -> Result<bool, String> {
+    #[cfg(test)]
+    let valid_before = tests::check_words(&m.assemble()).is_ok();
     let linearized = crate::linearize::apply_module(m).is_ok();
-    let lowered = lower_addresses_module(m)?;
+    let lowered = lower_addresses_module(m, unit, starts)?;
+    // Every module the tests lower: a valid one stays valid.
+    #[cfg(test)]
+    if valid_before && lowered { tests::check_words(&m.assemble()).expect("the lowered module"); }
     Ok(linearized || lowered)
 }
 
@@ -176,11 +218,16 @@ pub(crate) fn canonicalize_rspirv_ids(m: &mut rspirv::dr::Module) {
         header.bound = next;
     }
 }
+fn note_start(s: &mut Starts, binding: u32, align: u32) {
+    if binding >= 32 { return; }
+    if align >= 2 { s.by2 |= 1 << binding; }
+    if align >= 4 { s.by4 |= 1 << binding; }
+}
 /// A table the translator declared at TABLE_BINDING that buffer addresses can be read from: a StorageBuffer variable
-/// in set 0 whose block holds one array of 8-byte entries, ulong or uvec2. Returns (block, entry type, entry is uvec2).
-fn existing_table(defs: &HashMap<u32, Instruction>, m: &rspirv::dr::Module, tv: u32, sets: &HashMap<u32, u32>) -> Option<(u32, u32, bool)> {
+/// in the set of the buffers whose block holds one array of 8-byte entries, ulong or uvec2. Returns (block, entry type, entry is uvec2).
+fn existing_table(defs: &HashMap<u32, Instruction>, m: &rspirv::dr::Module, tv: u32, in_set: bool) -> Option<(u32, u32, bool)> {
     let var = defs.get(&tv).filter(|i| i.class.opcode == Op::Variable && i.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)))?;
-    if sets.get(&tv) != Some(&0) { return None; }
+    if !in_set { return None; }
     let ptr = defs.get(&var.result_type?).filter(|p| p.class.opcode == Op::TypePointer)?;
     let block = id(ptr.operands.get(1)?)?;
     let s = defs.get(&block).filter(|s| s.class.opcode == Op::TypeStruct && s.operands.len() == 1)?;
@@ -204,13 +251,36 @@ fn existing_table(defs: &HashMap<u32, Instruction>, m: &rspirv::dr::Module, tv: 
     }
 }
 
-pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool, String> {
+/// A copy between a buffer and a variable as a load and a store, which the module for any offset can split.
+fn split_copies(m: &mut rspirv::dr::Module, sb_types: &HashMap<u32, u32>, defs: &HashMap<u32, Instruction>) -> Result<(), String> {
+    let types: HashMap<u32, u32> = m.all_inst_iter().filter_map(|i| Some((i.result_id?, i.result_type?))).collect();
+    let next = &mut m.header.as_mut().ok_or("no SPIR-V header")?.bound;
+    for b in m.functions.iter_mut().flat_map(|f| &mut f.blocks) {
+        for i in std::mem::take(&mut b.instructions) {
+            let pointee = |o: &Operand| types.get(&id(o)?).and_then(|t| defs.get(t)?.operands.get(1).and_then(id));
+            if let (Op::CopyMemory, [to, from]) = (i.class.opcode, i.operands.as_slice()) {
+                let in_buffer = [to, from].into_iter().filter_map(id).any(|n| types.get(&n).is_some_and(|t| sb_types.contains_key(t)));
+                if let Some(ty) = pointee(from).filter(|_| in_buffer && pointee(to) == pointee(from)) {
+                    b.instructions.push(inst(Op::Load, Some(ty), Some(*next), vec![from.clone()]));
+                    b.instructions.push(inst(Op::Store, None, None, vec![to.clone(), Operand::IdRef(*next)]));
+                    *next += 1;
+                    continue;
+                }
+            }
+            b.instructions.push(i);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module, unit: u32, starts: &mut Starts) -> Result<bool, String> {
     let defs: HashMap<_,_> = m.types_global_values.iter().filter_map(|i| i.result_id.map(|n|(n,i.clone()))).collect();
     let sb_types: HashMap<u32,u32> = defs.iter().filter_map(|(&n,i)| {
         if i.class.opcode == Op::TypePointer && i.operands.first() == Some(&Operand::StorageClass(StorageClass::StorageBuffer)) {
             i.operands.get(1).and_then(id).map(|p| (n, p))
         } else { None }
     }).collect();
+    if unit != 0 { split_copies(m, &sb_types, &defs)?; }
     let mut bindings = HashMap::default(); let mut sets = HashMap::default();
     let mut nonwritable_vars = HashSet::default();
     for a in &m.annotations {
@@ -233,9 +303,18 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool,
     // The translator may have made the table itself (texture sizes, argument buffers). Its buffers are still lowered,
     // through that table, when it is a storage buffer of 8-byte entries; any other table leaves the shader as it is.
     let table_var = bindings.iter().find(|(_, b)| **b == TABLE_BINDING).map(|(n, _)| *n);
+    let aliased = table_var.is_some_and(|tv| mark_aliased(m, tv, &roots, &nonwritable_vars, &defs));
+    // Fragment buffers are in set 1. They stay descriptors, unless the module is for buffers bound at any element.
+    let set = if unit == 0 { 0 } else { roots.first().and_then(|r| sets.get(&r.0)).copied().unwrap_or(0) };
+    let bound = roots.iter().filter(|r| r.2 < 32).fold(0, |a, r| a | 1u32 << r.2);
+    *starts = Starts { by2: bound, by4: bound };   // when this module is left as it is
     let existing = match table_var {
         None => None,
-        Some(tv) => match existing_table(&defs, m, tv, &sets) { Some(t) => Some(t), None => return Ok(false) },
+        Some(tv) => match existing_table(&defs, m, tv, sets.get(&tv) == Some(&set)) {
+            Some(t) => Some(t),
+            None if unit != 0 => return Err("a buffer bound off a 4-byte boundary needs the address table".into()),
+            None => return Ok(aliased),
+        },
     };
     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| Some(r.0) != table_var).collect();
     // A buffer whose block holds a runtime array is read wherever its data points (a light list, a froxel grid) and
@@ -246,9 +325,33 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool,
     for i in m.all_inst_iter() { if let (Some(n),Some(t)) = (i.result_id,i.result_type) { value_types.insert(n,t); } }
     let (kept, kept_derived) = kept_roots(m, &defs, &sb_types, &roots, &value_types);
     let mut roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| !kept.contains(&r.0)).collect();
-    if roots.is_empty() { return Ok(false); }
+    let mut found = Starts::default();
+    for &(_, ty, b) in &roots { note_start(&mut found, b, scalar_align(sb_types[&ty], &defs, 0).unwrap_or(4)); }
+    for n in &kept { note_start(&mut found, *bindings.get(n).unwrap_or(&u32::MAX), 4); }
+    // Addresses the translator itself reads from the table, for data of any type.
+    if let Some(tv) = table_var {
+        for i in m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            if !matches!(i.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) || i.operands.first() != Some(&Operand::IdRef(tv)) { continue; }
+            match i.operands.get(2).and_then(id).and_then(|n| defs.get(&n)).filter(|d| d.class.opcode == Op::Constant).and_then(|d| lit(&d.operands[0])) {
+                Some(b) => note_start(&mut found, b, 4),
+                None => found = Starts { by2: u32::MAX, by4: u32::MAX },
+            }
+        }
+    }
+    if roots.is_empty() && (unit == 0 || kept.is_empty()) {
+        *starts = found;
+        if unit != 0 {
+            let mut next = m.header.as_ref().ok_or("no SPIR-V header")?.bound;
+            crate::any_offset::split_word_atomics(m, &mut next);
+            crate::any_offset::lower_alignments(m, unit);
+            m.header.as_mut().unwrap().bound = next;
+            canonicalize_rspirv_ids(m);
+        }
+        return Ok(unit != 0 || aliased);
+    }
+    if unit != 0 && kept.iter().any(|n| bindings.get(n).is_none_or(|b| *b >= 32) || sets.get(n) != Some(&set)) { return Err("unsupported source buffer descriptor".into()); }
     for &(n,_,b) in &roots {
-        if b >= 32 || sets.get(&n) != Some(&0) { return Err(format!("unsupported source buffer descriptor {n}, binding {b}")); }
+        if b >= 32 || sets.get(&n) != Some(&set) { return Err(format!("unsupported source buffer descriptor {n}, binding {b}")); }
     }
     let root_ids: HashSet<_> = roots.iter().map(|r|r.0).collect();
     let mut writable_blocks: HashSet<u32> = HashSet::default();
@@ -381,14 +484,16 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool,
         inst(Op::Decorate,None,None,vec![Operand::IdRef(arr),Operand::Decoration(Decoration::ArrayStride),Operand::LiteralBit32(8)]),
         inst(Op::Decorate,None,None,vec![Operand::IdRef(block),Operand::Decoration(Decoration::Block)]),
         inst(Op::MemberDecorate,None,None,vec![Operand::IdRef(block),Operand::LiteralBit32(0),Operand::Decoration(Decoration::Offset),Operand::LiteralBit32(0)]),
-        inst(Op::Decorate,None,None,vec![Operand::IdRef(table),Operand::Decoration(Decoration::DescriptorSet),Operand::LiteralBit32(0)]),
+        inst(Op::Decorate,None,None,vec![Operand::IdRef(table),Operand::Decoration(Decoration::DescriptorSet),Operand::LiteralBit32(set)]),
         inst(Op::Decorate,None,None,vec![Operand::IdRef(table),Operand::Decoration(Decoration::Binding),Operand::LiteralBit32(TABLE_BINDING)]),
         inst(Op::Decorate,None,None,vec![Operand::IdRef(table),Operand::Decoration(Decoration::NonWritable)]),
     ]);
     (table, ptr_ulong, false)
     };
+    let mut kept: Vec<(u32, u32)> = if unit == 0 { Vec::new() } else { kept.iter().map(|n| (*n, bindings[n])).collect() };
+    kept.sort_unstable();
     let mut constants=HashMap::default();
-    for b in std::iter::once(0).chain(roots.iter().map(|r|r.2)) {
+    for b in std::iter::once(0).chain((!kept.is_empty()).then_some(3)).chain(roots.iter().map(|r|r.2)).chain(kept.iter().map(|k| k.1)) {
         constants.entry(b).or_insert_with(|| { let n=fresh(); m.types_global_values.push(inst(Op::Constant,Some(uint),Some(n),vec![Operand::LiteralBit32(b)])); n });
     }
     for e in &mut m.entry_points {
@@ -401,10 +506,11 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool,
     let ext=Operand::LiteralString("SPV_KHR_physical_storage_buffer".into());
     if !m.extensions.iter().any(|i|i.operands==vec![ext.clone()]) { m.extensions.push(inst(Op::Extension,None,None,vec![ext])); }
     m.memory_model.as_mut().ok_or("missing memory model")?.operands[0]=Operand::AddressingModel(AddressingModel::PhysicalStorageBuffer64);
-    for f in &mut m.functions {
+    let mut bias = HashMap::default();
+    for (fi, f) in m.functions.iter_mut().enumerate() {
         if f.blocks.is_empty() { continue; }
         let mut replace=HashMap::default(); let mut prelude=Vec::new();
-        for &(root,ty,b) in &roots {
+        for (root,ty,b) in roots.iter().copied().chain(kept.iter().map(|k| (k.0, 0, k.1))) {
             let p=fresh(); let addr=fresh(); let physical=fresh();
             if elem_uvec2 {   // the translator's table holds uvec2 entries: the same 8 bytes, read as one 64-bit address
                 let (pair, uvec2) = (fresh(), m.types_global_values.iter().find_map(|i| (i.result_id.is_some() && i.class.opcode == Op::TypeVector
@@ -413,15 +519,21 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool,
                     inst(Op::AccessChain,Some(ptr_ulong),Some(p),vec![Operand::IdRef(table),Operand::IdRef(constants[&0]),Operand::IdRef(constants[&b])]),
                     inst(Op::Load,Some(uvec2),Some(pair),vec![Operand::IdRef(p)]),
                     inst(Op::Bitcast,Some(ulong),Some(addr),vec![Operand::IdRef(pair)]),
-                    inst(Op::ConvertUToPtr,Some(ty),Some(physical),vec![Operand::IdRef(addr)]),
                 ]);
             } else {
                 prelude.extend([
                     inst(Op::AccessChain,Some(ptr_ulong),Some(p),vec![Operand::IdRef(table),Operand::IdRef(constants[&0]),Operand::IdRef(constants[&b])]),
                     inst(Op::Load,Some(ulong),Some(addr),vec![Operand::IdRef(p)]),
-                    inst(Op::ConvertUToPtr,Some(ty),Some(physical),vec![Operand::IdRef(addr)]),
                 ]);
             }
+            if ty == 0 {
+                let low = fresh();
+                prelude.push(inst(Op::UConvert, Some(uint), Some(low), vec![Operand::IdRef(addr)]));
+                prelude.push(inst(Op::BitwiseAnd, Some(uint), Some(physical), vec![Operand::IdRef(low), Operand::IdRef(constants[&3])]));
+                bias.insert((fi, root), physical);
+                continue;
+            }
+            prelude.push(inst(Op::ConvertUToPtr, Some(ty), Some(physical), vec![Operand::IdRef(addr)]));
             replace.insert(root,physical);
         }
         for param in &f.parameters {
@@ -456,10 +568,20 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module) -> Result<bool,
         let at=f.blocks[0].instructions.iter().position(|i|i.class.opcode!=Op::Variable).unwrap_or(f.blocks[0].instructions.len());
         f.blocks[0].instructions.splice(at..at,prelude);
     }
+    if unit != 0 {
+        crate::any_offset::split_descriptors(m, &bias, unit, uint, ulong, &value_types, &mut next)?;
+        crate::any_offset::split_word_atomics(m, &mut next);
+        crate::any_offset::lower_alignments(m, unit);
+        m.header.as_mut().unwrap().bound=next;
+        canonicalize_rspirv_ids(m);
+        *starts = found;
+        return Ok(true);
+    }
     if std::env::var_os("NVMTL_NO_WIDE_WORD_LOAD").is_none() { crate::wide_loads::fuse(m, &mut next, uint, ulong, &wide_hints); }
     if std::env::var_os("NVMTL_NO_WIDE_WORD_STORE").is_none() { crate::wide_loads::fuse_stores(m, &mut next, uint, ulong); }
     m.header.as_mut().unwrap().bound=next;
     canonicalize_rspirv_ids(m);
+    *starts = found;
     Ok(true)
 }
 
@@ -502,6 +624,55 @@ OpFunctionEnd
     fn validate(b: &[u8]) {
         let w:Vec<u32>=b.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect();
         spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&w,None).unwrap();
+    }
+    /// The driver turns scalar block layout on.
+    pub(super) fn check_words(w: &[u32]) -> Result<(), String> {
+        let mut o=spirv_tools::val::ValidatorOptions::default(); o.scalar_block_layout=true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(w,Some(o)).map_err(|e|e.to_string())
+    }
+    // A kept buffer shares its element pointer type with a lowered one and steps through it with OpPtrAccessChain.
+    const KEPT_STEP: &str = r#"
+OpCapability Shader
+OpCapability VariablePointersStorageBuffer
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %buf %data
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %arr ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %pu ArrayStride 4
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+OpDecorate %data DescriptorSet 0
+OpDecorate %data Binding 1
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%arr = OpTypeRuntimeArray %uint
+%block = OpTypeStruct %arr
+%pb = OpTypePointer StorageBuffer %block
+%pu = OpTypePointer StorageBuffer %uint
+%buf = OpVariable %pb StorageBuffer
+%data = OpVariable %pb StorageBuffer
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%label = OpLabel
+%ip = OpAccessChain %pu %buf %zero %zero
+%i = OpLoad %uint %ip
+%p = OpAccessChain %pu %data %zero %i
+%q = OpPtrAccessChain %pu %p %one
+OpStore %q %i
+OpReturn
+OpFunctionEnd
+"#;
+    #[test] fn a_kept_buffer_keeps_the_stride_of_its_pointer_types() {
+        let input=source(KEPT_STEP); validate(&input); let out=lower(&input).unwrap(); validate(&out);
+        let m=rspirv::dr::load_bytes(&out).unwrap();
+        let step=m.all_inst_iter().find(|i|i.class.opcode==Op::PtrAccessChain).expect("the step stays on the descriptor");
+        let ty=Operand::IdRef(step.result_type.unwrap());
+        assert!(m.annotations.iter().any(|a|a.operands.starts_with(&[ty.clone(),Operand::Decoration(Decoration::ArrayStride),Operand::LiteralBit32(4)])),
+            "without a stride every element lands on the first one");
     }
     #[test] fn loads_and_stores_use_exact_address_table() {
         let input=source(FIXTURE); validate(&input); let output=lower(&input).unwrap(); validate(&output);
@@ -705,5 +876,35 @@ OpFunctionEnd
 "#;
         let input = source(src); validate(&input);
         let output = lower(&input).unwrap(); validate(&output);
+    }
+    #[test] fn a_buffer_reached_through_its_address_too_is_aliased() {
+        // %buf keeps its descriptor (the index is loaded data) and is also written through its entry of the table
+        let text = WITH_TABLE.replace("OpDecorate %tab NonWritable", "OpDecorate %tab NonWritable\nOpDecorate %other DescriptorSet 0\nOpDecorate %other Binding 1")
+            .replace("OpEntryPoint GLCompute %main \"main\" %buf %tab", "OpEntryPoint GLCompute %main \"main\" %buf %tab %other");
+        let head = text.split("%fn = OpTypeFunction").next().unwrap().replace("OpCapability Shader", "OpCapability Shader\nOpCapability Int64\nOpCapability PhysicalStorageBufferAddresses")
+            .replace("Logical GLSL450", "PhysicalStorageBuffer64 GLSL450");
+        let source_of = |used: &str, set: &str| source(&format!("{head}%ulong = OpTypeInt 64 0\n%pp = OpTypePointer PhysicalStorageBuffer %uint\n%ptv = OpTypePointer StorageBuffer %v2uint\n%other = OpVariable %pb StorageBuffer
+%fn = OpTypeFunction %void\n%main = OpFunction %void None %fn\n%label = OpLabel\n%p = OpAccessChain %pu %buf %zero %one\n%i = OpLoad %uint %p\n%q = OpAccessChain %pu %buf %zero %i
+%q2 = OpAccessChain %pu %other %zero %i\nOpStore %q %one\nOpStore %q2 %one\n%ta = OpAccessChain %ptv %tab %zero %zero\n%pair = OpLoad %v2uint %ta\n%a = OpBitcast %ulong %pair\n%dst = OpConvertUToPtr %pp %a
+{used}\n%x = OpLoad %uint %q\nOpStore %q2 %x\nOpReturn\nOpFunctionEnd\n").replace("DescriptorSet 0", set));
+        let aliased = |used: &str, set: &str| {
+            let output = lower(&source_of(used, set)).unwrap(); validate(&output);
+            let m = rspirv::dr::load_bytes(&output).unwrap();
+            let binding = |n: &Operand| m.annotations.iter().find_map(|a| match a.operands.as_slice() { [v, Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)] if v == n => Some(*b), _ => None });
+            m.annotations.iter().filter(|a| a.operands.get(1) == Some(&Operand::Decoration(Decoration::Aliased))).filter_map(|a| binding(&a.operands[0])).collect::<Vec<_>>()
+        };
+        assert_eq!(aliased("OpStore %dst %one Aligned 4", "DescriptorSet 0"), [0]);
+        assert_eq!(aliased("OpStore %dst %one Aligned 4", "DescriptorSet 1"), [0], "a fragment's buffers all keep their descriptors");
+        assert!(aliased("", "DescriptorSet 0").is_empty(), "an address nobody uses");
+    }
+    #[test] fn a_buffer_whose_pointer_a_loop_brings_back_is_lowered() {
+        // %p is %buf at first and %other, at a loaded index, from the second round on
+        let input = source(&FIXTURE.replace("OpCapability Shader", "OpCapability Shader\nOpCapability VariablePointers").replace("\"main\" %buf", "\"main\" %buf %other")
+            .replace("%void = OpTypeVoid", "OpDecorate %other DescriptorSet 0\nOpDecorate %other Binding 1\n%void = OpTypeVoid\n%bool = OpTypeBool").replace("%fn = OpTypeFunction", "%other = OpVariable %pb StorageBuffer\n%fn = OpTypeFunction")
+            .replace("%x = OpLoad %uint %p\n%y = OpIAdd %uint %x %one\nOpStore %p %y\nOpReturn", "%n = OpLoad %uint %p\nOpBranch %head\n%head = OpLabel\n%i = OpPhi %uint %zero %label %k %cont\n%at = OpPhi %pu %p %label %next %cont
+%x = OpLoad %uint %at\n%y = OpIAdd %uint %x %one\nOpStore %at %y\n%next = OpAccessChain %pu %other %zero %n\n%k = OpIAdd %uint %i %one\n%go = OpULessThan %bool %k %n\nOpLoopMerge %end %cont None\nOpBranchConditional %go %cont %end
+%cont = OpLabel\nOpBranch %head\n%end = OpLabel\nOpReturn"));
+        validate(&input);
+        validate(&lower(&input).unwrap());
     }
 }

@@ -1,11 +1,18 @@
 use super::*;
 
 impl Emitter {
+    /// Byte offsets from a device address that can be negative are shifted as signed.
+    fn raw_bytes_are_signed(raw: &RawBufferOffset) -> bool {
+        raw.device_addr_base.is_some() && (!raw.dyn_terms.is_empty() || raw.const_off < 0)
+    }
+
     fn raw_index_const_u32(raw: &RawBufferOffset, off: i64, unit: &str) -> Result<u32, String> {
-        if (0..=u32::MAX as i64).contains(&off) {
-            return Ok(off as u32);
-        }
-        if off < 0 && !raw.dyn_terms.is_empty() && off >= i32::MIN as i64 {
+        // Device word indices are sign-extended.
+        let signed = Self::raw_bytes_are_signed(raw) || (raw.device_addr_base.is_some() && unit == "word");
+        let max = if signed { i32::MAX as i64 } else { u32::MAX as i64 };
+        // A step back from a device address is exact. One before the start of a bound buffer wraps past its end, where
+        // robust access reads zero and drops the store.
+        if (0..=max).contains(&off) || (i32::MIN as i64..0).contains(&off) {
             return Ok(off as u32);
         }
         Err(format!(
@@ -125,13 +132,16 @@ impl Emitter {
         word_index: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(Word, StorageClass), String> {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            return Err("native emitter: word pointer requested for byte storage".into());
+        }
         let storage = self.raw_access_storage(raw)?;
         let ptr_ty = self.ptr_type_id(storage, &LlType::Int(32))?;
         if let Some(base_address) = raw.device_addr_base {
             let i64_ty = self.type_id(&LlType::Int(64))?;
             let index64 = self.fresh();
             instructions.push(Self::inst(
-                Op::UConvert,
+                Op::SConvert, // the index may step back
                 Some(i64_ty),
                 Some(index64),
                 vec![Operand::IdRef(word_index)],
@@ -158,6 +168,7 @@ impl Emitter {
                 Some(ptr),
                 vec![Operand::IdRef(address)],
             ));
+            self.used_device_address = true;
             return Ok((ptr, storage));
         }
         let root_id = self.raw_root_value_id(raw)?;
@@ -291,14 +302,7 @@ impl Emitter {
         }
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
         let uint_ty = self.type_id(&LlType::Int(32))?;
-        let word_index = self.fresh();
-        let word_divisor = self.const_uint(4)?;
-        instructions.push(Self::inst(
-            Op::UDiv,
-            Some(uint_ty),
-            Some(word_index),
-            vec![Operand::IdRef(byte_index), Operand::IdRef(word_divisor)],
-        ));
+        let word_index = self.emit_raw_word_from_bytes(raw, byte_index, instructions)?;
         let word = self.emit_raw_word_load_at_index(raw, word_index, instructions)?;
         let masked = self.fresh();
         let lane_mask = self.const_uint(3)?;
@@ -449,8 +453,7 @@ impl Emitter {
     ) -> Result<Word, String> {
         let off = raw.const_off + extra_byte as i64;
         let const_word = off.div_euclid(4);
-        let mut acc = self.const_uint(Self::raw_index_const_u32(raw, const_word, "word")?)?;
-        let uint_ty = self.type_id(&LlType::Int(32))?;
+        let mut combine_bytes = false;
         for (index, stride) in &raw.dyn_terms {
             if *stride < 0 {
                 return Err(format!(
@@ -462,6 +465,24 @@ impl Emitter {
                     "native emitter: raw dynamic byte stride {stride} is not word-aligned"
                 ));
             }
+            if stride % 4 != 0
+                && !matches!(&index.value, LlValue::Local(name)
+                    if self.zext_values.contains(name) || self.index_bounds.contains_key(name))
+            {
+                combine_bytes = true;
+            }
+        }
+        // Unsigned division discards the carry that cancels a backwards byte step.
+        if combine_bytes
+            && raw.device_addr_base.is_none()
+            && (const_word != 0 || raw.dyn_terms.len() > 1)
+        {
+            let bytes = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
+            return self.emit_raw_word_from_bytes(raw, bytes, instructions);
+        }
+        let mut acc = self.const_uint(Self::raw_index_const_u32(raw, const_word, "word")?)?;
+        let uint_ty = self.type_id(&LlType::Int(32))?;
+        for (index, stride) in &raw.dyn_terms {
             let mut term = self.raw_index_u32(index, instructions)?;
             if stride % 4 == 0 {
                 let words = stride / 4;
@@ -488,15 +509,7 @@ impl Emitter {
                     ));
                     term = mul;
                 }
-                let div = self.fresh();
-                let divisor = self.const_uint(4)?;
-                instructions.push(Self::inst(
-                    Op::UDiv,
-                    Some(uint_ty),
-                    Some(div),
-                    vec![Operand::IdRef(term), Operand::IdRef(divisor)],
-                ));
-                term = div;
+                term = self.emit_raw_word_from_bytes(raw, term, instructions)?;
             }
             let sum = self.fresh();
             instructions.push(Self::inst(
@@ -524,14 +537,27 @@ impl Emitter {
             return Err("native emitter: raw word access is not word-aligned".into());
         }
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
-        let uint_ty = self.type_id(&LlType::Int(32))?;
+        self.emit_raw_word_from_bytes(raw, byte_index, instructions)
+    }
+
+    pub(super) fn emit_raw_word_from_bytes(
+        &mut self,
+        raw: &RawBufferOffset,
+        byte_index: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Word, String> {
+        // Floor negative offsets so the low two bits still select the lane in that word.
+        let (op, amount) = if Self::raw_bytes_are_signed(raw) {
+            (Op::ShiftRightArithmetic, 2)
+        } else {
+            (Op::UDiv, 4)
+        };
         let word_index = self.fresh();
-        let divisor = self.const_uint(4)?;
         instructions.push(Self::inst(
-            Op::UDiv,
-            Some(uint_ty),
+            op,
+            Some(self.type_id(&LlType::Int(32))?),
             Some(word_index),
-            vec![Operand::IdRef(byte_index), Operand::IdRef(divisor)],
+            vec![Operand::IdRef(byte_index), Operand::IdRef(self.const_uint(amount)?)],
         ));
         Ok(word_index)
     }
@@ -542,7 +568,77 @@ impl Emitter {
         extra_byte: u64,
         access_align: Option<u64>,
     ) -> bool {
+        // AIR claims the type's alignment, but Apple GPUs only need that of the element, so an offset known to be
+        // off a word boundary is off it whatever the access claims.
         self.raw_offset_aligned_to(raw, extra_byte, 4)
-            || (access_align.unwrap_or(1) >= 4 && extra_byte.is_multiple_of(4))
+            || (access_align.unwrap_or(1) >= 4
+                && extra_byte.is_multiple_of(4)
+                && (raw.const_off % 4 == 0
+                    || !raw.dyn_terms.iter().all(|(index, stride)| self.raw_dynamic_term_word_aligned(index, *stride))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bda_negative_byte_offset_floors_to_signed_word() {
+        let ir = LlModule::parse("define void @k() {\nentry:\n  ret void\n}\n").unwrap();
+        let mut e = Emitter::new(ir);
+        let mut raw = RawBufferOffset::root("%p".into(), 1);
+        raw.device_addr_base = Some(e.const_signed_int(64, 4096).unwrap());
+        raw.const_off = -4;
+        let three = e.const_uint(3).unwrap();
+        let index = TypedValue { ty: LlType::Int(32), value: LlValue::Int(3) };
+        raw.dyn_terms.push((index, 1));
+
+        let mut insts = Vec::new();
+        e.emit_raw_byte_store_from_u32(three, &raw, 0, &mut insts).unwrap();
+        e.emit_raw_subword_target(&raw, 0, 1, &mut insts).unwrap();
+        e.emit_raw_u16_from_unaligned_bytes(&raw, 0, &mut insts).unwrap();
+        e.emit_raw_word_index_for_access(&raw, 0, Some(4), &mut insts).unwrap();
+        let two = e.const_uint(2).unwrap();
+        let shifts = insts.iter().filter(|i| {
+            i.class.opcode == Op::ShiftRightArithmetic && i.operands[1] == Operand::IdRef(two)
+        });
+        assert_eq!(shifts.count(), 4);
+
+        raw.const_off = 1 << 31;
+        assert!(e.emit_raw_byte_index(&raw, 0, &mut insts).is_err());
+    }
+
+    #[test]
+    fn claimed_alignment_does_not_hide_a_known_misaligned_offset() {
+        let ir = LlModule::parse("define void @k() {\nentry:\n  ret void\n}\n").unwrap();
+        let e = Emitter::new(ir);
+        let mut raw = RawBufferOffset::root("%p".into(), 1);
+        raw.dyn_terms.push((TypedValue { ty: LlType::Int(32), value: LlValue::Local("%i".into()) }, 8));
+        for (const_off, word_indexed) in [(0, true), (8, true), (2, false), (-2, false), (5, false)] {
+            raw.const_off = const_off;
+            assert_eq!(e.raw_word_access_can_use_word_index(&raw, 0, Some(8)), word_indexed, "offset {const_off}");
+        }
+        // An unknown term may make up the difference, so the access is trusted.
+        raw.dyn_terms.push((TypedValue { ty: LlType::Int(32), value: LlValue::Local("%j".into()) }, 2));
+        assert!(e.raw_word_access_can_use_word_index(&raw, 0, Some(8)));
+    }
+
+    #[test]
+    fn bda_aligned_negative_byte_term_preserves_sign() {
+        let ir = LlModule::parse("define void @k() {\nentry:\n  ret void\n}\n").unwrap();
+        let mut e = Emitter::new(ir);
+        let mut raw = RawBufferOffset::root("%p".into(), 1);
+        raw.device_addr_base = Some(e.const_signed_int(64, 4096).unwrap());
+        let index = TypedValue { ty: LlType::Int(32), value: LlValue::SignedInt(-12) };
+        raw.dyn_terms.push((index, 1));
+        let mut insts = Vec::new();
+        e.emit_raw_word_index(&raw, 0, &mut insts).unwrap();
+        assert_eq!(insts[0].class.opcode, Op::ShiftRightArithmetic);
+        assert_eq!(insts[0].operands[1], Operand::IdRef(e.const_uint(2).unwrap()));
+
+        for word in [i64::from(i32::MIN) - 1, i64::from(i32::MAX) + 1] {
+            raw.const_off = word * 4;
+            assert!(e.emit_raw_word_index(&raw, 0, &mut insts).is_err());
+        }
     }
 }

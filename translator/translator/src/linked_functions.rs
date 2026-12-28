@@ -1,4 +1,5 @@
 use crate::fxhash::{HashMap, HashSet};
+use crate::native::{matching_paren, split_top_level, split_top_level_whitespace};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkedFunctionLinkage {
@@ -13,11 +14,7 @@ pub struct LinkedFunctionReference {
     pub module_ll: String,
 }
 
-// A table a kernel reads through a parameter of its own names that parameter. Apple's shader converter does
-// not give the table a parameter: it puts it inside the dispatch-rays argument struct, so the only thing that
-// identifies it is the value that reaches the lookup intrinsic. Such a table carries TABLE_FROM_BODY, and
-// validate_linkage() refuses more than one of them, because without a parameter there is nothing to tell two
-// of them apart.
+// Runtime tables share one set of function IDs. A lookup's first operand supplies its storage.
 pub const TABLE_FROM_BODY: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +31,7 @@ impl LinkedFunctionTable {
     /// How a message names this table.
     fn label(&self) -> String {
         if self.from_body() {
-            "loaded from the kernel's own storage".to_string()
+            "read from shader storage".to_string()
         } else {
             format!("parameter {}", self.parameter_index)
         }
@@ -123,14 +120,14 @@ struct LinkedFlow<'a> {
     table_values: HashMap<(String, String), &'a LinkedFunctionTable>,
 }
 
+const RUNTIME_LOOKUP: &str = "@air.get_function_pointer_visible_function_table(";
+const RUNTIME_NULL: &str = "@air.is_null_visible_function_table(";
+const RUNTIME_SIZE: &str = "@air.get_size_visible_function_table(";
+const VISIBLE_READS: [&str; 3] = [RUNTIME_LOOKUP, RUNTIME_NULL, RUNTIME_SIZE];
+
 /// Every (function, value) pair where a value is handed to a visible function-table intrinsic. That is what
 /// identifies a table the kernel loaded rather than received: the intrinsics are the only thing that reads one.
 fn visible_table_values(ll: &str) -> Vec<(String, String)> {
-    const READS: [&str; 3] = [
-        "@air.get_function_pointer_visible_function_table(",
-        "@air.get_size_visible_function_table(",
-        "@air.is_null_visible_function_table(",
-    ];
     let mut out = Vec::new();
     let mut current = None::<String>;
     for line in ll.lines() {
@@ -144,7 +141,7 @@ fn visible_table_values(ll: &str) -> Vec<(String, String)> {
             continue;
         }
         let Some(function) = current.as_deref() else { continue };
-        if !READS.iter().any(|r| trimmed.contains(r)) {
+        if !VISIBLE_READS.iter().any(|r| trimmed.contains(r)) {
             continue;
         }
         if let Ok(arguments) = call_arguments(trimmed) {
@@ -547,7 +544,24 @@ pub fn specialize_visible_function_references(
     entry_ll: &str,
     linkage: &LinkedFunctionLinkage,
 ) -> Result<String, String> {
+    specialize_visible_function_references_cow(entry_ll, linkage).map(std::borrow::Cow::into_owned)
+}
+
+pub fn specialize_visible_function_references_cow<'a>(
+    entry_ll: &'a str,
+    linkage: &LinkedFunctionLinkage,
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    use std::borrow::Cow;
     validate_linkage(linkage)?;
+    // The stub writer also normalizes CRLF and terminates a final partial line.
+    if (entry_ll.is_empty() || entry_ll.ends_with('\n'))
+        && !entry_ll.split_inclusive('\n').any(|line| {
+            line.ends_with("\r\n") || line.contains("air.visible_function_reference")
+                || line.starts_with("@air.dyld_flat_table")
+        })
+    {
+        return Ok(Cow::Borrowed(entry_ll));
+    }
     let authored = linkage
         .visible_references
         .iter()
@@ -574,16 +588,17 @@ pub fn specialize_visible_function_references(
         .into_iter()
         .map(llvm_global)
         .collect::<Result<HashSet<_>, _>>()?;
-    Ok(crate::native::inline_direct_function_pointer_consumers(
-        &output,
-        &direct_functions,
-    ))
+    if !direct_functions.is_empty() {
+        output = crate::native::inline_direct_function_pointer_consumers(&output, &direct_functions);
+    }
+    Ok(Cow::Owned(output))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AirVisibleFunctionReference {
+struct AirVisibleFunctionReference<'a> {
     stub_global: String,
     symbol: String,
+    declaration: Option<&'a str>,
 }
 
 pub fn visible_function_reference_symbols(module: &str) -> Result<Vec<String>, String> {
@@ -602,18 +617,30 @@ fn rewrite_visible_reference_stubs<'a>(
     pending: &mut Vec<&'a LinkedFunctionReference>,
 ) -> Result<String, String> {
     let references = air_visible_function_references(module)?;
-    let mut replacements = Vec::new();
+    let mut replacements = HashMap::default();
     for reference in references {
-        let Some(dependency) = authored.get(reference.symbol.as_str()) else {
-            replacements.push((
+        let exact = reference.stub_global[1..].trim_matches('"');
+        let dependency = reference.declaration
+            .and_then(|_| authored.get(exact))
+            .or_else(|| authored.get(reference.symbol.as_str()));
+        let Some(dependency) = dependency else {
+            replacements.insert(
                 reference.stub_global,
                 llvm_global(&format!("{}{UNRESOLVED_VISIBLE_SUFFIX}", reference.symbol))?,
-            ));
+            );
             continue;
         };
+        let target = llvm_global(&dependency.symbol)?;
+        if let Some(declaration) = reference.declaration {
+            if signature_types(declaration, &reference.stub_global)?
+                != linked_function_type(&dependency.module_ll, &dependency.symbol)?
+            {
+                return Err(format!("linked function {target} does not match {declaration}"));
+            }
+        }
         used.insert(dependency.symbol.as_str());
         pending.push(dependency);
-        replacements.push((reference.stub_global, llvm_global(&reference.symbol)?));
+        replacements.insert(reference.stub_global, target);
     }
     let mut output = String::with_capacity(module.len());
     for line in module.lines() {
@@ -637,11 +664,19 @@ fn rewrite_visible_reference_stubs<'a>(
         {
             continue;
         }
-        let mut line = line.to_string();
-        for (stub, target) in &replacements {
-            line = line.replace(stub, target);
+        // every stub is an `@` name: most lines hold none, and searching each for each stub was most of this pass
+        if !replacements.is_empty() && line.contains('@') {
+            if line.trim_start().starts_with("declare ") {
+                if let Some((name, _)) = line.find('@').and_then(|at| global_token(line, at)) {
+                    if replacements.get(name).is_some_and(|target| !target.ends_with(UNRESOLVED_VISIBLE_SUFFIX)) {
+                        continue;
+                    }
+                }
+            }
+            output.push_str(&rename_globals(line, &replacements));
+        } else {
+            output.push_str(line);
         }
-        output.push_str(&line);
         output.push('\n');
     }
     Ok(output)
@@ -649,7 +684,7 @@ fn rewrite_visible_reference_stubs<'a>(
 
 fn air_visible_function_references(
     module: &str,
-) -> Result<Vec<AirVisibleFunctionReference>, String> {
+) -> Result<Vec<AirVisibleFunctionReference<'_>>, String> {
     const MARKER: &str = "!\"air.visible_function_reference\", ptr ";
     let mut references = Vec::new();
     let mut stubs = HashMap::<String, String>::default();
@@ -684,7 +719,39 @@ fn air_visible_function_references(
         references.push(AirVisibleFunctionReference {
             stub_global,
             symbol,
+            declaration: None,
         });
+    }
+    if module.contains("@air.dyld_flat_table") {
+        let imports: HashSet<_> = module.lines()
+            .filter_map(crate::native::dyld_imports)
+            .flatten()
+            .collect();
+        for line in module.lines().map(str::trim_start).filter(|l| l.starts_with("declare ")) {
+            let Some((global, _)) = line.find('@').and_then(|at| global_token(line, at)) else {
+                continue;
+            };
+            if !imports.contains(global) || stubs.contains_key(global)
+                || global.ends_with(UNRESOLVED_VISIBLE_SUFFIX)
+            {
+                continue;
+            }
+            let name = global[1..].trim_matches('"');
+            if module_defines(module, name) || name.starts_with("llvm.") || name.starts_with("air.") {
+                continue;
+            }
+            // An unqualified C++ extern carries its byte-counted name, while [[visible]]
+            // exports the Metal name. Explicit AIR references above take precedence.
+            let symbol = name.strip_prefix("_Z").and_then(|s| {
+                let n = s.find(|c: char| !c.is_ascii_digit())?;
+                s[n..].get(..s[..n].parse::<usize>().ok()?)
+            }).unwrap_or(name);
+            references.push(AirVisibleFunctionReference {
+                stub_global: global.to_string(),
+                symbol: symbol.to_string(),
+                declaration: Some(line),
+            });
+        }
     }
     Ok(references)
 }
@@ -849,6 +916,7 @@ pub fn specialize_visible_function_tables(
     let mut linked_module_set = HashSet::<&str>::default();
     let mut dispatchers = Vec::<Dispatcher<'_>>::new();
     let mut dispatcher_names = HashMap::<String, String>::default();
+    let mut dispatcher_id = 0;
     let mut presence_counter = 0usize;
     let mut current_function = None::<String>;
     for line in entry_ll.lines() {
@@ -904,7 +972,7 @@ pub fn specialize_visible_function_tables(
         let mut table_query_replacement = None;
         if let Some((result, instruction)) = trimmed.split_once(" = ") {
             let result = result.trim();
-            if instruction.contains("@air.get_function_pointer_visible_function_table(") {
+            if instruction.contains(RUNTIME_LOOKUP) {
                 let arguments = call_arguments(instruction)?;
                 if arguments.len() < 2 {
                     return Err(format!(
@@ -922,7 +990,7 @@ pub fn specialize_visible_function_tables(
                         },
                     );
                 }
-            } else if instruction.contains("@air.get_size_visible_function_table(") {
+            } else if instruction.contains(RUNTIME_SIZE) {
                 let arguments = call_arguments(instruction)?;
                 if let Some(table) = arguments
                     .first()
@@ -931,7 +999,7 @@ pub fn specialize_visible_function_tables(
                     let size = table.size;
                     table_query_replacement = Some(format!("{result} = add i32 0, {size}"));
                 }
-            } else if instruction.contains("@air.is_null_visible_function_table(") {
+            } else if instruction.contains(RUNTIME_NULL) {
                 let arguments = call_arguments(instruction)?;
                 if arguments
                     .first()
@@ -1038,11 +1106,14 @@ pub fn specialize_visible_function_tables(
             let name = if let Some(name) = dispatcher_names.get(&key) {
                 name.clone()
             } else {
-                let name = format!(
-                    "metal2vulkan.linked.table.{}.dispatch.{}",
-                    pointer.table.tag(),
-                    dispatchers.len()
-                );
+                let tag = pointer.table.tag();
+                let name = loop {
+                    let name = format!("metal2vulkan.linked.table.{tag}.dispatch.{dispatcher_id}");
+                    dispatcher_id += 1;
+                    if !signatures.contains_key(&format!("@{name}")) {
+                        break name;
+                    }
+                };
                 dispatcher_names.insert(key, name.clone());
                 let mut entries = Vec::new();
                 for function in &pointer.table.entries {
@@ -1093,12 +1164,18 @@ pub fn specialize_visible_function_tables(
             &dispatcher.argument_types,
         )?);
     }
+    let mut output = drop_dead_table_lookups(&output);
+    if linkage.visible_tables.iter().any(LinkedFunctionTable::from_body)
+        && has_runtime_lookup(&output)
+    {
+        return Err("could not link a visible function-table lookup: unsupported use of its function pointer".into());
+    }
     for module in linked_modules {
         output.push('\n');
         let resolved = specialize_visible_function_references(module, linkage)?;
         append_dependency_module(&mut output, &resolved);
     }
-    Ok(drop_dead_table_lookups(&output))
+    Ok(output)
 }
 
 /// Whether this line mentions an SSA value, as a whole name rather than as the prefix of a longer one:
@@ -1122,7 +1199,6 @@ fn mentions_value(line: &str, value: &str) -> bool {
 /// lookup alone is not enough: the cast keeps it live. Only the lookup itself and pure casts DERIVED from it
 /// are ever removed, so nothing else in the body can be disturbed.
 fn drop_dead_table_lookups(module: &str) -> String {
-    const LOOKUP: &str = "@air.get_function_pointer_visible_function_table(";
     const CASTS: [&str; 5] = [
         "bitcast ",
         "addrspacecast ",
@@ -1131,7 +1207,7 @@ fn drop_dead_table_lookups(module: &str) -> String {
         "inttoptr ",
     ];
     const DROPPED: &str = "\u{0}dead";
-    if !module.contains(LOOKUP) {
+    if !module.contains(RUNTIME_LOOKUP) {
         return module.to_string();
     }
     let mut lines: Vec<String> = module.lines().map(str::to_string).collect();
@@ -1154,7 +1230,7 @@ fn drop_dead_table_lookups(module: &str) -> String {
                     if !result.starts_with('%') || derived.contains(&result) {
                         continue;
                     }
-                    let is_lookup = pass == 0 && instruction.contains(LOOKUP);
+                    let is_lookup = pass == 0 && instruction.contains(RUNTIME_LOOKUP);
                     let is_cast = pass == 1
                         && CASTS.iter().any(|c| instruction.starts_with(c))
                         && derived.iter().any(|d| mentions_value(instruction, d));
@@ -1361,7 +1437,7 @@ fn replace_named_type(text: &str, from: &str, to: &str) -> String {
 /// has one namespace for them, so the emitter resolved every use to whichever definition it saw last and
 /// indexed the wrong fields - a GEP into member 1 of a type that, under that name, had one member. Identical
 /// definitions are left alone: those are the same type arriving twice, which costs nothing.
-pub(crate) fn disambiguate_named_types(output: &str, module: &str) -> String {
+fn disambiguate_named_types(output: &str, module: &str) -> String {
     let have = named_type_definitions(output);
     let mine = named_type_definitions(module);
     if have.is_empty() || mine.is_empty() {
@@ -1404,8 +1480,103 @@ pub(crate) fn disambiguate_named_types(output: &str, module: &str) -> String {
     text
 }
 
+/// The end of the global name that starts at `text[at] == '@'`, quotes included.
+fn global_name_end(text: &str, at: usize) -> usize {
+    let rest = &text[at + 1..];
+    let len = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.find('"').map_or(rest.len(), |end| end + 2),
+        None => rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-')))
+            .unwrap_or(rest.len()),
+    };
+    at + 1 + len
+}
+
+/// Every global a module defines or declares: its name (with the `@`), whether it is local to the module, and its text.
+fn module_globals(text: &str) -> Vec<(&str, bool, &str)> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < text.len() {
+        let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
+        let line = &text[at..end];
+        let trimmed = line.trim_start();
+        let function = trimmed.starts_with("define ");
+        let mut stop = end;
+        if function || trimmed.starts_with("declare ") || trimmed.starts_with('@') {
+            if let Some(name_at) = line.find('@') {
+                let name_end = global_name_end(line, name_at);
+                let linkage = if function { &line[..name_at] } else { line[name_end..].split('"').next().unwrap_or("") };
+                let local = linkage.contains(" internal ") || linkage.contains(" private ");
+                if function && !trimmed.trim_end().ends_with('}') {
+                    stop = text[end..].find("\n}").map_or(text.len(), |n| end + n + 2);
+                }
+                out.push((&line[name_at..name_end], local, &text[at..stop]));
+            }
+        }
+        at = text[stop..].find('\n').map_or(text.len(), |n| stop + n + 1);
+    }
+    out
+}
+
+/// `text` with every global in `renames` replaced, whole names only.
+fn rename_globals(text: &str, renames: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    while let Some(found) = text[at..].find('@') {
+        let start = at + found;
+        let end = global_name_end(text, start);
+        out.push_str(&text[at..start]);
+        out.push_str(renames.get(&text[start..end]).map_or(&text[start..end], String::as_str));
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Renames a dependency module's own (internal or private) globals that clash with a global already in the module being
+/// built, as a linker does. Two shaders from one source file both carry `@_ZL1A`, the variable a `constant` is copied
+/// into by a static initializer; under one name every function read the value of whichever initializer ran last.
+/// A clash that cannot matter keeps its name: the same function or defined constant, using nothing that was renamed. So
+/// does a function constant's initializer: one index has one value in the linked module.
+fn disambiguate_locals(output: &str, module: &str) -> String {
+    let have: HashMap<&str, &str> = module_globals(output).into_iter().map(|(name, _, text)| (name, text)).collect();
+    let clashes: Vec<(&str, &str, bool)> = module_globals(module)
+        .into_iter()
+        .filter(|(name, local, _)| *local && !name.contains(".MTL_FC_INIT_"))
+        .filter_map(|(name, _, text)| {
+            let other = have.get(name)?;
+            let fixed = text.trim_start().starts_with("define ") || (text.contains(" constant ") && !text.contains(" undef"));
+            Some((name, text, fixed && *other == text))
+        })
+        .collect();
+    let mut renames: HashMap<String, String> = HashMap::default();
+    loop {
+        let before = renames.len();
+        for (name, text, same) in &clashes {
+            if renames.contains_key(*name) || (*same && rename_globals(text, &renames) == *text) {
+                continue;
+            }
+            let (stem, quote) = name.strip_suffix('"').map_or((*name, ""), |stem| (stem, "\""));
+            let fresh = (0usize..)
+                .map(|k| format!("{stem}.linked{k}{quote}"))
+                .find(|candidate| !output.contains(candidate.as_str()) && !module.contains(candidate.as_str()))
+                .expect("a free name exists");
+            renames.insert(name.to_string(), fresh);
+        }
+        if renames.len() == before {
+            break;
+        }
+    }
+    if renames.is_empty() { module.to_string() } else { rename_globals(module, &renames) }
+}
+
+/// A dependency module with the names that would clash with the module being built made its own.
+pub(crate) fn disambiguate_module(output: &str, module: &str) -> String {
+    disambiguate_locals(output, &disambiguate_named_types(output, module))
+}
+
 fn append_dependency_module(output: &mut String, module: &str) {
-    let module = &disambiguate_named_types(output, module);
+    let module = &disambiguate_module(output, module);
     if DEDUPE_DEPENDENCIES.with(|d| d.get()) {
         return append_dependency_module_dedupe(output, module);
     }
@@ -1426,6 +1597,8 @@ fn append_dependency_module(output: &mut String, module: &str) {
 }
 
 fn append_dependency_module_dedupe(output: &mut String, module: &str) {
+    // A previous dependency may have declared this symbol without defining it.
+    let defined: HashSet<_> = output.lines().filter_map(definition_global).collect();
     let already: HashSet<String> = output
         .lines()
         .filter_map(|l| {
@@ -1460,7 +1633,7 @@ fn append_dependency_module_dedupe(output: &mut String, module: &str) {
                 .find('@')
                 .map(|at| trimmed[at..].split('(').next().unwrap_or("").to_string())
                 .unwrap_or_default();
-            if already.contains(&global) {
+            if defined.contains(&global) || (trimmed.starts_with("declare ") && already.contains(&global)) {
                 skipping = trimmed.starts_with("define ") && !trimmed.ends_with('}');
                 continue;
             }
@@ -1500,23 +1673,12 @@ pub fn link_extern_definitions(entry_ll: &str, modules: &[String]) -> Result<Str
         Some(rest[..end].trim_matches('"').to_string())
     }
     fn user(s: &str) -> bool {
-        !s.starts_with("air.") && !s.starts_with("llvm.")
+        // a visible function reference is the linked functions' business, not a dynamic library's
+        !s.starts_with("air.") && !s.starts_with("llvm.") && !s.ends_with(".MTL_VISIBLE_FN_REF")
     }
     fn defined(ll: &str) -> HashSet<String> {
         ll.lines()
             .filter(|l| l.trim_start().starts_with("define "))
-            .filter_map(sym)
-            .collect()
-    }
-    fn local_defined(ll: &str) -> HashSet<String> {
-        ll.lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                t.starts_with("define ") && {
-                    let head = &t[..t.find('@').unwrap_or(0)];
-                    head.contains(" internal ") || head.contains(" private ")
-                }
-            })
             .filter_map(sym)
             .collect()
     }
@@ -1548,16 +1710,6 @@ pub fn link_extern_definitions(entry_ll: &str, modules: &[String]) -> Result<Str
                 continue;
             }
             let module = &modules[k];
-            let clash: Vec<String> = local_defined(module)
-                .intersection(&defined(&out))
-                .cloned()
-                .collect();
-            if !clash.is_empty() {
-                return Err(format!(
-                    "dynamic library module {k} and the caller both define local {}",
-                    clash.join(", ")
-                ));
-            }
             let mdef = defined(module);
             out = out
                 .lines()
@@ -1567,7 +1719,7 @@ pub fn link_extern_definitions(entry_ll: &str, modules: &[String]) -> Result<Str
                 })
                 .map(|l| format!("{l}\n"))
                 .collect();
-            let module = disambiguate_named_types(&out, module);
+            let module = disambiguate_module(&out, module);
             append_dependency_module_dedupe(&mut out, &module);
             progressed = true;
         }
@@ -1674,7 +1826,7 @@ pub fn strip_dyld_tables(ll: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod extern_link_tests {
-    use super::link_extern_definitions;
+    use super::{append_dependency_module, link_extern_definitions};
     const K: &str = "define void @k(float addrspace(1)* %0) #0 {\n  %2 = call float @_Z1ff(float 1.0)\n  ret void\n}\ndeclare float @_Z1ff(float) #1\ndeclare float @air.convert.f.f32.u.i32(i32) #2\n";
     const F: &str =
         "define float @_Z1ff(float %0) #0 {\n  %2 = fmul fast float %0, 3.0\n  ret float %2\n}\n";
@@ -1696,6 +1848,13 @@ mod extern_link_tests {
     fn an_extern_no_dylib_defines_is_refused_by_name() {
         let e = link_extern_definitions(K, &[H.to_string()]).expect_err("must refuse");
         assert!(e.contains("_Z1ff"), "{e}");
+    }
+
+    #[test]
+    fn a_visible_function_reference_is_not_a_dylib_extern() {
+        let k = format!("{K}declare float @v.MTL_VISIBLE_FN_REF(float)\n");
+        let out = link_extern_definitions(&k, &[F.to_string()]).expect("links");
+        assert!(out.contains("declare float @v.MTL_VISIBLE_FN_REF(float)"), "{out}");
     }
 
     #[test]
@@ -1737,11 +1896,26 @@ mod extern_link_tests {
     }
 
     #[test]
-    fn two_different_local_helpers_with_one_name_are_refused() {
+    fn two_different_local_helpers_with_one_name_both_survive() {
         let k = format!("{K}define internal float @_ZL1hf(float %0) #0 {{\n  ret float 1.0\n}}\n");
         let f = "define float @_Z1ff(float %0) #0 {\n  %2 = call float @_ZL1hf(float %0)\n  ret float %2\n}\ndefine internal float @_ZL1hf(float %0) #0 {\n  ret float 2.0\n}\n";
-        let e = link_extern_definitions(&k, &[f.to_string()]).expect_err("must refuse");
-        assert!(e.contains("_ZL1hf"), "{e}");
+        let out = link_extern_definitions(&k, &[f.to_string()]).expect("links");
+        assert!(out.contains("define internal float @_ZL1hf(float %0) #0 {\n  ret float 1.0"), "{out}");
+        assert!(out.contains("define internal float @_ZL1hf.linked0(float %0) #0 {\n  ret float 2.0"), "{out}");
+        assert!(out.contains("%2 = call float @_ZL1hf.linked0(float %0)"), "{out}");
+    }
+
+    #[test]
+    fn each_linked_function_keeps_its_own_static_constant() {
+        let module = |f: &str, index: u32| format!("@_ZL1A = internal addrspace(2) global i32 undef, align 4\n@_Z1A.MTL_FC_INIT_{index}_i = internal addrspace(2) externally_initialized constant i32 undef\n@same = private constant i32 4\ndefine internal void @init() section \"air.static_init\" {{\n  %1 = load i32, ptr addrspace(2) @_Z1A.MTL_FC_INIT_{index}_i\n  store i32 %1, ptr addrspace(2) @_ZL1A\n  ret void\n}}\ndefine internal i32 @pure(i32 %x) {{\n  ret i32 %x\n}}\ndefine i32 @{f}() {{\n  %1 = load i32, ptr addrspace(2) @_ZL1A\n  ret i32 %1\n}}\n");
+        let mut out = module("k", 0);
+        append_dependency_module(&mut out, &module("g", 1));
+        append_dependency_module(&mut out, &module("h", 2));
+        for (n, suffix) in [(0, ""), (1, ".linked0"), (2, ".linked1")] {
+            assert!(out.contains(&format!("@init{suffix}() section \"air.static_init\" {{\n  %1 = load i32, ptr addrspace(2) @_Z1A.MTL_FC_INIT_{n}_i\n  store i32 %1, ptr addrspace(2) @_ZL1A{suffix}\n")), "{out}");
+        }
+        assert!(out.contains("@h() {\n  %1 = load i32, ptr addrspace(2) @_ZL1A.linked1\n"), "{out}");
+        assert!(!out.contains("@pure.linked") && !out.contains("@same.linked"), "unchanged locals keep their names: {out}");
     }
 }
 
@@ -1963,6 +2137,11 @@ fn propagate_linked_flow<'a>(
                 let signature = signatures
                     .get(&global)
                     .ok_or_else(|| format!("missing parsed signature for {global}"))?;
+                for ((function, value), table) in &flow.table_values {
+                    if function == &global {
+                        tables.insert(value.clone(), *table);
+                    }
+                }
                 for (ordinal, parameter) in signature.parameters.iter().enumerate() {
                     if let Some(table) = flow.table_parameters.get(&(global.clone(), ordinal)) {
                         tables.insert(parameter.clone(), *table);
@@ -1982,7 +2161,7 @@ fn propagate_linked_flow<'a>(
             };
             if let Some((result, instruction)) = trimmed.split_once(" = ") {
                 let result = result.trim();
-                if instruction.contains("@air.get_function_pointer_visible_function_table(") {
+                if instruction.contains(RUNTIME_LOOKUP) {
                     let arguments = call_arguments(instruction)?;
                     if let Some(table) = arguments
                         .first()
@@ -2186,16 +2365,13 @@ fn append_pointer_slot_call_arguments(
 }
 
 fn call_arguments(instruction: &str) -> Result<Vec<&str>, String> {
-    let open = instruction
-        .find('(')
-        .ok_or_else(|| format!("call has no argument list: {instruction}"))?;
-    let close = matching_paren(instruction, open)
-        .ok_or_else(|| format!("call has an unterminated argument list: {instruction}"))?;
-    Ok(split_top_level(&instruction[open + 1..close], ','))
+    named_call(instruction)
+        .map(|(_, _, _, arguments)| arguments)
+        .ok_or_else(|| format!("malformed function table call: {instruction}"))
 }
 
 fn value_operand(argument: &str) -> &str {
-    argument.split_whitespace().last().unwrap_or_default()
+    split_top_level_whitespace(argument).last().copied().unwrap_or_default()
 }
 
 fn integer_operand(argument: &str) -> Option<u32> {
@@ -2268,24 +2444,18 @@ fn indirect_call_shape(
 
 fn argument_type(argument: &str) -> Result<String, String> {
     let value = value_operand(argument);
-    let type_end = argument
-        .rfind(value)
-        .filter(|index| *index > 0)
-        .ok_or_else(|| format!("linked indirect-call argument has no typed value: {argument}"))?;
-    let ty = argument[..type_end].trim_end();
-    if ty.is_empty() {
-        return Err(format!(
-            "linked indirect-call argument has no type: {argument}"
-        ));
-    }
-    Ok(ty.to_string())
+    argument.strip_suffix(value)
+        .map(str::trim_end)
+        .filter(|ty| !ty.is_empty() && !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("linked indirect-call argument has no typed value: {argument}"))
 }
 
 fn linked_function_matches_call(
     function: &LinkedFunction,
     call: &IndirectCallShape,
 ) -> Result<bool, String> {
-    let (return_type, argument_types) = linked_function_type(function)?;
+    let (return_type, argument_types) = linked_function_type(&function.module_ll, &function.symbol)?;
     let call_return = crate::native::parse_llvm_type_prefix(&call.return_type)?;
     let call_arguments = call
         .argument_types
@@ -2296,12 +2466,13 @@ fn linked_function_matches_call(
 }
 
 fn linked_function_type(
-    function: &LinkedFunction,
+    module: &str,
+    symbol: &str,
 ) -> Result<(crate::native::ir::LlType, Vec<crate::native::ir::LlType>), String> {
-    let global = llvm_global(&function.symbol)?;
+    let global = llvm_global(symbol)?;
     let mut signature = String::new();
     let mut collecting = false;
-    for line in function.module_ll.lines() {
+    for line in module.lines() {
         let trimmed = line.trim_start();
         if !collecting && trimmed.starts_with("define ") && trimmed.contains(&format!("{global}("))
         {
@@ -2318,22 +2489,23 @@ fn linked_function_type(
     if signature.is_empty() {
         return Err(format!(
             "linked module does not define authored function {:?}",
-            function.symbol
+            symbol
         ));
     }
-    let at = signature
-        .find(&global)
-        .ok_or_else(|| format!("linked function {:?} has no global", function.symbol))?;
+    signature_types(&signature, &global)
+}
+
+fn signature_types(
+    signature: &str,
+    global: &str,
+) -> Result<(crate::native::ir::LlType, Vec<crate::native::ir::LlType>), String> {
+    let at = signature.find(global).ok_or_else(|| format!("missing {global} in signature"))?;
     let open = signature[at + global.len()..]
         .find('(')
         .map(|offset| offset + at + global.len())
-        .ok_or_else(|| format!("linked function {:?} has no parameters", function.symbol))?;
-    let close = matching_paren(&signature, open).ok_or_else(|| {
-        format!(
-            "linked function {:?} has unterminated parameters",
-            function.symbol
-        )
-    })?;
+        .ok_or_else(|| format!("linked function {global} has no parameters"))?;
+    let close = matching_paren(signature, open)
+        .ok_or_else(|| format!("linked function {global} has unterminated parameters"))?;
     let return_type = crate::native::parse_llvm_return_type(&signature[..at])?;
     let argument_types = if signature[open + 1..close].trim().is_empty() {
         Vec::new()
@@ -2442,7 +2614,11 @@ fn zero_of(return_type: &str) -> String {
 
 pub(crate) const UNRESOLVED_VISIBLE_SUFFIX: &str = ".MTL_UNRESOLVED_VISIBLE_FN";
 
-fn llvm_global(symbol: &str) -> Result<String, String> {
+pub(crate) fn no_function_for(symbol: &str) -> String {
+    format!("native emitter: visible function {symbol:?} is called on a live path but no linked function supplies it")
+}
+
+pub(crate) fn llvm_global(symbol: &str) -> Result<String, String> {
     if symbol.is_empty() || symbol.contains(['\n', '\r', '\0']) {
         return Err(format!("invalid linked LLVM function symbol {symbol:?}"));
     }
@@ -2468,45 +2644,200 @@ fn module_defines(module: &str, symbol: &str) -> bool {
     })
 }
 
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (relative, byte) in text.as_bytes()[open..].iter().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(open + relative);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut fields = Vec::new();
-    for (index, ch) in text.char_indices() {
-        match ch {
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' | '>' if depth > 0 => depth -= 1,
-            _ if ch == delimiter && depth == 0 => {
-                fields.push(text[start..index].trim());
-                start = index + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    fields.push(text[start..].trim());
-    fields
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{passes::Stage, specialize_runtime_table_module};
+
+    #[test]
+    fn runtime_tables_load_each_address_in_all_stages() {
+        let entry = r#"%Box = type { { [3 x ptr addrspace(1)] } }
+define void @run(ptr addrspace(1) %direct, ptr addrspace(2) %box, i32 %i) {
+entry:
+  %field = getelementptr %Box, ptr addrspace(2) %box, i32 0, i32 0, i32 0, i32 %i
+  %table = load ptr addrspace(1), ptr addrspace(2) %field, align 8
+  %fp = tail call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) nocapture readonly %table, i32 noundef %i)
+  %typed = bitcast ptr %fp to ptr
+  %x = call i32 %typed(i32 7)
+  %other = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %direct, i32 5)
+  %y = call i32 %other(i32 %x)
+  ret void
+}
+declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i32)
+!air.kernel = !{!0}
+!0 = !{ptr @run, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.visible_function_table", !"air.location_index", i32 4, i32 1, !"air.read", !"air.arg_type_name", !"visible_function_table"}
+!4 = !{i32 1, !"air.indirect_buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5}
+!5 = !{!"air.struct_type_info", !6, i32 0, i32 24, i32 0, !"Inner", !"inner", !"air.indirect_argument", i32 2}
+!6 = !{i32 0, i32 8, i32 3, !"visible_function_table", !"items", !"air.indirect_argument", !7}
+!7 = !{i32 9, !"air.visible_function_table", !"air.location_index", i32 0, i32 3, !"air.read", !"air.arg_type_name", !"array<visible_function_table, 3>", !"air.arg_name", !"items"}
+"#;
+        let candidates = [("f".into(), "define i32 @f(i32 %x) {\n  ret i32 %x\n}\n".into())];
+        for (stage, root) in [
+            (Stage::Kernel, "kernel"),
+            (Stage::Vertex, "vertex"),
+            (Stage::Fragment, "fragment"),
+        ] {
+            let ll = entry.replace("!air.kernel", &format!("!air.{root}"));
+            let out = specialize_runtime_table_module(&ll, stage, vec![], &candidates).unwrap();
+            assert!(out.contains("getelementptr inbounds i64, ptr addrspace(1) %table, i64 1"), "{out}");
+            assert!(out.contains("getelementptr inbounds i64, ptr addrspace(1) %direct, i64 1"), "{out}");
+            assert_eq!(out.matches("load i64, ptr addrspace(1)").count(), 2);
+            assert_eq!(out.matches("dispatch.0(i32 %m2v.vft.s").count(), 2);
+            assert_eq!(out.matches("!\"air.arg_type_name\", !\"ulong\"").count(), 2);
+            assert!(!out.contains("!\"air.visible_function_table\"") && !has_runtime_lookup(&out));
+        }
+        let out = specialize_runtime_table_module(entry, Stage::Kernel, vec![], &[]).unwrap();
+        assert!(has_runtime_lookup(&out) && !out.contains("!\"air.visible_function_table\""), "{out}");
+    }
+
+    #[test]
+    fn an_optional_table_without_linked_functions_needs_none() {
+        let entry = include_str!("native/tests/fixtures/optional_function_table.ll");
+        let linked = specialize_runtime_table_module(entry, Stage::Fragment, vec![], &[]).unwrap();
+        for (state, runs) in [(0u32, true), (1 << 15, false)] {
+            let value = [0, 0, state, 0].iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+            let ll = crate::specialize_air_function_constants(&linked, &[(0, value)]).unwrap();
+            let done = crate::translate_sanitized_native(&ll, Stage::Fragment, std::path::Path::new(""));
+            assert_eq!(done.is_ok(), runs, "{done:?}");
+        }
+    }
+
+    #[test]
+    fn runtime_device_members_dispatch_from_distinct_loads() {
+        let entry = r#"define void @run(ptr addrspace(1) %args) {
+  %a = load ptr addrspace(1), ptr addrspace(1) %args, align 8
+  %field = getelementptr ptr addrspace(1), ptr addrspace(1) %args, i32 1
+  %b = load ptr addrspace(1), ptr addrspace(1) %field, align 8
+  %p = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %a, i32 0)
+  %q = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %b, i32 0)
+  %x = call i32 %p(i32 3)
+  %y = call i32 %q(i32 %x)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @run, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1}
+"#;
+        let candidates = [("f".into(), "define i32 @f(i32 %n) {\n  ret i32 %n\n}\n".into())];
+        let out = specialize_runtime_table_module(entry, Stage::Kernel, vec![], &candidates).unwrap();
+        assert!(out.contains("getelementptr inbounds i64, ptr addrspace(1) %a, i64 1"));
+        assert!(out.contains("getelementptr inbounds i64, ptr addrspace(1) %b, i64 1"));
+        assert!(out.contains("dispatch.0(i32 %m2v.vft.s0, i32 3)"));
+        assert!(out.contains("dispatch.0(i32 %m2v.vft.s1, i32 %x)"));
+    }
+
+    #[test]
+    fn runtime_table_null_tests_compare_the_member_address() {
+        let entry = r#"define void @run(ptr addrspace(1) %args, ptr addrspace(1) %bound) {
+  %t = load ptr addrspace(1), ptr addrspace(1) %args, align 8
+  %a = call i1 @air.is_null_visible_function_table(ptr addrspace(1) nocapture readonly %t)
+  %b = call i1 @air.is_null_visible_function_table(ptr addrspace(1) %bound)
+  %n = tail call i32 @air.get_size_visible_function_table(ptr addrspace(1) %t)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @run, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.visible_function_table", !"air.location_index", i32 3, i32 1, !"air.read", !"air.arg_type_name", !"visible_function_table"}
+"#;
+        let out = specialize_runtime_table_module(entry, Stage::Kernel, vec![], &[]).unwrap();
+        assert!(out.contains("%m2v.vft.n0 = call i32 @m2v.vft.size(ptr addrspace(1) %t)\n  %a = icmp eq i32 %m2v.vft.n0, 0"), "{out}");
+        assert!(out.contains("%m2v.vft.n1 = call i32 @m2v.vft.size(ptr addrspace(1) %bound)\n  %b = icmp eq i32 %m2v.vft.n1, 0"), "{out}");
+        assert!(out.contains("%n = call i32 @m2v.vft.size(ptr addrspace(1) %t)"), "{out}");
+        assert_eq!(out.matches("define internal i32 @m2v.vft.size(").count(), 1);
+        assert!(!out.contains("air.get_size"), "{out}");
+    }
+
+    #[test]
+    fn runtime_dispatch_keeps_vector_literals_out_of_the_signature() {
+        let entry = r#"define void @run(ptr addrspace(1) %t, float %x, half %h) {
+  %p = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %t, i32 1)
+  %r = call fast float %p(<2 x float> noundef <float 1.500000e+00, float %x>, half noundef %h, <2 x i32> <i32 2, i32 4>)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @run, !1, !1}
+!1 = !{}
+"#;
+        let body = "define float @mix(<2 x float> %v, half %h, <2 x i32> %u) {\n  ret float 0.0\n}\n";
+        let out = specialize_runtime_table_module(entry, Stage::Kernel, vec![], &[("mix".into(), body.into())]).unwrap();
+        assert!(out.contains("<float 1.500000e+00, float %x>, half noundef %h"), "{out}");
+        assert!(out.contains("@mix(<2 x float> noundef %arg0, half noundef %arg1, <2 x i32> %arg2)"), "{out}");
+        let args = call_arguments(
+            "call void @f([1 x {i32, <2 x float>}] [{i32, <2 x float>} {i32 1, <2 x float> zeroinitializer}], ptr getelementptr ([2 x i8], ptr @buf, i32 0, i32 1))",
+        ).unwrap();
+        assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn runtime_direct_dependencies_do_not_get_slots() {
+        let entry = r#"define void @run(ptr addrspace(1) %box) {
+  %t = load ptr addrspace(1), ptr addrspace(1) %box, align 8
+  %p = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %t, i32 0)
+  %v = call i32 %p(i32 2)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @run, !1, !1}
+!1 = !{}
+"#;
+        let outer = r#"define i32 @caller(i32 %x) {
+  %v = call i32 @helper.MTL_VISIBLE_FN_REF(i32 %x)
+  ret i32 %v
+}
+declare i32 @helper.MTL_VISIBLE_FN_REF(i32)
+!air.visible_function_references = !{!0}
+!0 = !{!"air.visible_function_reference", ptr @helper.MTL_VISIBLE_FN_REF, !"helper"}
+"#;
+        let helper = LinkedFunctionReference {
+            symbol: "helper".into(),
+            module_ll: "define i32 @helper(i32 %x) {\n  ret i32 %x\n}\n".into(),
+        };
+        let candidates = [("caller".into(), outer.into())];
+        let out = specialize_runtime_table_module(entry, Stage::Kernel, vec![helper], &candidates).unwrap();
+        assert!(out.contains("define i32 @helper(") && out.contains("call i32 @helper("), "{out}");
+        assert!(!out.contains("case_2") && !out.contains("MTL_VISIBLE_FN_REF"));
+        let escape = entry.replace("%v = call i32 %p(i32 2)", "store ptr %p, ptr addrspace(1) %box");
+        let err = specialize_runtime_table_module(&escape, Stage::Kernel, vec![], &candidates).unwrap_err();
+        assert!(err.contains("could not link"), "{err}");
+    }
+
+    #[test]
+    fn runtime_table_recursion_is_refused_before_inlining() {
+        let entry = r#"define void @run(ptr addrspace(2) %args) {
+  %t = load ptr addrspace(1), ptr addrspace(2) %args, align 8
+  %p = call ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1) %t, i32 2)
+  call void %p(ptr addrspace(2) %args)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @run, !1, !1}
+!1 = !{}
+"#;
+        let body = entry.split("!air.kernel").next().unwrap().replace("@run", "@again");
+        let err = specialize_runtime_table_module(entry, Stage::Kernel, vec![], &[("again".into(), body)]).unwrap_err();
+        assert!(err.contains("recursion") && err.contains("not supported"), "{err}");
+    }
+
+    #[test]
+    fn unchanged_visible_references_still_normalize_lines() {
+        let link = LinkedFunctionLinkage::default();
+        let normalized = "a\nb\n";
+        assert!(matches!(
+            specialize_visible_function_references_cow(normalized, &link).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        for text in ["a\r\nb\n", "a\nb", "a\n!air.visible_function_references = !{}\nb\n"] {
+            assert_eq!(specialize_visible_function_references(text, &link).unwrap(), normalized);
+        }
+    }
 
     #[test]
     fn direct_visible_references_close_the_authored_dependency_graph() {
@@ -3278,24 +3609,44 @@ declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i
     }
 }
 
-pub fn rewrite_runtime_table_lookups(
-    entry_ll: &str,
-    entry_name: &str,
-    parameter_indices: &[u32],
-    from_body: bool,
-) -> Result<String, String> {
-    if parameter_indices.is_empty() && !from_body {
+pub(crate) fn has_runtime_lookup(ll: &str) -> bool {
+    ll.contains(RUNTIME_LOOKUP) && ll.lines().any(|line| {
+        let code = crate::native::strip_comment(line);
+        code.contains("call ") && code.contains(RUNTIME_LOOKUP)
+    })
+}
+
+pub(crate) fn has_visible_table_read(ll: &str) -> bool {
+    ll.contains("_visible_function_table(") && ll.lines().any(|line| {
+        let code = crate::native::strip_comment(line);
+        code.contains("call ") && VISIBLE_READS.iter().any(|name| code.contains(name))
+    })
+}
+
+// A table's buffer holds its slot count and then one function ID per slot. A null table has size 0: loading the
+// count there would fault the GPU.
+const RUNTIME_SIZE_HELPER: &str = "define internal i32 @m2v.vft.size(ptr addrspace(1) %t) {
+entry:
+  %null = icmp eq ptr addrspace(1) %t, null
+  br i1 %null, label %done, label %read
+read:
+  %n = load i64, ptr addrspace(1) %t, align 8
+  %low = trunc i64 %n to i32
+  br label %done
+done:
+  %size = phi i32 [ 0, %entry ], [ %low, %read ]
+  ret i32 %size
+}
+";
+
+pub fn rewrite_runtime_table_lookups(entry_ll: &str) -> Result<String, String> {
+    if !entry_ll.contains("visible_function_table") {
         return Ok(entry_ll.to_string());
     }
-    let mut probe: Vec<u32> = parameter_indices.to_vec();
-    if from_body {
-        probe.push(TABLE_FROM_BODY);
-    }
-    let traced = trace_visible_function_table_parameters(entry_ll, entry_name, &probe)?;
     let mut output = String::with_capacity(entry_ll.len() + 256);
-    let mut current = None::<String>;
+    let mut sized = false;
+    let mut current = None;
     let mut counter = 0usize;
-    let mut rewrote = 0usize;
     for line in entry_ll.lines() {
         let trimmed = line.trim_start();
         if let Some(global) = definition_global(trimmed) {
@@ -3303,85 +3654,106 @@ pub fn rewrite_runtime_table_lookups(
         } else if trimmed == "}" {
             current = None;
         }
-        let lookup = trimmed
-            .split_once(" = ")
-            .filter(|(_, i)| i.contains("@air.get_function_pointer_visible_function_table("));
-        if let (Some((result, instruction)), Some(function)) = (lookup, current.as_deref()) {
-            let arguments = call_arguments(instruction)?;
-            if arguments.len() < 2 {
-                return Err(format!(
-                    "runtime table lookup has {} arguments: {trimmed}",
-                    arguments.len()
-                ));
+        if trimmed.starts_with('!') && trimmed.contains("!\"air.visible_function_table\"") {
+            // the type name of an array member is `array<visible_function_table, N>`
+            const NAME: &str = "!\"air.arg_type_name\", !\"";
+            let (head, name) = line.split_once(NAME)
+                .ok_or_else(|| format!("runtime table metadata has an unexpected shape: {line}"))?;
+            let tail = &name[name.find('"').unwrap_or(name.len())..];
+            let head = head.replacen("!\"air.visible_function_table\"", "!\"air.buffer\"", 1);
+            let node = format!(
+                "{head}!\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 8, !\"air.arg_type_align_size\", i32 8, {NAME}ulong{tail}"
+            );
+            output.push_str(&node);
+            output.push('\n');
+            continue;
+        }
+        let code = crate::native::strip_comment(trimmed);
+        if current.is_none() || !(code.contains("call ") && VISIBLE_READS.iter().any(|r| code.contains(r))) {
+            output.push_str(line);
+            output.push('\n');
+            continue;
+        }
+        let (result, instruction) = code.split_once(" = ")
+            .ok_or_else(|| format!("runtime table call has no result: {trimmed}"))?;
+        let arguments = call_arguments(instruction)?;
+        let table = arguments.first().copied().unwrap_or_default();
+        let address = value_operand(table);
+        if !table.starts_with("ptr addrspace(1) ")
+            || !(address.starts_with(['%', '@']) || address == "null")
+        {
+            return Err(format!("unsupported runtime table address: {table}"));
+        }
+        let indent = &line[..line.len() - trimmed.len()];
+        if !instruction.contains(RUNTIME_LOOKUP) {
+            if arguments.len() != 1 {
+                return Err(format!("malformed runtime table query: {trimmed}"));
             }
-            let table_arg = arguments[0].trim();
-            let table_value = value_operand(table_arg);
-            let is_table = traced
-                .get(function)
-                .is_some_and(|values| values.contains(table_value));
-            if is_table {
-                let table_ty = table_arg[..table_arg.len() - table_value.len()].trim();
-                if !table_ty.starts_with("ptr") {
-                    return Err(format!(
-                        "runtime table operand is not an opaque pointer ({table_ty}): {trimmed}"
-                    ));
-                }
-                let slot = arguments[1].trim();
-                let k = counter;
+            sized = true;
+            let size = if instruction.contains(RUNTIME_NULL) {
+                let size = format!("%m2v.vft.n{counter}");
                 counter += 1;
-                let indent = &line[..line.len() - trimmed.len()];
-                output.push_str(&format!(
-                    "{indent}%m2v.vft.p{k} = getelementptr inbounds i64, {table_arg}, {slot}\n\
-                     {indent}%m2v.vft.id{k} = load i64, ptr addrspace(1) %m2v.vft.p{k}, align 8\n\
-                     {indent}%m2v.vft.s{k} = trunc i64 %m2v.vft.id{k} to i32\n"
-                ));
-                let open = instruction
-                    .find("@air.get_function_pointer_visible_function_table(")
-                    .unwrap();
-                let head = &instruction[..open];
-                output.push_str(&format!(
-                    "{indent}{} = {head}@air.get_function_pointer_visible_function_table({table_arg}, i32 %m2v.vft.s{k})\n",
-                    result.trim()
-                ));
-                rewrote += 1;
-                continue;
+                size
+            } else {
+                result.to_string()
+            };
+            output.push_str(&format!("{indent}{size} = call i32 @m2v.vft.size(ptr addrspace(1) {address})\n"));
+            // a directly bound table that was never set is the driver's empty buffer, not a null address
+            if instruction.contains(RUNTIME_NULL) {
+                output.push_str(&format!("{indent}{result} = icmp eq i32 {size}, 0\n"));
+            }
+            continue;
+        }
+        if arguments.len() != 2 || !arguments[1].starts_with("i32 ") || address == "null" {
+            return Err(format!("unsupported runtime table lookup: {trimmed}"));
+        }
+        let slot = value_operand(arguments[1]);
+        if !slot.starts_with('%') && slot.parse::<i32>().is_err() && slot.parse::<u32>().is_err() {
+            return Err(format!("unsupported runtime table slot: {}", arguments[1]));
+        }
+        let k = counter;
+        counter += 1;
+        output.push_str(&format!(
+            "{indent}%m2v.vft.h{k} = getelementptr inbounds i64, ptr addrspace(1) {address}, i64 1\n\
+             {indent}%m2v.vft.p{k} = getelementptr inbounds i64, ptr addrspace(1) %m2v.vft.h{k}, i32 {slot}\n\
+             {indent}%m2v.vft.id{k} = load i64, ptr addrspace(1) %m2v.vft.p{k}, align 8\n\
+             {indent}%m2v.vft.s{k} = trunc i64 %m2v.vft.id{k} to i32\n\
+             {indent}{result} = call ptr {RUNTIME_LOOKUP}ptr addrspace(1) {address}, i32 %m2v.vft.s{k})\n"
+        ));
+    }
+    if sized && !module_defines(entry_ll, "m2v.vft.size") {
+        output.push_str(RUNTIME_SIZE_HELPER);
+    }
+    Ok(output)
+}
+
+pub(crate) fn reject_runtime_recursion(ll: &str, entry_name: &str) -> Result<(), String> {
+    let entry = llvm_global(entry_name)?;
+    let mut calls = HashMap::default();
+    for (name, _, body) in module_globals(ll) {
+        if body.trim_start().starts_with("define ") {
+            let targets = body.lines()
+                .filter_map(|line| named_call(crate::native::strip_comment(line)).map(|call| call.0))
+                .collect::<Vec<_>>();
+            calls.insert(name, targets);
+        }
+    }
+    let mut pending = vec![(entry.as_str(), false)];
+    let mut active = HashSet::default();
+    let mut done = HashSet::default();
+    while let Some((name, leaving)) = pending.pop() {
+        if leaving {
+            active.remove(name);
+            done.insert(name);
+        } else if !done.contains(name) {
+            if !active.insert(name) {
+                return Err(format!("recursion through a visible function table is not supported ({name})"));
+            }
+            pending.push((name, true));
+            if let Some(targets) = calls.get(name) {
+                pending.extend(targets.iter().map(|&target| (target, false)));
             }
         }
-        output.push_str(line);
-        output.push('\n');
     }
-    if rewrote == 0 {
-        return Err(
-            "runtime visible function table: the entry declares a table but no lookup reads it"
-                .into(),
-        );
-    }
-    let mut result = String::with_capacity(output.len() + 256);
-    for line in output.lines() {
-        let mut l = line.to_string();
-        if l.trim_start().starts_with('!') && l.contains("!\"air.visible_function_table\"") {
-            let idx = l
-                .split("!{i32 ")
-                .nth(1)
-                .and_then(|r| r.split(',').next())
-                .and_then(|n| n.trim().parse::<u32>().ok());
-            if idx.is_some_and(|i| parameter_indices.contains(&i)) {
-                l = l.replacen("!\"air.visible_function_table\"", "!\"air.buffer\"", 1);
-                let tn = "!\"air.arg_type_name\", !\"visible_function_table\"";
-                if !l.contains(tn) {
-                    return Err(format!(
-                        "runtime table metadata has an unexpected shape: {line}"
-                    ));
-                }
-                l = l.replacen(
-                    tn,
-                    "!\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 8, !\"air.arg_type_align_size\", i32 8, !\"air.arg_type_name\", !\"ulong\"",
-                    1,
-                );
-            }
-        }
-        result.push_str(&l);
-        result.push('\n');
-    }
-    Ok(result)
+    Ok(())
 }

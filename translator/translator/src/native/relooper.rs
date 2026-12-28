@@ -2,7 +2,7 @@ use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
 use crate::spirv_module::{Block, Function, Instruction};
-use spirv::{Op, StorageClass, Word};
+use spirv::{ExecutionModel, Op, StorageClass, Word};
 
 pub(super) struct ReloopDecline {
     pub(super) function: Option<Word>,
@@ -11,11 +11,14 @@ pub(super) struct ReloopDecline {
 }
 
 pub(super) const TOO_MANY_BLOCKS: &str = "too-many-blocks";
+pub(super) const DIVIDES_CONVERGENT: &str =
+    "its control flow only fits a state machine, which would split the threads of a SIMD group or quad at a function they run together";
 
 pub(super) fn relooper_block_ceiling(max_blocks: usize) -> usize {
     effective_relooper_block_cap(max_blocks).saturating_mul(MAX_RELOOPER_GROUPS)
 }
 
+#[cfg(test)]
 pub(super) fn rewrite_to_relooper(module: &mut Module, max_blocks: usize) -> bool {
     rewrite_to_relooper_if(module, max_blocks, |_| true).0
 }
@@ -43,7 +46,12 @@ fn rewrite_to_relooper_if(
     let mut next_id = module.header.as_ref().map(|h| h.bound).unwrap_or(1);
     let mut tc = TypeCtx::new(module, &mut next_id);
 
-    let convergent = convergent_functions(module);
+    let convergent = convergent_functions(module, is_barrier);
+    let fragment = module.entry_points.iter().any(|entry| {
+        entry.operands.first() == Some(&Operand::ExecutionModel(ExecutionModel::Fragment))
+    });
+    let reads_neighbours = |instruction: &Instruction| reads_neighbours(instruction, fragment);
+    let neighbour_functions = convergent_functions(module, reads_neighbours);
     let mut changed = false;
     let mut declines = Vec::new();
     if crate::env_vars::reloop_why() {
@@ -55,7 +63,25 @@ fn rewrite_to_relooper_if(
         }
         let id = function.def.as_ref().and_then(|def| def.result_id);
         let blocks = function.blocks.len();
-        match rewrite_function(function, &mut tc, max_blocks, &convergent) {
+        let divides = {
+            let turns = dispatch_turns(&function.blocks);
+            // Threads parked at a barrier fall behind the others.
+            let parks = function
+                .blocks
+                .iter()
+                .skip(1)
+                .any(|block| block_is_convergent(block, &convergent, is_barrier));
+            function.blocks.iter().zip(turns).any(|(block, turn)| {
+                (turn.is_none() || parks && turn != Some(0))
+                    && block_is_convergent(block, &neighbour_functions, reads_neighbours)
+            })
+        };
+        let rewritten = if divides {
+            Err(DIVIDES_CONVERGENT)
+        } else {
+            rewrite_function(function, &mut tc, max_blocks, &convergent)
+        };
+        match rewritten {
             Ok(()) => changed = true,
             Err(reason) => declines.push(ReloopDecline {
                 function: id,
@@ -905,6 +931,46 @@ fn rewrite_function(
     }
     demote.extend(remat_scalar_demote);
 
+    let successors: Vec<Vec<usize>> = terms
+        .iter()
+        .map(|term| {
+            let mut targets: Vec<usize> = match term {
+                Term::Branch(target) => vec![label_index[target]],
+                Term::BranchCond(_, t, f) => vec![label_index[t], label_index[f]],
+                Term::Switch(_, default, cases) => std::iter::once(default)
+                    .chain(cases.iter().map(|(_, target)| target))
+                    .map(|target| label_index[target])
+                    .collect(),
+                _ => Vec::new(),
+            };
+            targets.sort_unstable();
+            targets.dedup();
+            targets
+        })
+        .collect();
+    // An incoming pointer is rebuilt where the phi is used. What it is computed from must still hold the value it had
+    // on the edge: true for what runs before the phi's block every time, not for what the loop of that block sets again.
+    let settled = |value: Word, at: usize| -> bool {
+        let mut pending = vec![value];
+        let mut seen: HashSet<Word> = HashSet::default();
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value) || dominates_all_cases(&value) {
+                continue;
+            }
+            if let Some(inst) = remat.get(&value) {
+                pending.extend(inst.operands.iter().filter_map(|operand| match operand {
+                    Operand::IdRef(id) => Some(*id),
+                    _ => None,
+                }));
+            } else if !def_block
+                .get(&value)
+                .is_some_and(|&block| strictly_dominates(&successors, block, at))
+            {
+                return false;
+            }
+        }
+        true
+    };
     let mut remat_phi: HashMap<Word, (Word, Vec<(Word, Word)>)> = HashMap::default();
     loop {
         let mut added = false;
@@ -920,6 +986,7 @@ fn rewrite_function(
                     && (dominates_all_cases(v)
                         || remat.contains_key(v)
                         || remat_phi.contains_key(v))
+                    && settled(*v, def_block[&pid])
             }) {
                 remat_phi.insert(pid, (*pty, incoming.clone()));
                 added = true;
@@ -1069,6 +1136,46 @@ fn rewrite_function(
         phi_tag.insert(pid, var);
     }
 
+    // A conditional branch writes the next value of a phi before it is known whether the phi's block is entered. When
+    // another block still reads the phi, the edges write a second variable and the block takes the value over.
+    let mut behind_condition: HashSet<usize> = HashSet::default();
+    for targets in successors.iter().filter(|targets| targets.len() > 1) {
+        behind_condition.extend(targets);
+    }
+    let mut read_outside: HashSet<Word> = HashSet::default();
+    for (bi, block) in function.blocks.iter().enumerate() {
+        for inst in &block.instructions {
+            for (at, operand) in inst.operands.iter().enumerate() {
+                let Operand::IdRef(id) = operand else { continue };
+                let reader = match (inst.class.opcode, inst.operands.get(at + 1)) {
+                    (Op::Phi, Some(Operand::IdRef(pred))) => label_index.get(pred).copied(),
+                    _ => Some(bi),
+                };
+                let rebuilt = inst.result_id.is_some_and(|result| remat.contains_key(&result));
+                if phis.contains_key(id) && (rebuilt || reader != def_block.get(id).copied()) {
+                    read_outside.insert(*id);
+                }
+            }
+        }
+    }
+    let mut edge_spill: HashMap<Word, Spill> = HashMap::default();
+    for v in &demote_order {
+        if phis.contains_key(v) && read_outside.contains(v) && behind_condition.contains(&def_block[v]) {
+            edge_spill.insert(*v, build_spill(tc, value_type[v], &mut spill_vars));
+        }
+    }
+    let mut edge_tag: HashMap<Word, Word> = HashMap::default();
+    for v in remat_phi_order.iter().filter(|v| behind_condition.contains(&def_block[*v])) {
+        let var = tc.fresh();
+        spill_vars.push(Instruction::new(
+            Op::Variable,
+            Some(ptr_i32),
+            Some(var),
+            vec![Operand::StorageClass(StorageClass::Function)],
+        ));
+        edge_tag.insert(*v, var);
+    }
+
     let state_var = tc.fresh();
     spill_vars.push(Instruction::new(
         Op::Variable,
@@ -1097,7 +1204,7 @@ fn rewrite_function(
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, block)| block_is_convergent(block, convergent))
+        .filter(|(_, block)| block_is_convergent(block, convergent, is_barrier))
         .map(|(index, _)| index)
         .collect();
     let park_consts: Vec<Word> = park_states.iter().map(|&index| case_const[index]).collect();
@@ -1132,6 +1239,8 @@ fn rewrite_function(
         remat_phi: &remat_phi,
         phi_tag: &phi_tag,
         remat_phi_invariant: &remat_phi_invariant,
+        edge_spill: &edge_spill,
+        edge_tag: &edge_tag,
     };
 
     let mut case_blocks: Vec<(usize, Block)> = Vec::with_capacity(function.blocks.len());
@@ -1149,6 +1258,18 @@ fn rewrite_function(
         let mut prelude: Vec<Instruction> = Vec::new();
         let mut local_load: HashMap<Word, Word> = HashMap::default();
         let mut local_remat: HashMap<Word, Word> = HashMap::default();
+        for phi in &block_phis[bi] {
+            if let Some(edge) = edge_spill.get(phi) {
+                let value = load_spill(tc, edge, &mut prelude);
+                store_spill(tc, &spill[phi], value, &mut prelude);
+                local_load.insert(*phi, value);
+            }
+            if let Some(&edge) = edge_tag.get(phi) {
+                let tag = tc.fresh();
+                prelude.push(Instruction::new(Op::Load, Some(i32_ty), Some(tag), vec![Operand::IdRef(edge)]));
+                prelude.push(store_state(phi_tag[phi], tag));
+            }
+        }
 
         let mut body: Vec<Instruction> = Vec::new();
         let n = block.instructions.len();
@@ -1799,21 +1920,94 @@ fn load_parked(
     parked.expect("a parking state machine has at least one barrier state")
 }
 
-fn block_is_convergent(block: &Block, convergent: &HashSet<Word>) -> bool {
-    block
-        .instructions
+/// The turn of the state machine in which a block runs, when that is the same for every thread that reaches it.
+fn dispatch_turns(blocks: &[Block]) -> Vec<Option<usize>> {
+    let index = blocks
         .iter()
-        .any(|instruction| match instruction.class.opcode {
-            Op::ControlBarrier => true,
-            Op::FunctionCall => matches!(
-                instruction.operands.first(),
-                Some(Operand::IdRef(callee)) if convergent.contains(callee)
-            ),
-            _ => false,
+        .enumerate()
+        .filter_map(|(at, block)| Some((block_label(block)?, at)))
+        .collect::<HashMap<_, _>>();
+    let successors = blocks
+        .iter()
+        .map(|block| {
+            block
+                .instructions
+                .last()
+                .into_iter()
+                .flat_map(|last| &last.operands)
+                .filter_map(|operand| match operand {
+                    Operand::IdRef(id) => index.get(id).copied(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         })
+        .collect::<Vec<_>>();
+    let mut waiting = vec![0usize; blocks.len()];
+    for &target in successors.iter().flatten() {
+        waiting[target] += 1;
+    }
+    let mut turns = vec![None; blocks.len()];
+    let mut agreed = vec![true; blocks.len()];
+    let mut ready = (0..blocks.len()).filter(|&at| waiting[at] == 0).collect::<Vec<_>>();
+    if waiting.first() == Some(&0) {
+        turns[0] = Some(0);
+    }
+    // A block of a cycle, or behind one, never becomes ready.
+    let mut settled = vec![false; blocks.len()];
+    while let Some(at) = ready.pop() {
+        settled[at] = true;
+        for &target in &successors[at] {
+            let turn = turns[at].map(|turn| turn + 1);
+            agreed[target] &= agreed[at] && (turns[target].is_none() || turns[target] == turn);
+            turns[target] = turn.or(turns[target]);
+            waiting[target] -= 1;
+            if waiting[target] == 0 {
+                ready.push(target);
+            }
+        }
+    }
+    (0..blocks.len())
+        .map(|at| turns[at].filter(|_| settled[at] && agreed[at]))
+        .collect()
 }
 
-fn convergent_functions(module: &Module) -> HashSet<Word> {
+fn is_barrier(instruction: &Instruction) -> bool {
+    instruction.class.opcode == Op::ControlBarrier
+}
+
+/// The result depends on which threads of the SIMD group or quad run the instruction in the same turn. The parking
+/// loop does not help here: it lets go of the threads at every state at once.
+fn reads_neighbours(instruction: &Instruction, fragment: bool) -> bool {
+    match instruction.class.opcode {
+        Op::DPdx | Op::DPdy | Op::Fwidth | Op::DPdxFine | Op::DPdyFine | Op::FwidthFine
+        | Op::DPdxCoarse | Op::DPdyCoarse | Op::FwidthCoarse | Op::ImageQueryLod
+        | Op::ImageSampleImplicitLod | Op::ImageSampleDrefImplicitLod
+        | Op::ImageSampleProjImplicitLod | Op::ImageSampleProjDrefImplicitLod => fragment,
+        Op::GroupNonUniformRotateKHR => true,
+        opcode => (Op::GroupNonUniformElect as u32..=Op::GroupNonUniformQuadSwap as u32)
+            .contains(&(opcode as u32)),
+    }
+}
+
+fn block_is_convergent(
+    block: &Block,
+    convergent: &HashSet<Word>,
+    acts_together: impl Fn(&Instruction) -> bool,
+) -> bool {
+    block.instructions.iter().any(|instruction| {
+        acts_together(instruction)
+            || instruction.class.opcode == Op::FunctionCall
+                && matches!(
+                    instruction.operands.first(),
+                    Some(Operand::IdRef(callee)) if convergent.contains(callee)
+                )
+    })
+}
+
+fn convergent_functions(
+    module: &Module,
+    acts_together: impl Fn(&Instruction) -> bool + Copy,
+) -> HashSet<Word> {
     let mut convergent = HashSet::default();
     loop {
         let before = convergent.len();
@@ -1825,7 +2019,7 @@ fn convergent_functions(module: &Module) -> HashSet<Word> {
                 && function
                     .blocks
                     .iter()
-                    .any(|block| block_is_convergent(block, &convergent))
+                    .any(|block| block_is_convergent(block, &convergent, acts_together))
             {
                 convergent.insert(id);
             }
@@ -1834,6 +2028,18 @@ fn convergent_functions(module: &Module) -> HashSet<Word> {
             return convergent;
         }
     }
+}
+
+/// Whether every path from the first block to `at` runs `block` before.
+fn strictly_dominates(successors: &[Vec<usize>], block: usize, at: usize) -> bool {
+    let mut reached: HashSet<usize> = HashSet::default();
+    let mut pending = vec![0];
+    while let Some(next) = pending.pop() {
+        if next != block && reached.insert(next) {
+            pending.extend(&successors[next]);
+        }
+    }
+    block != at && !reached.contains(&at)
 }
 
 struct Demo<'a> {
@@ -1846,6 +2052,8 @@ struct Demo<'a> {
     remat_phi: &'a HashMap<Word, (Word, Vec<(Word, Word)>)>,
     phi_tag: &'a HashMap<Word, Word>,
     remat_phi_invariant: &'a HashSet<Word>,
+    edge_spill: &'a HashMap<Word, Spill>,
+    edge_tag: &'a HashMap<Word, Word>,
 }
 
 fn store_state(state_var: Word, value: Word) -> Instruction {
@@ -2035,7 +2243,7 @@ fn store_phi_edges(
     };
     for &rid in &block_phis[ti] {
         let (_, incoming) = &phis[&rid];
-        if let Some(&tag_var) = demo.phi_tag.get(&rid) {
+        if let Some(&tag_var) = demo.edge_tag.get(&rid).or_else(|| demo.phi_tag.get(&rid)) {
             for (idx, (_, pred)) in incoming.iter().enumerate() {
                 if *pred == this_label {
                     let i32_ty = tc.i32_ty();
@@ -2053,7 +2261,7 @@ fn store_phi_edges(
         for (val, pred) in incoming {
             if *pred == this_label {
                 let rv = resolve(tc, prelude, local_load, demo, bi, *val);
-                store_spill(tc, &demo.spill[&rid], rv, tail);
+                store_spill(tc, demo.edge_spill.get(&rid).unwrap_or(&demo.spill[&rid]), rv, tail);
             }
         }
     }
@@ -2065,6 +2273,36 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn only_blocks_that_every_thread_reaches_in_the_same_turn_have_a_turn() {
+        let block = |label: Word, targets: &[Word]| Block {
+            label: Some(Instruction::new(Op::Label, None, Some(label), vec![])),
+            instructions: vec![Instruction::new(
+                Op::Branch,
+                None,
+                None,
+                targets.iter().copied().map(Operand::IdRef).collect(),
+            )],
+        };
+        // 1 -> 2 -> (3 | 4) -> 5, then 5 -> 7 directly or over 6, and the loop 7 -> 7 -> 8
+        let blocks = [
+            block(1, &[2]),
+            block(2, &[3, 4]),
+            block(3, &[5]),
+            block(4, &[5]),
+            block(5, &[6, 7]),
+            block(6, &[7]),
+            block(7, &[7, 8]),
+            block(8, &[]),
+        ];
+        assert_eq!(
+            dispatch_turns(&blocks),
+            [Some(0), Some(1), Some(2), Some(2), Some(3), Some(4), None, None]
+        );
+        let skewed = [block(1, &[2, 3]), block(2, &[3]), block(3, &[4]), block(4, &[])];
+        assert_eq!(dispatch_turns(&skewed), [Some(0), Some(1), None, None]);
+    }
 
     fn scratch() -> std::path::PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2482,6 +2720,7 @@ OpExecutionMode %main OriginUpperLeft
                     } else {
                         value(&values, 2)
                     }),
+                    Op::IAdd => Some(value(&values, 0) + value(&values, 1)),
                     Op::UDiv => Some(value(&values, 0) / value(&values, 1)),
                     Op::ControlBarrier => {
                         barriers.push(loops.iter().map(|(_, _, iteration)| *iteration).collect());
@@ -2770,6 +3009,95 @@ OpExecutionMode %main OriginUpperLeft
         assert!(validates(&spv), "input must validate");
         let out = relooper_bytes(&spv);
         assert!(validates(&out), "relooper output must validate");
+    }
+
+    const LOOP_HEAD: &str = r#"
+                       OpCapability Shader
+                       OpCapability VariablePointersStorageBuffer
+                       OpExtension "SPV_KHR_variable_pointers"
+                       OpMemoryModel Logical GLSL450
+                       OpEntryPoint GLCompute %main "main" %buffer
+                       OpExecutionMode %main LocalSize 64 1 1
+                       OpDecorate %words ArrayStride 4
+                       OpDecorate %block Block
+                       OpMemberDecorate %block 0 Offset 0
+                       OpDecorate %buffer DescriptorSet 0
+                       OpDecorate %buffer Binding 0
+               %void = OpTypeVoid
+                 %fn = OpTypeFunction %void
+               %bool = OpTypeBool
+               %uint = OpTypeInt 32 0
+             %uint_0 = OpConstant %uint 0
+             %uint_1 = OpConstant %uint 1
+             %uint_2 = OpConstant %uint 2
+             %uint_3 = OpConstant %uint 3
+           %uint_264 = OpConstant %uint 264
+              %words = OpTypeRuntimeArray %uint
+              %block = OpTypeStruct %words
+          %ptr_block = OpTypePointer StorageBuffer %block
+           %ptr_uint = OpTypePointer StorageBuffer %uint
+             %buffer = OpVariable %ptr_block StorageBuffer
+               %main = OpFunction %void None %fn
+              %entry = OpLabel
+    "#;
+
+    #[test]
+    fn a_phi_read_after_the_loop_keeps_the_value_of_the_last_turn() {
+        let spvasm = format!(
+            "{LOOP_HEAD}
+                       OpBranch %head
+               %head = OpLabel
+                  %i = OpPhi %uint %uint_0 %entry %inext %body
+                       OpLoopMerge %after %body None
+                       OpBranch %body
+               %body = OpLabel
+              %inext = OpIAdd %uint %i %uint_1
+               %more = OpULessThan %bool %i %uint_3
+                       OpBranchConditional %more %head %after
+              %after = OpLabel
+               %last = OpIEqual %bool %i %uint_3
+                       OpSelectionMerge %done None
+                       OpBranchConditional %last %barrier %done
+            %barrier = OpLabel
+                       OpControlBarrier %uint_2 %uint_2 %uint_264
+                       OpBranch %done
+               %done = OpLabel
+                       OpReturn
+                       OpFunctionEnd"
+        );
+        let Some(spv) = assemble(&spvasm) else { return };
+        assert!(validates(&spv), "input must validate");
+        let out = relooper_bytes(&spv);
+        assert!(validates(&out), "relooper output must validate");
+        let module = crate::spirv_module::load_bytes(&out).expect("load");
+        assert_eq!(barrier_iterations(&module, 0).len(), 1, "%i is 3 after the loop");
+    }
+
+    #[test]
+    fn a_pointer_phi_built_from_the_previous_turn_declines() {
+        let spvasm = format!(
+            "{LOOP_HEAD}
+              %start = OpAccessChain %ptr_uint %buffer %uint_0 %uint_0
+                       OpBranch %head
+               %head = OpLabel
+                  %i = OpPhi %uint %uint_0 %entry %inext %body
+           %previous = OpPhi %ptr_uint %start %entry %here %body
+                       OpLoopMerge %after %body None
+                       OpBranch %body
+               %body = OpLabel
+               %here = OpAccessChain %ptr_uint %buffer %uint_0 %i
+                       OpStore %previous %i
+              %inext = OpIAdd %uint %i %uint_1
+               %more = OpULessThan %bool %i %uint_3
+                       OpBranchConditional %more %head %after
+              %after = OpLabel
+                       OpReturn
+                       OpFunctionEnd"
+        );
+        let Some(spv) = assemble(&spvasm) else { return };
+        assert!(validates(&spv), "input must validate");
+        let mut module = crate::spirv_module::load_bytes(&spv).expect("load");
+        assert!(!rewrite_to_relooper(&mut module, MAX_RELOOPER_BLOCKS));
     }
 
     #[test]

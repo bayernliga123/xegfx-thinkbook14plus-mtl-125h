@@ -18,6 +18,8 @@ pub(in crate::native) use operands::*;
 mod phi_edit;
 mod rename;
 pub(in crate::native) use rename::renamed_llvalue;
+mod slot_reaching;
+pub(in crate::native) use slot_reaching::*;
 mod substitute;
 
 fn llvalue_mentions_any_key(value: &LlValue, map: &HashMap<String, TypedValue>) -> bool {
@@ -204,6 +206,142 @@ pub(in crate::native) fn prune_literal_branch_dead_blocks(
         }
     }
     blocks
+}
+
+// Query the leaves at each load, not when the slot address was selected. Only the
+// selects of reaching values survive, so no speculative local loads are emitted.
+pub(in crate::native) fn forward_selected_slots(
+    blocks: &mut [crate::native::cfg::BodyBlock],
+    params: &[(String, LlType)],
+    module: &super::ir::LlModule,
+    allocas: &HashMap<String, LlType>,
+    slot_params: &SlotParams,
+) -> Result<(), String> {
+    let Some(original) = blocks.iter().map(|b| b.typed.clone()).collect::<Option<Vec<_>>>()
+    else { return Ok(()) };
+    let insts = || original.iter().flat_map(|b| &b.insts);
+    if !insts().any(|i| i.opcode == TirOpcode::Select && i.result_ty == Some(LlType::Ptr(0))) {
+        return Ok(());
+    }
+    let mut locals = HashSet::<&str>::default();
+    let mut choices = HashMap::default();
+    for inst in insts() {
+        let Some(name) = inst.result.as_deref() else { continue };
+        let local = match inst.opcode {
+            TirOpcode::Alloca => true,
+            TirOpcode::GetElementPtr => inst.gep().as_ref().is_some_and(|g|
+                matches!(&g.base.value, LlValue::Local(n) if locals.contains(n.as_str()))),
+            TirOpcode::Bitcast | TirOpcode::Metal2VulkanInlineParameter =>
+                inst.operands.first().and_then(operand_name).is_some_and(|n| locals.contains(n)),
+            TirOpcode::Select if inst.result_ty == Some(LlType::Ptr(0)) => {
+                let [cond, a, b] = inst.operands.as_slice() else { continue };
+                let (Some(a), Some(b)) = (operand_name(a), operand_name(b)) else { continue };
+                if !locals.contains(a) || !locals.contains(b) { continue; }
+                choices.insert(name, (cond, a, b));
+                true
+            }
+            _ => false,
+        };
+        if local { locals.insert(name); }
+    }
+    let selected = |i: &TirInst| {
+        let load = i.load().as_deref()?;
+        if i.result.is_none() || !matches!(load.result_ty, LlType::Ptr(1 | 2)) { return None; }
+        let LlValue::Local(n) = &load.ptr.value else { return None };
+        choices.get_key_value(n.as_str()).map(|(&key, _)| key)
+    };
+    if choices.is_empty() || !insts().any(|i| selected(i).is_some()) { return Ok(()); }
+
+    let mut names: HashSet<_> = insts().filter_map(|i| i.result.clone())
+        .chain(params.iter().map(|(n, _)| n.clone())).collect();
+    let mut serial = 0usize;
+    let mut queries = HashMap::default();
+    for (block, source) in blocks.iter_mut().zip(&original) {
+        if !source.insts.iter().any(|i| selected(i).is_some()) { continue; }
+        let out = &mut block.typed_mut().unwrap().insts;
+        out.clear();
+        for inst in &source.insts {
+            let Some(root) = selected(inst) else { out.push(inst.clone()); continue };
+            let load = inst.load().as_deref().unwrap();
+            let ty = &load.result_ty;
+            let mut values = HashMap::<&str, TypedValue>::default();
+            let mut pending = vec![(root, false)];
+            while let Some((slot, ready)) = pending.pop() {
+                if values.contains_key(slot) { continue; }
+                let choice = choices.get(slot).copied();
+                if let (false, Some((_, a, b))) = (ready, choice) {
+                    pending.extend([(slot, true), (b, false), (a, false)]);
+                    continue;
+                }
+                let result = if slot == root {
+                    inst.result.clone().unwrap()
+                } else {
+                    loop {
+                        serial += 1;
+                        let name = format!("%slot.value.{serial}");
+                        if names.insert(name.clone()) { break name; }
+                    }
+                };
+                let mut projected = inst.clone();
+                projected.result = Some(result.clone());
+                projected.uses = None;
+                if let Some((cond, a, b)) = choice {
+                    let arms: (TypedValue, TypedValue) = (values[a].clone(), values[b].clone());
+                    projected.opcode = TirOpcode::Select;
+                    projected.operands = vec![cond.clone(), operand_from_typed_value(&arms.0),
+                                              operand_from_typed_value(&arms.1)];
+                    projected.data.payload = TirInstData::Select(Some(Box::new(arms)));
+                } else {
+                    let mut probe = load.clone();
+                    probe.ptr.value = LlValue::Local(slot.to_owned());
+                    projected.operands = vec![operand_from_typed_value(&probe.ptr)];
+                    projected.data.payload = TirInstData::Memory {
+                        align: probe.align, load: Some(Box::new(probe)), store: None,
+                    };
+                    queries.insert(result.clone(), ty.clone());
+                }
+                values.insert(slot, TypedValue { ty: ty.clone(), value: LlValue::Local(result) });
+                out.push(projected);
+            }
+        }
+    }
+    let typed: Vec<_> = blocks.iter().map(|b| b.typed.as_deref().unwrap()).collect();
+    let reaching = analyze_tir_local_pointer_slots(
+        &typed, params, Some(module), &module.types, &HashMap::default(), allocas, slot_params, false,
+    );
+    let mut forwarded = HashMap::default();
+    for (name, ty) in queries {
+        match reaching.load(&name) {
+            Some(crate::slot_reaching::SlotLoadResult::Unique(v)) if v.ty == ty
+                && matches!(v.value, LlValue::Local(_)) => { forwarded.insert(name, v.clone()); }
+            _ => return Err(format!("native emitter: selected local pointer slot {name} has no unique reaching store")),
+        }
+    }
+    // An address select can still feed a store, a return or another live address.
+    let mut live = HashSet::default();
+    for block in &typed {
+        for inst in &block.insts {
+            if !inst.result.as_deref().is_some_and(|n| choices.contains_key(n)) {
+                inst.visit_uses(|n| { live.insert(n.to_owned()); });
+            }
+        }
+        if let RetEmit::Value(v) = &block.ret { collect_llvalue_locals(&v.value, &mut live); }
+    }
+    let mut pending: Vec<_> = live.iter().cloned().collect();
+    while let Some(n) = pending.pop() {
+        if let Some(&(_, a, b)) = choices.get(n.as_str()) {
+            for arm in [a, b] {
+                if live.insert(arm.to_owned()) { pending.push(arm.to_owned()); }
+            }
+        }
+    }
+    for block in blocks {
+        let block = block.typed_mut().unwrap();
+        block.insts.retain(|i| i.result.as_deref().is_none_or(|n|
+            !forwarded.contains_key(n) && (!choices.contains_key(n) || live.contains(n))));
+        block.substitute_values(&forwarded);
+    }
+    Ok(())
 }
 
 pub(in crate::native) fn prune_unused_geps(
@@ -499,7 +637,7 @@ impl TirBlock {
     }
 
     pub(super) fn set_terminator_line(&mut self, term_line: &str) {
-        if let Some(term) = parse_terminator(term_line) {
+        if let Some(term) = parse_terminator(term_line.trim()) {
             self.terminator = term;
             self.ret = ret_emit(term_line);
             self.switch = switch_emit(term_line);
@@ -773,6 +911,7 @@ impl fmt::Display for TirOpcode {
 #[derive(Clone, Debug)]
 enum TirInstData {
     Plain,
+    SubPtrToIntGlobal(LlValue),
     Compare {
         predicate: Option<String>,
         rest: Option<String>,
@@ -856,9 +995,151 @@ enum EmitScanData {
     Owned(Box<Result<LlCall, String>>),
 }
 
+pub(in crate::native) fn rewrite_typed_value_types(
+    tv: &mut TypedValue,
+    rewrite: &mut impl FnMut(&mut LlType),
+) {
+    rewrite(&mut tv.ty);
+    rewrite_llvalue_types(&mut tv.value, rewrite);
+}
+
+fn rewrite_llvalue_types(value: &mut LlValue, rewrite: &mut impl FnMut(&mut LlType)) {
+    match value {
+        LlValue::Vector(values) | LlValue::Array(values) | LlValue::Struct(values) => {
+            for item in values {
+                rewrite_typed_value_types(item, rewrite);
+            }
+        }
+        LlValue::Splat(item) => rewrite_typed_value_types(item, rewrite),
+        LlValue::Gep(gep) => rewrite_gep_types(gep, rewrite),
+        LlValue::IntToPtr {
+            source,
+            destination,
+        } => {
+            rewrite_typed_value_types(source, rewrite);
+            rewrite(destination);
+        }
+        LlValue::Local(_)
+        | LlValue::Global(_)
+        | LlValue::Bool(_)
+        | LlValue::Int(_)
+        | LlValue::SignedInt(_)
+        | LlValue::Hex(_)
+        | LlValue::Float(_)
+        | LlValue::Float32Bits(_)
+        | LlValue::HalfBits(_)
+        | LlValue::BFloatBits(_)
+        | LlValue::Zero
+        | LlValue::Undef => {}
+    }
+}
+
+fn rewrite_gep_types(gep: &mut LlGep, rewrite: &mut impl FnMut(&mut LlType)) {
+    rewrite(&mut gep.source_ty);
+    rewrite_typed_value_types(&mut gep.base, rewrite);
+    for idx in &mut gep.indices {
+        rewrite_typed_value_types(idx, rewrite);
+    }
+}
+
+fn rewrite_call_types(call: &mut LlCall, rewrite: &mut impl FnMut(&mut LlType)) {
+    rewrite(&mut call.ret);
+    for arg in &mut call.args {
+        rewrite_typed_value_types(arg, rewrite);
+    }
+}
+
 impl TirInst {
     pub(super) fn fast_math(&self) -> bool {
         self.data.fast_math
+    }
+
+    pub(in crate::native) fn rewrite_types(&mut self, rewrite: &mut impl FnMut(&mut LlType)) {
+        if let Some(ty) = &mut self.result_ty {
+            rewrite(ty);
+        }
+        for operand in &mut self.operands {
+            match operand {
+                TirOperand::Value { ty, .. } => rewrite(ty),
+                TirOperand::Const { value, ty } => {
+                    rewrite(ty);
+                    rewrite_llvalue_types(value, rewrite);
+                }
+                TirOperand::Unresolved => {}
+            }
+        }
+        match &mut self.data.payload {
+            TirInstData::Memory { load, store, .. } => {
+                if let Some(load) = load {
+                    rewrite(&mut load.result_ty);
+                    rewrite_typed_value_types(&mut load.ptr, rewrite);
+                }
+                if let Some(store) = store {
+                    rewrite_typed_value_types(&mut store.0, rewrite);
+                    rewrite_typed_value_types(&mut store.1, rewrite);
+                }
+            }
+            TirInstData::Gep { parsed, pointee } => {
+                if let Some(gep) = parsed {
+                    rewrite_gep_types(gep, rewrite);
+                }
+                if let Some(ty) = pointee {
+                    rewrite(ty);
+                }
+            }
+            TirInstData::Call {
+                parsed,
+                alias_override,
+                emit_scan,
+                ..
+            } => {
+                if let Some(call) = parsed {
+                    rewrite_call_types(call, rewrite);
+                }
+                if let Some(call) = alias_override {
+                    rewrite_call_types(call, rewrite);
+                }
+                if let EmitScanData::Owned(res) = emit_scan {
+                    if let Ok(call) = res.as_mut() {
+                        rewrite_call_types(call, rewrite);
+                    }
+                }
+            }
+            TirInstData::Alloca(ty) => {
+                if let Some(ty) = ty {
+                    rewrite(ty);
+                }
+            }
+            TirInstData::Phi {
+                incoming,
+                incoming_values,
+                ..
+            } => {
+                if let Some((ty, pairs)) = incoming {
+                    rewrite(ty);
+                    for (value, _) in pairs {
+                        rewrite_llvalue_types(value, rewrite);
+                    }
+                }
+                if let Some(values) = incoming_values {
+                    for value in values {
+                        rewrite_llvalue_types(value, rewrite);
+                    }
+                }
+            }
+            TirInstData::Select(arms) => {
+                if let Some(arms) = arms {
+                    rewrite_typed_value_types(&mut arms.0, rewrite);
+                    rewrite_typed_value_types(&mut arms.1, rewrite);
+                }
+            }
+            TirInstData::SubPtrToIntGlobal(base) => rewrite_llvalue_types(base, rewrite),
+            TirInstData::Plain
+            | TirInstData::Compare { .. }
+            | TirInstData::Aggregate(_)
+            | TirInstData::Element { .. }
+            | TirInstData::Bitcast { .. } => {}
+        }
     }
 
     pub(in crate::native) fn float_math_mode(&self) -> Option<FloatMathMode> {
@@ -1099,6 +1380,13 @@ impl TirInst {
         }
     }
 
+    pub(super) fn sub_ptrtoint_global(&self) -> Option<&LlValue> {
+        match &self.data.payload {
+            TirInstData::SubPtrToIntGlobal(name) => Some(name),
+            _ => None,
+        }
+    }
+
     pub(super) fn icmp_rest(&self) -> &Option<String> {
         match &self.data.payload {
             TirInstData::Compare { rest, .. } => rest,
@@ -1165,6 +1453,20 @@ impl TirInst {
             TirInstData::Memory { load, .. } => load,
             _ => &None,
         }
+    }
+
+    /// The same load or store through another pointer.
+    pub(in crate::native) fn through(&self, ptr: TypedValue) -> Self {
+        let mut inst = self.clone();
+        let TirInstData::Memory { load, store, .. } = &mut inst.data.payload else { unreachable!("expected a load or a store") };
+        let operand = usize::from(store.is_some());
+        inst.operands[operand] = operand_from_typed_value(&ptr);
+        match (load, store) {
+            (Some(load), _) => load.ptr = ptr,
+            (_, Some(store)) => store.1 = ptr,
+            _ => {}
+        }
+        inst
     }
 
     pub(super) fn store(&self) -> &Option<Box<(TypedValue, TypedValue)>> {

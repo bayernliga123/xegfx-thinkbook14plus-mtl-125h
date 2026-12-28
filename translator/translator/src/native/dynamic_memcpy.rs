@@ -12,6 +12,9 @@ struct DynamicMemcpy {
 }
 
 pub(crate) fn lower_dynamic_length_memcpy(san_ll: &str) -> Cow<'_, str> {
+    if !san_ll.contains("@llvm.memcpy.") {
+        return Cow::Borrowed(san_ll);
+    }
     let splits = plan_splits(san_ll);
     if splits.is_empty() {
         return Cow::Borrowed(san_ll);
@@ -43,13 +46,6 @@ pub(crate) fn lower_dynamic_length_memcpy(san_ll: &str) -> Cow<'_, str> {
         out.text.push('\n');
     }
     Cow::Owned(out.text)
-}
-
-pub(crate) fn lower_dynamic_length_memcpy_owned(san_ll: String) -> String {
-    match lower_dynamic_length_memcpy(&san_ll) {
-        Cow::Borrowed(_) => san_ll,
-        Cow::Owned(lowered) => lowered,
-    }
 }
 
 fn plan_splits(san_ll: &str) -> HashMap<String, String> {

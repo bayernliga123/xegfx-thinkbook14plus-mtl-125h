@@ -275,8 +275,8 @@ pub(in crate::passes) fn finalize(
     drop_unrequired_capabilities(&mut ctx.module);
     let variable_pointer_requirements = drop_unused_variable_pointer_capabilities(ctx);
     add_needed_capabilities(ctx, variable_pointer_requirements);
-    if !ctx.bindless_heap_vars.is_empty() {
-        finalize_bindless_heap(ctx);
+    if !ctx.bindless_heap_vars.is_empty() || !ctx.storage_array_base.is_empty() {
+        finalize_descriptor_indexing(ctx);
     }
     exact_narrowing_float_conversions(ctx);
     metal_nan_to_zero_conversions(ctx);
@@ -349,15 +349,15 @@ fn metal_nan_to_zero_conversions(ctx: &mut Ctx) {
 }
 
 fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
-    fn float_width(ctx: &Ctx, ty: Word) -> Option<u32> {
+    fn scalar_width(ctx: &Ctx, ty: Word) -> Option<u32> {
         let def = type_def_of(ctx, ty)?;
         match def.class.opcode {
-            Op::TypeFloat => match def.operands.first() {
+            Op::TypeFloat | Op::TypeInt => match def.operands.first() {
                 Some(Operand::LiteralBit32(width)) => Some(*width),
                 _ => None,
             },
             Op::TypeVector => match def.operands.first() {
-                Some(Operand::IdRef(element)) => float_width(ctx, *element),
+                Some(Operand::IdRef(element)) => scalar_width(ctx, *element),
                 _ => None,
             },
             _ => None,
@@ -387,7 +387,7 @@ fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
             )
         })
         .filter_map(|inst| match (inst.result_id, inst.result_type) {
-            (Some(id), Some(ty)) if float_width(ctx, ty) == Some(32) => Some(id),
+            (Some(id), Some(ty)) if scalar_width(ctx, ty) == Some(32) => Some(id),
             _ => None,
         })
         .collect();
@@ -429,8 +429,8 @@ fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
         .filter(|(_, result_ty, source)| {
             matches!(
                 (
-                    float_width(ctx, *result_ty),
-                    value_result_type(ctx, *source).and_then(|ty| float_width(ctx, ty)),
+                    scalar_width(ctx, *result_ty),
+                    value_result_type(ctx, *source).and_then(|ty| scalar_width(ctx, ty)),
                 ),
                 (Some(16), Some(32))
             )
@@ -511,8 +511,8 @@ fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
             !image_f32_results.contains(source)
                 && !extract_of_image.contains_key(source)
                 && match (
-                    float_width(ctx, *result_ty),
-                    value_result_type(ctx, *source).and_then(|ty| float_width(ctx, ty)),
+                    scalar_width(ctx, *result_ty),
+                    value_result_type(ctx, *source).and_then(|ty| scalar_width(ctx, ty)),
                 ) {
                     (Some(dst), Some(src)) => dst < src,
                     _ => false,
@@ -520,7 +520,26 @@ fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
         })
         .map(|(result, _, _)| *result)
         .collect();
-    if narrowing.is_empty() {
+    // An integer as wide as the float is rounded by the conversion; Mesa otherwise cancels
+    // int -> float -> int and float(half(i)) as if it were not.
+    let rounding: Vec<Word> = ctx
+        .module
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter())
+        .flat_map(|block| block.instructions.iter())
+        .filter(|inst| matches!(inst.class.opcode, Op::ConvertSToF | Op::ConvertUToF))
+        .filter_map(
+            |inst| match (inst.result_id, inst.result_type, inst.operands.first()) {
+                (Some(result), Some(result_ty), Some(Operand::IdRef(source))) => {
+                    let from = value_result_type(ctx, *source).and_then(|ty| scalar_width(ctx, ty));
+                    (from >= scalar_width(ctx, result_ty)).then_some(result)
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    if narrowing.is_empty() && rounding.is_empty() {
         return;
     }
     let already: crate::fxhash::HashSet<Word> = ctx
@@ -540,6 +559,7 @@ fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
         .iter()
         .filter(|(result, _, source)| narrowing.contains(result) || narrowing.contains(source))
         .map(|(result, _, _)| *result)
+        .chain(rounding)
         .filter(|result| !already.contains(result))
         .collect();
     marked.sort_unstable();
@@ -557,13 +577,30 @@ fn exact_narrowing_float_conversions(ctx: &mut Ctx) {
     }
 }
 
-fn finalize_bindless_heap(ctx: &mut Ctx) {
+fn finalize_descriptor_indexing(ctx: &mut Ctx) {
     use std::collections::BTreeSet;
-    for capability in [
-        spirv::Capability::RuntimeDescriptorArray,
-        spirv::Capability::SampledImageArrayNonUniformIndexing,
-    ] {
-        ctx.add_capability(capability);
+    if !ctx.bindless_heap_vars.is_empty() {
+        for capability in [
+            spirv::Capability::RuntimeDescriptorArray,
+            spirv::Capability::SampledImageArrayNonUniformIndexing,
+        ] {
+            ctx.add_capability(capability);
+        }
+    }
+    let texel_array = |var: &Word| {
+        matches!(ctx.image_array_vars.get(var), Some((_, (spirv::Dim::DimBuffer, _), _, _)))
+    };
+    let has_texels = ctx.storage_array_base.keys().any(texel_array);
+    let has_images = ctx.storage_array_base.keys().any(|var| !texel_array(var));
+    if has_texels {
+        // The validator cannot infer ShaderNonUniform from a capability with two prerequisites.
+        ctx.add_capability(spirv::Capability::ShaderNonUniform);
+        ctx.add_capability(spirv::Capability::StorageTexelBufferArrayDynamicIndexing);
+        ctx.add_capability(spirv::Capability::StorageTexelBufferArrayNonUniformIndexing);
+    }
+    if has_images {
+        ctx.add_capability(spirv::Capability::StorageImageArrayDynamicIndexing);
+        ctx.add_capability(spirv::Capability::StorageImageArrayNonUniformIndexing);
     }
     let kinds: Vec<(spirv::Dim, u32)> = ctx
         .bindless_heap_vars
@@ -598,7 +635,12 @@ fn finalize_bindless_heap(ctx: &mut Ctx) {
             vec![Operand::LiteralString(ext)],
         ));
     }
-    let heaps: BTreeSet<Word> = ctx.bindless_heap_vars.values().copied().collect();
+    let heaps: BTreeSet<Word> = ctx
+        .bindless_heap_vars
+        .values()
+        .chain(ctx.storage_array_base.keys())
+        .copied()
+        .collect();
     let const_ids: crate::fxhash::HashSet<Word> = ctx
         .module
         .types_global_values

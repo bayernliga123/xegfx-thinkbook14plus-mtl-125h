@@ -298,7 +298,7 @@ impl Emitter {
             }
             pointee.clone()
         };
-        if lanes > 1 && !self.can_emit_gep_provenance_lane_ptrs(ptr, &store_ty)? {
+        if lanes > 1 && !self.can_emit_gep_provenance_lane_ptrs(ptr, &store_ty, lanes)? {
             return Ok(false);
         }
 
@@ -540,11 +540,30 @@ impl Emitter {
             LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr.value, addrspace)?,
             _ => return Ok(false),
         };
-        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
+        let buffer_word = matches!(
+            storage,
+            StorageClass::UniformConstant | StorageClass::StorageBuffer
+        )
+            && ptr.ty == LlType::Ptr(1)
+            && matches!(pointee, LlType::Float | LlType::Int(32))
+            && matches!(object_ty, LlType::Int(8 | 16));
+        if !buffer_word && !matches!(storage, StorageClass::Function | StorageClass::Private) {
             return Ok(false);
         }
 
         let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
+        // A narrow write alone does not establish that the full buffer slot is readable.
+        if buffer_word {
+            let word_type = self.type_id(pointee)?;
+            let mut block = instructions.iter().rev().take_while(|i| i.class.opcode != Op::Label);
+            if !block.any(|i| {
+                i.class.opcode == Op::Load
+                    && i.result_type == Some(word_type)
+                    && i.operands.first() == Some(&Operand::IdRef(ptr_id))
+            }) {
+                return Ok(false);
+            }
+        }
         let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
         let pointee_uint = LlType::Int(pointee_bits);
         let pointee_uint_type = self.type_id(&pointee_uint)?;
@@ -646,6 +665,11 @@ impl Emitter {
     ) -> Result<bool, String> {
         if types_compatible(pointee, object_ty) {
             return Ok(false);
+        }
+        if self.emit_local_leaf_access(
+            ptr, pointee, object_ty, LocalAccess::Store(object), instructions,
+        )? {
+            return Ok(true);
         }
         Ok(
             self.emit_i64_to_i32_pair_struct_store(object, ptr, pointee, instructions)?
@@ -888,10 +912,12 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
         staged_emit(instructions, |instructions| {
-            if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+            if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_)) {
                 return Ok(false);
             }
-            if matches!(object_ty, LlType::Vector(_, _)) {
+            if matches!(object_ty, LlType::Vector(..))
+                && (!matches!(object_ty, LlType::Vector(_, 2..=4)) || !self.is_typed_local(ptr)?)
+            {
                 return Ok(false);
             }
             let storage = match self.resolve_type(&ptr.ty)? {
@@ -958,7 +984,7 @@ impl Emitter {
         })
     }
 
-    fn emit_aggregate_field_pointer(
+    pub(super) fn emit_aggregate_field_pointer(
         &mut self,
         storage: StorageClass,
         field_ty: &LlType,
@@ -1016,7 +1042,9 @@ impl Emitter {
         let pointer_table = self.bda_device_pointers
             && matches!(result_ty, LlType::Ptr(0))
             && self.bda_pointer_tables.contains(result_name)
-            && !self.local_pointer_fields.contains_key(&key);
+            // Reading the slot is always right; only a value whose store the emitter has modeled may replace it.
+            && !(self.local_pointer_fields.contains_key(&key)
+                && self.local_slot_reaching.has_unique_load(result_name));
         if pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty) {
             let field_ptr = self.emit_aggregate_field_pointer(
                 storage,
@@ -1025,12 +1053,17 @@ impl Emitter {
                 &access_path,
                 instructions,
             )?;
-            self.emit_bda_address_from_field(result_name, field_ptr, instructions)?;
+            let bda_as = match result_ty {
+                LlType::Ptr(a) if *a != 0 => *a,
+                _ => 1,
+            };
+            self.emit_bda_address_from_field(result_name, field_ptr, bda_as, instructions)?;
             return Ok(true);
         }
         if storage == StorageClass::Function
             || (storage == StorageClass::Private && type_contains_pointer(pointee))
             || self.local_pointer_fields.contains_key(&key)
+            || self.local_slot_reaching.has_unique_load(result_name)
         {
             self.emit_pointer_from_local_field_key(
                 result_name,
@@ -1184,7 +1217,7 @@ impl Emitter {
         ptr: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+        if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_)) {
             return Ok(false);
         }
         let Some((scalar_ty, access_path)) = first_scalar_access_path(pointee) else {
@@ -1196,9 +1229,11 @@ impl Emitter {
         let Some(result_bits) = bitcast_width(result_ty) else {
             return Ok(false);
         };
-        let int_narrowing_load =
-            matches!((&scalar_ty, result_ty), (LlType::Int(src), LlType::Int(dst)) if src > dst);
-        if scalar_bits != result_bits && !int_narrowing_load {
+        // the low bytes of a wider first scalar, as for a byte of a record that begins with a half
+        let low_bytes = scalar_bits > result_bits
+            && (matches!(result_bits, 8 | 16 | 32)
+                || matches!((&scalar_ty, result_ty), (LlType::Int(_), LlType::Int(_))));
+        if scalar_bits != result_bits && !low_bytes {
             return Ok(false);
         }
 
@@ -1241,21 +1276,20 @@ impl Emitter {
             Some(loaded),
             vec![Operand::IdRef(scalar_ptr)],
         ));
-        let result_type = self.type_id(result_ty)?;
-        if int_narrowing_load {
-            instructions.push(Self::inst(
-                Op::UConvert,
-                Some(result_type),
-                Some(result),
-                vec![Operand::IdRef(loaded)],
-            ));
-        } else {
-            instructions.push(Self::inst(
-                Op::Bitcast,
-                Some(result_type),
-                Some(result),
-                vec![Operand::IdRef(loaded)],
-            ));
+        let mut steps = vec![(Op::Bitcast, result_ty.clone())];
+        if low_bytes {
+            steps.insert(0, (Op::UConvert, LlType::Int(result_bits)));
+            steps.insert(0, (Op::Bitcast, LlType::Int(scalar_bits)));
+        }
+        let (mut value, mut value_ty) = (loaded, scalar_ty);
+        for (op, ty) in steps {
+            if ty == value_ty {
+                continue;
+            }
+            let type_id = self.type_id(&ty)?;
+            let id = if ty == *result_ty { result } else { self.fresh() };
+            instructions.push(Self::inst(op, Some(type_id), Some(id), vec![Operand::IdRef(value)]));
+            (value, value_ty) = (id, ty);
         }
         Ok(true)
     }

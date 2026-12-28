@@ -191,8 +191,88 @@ declare void @air.simdgroup.barrier(i32, i32)
     }
 }
 
+/// A quad form is a clustered reduce, which counts the active lanes only, and no shuffle from the neighbours.
+fn assert_quad_reduce(asm: &str, op: &str) {
+    assert!(
+        asm.lines()
+            .any(|l| l.contains(&format!("{op} ")) && l.contains("ClusteredReduce")),
+        "{asm}"
+    );
+    assert!(!asm.contains("OpGroupNonUniformShuffleXor"), "{asm}");
+}
+
+/// Every quad form of the specification, and the SIMD product and upward rotation.
 #[test]
-fn native_air_quad_sum_lowers_to_shuffle_xor_butterfly() {
+fn native_air_quad_and_product_forms_are_all_lowered() {
+    for (name, ret, args) in [
+        ("air.quad_and.u.i32", "i32", "i32 %v"),
+        ("air.quad_or.u.i32", "i32", "i32 %v"),
+        ("air.quad_xor.u.i32", "i32", "i32 %v"),
+        ("air.quad_product.u.i32", "i32", "i32 %v"),
+        ("air.quad_prefix_inclusive_sum.u.i32", "i32", "i32 %v"),
+        ("air.quad_prefix_exclusive_sum.u.i32", "i32", "i32 %v"),
+        ("air.quad_prefix_inclusive_product.u.i32", "i32", "i32 %v"),
+        ("air.quad_prefix_exclusive_product.u.i32", "i32", "i32 %v"),
+        ("air.quad_broadcast_first.u.i32", "i32", "i32 %v"),
+        ("air.quad_ballot", "i16", "i1 %b"),
+        ("air.quad_is_helper_thread", "i1", ""),
+        ("air.quad_shuffle_rotate_up.u.i32", "i32", "i32 %v, i16 1"),
+        ("air.quad_shuffle_and_fill_up.u.i32", "i32", "i32 %v, i32 7, i16 1, i16 4"),
+        ("air.quad_shuffle_and_fill_down.u.i32", "i32", "i32 %v, i32 7, i16 1, i16 2"),
+        ("air.simd_shuffle_rotate_up.u.i32", "i32", "i32 %v, i16 1"),
+        ("air.simd_product.u.i32", "i32", "i32 %v"),
+        ("air.simd_active_threads_mask.i64", "i64", ""),
+        ("air.simd_vote_all.i64", "i1", "i64 7"),
+        ("air.simd_vote_any.i64", "i1", "i64 7"),
+        ("air.quad_vote_all", "i1", "i16 7"),
+        ("air.quad_vote_any", "i1", "i16 7"),
+        ("air.simd_prefix_inclusive_product.u.i32", "i32", "i32 %v"),
+        ("air.simd_prefix_exclusive_product.u.i32", "i32", "i32 %v"),
+    ] {
+        let types = args
+            .split(", ")
+            .filter_map(|arg| arg.split(' ').next().filter(|ty| !ty.is_empty()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ll = format!(
+            r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(i32 %v, ptr addrspace(1) %out) {{
+entry:
+  %b = icmp ne i32 %v, 0
+  %r = tail call {ret} @{name}({args})
+  store {ret} %r, ptr addrspace(1) %out, align 4
+  ret void
+}}
+
+declare {ret} @{name}({types})
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3}}
+!3 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*", !"air.arg_name", !"out"}}
+"#
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_quad_forms_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect(name);
+        if std::process::Command::new("spirv-val")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            tools::spirv_val_bytes(&spv, &tmp).expect(name);
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}
+
+#[test]
+fn native_air_quad_sum_reduces_the_active_threads_of_the_quad() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(float %v, ptr addrspace(1) %out) {
@@ -214,20 +294,11 @@ declare float @air.quad_sum.f32(float)
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(
-        asm_has_line(&asm, "OpCapability GroupNonUniformShuffle"),
-        "{asm}"
-    );
+    assert_quad_reduce(&asm, "OpGroupNonUniformFAdd");
     assert!(
         !asm.contains("OpCapability GroupNonUniformQuad"),
         "quad_sum must not require the GroupNonUniformQuad capability: {asm}"
     );
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        2,
-        "{asm}"
-    );
-    assert_eq!(asm.matches("OpFAdd").count(), 2, "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -272,15 +343,8 @@ declare i32 @air.quad_min.u.i32(i32)
     )
     .expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        4,
-        "{asm}"
-    );
-    assert_eq!(asm.matches("OpUGreaterThan").count(), 2, "{asm}");
-    assert_eq!(asm.matches("OpULessThan").count(), 2, "{asm}");
-    assert!(!asm.contains("OpGroupNonUniformUMax"), "{asm}");
-    assert!(!asm.contains("OpGroupNonUniformUMin"), "{asm}");
+    assert_quad_reduce(&asm, "OpGroupNonUniformUMax");
+    assert_quad_reduce(&asm, "OpGroupNonUniformUMin");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -363,7 +427,7 @@ declare i1 @air.simd_is_first()
 }
 
 #[test]
-fn native_air_quad_is_first_selects_each_four_lane_partition() {
+fn native_air_quad_is_first_takes_the_first_active_thread_of_the_quad() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(ptr addrspace(1) %out) {
@@ -391,7 +455,7 @@ declare i1 @air.quad_is_first()
     let asm = disassemble(&spv).expect("disassemble");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     assert!(asm.contains("BuiltIn SubgroupLocalInvocationId"), "{asm}");
-    assert!(asm.contains("OpBitwiseAnd"), "{asm}");
+    assert_quad_reduce(&asm, "OpGroupNonUniformUMin");
     assert!(asm.contains("OpIEqual"), "{asm}");
     assert!(
         asm.lines()
@@ -409,7 +473,7 @@ declare i1 @air.quad_is_first()
 }
 
 #[test]
-fn native_air_quad_all_lowers_to_four_lane_xor_butterfly() {
+fn native_air_quad_all_reduces_the_active_threads_of_the_quad() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(i32 %v, ptr addrspace(1) %out) {
@@ -437,14 +501,8 @@ declare i1 @air.quad_all(i1)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpCapability GroupNonUniform"), "{asm}");
-    assert!(asm.contains("OpCapability GroupNonUniformShuffle"), "{asm}");
     assert!(!asm.contains("OpCapability GroupNonUniformVote"), "{asm}");
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        2,
-        "{asm}"
-    );
-    assert!(asm.contains("OpBitwiseAnd"), "{asm}");
+    assert_quad_reduce(&asm, "OpGroupNonUniformBitwiseAnd");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -455,7 +513,7 @@ declare i1 @air.quad_all(i1)
 }
 
 #[test]
-fn native_air_quad_any_lowers_to_four_lane_xor_butterfly() {
+fn native_air_quad_any_reduces_the_active_threads_of_the_quad() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(i32 %v, ptr addrspace(1) %out) {
@@ -483,14 +541,8 @@ declare i1 @air.quad_any(i1)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpCapability GroupNonUniform"), "{asm}");
-    assert!(asm.contains("OpCapability GroupNonUniformShuffle"), "{asm}");
     assert!(!asm.contains("OpCapability GroupNonUniformVote"), "{asm}");
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleXor").count(),
-        2,
-        "{asm}"
-    );
-    assert!(asm.contains("OpBitwiseOr"), "{asm}");
+    assert_quad_reduce(&asm, "OpGroupNonUniformBitwiseOr");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -1111,7 +1163,7 @@ declare half @air.simd_shuffle_xor.f16(half, i16)
 }
 
 #[test]
-fn native_air_quad_shuffle_down_vector_lowers_to_subgroup_shuffle_down() {
+fn native_air_quad_shuffle_down_keeps_the_edge_lanes_of_the_quad() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @k(<4 x float> %x, i16 %delta, ptr addrspace(1) %out) {
@@ -1137,15 +1189,11 @@ declare <4 x float> @air.quad_shuffle_down.v4f32(<4 x float>, i16)
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpCapability GroupNonUniform"), "{asm}");
-    assert!(
-        asm_has_line(&asm, "OpCapability GroupNonUniformShuffleRelative"),
-        "{asm}"
-    );
-    assert_eq!(
-        asm.matches("OpGroupNonUniformShuffleDown").count(),
-        1,
-        "{asm}"
-    );
+    // The source is chosen inside the quad: a relative shuffle would reach into the next one.
+    assert!(!asm.contains("OpGroupNonUniformShuffleDown"), "{asm}");
+    assert_eq!(asm.matches("OpGroupNonUniformShuffle ").count(), 1, "{asm}");
+    assert!(asm.contains("OpULessThan"), "{asm}");
+    assert!(asm.contains("OpSelect"), "{asm}");
     assert!(asm.contains("OpUConvert"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -1637,7 +1685,7 @@ entry:
             .expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("PushConstant"), "{asm}");
-    for offset in (16..64).step_by(4) {
+    for offset in (16..100).step_by(4) {
         assert!(asm.contains(&format!("Offset {offset}")), "{asm}");
     }
     assert_eq!(asm.matches("OpUGreaterThanEqual").count(), 1, "{asm}");
@@ -1652,7 +1700,7 @@ entry:
             .and_then(crate::reflect::KernelDispatch::push_constant_range),
         Some(crate::reflect::KernelDispatchPushConstantRange {
             offset: 16,
-            size: 48,
+            size: 84,
         })
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
@@ -2610,6 +2658,66 @@ declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
     }
 }
 
+/// The unrolled loop's sum and counter are read after it, through a phi that also has an edge around the loop.
+#[test]
+fn values_of_an_unrolled_atomic_loop_reach_the_code_after_it() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+@counts = internal addrspace(3) global [4 x i32] undef, align 4
+
+define void @k(ptr addrspace(1) %out, i32 %l) {
+entry:
+  %first = icmp eq i32 %l, 0
+  br i1 %first, label %loop, label %exit
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %sum = phi i32 [ 0, %entry ], [ %total, %loop ]
+  %bin64 = zext i32 %i to i64
+  %p = getelementptr inbounds [4 x i32], ptr addrspace(3) @counts, i64 0, i64 %bin64
+  %v = tail call i32 @air.atomic.local.load.i32(ptr addrspace(3) %p, i32 0, i32 1, i1 true)
+  %next = add i32 %i, 1
+  %total = add i32 %v, %sum
+  %done = icmp eq i32 %next, 4
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %r = phi i32 [ 7, %entry ], [ %total, %loop ]
+  %last = phi i32 [ 9, %entry ], [ %i, %loop ]
+  store i32 %r, ptr addrspace(1) %out, align 4
+  %o1 = getelementptr inbounds i32, ptr addrspace(1) %out, i64 1
+  store i32 %last, ptr addrspace(1) %o1, align 4
+  ret void
+}
+
+declare i32 @air.atomic.local.load.i32(ptr addrspace(3), i32, i32, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"l"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_atomic_unroll_exit_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    // once entered by a conditional branch, once through a block of its own
+    let preheader = ll
+        .replace("label %loop, label %exit\n\nloop:", "label %pre, label %exit\n\npre:\n  br label %loop\n\nloop:")
+        .replace("[ 0, %entry ]", "[ 0, %pre ]");
+    assert_ne!(ll, preheader);
+    for text in [ll, preheader.as_str()] {
+        let spv = crate::translate_sanitized_native_with_options(text, Stage::Kernel, &tmp, whole_workgroup_options())
+            .expect("translate");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(asm.matches("OpAtomicLoad").count(), 4, "{asm}");
+        assert!(!asm.contains("OpLoopMerge"), "{asm}");
+        if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+            tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        }
+    }
+}
+
 #[test]
 fn native_simdgroup_matrix_8x8_lowers_through_scalar_array() {
     let ll = r#"
@@ -3374,3 +3482,180 @@ declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
 // group, so the launched set is already exactly Metal's - and the push constants the guard compared against
 // are pushed by only two of the four compute dispatch paths. An arm that had asked "does the plugin push
 // this region on every path it can be reached through" would have killed the pass before it was installed.
+
+#[test]
+fn native_chained_threadgroup_atomic_geps_add_each_offset_once() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%"struct.metal::_atomic" = type { i32 }
+define void @k(ptr addrspace(1) %out, ptr addrspace(3) %h, i32 %lid, i32 %i) {
+entry:
+  %a = zext i32 %lid to i64
+  %b = zext i32 %i to i64
+  %p = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(3) %h, i64 %a
+  %q = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(3) %p, i64 %b
+  %w = getelementptr inbounds %"struct.metal::_atomic", ptr addrspace(3) %q, i64 0, i32 0
+  %v = tail call i32 @air.atomic.local.load.i32(ptr addrspace(3) %w, i32 0, i32 1, i1 true)
+  store i32 %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare i32 @air.atomic.local.load.i32(ptr addrspace(3), i32, i32, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.struct_type_info", !7, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"atomic_uint", !"air.arg_name", !"h"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lid"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+!7 = !{i32 0, i32 4, i32 0, !"uint", !"__s"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_chained_tg_gep_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let adds = asm
+        .lines()
+        .filter(|line| line.contains("OpIAdd"))
+        .map(|line| line.split_whitespace().filter(|t| t.starts_with('%')).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert!(!adds.is_empty(), "{asm}");
+    // [result, type, a, b]: no sum may take in an offset that one of its terms already holds.
+    for sum in &adds {
+        for term in adds.iter().filter(|term| sum[2..].contains(&term[0])) {
+            assert!(!sum[2..].iter().any(|v| term[2..].contains(v)), "offset added twice: {asm}");
+        }
+    }
+}
+
+/// The constants behind the indices of the access chain into the threadgroup global.
+fn threadgroup_chain_indices(ll: &str) -> Vec<String> {
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_nested_tg_gep_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let lines = asm.lines().map(|line| line.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let root = lines
+        .iter()
+        .find(|t| t.get(2) == Some(&"OpVariable") && t.last() == Some(&"Workgroup"))
+        .unwrap_or_else(|| panic!("no threadgroup variable: {asm}"))[0];
+    let chains = lines
+        .iter()
+        .filter(|t| t.get(2).is_some_and(|op| op.ends_with("AccessChain")) && t.get(4) == Some(&root))
+        .collect::<Vec<_>>();
+    assert_eq!(chains.len(), 1, "{asm}");
+    chains[0][5..]
+        .iter()
+        .map(|id| {
+            lines
+                .iter()
+                .find(|t| t.first() == Some(id) && t.get(2) == Some(&"OpConstant"))
+                .and_then(|t| t.last())
+                .unwrap_or_else(|| panic!("{id} is not a constant: {asm}"))
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn native_chained_gep_into_nested_threadgroup_array_keeps_both_indices() {
+    // tg[1][2]; one flat index 6 would be tg[6][0], past the end
+    assert_eq!(threadgroup_chain_indices(include_str!("nested_threadgroup_array.ll")), ["1", "2"]);
+}
+
+#[test]
+fn native_chained_gep_viewing_a_threadgroup_vector_as_nested_arrays_stays_flat() {
+    let ll = include_str!("nested_threadgroup_array.ll")
+        .replace("global [2 x [4 x i32]] undef, align 4", "global <4 x i32> undef, align 16")
+        .replace("[2 x [4 x i32]]", "[2 x [2 x i32]]")
+        .replace("[4 x i32]", "[2 x i32]")
+        .replace("i32 1, i32 2", "i32 1, i32 1");
+    assert_eq!(threadgroup_chain_indices(&ll), ["3"]);
+}
+
+#[test]
+fn native_atomic_pointer_naming_an_aggregate_takes_its_first_scalar() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%"struct.metal::_atomic" = type { i32 }
+%"struct.metal::_atomic.0" = type { float }
+%struct.Pair = type { [2 x %"struct.metal::_atomic"], i32 }
+%struct.Floats = type { [2 x %"struct.metal::_atomic.0"], i32 }
+@cnt = internal addrspace(3) global [2 x %"struct.metal::_atomic"] zeroinitializer, align 4
+@pairs = internal addrspace(3) global [2 x %struct.Pair] zeroinitializer, align 4
+
+define void @k(ptr addrspace(1) "air-buffer-no-alias" %o, ptr addrspace(1) "air-buffer-no-alias" %fs) {
+entry:
+  %f = getelementptr inbounds %struct.Floats, ptr addrspace(1) %fs, i64 1
+  %a = tail call i32 @air.atomic.local.add.u.i32(ptr addrspace(3) @cnt, i32 1, i32 0, i32 1, i1 true)
+  %b = tail call i32 @air.atomic.local.add.u.i32(ptr addrspace(3) @pairs, i32 %a, i32 0, i32 1, i1 true)
+  %c = tail call float @air.atomic.global.add.f32(ptr addrspace(1) %f, float 1.0, i32 0, i32 2, i1 true)
+  %d = fptoui float %c to i32
+  %e = add i32 %b, %d
+  store i32 %e, ptr addrspace(1) %o, align 4
+  ret void
+}
+
+declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3), i32, i32, i32, i1)
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 12, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"Floats", !"air.arg_name", !"fs"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_aggregate_atomic_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native_with_options(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        whole_workgroup_options(),
+    )
+    .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.matches("OpAtomicIAdd").count() >= 2, "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
+fn a_step_from_the_plain_twin_names_the_element_of_the_atomics() {
+    let ll = r#"
+%W = type { [2 x i32], [4 x %A], i32 }
+%A = type { i32 }
+@t = internal addrspace(3) global [2 x %W] undef, align 4
+define void @k(ptr addrspace(1) %o, i32 %x) {
+entry:
+  %i = zext i32 %x to i64
+  %p = getelementptr inbounds i32, ptr addrspace(3) getelementptr inbounds ([2 x %W], ptr addrspace(3) @t, i64 0, i64 1, i32 1, i64 0, i32 0), i64 %i
+  store i32 7, ptr addrspace(3) %p, align 4
+  %q = getelementptr inbounds i32, ptr addrspace(3) getelementptr inbounds ([2 x %W], ptr addrspace(3) @t, i64 0, i64 1, i32 1, i64 1, i32 0), i32 %x
+  store i32 8, ptr addrspace(3) %q, align 4
+  ret void
+}
+"#;
+    let ir = super::super::ir::LlModule::parse(ll).unwrap();
+    let path = |name: &str| {
+        let inst = ir.functions[0].carrier_insts().find(|inst| inst.result.as_deref() == Some(name)).unwrap();
+        inst.gep().as_ref().unwrap().indices.iter().map(|index| match &index.value {
+            super::super::ir::LlValue::Local(name) => name.clone(),
+            super::super::ir::LlValue::Int(n) => n.to_string(),
+            other => panic!("{other:?}"),
+        }).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(path("%p"), "0 1 1 %i 0");
+    assert_eq!(path("%q"), "0 1 1 %walked.row.1 0");
+}

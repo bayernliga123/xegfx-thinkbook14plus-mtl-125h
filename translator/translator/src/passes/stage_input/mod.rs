@@ -31,6 +31,16 @@ const DEFAULT_WORKGROUP_MEMORY_ELEMENTS: u32 = 512;
 
 const MAX_WORKGROUP_MEMORY_BYTES: u32 = 32768;
 
+fn defs_with_new(ctx: &Ctx, defs: &HashMap<Word, Instruction>) -> HashMap<Word, Instruction> {
+    let mut defs = defs.clone();
+    for instruction in &ctx.new_globals {
+        if let Some(id) = instruction.result_id {
+            defs.entry(id).or_insert_with(|| instruction.clone());
+        }
+    }
+    defs
+}
+
 fn workgroup_array_elements(
     ctx: &Ctx,
     defs: &HashMap<Word, Instruction>,
@@ -39,12 +49,7 @@ fn workgroup_array_elements(
     param: Word,
     default_elements: u32,
 ) -> Result<u32, String> {
-    let mut defs = defs.clone();
-    for instruction in &ctx.new_globals {
-        if let Some(id) = instruction.result_id {
-            defs.entry(id).or_insert_with(|| instruction.clone());
-        }
-    }
+    let defs = defs_with_new(ctx, defs);
     let (element_size, _) = layout_ty_size_align(ctx, element_ty, &defs);
     let Some(length) = metal_index
         .and_then(|index| usize::try_from(index).ok())
@@ -525,6 +530,8 @@ pub(super) fn build_stage_input(
                 Some(KernRole::ThreadgroupPositionInGrid) => s == "threadgroup_position_in_grid",
                 Some(KernRole::ThreadIndexInThreadgroup) => s == "thread_index_in_threadgroup",
                 Some(KernRole::ThreadPositionInGrid) => s == "thread_position_in_grid",
+                Some(KernRole::StageInGridOrigin) => s == "stage_in_grid_origin",
+                Some(KernRole::StageInGridSize) => s == "stage_in_grid_size",
                 Some(KernRole::StageInput(_)) => s == "stage_in",
                 Some(KernRole::VariantAbsentTexture) => s == "variant_absent_texture",
                 _ => s == "other",
@@ -654,11 +661,8 @@ pub(super) fn build_stage_input(
             _ => None,
         };
         if let Some((attribute, layout)) = described_stage_in {
-            if attribute.offset % 4 != 0 || layout.stride % 4 != 0 || layout.stride == 0 {
-                return Err(format!(
-                    "kernel stage_in attribute {} at offset {} with stride {}: only 4-byte aligned layouts are supported",
-                    attribute.attribute, attribute.offset, layout.stride
-                ));
+            if layout.stride == 0 && layout.step != crate::passes::StageInStep::Constant {
+                return Err(format!("kernel stage_in attribute {} has a layout without a stride", attribute.attribute));
             }
             let var = match stage_in_buffer_vars.get(&attribute.buffer_index) {
                 Some(var) => *var,
@@ -775,7 +779,19 @@ pub(super) fn build_stage_input(
             let descriptor_count = texture_handle_shape
                 .map(|shape| shape.descriptor_count())
                 .ok_or("texture handle array has no decoded type name to size it from")?;
-            let array_ty = ctx.ty_array(elem_image_ty, descriptor_count);
+            // A written array is declared from the first storage binding, which is the one the plugin gives every slot, and
+            // its elements are indexed from the array's own base (resources::rebase_storage_array_elements).
+            let storage_base = metal_texture_index
+                .filter(|base| wtex_dims.contains_key(pid) && *base < 128);
+            if dim == Dim::DimBuffer && wtex_dims.contains_key(pid) {
+                let base = storage_base.ok_or("storage texel buffer array starts outside texture slots 0..128")?;
+                if texture_handle_shape.and_then(|s| s.array_length).is_some_and(|n| n > 128 - base) {
+                    return Err("storage texel buffer array exceeds texture slots 0..128".into());
+                }
+            }
+            let declared_count = storage_base
+                .map_or(descriptor_count, |base| (base + descriptor_count).min(128));
+            let array_ty = ctx.ty_array(elem_image_ty, declared_count);
             let pptr = ctx.ty_ptr(StorageClass::UniformConstant, array_ty);
             let var = ctx.module.fresh_id();
             ctx.new_globals.push(Instruction::new(
@@ -792,8 +808,16 @@ pub(super) fn build_stage_input(
                     resource_binding
                 },
             )?;
-            decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+            decorate_binding(
+                &mut ctx.module,
+                var,
+                descriptor_layout.set,
+                binding - storage_base.unwrap_or(0),
+            );
             ctx.interface_buffer_var(var);
+            if let Some(base) = storage_base {
+                ctx.storage_array_base.insert(var, base);
+            }
             if !wtex_dims.contains_key(pid) && dim != Dim::DimBuffer {
                 // the per-draw table holds slots for texture indices 0..128; an array_ref's length is unknown
                 // (its count is that ceiling), so it reaches the indices left from its base
@@ -875,7 +899,10 @@ pub(super) fn build_stage_input(
                 });
             let image_ty =
                 ctx.ty_image_ms(shape.dim, shape.arrayed, shape.comp, shape.multisampled);
-            if crate::passes::resources::bindless_all_on() && shape.dim != Dim::DimBuffer {
+            // The heap holds the directional cube view. Only a direct binding can select its face array.
+            let cube_faces = shape.dim == Dim::Dim2D && shape.arrayed
+                && texture_type_hints.get(pid).is_some_and(|hint| hint.dim == Dim::DimCube);
+            if crate::passes::resources::bindless_all_on() && shape.dim != Dim::DimBuffer && !cube_faces {
                 if let Some(slot) = metal_texture_index.filter(|s| *s < 128) {
                     if crate::passes::resources::address_table_usable(ctx) {
                         bindings.push((
@@ -1040,12 +1067,20 @@ pub(super) fn build_stage_input(
                 Some(KernRole::Buffer(index)) => Some(*index),
                 _ => None,
             });
-            let raw = (layout_ty.is_none() && is_raw_workgroup_array(&defs, pointee))
+            let byte_workgroup = ctx.emit_sidecar.flat_raw_buffer_params.contains(&idx)
+                && array_type(&defs, pointee)
+                    .is_some_and(|(elem, _)| type_int_width(&defs, elem) == Some(8));
+            // The body counts words: a record type here would make a word number a record number.
+            let raw = (byte_workgroup || is_raw_workgroup_array(&defs, pointee))
                 .then(|| array_type(&defs, pointee))
                 .flatten();
-            let (element_ty, default_elements) = match raw {
-                Some((elem, len)) => (elem, len),
-                None => (
+            let (element_ty, default_elements) = match (raw, layout_ty) {
+                (Some((elem, _)), Some(layout_ty)) if !byte_workgroup => {
+                    let (size, _) = layout_ty_size_align(ctx, layout_ty, &defs_with_new(ctx, &defs));
+                    (elem, size.saturating_mul(DEFAULT_WORKGROUP_MEMORY_ELEMENTS).clamp(4, MAX_WORKGROUP_MEMORY_BYTES) / 4)
+                }
+                (Some((elem, len)), _) => (elem, len),
+                (None, _) => (
                     layout_ty.unwrap_or(pointee),
                     DEFAULT_WORKGROUP_MEMORY_ELEMENTS,
                 ),
@@ -1058,7 +1093,7 @@ pub(super) fn build_stage_input(
                 *pid,
                 default_elements,
             )?;
-            let array_ty = if elements == default_elements && raw.is_some() {
+            let array_ty = if raw.is_some_and(|(_, len)| len == elements) {
                 pointee
             } else {
                 ctx.ty_array(element_ty, elements)
@@ -1566,18 +1601,7 @@ pub(super) fn build_stage_input(
                 Some(VertRole::PatchInput(location)) => *location,
                 _ => unreachable!("patch_input role has a location"),
             };
-            let pptr = ctx.ty_ptr(StorageClass::Input, *pty);
-            let var = ctx.module.fresh_id();
-            ctx.new_globals.push(Instruction::new(
-                Op::Variable,
-                Some(pptr),
-                Some(var),
-                vec![Operand::StorageClass(StorageClass::Input)],
-            ));
-            decorate_location(&mut ctx.module, var, location);
-            decorate_patch(&mut ctx.module, var);
-            ctx.interface.push(var);
-            bindings.push((*pid, ParamBinding::LoadVar { var, ty: *pty }));
+            bindings.push((*pid, bind_patch_input(ctx, location, *pty)));
         } else if role_is("position_in_patch") {
             let vec_ty = ctx.ty_vecf(3);
             let var = if let Some(var) = tess_coord_var {
@@ -1627,6 +1651,7 @@ pub(super) fn build_stage_input(
         } else if matches!(stage, Stage::Vertex)
             && vert.is_some_and(VertMeta::is_tessellation_evaluation)
             && (role_is("instance_id")
+                || role_is("base_instance")
                 || role_is("amplification_id")
                 || role_is("amplification_count"))
         {
@@ -1636,18 +1661,7 @@ pub(super) fn build_stage_input(
             let location = vert
                 .and_then(|meta| meta.tessellation_system_input_location(role))
                 .expect("tessellation system input location");
-            let pptr = ctx.ty_ptr(StorageClass::Input, *pty);
-            let var = ctx.module.fresh_id();
-            ctx.new_globals.push(Instruction::new(
-                Op::Variable,
-                Some(pptr),
-                Some(var),
-                vec![Operand::StorageClass(StorageClass::Input)],
-            ));
-            decorate_location(&mut ctx.module, var, location);
-            decorate_patch(&mut ctx.module, var);
-            ctx.interface.push(var);
-            bindings.push((*pid, ParamBinding::LoadVar { var, ty: *pty }));
+            bindings.push((*pid, bind_patch_input(ctx, location, *pty)));
         } else if role_is("amplification_count") {
             let val = ctx.const_int_of(*pty, i64::from(ctx.vertex_amplification_count));
             bindings.push((*pid, ParamBinding::Value { val }));
@@ -1732,13 +1746,22 @@ pub(super) fn build_stage_input(
             let lanes = scalar_or_vector_component(&defs, *pty)
                 .and_then(|(_, lanes)| lanes)
                 .unwrap_or(1);
+            // the pipeline's local size is the smaller one in a partial group, so the requested one is pushed
             bindings.push((
                 *pid,
-                ParamBinding::LoadKernelRequestedLocalSize {
-                    out_ty: *pty,
-                    lanes,
+                match kernel_grid_push_constant_var {
+                    Some(var) => ParamBinding::LoadKernelDispatchField { var, first_member: 12, out_ty: *pty, lanes },
+                    None => ParamBinding::LoadKernelRequestedLocalSize { out_ty: *pty, lanes },
                 },
             ));
+        } else if role_is("stage_in_grid_origin") || role_is("stage_in_grid_size") {
+            let var = kernel_grid_push_constant_var
+                .ok_or("[[grid_origin]] / [[grid_size]] need the dispatch block of a per-thread dispatch")?;
+            let lanes = scalar_or_vector_component(&defs, *pty)
+                .and_then(|(_, lanes)| lanes)
+                .unwrap_or(1);
+            let first_member = if role_is("stage_in_grid_origin") { 15 } else { 18 };
+            bindings.push((*pid, ParamBinding::LoadKernelDispatchField { var, first_member, out_ty: *pty, lanes }));
         } else if role_is("thread_position_in_threadgroup") {
             bind_kernel_uvec3_builtin(
                 ctx,
@@ -1998,11 +2021,13 @@ pub(super) fn build_stage_input(
                 },
             ));
         } else if role_is("barycentric_coord") {
+            // The Metal specification allows float, float2 and float3; a narrower type drops the last components.
             let v3 = ctx.ty_vecf(3);
-            if *pty != v3 {
+            let v2 = ctx.ty_vecf(2);
+            let float_ty = ctx.ty_float();
+            if ![v3, v2, float_ty].contains(pty) {
                 return Err(format!(
-                    "[[barycentric_coord]] parameter {idx} is not a float3; \
-                     BaryCoord is a 3-component float builtin"
+                    "[[barycentric_coord]] parameter {idx} is not a float, float2 or float3"
                 ));
             }
             let no_perspective = matches!(
@@ -2040,7 +2065,27 @@ pub(super) fn build_stage_input(
                 *slot = Some(var);
                 var
             };
-            bindings.push((*pid, ParamBinding::LoadVar { var, ty: v3 }));
+            let binding = if *pty == v3 {
+                ParamBinding::LoadVar { var, ty: v3 }
+            } else if *pty == v2 {
+                ParamBinding::LoadVarVectorPrefix {
+                    var,
+                    vec_ty: v3,
+                    scalar_ty: float_ty,
+                    prefix_ty: v2,
+                    out_ty: v2,
+                    lanes: 2,
+                }
+            } else {
+                ParamBinding::LoadVarComponent {
+                    var,
+                    vec_ty: v3,
+                    scalar_ty: float_ty,
+                    out_ty: float_ty,
+                    comp: 0,
+                }
+            };
+            bindings.push((*pid, binding));
         } else if role_is("front_facing") {
             let bool_ty = ctx.ty_bool();
             let int_param_width = crate::spirv_module::type_int_width(&defs, *pty);
@@ -2236,21 +2281,23 @@ pub(super) fn build_stage_input(
         ctx.interface_buffer_var(*var);
     }
 
-    handle_static_sampler(ctx)?;
-    include_existing_private_globals(ctx);
-
     let embedded_textures = match stage {
-        Stage::Fragment => frag.map(|meta| meta.embedded_textures.as_slice()),
-        Stage::Vertex => vert.map(|meta| meta.embedded_textures.as_slice()),
-        Stage::Kernel => kern.map(|meta| meta.embedded_textures.as_slice()),
+        Stage::Fragment => frag.map(|meta| (&meta.embedded_textures, &meta.buffer_type_sizes)),
+        Stage::Vertex => vert.map(|meta| (&meta.embedded_textures, &meta.buffer_type_sizes)),
+        Stage::Kernel => kern.map(|meta| (&meta.embedded_textures, &meta.buffer_type_sizes)),
     };
-    register_embedded_textures(ctx, entry_idx, embedded_textures)?;
+    if let Some((textures, sizes)) = embedded_textures {
+        register_embedded_textures(ctx, entry_idx, textures, sizes)?;
+    }
     let embedded_samplers = match stage {
         Stage::Fragment => frag.map(|meta| meta.embedded_samplers.as_slice()),
         Stage::Vertex => vert.map(|meta| meta.embedded_samplers.as_slice()),
         Stage::Kernel => kern.map(|meta| meta.embedded_samplers.as_slice()),
     };
     register_embedded_samplers(ctx, entry_idx, embedded_samplers)?;
+    // constexpr samplers take the first free sampler binding, so the argument-buffer ones must hold theirs
+    handle_static_sampler(ctx)?;
+    include_existing_private_globals(ctx);
 
     apply_bindings(ctx, entry_idx, bindings, &buffer_structs, &all_defs)?;
     if frag
@@ -2300,7 +2347,7 @@ fn buffer_typed_alias_element(defs: &HashMap<Word, Instruction>, ty: Word) -> bo
             .is_some_and(|element| matches!(element.class.opcode, Op::TypeInt | Op::TypeFloat))
 }
 
-fn float_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {
+pub(in crate::passes) fn float_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {
     let def = crate::passes::value_queries::type_def_of(ctx, ty)?;
     let scalar_ty = if def.class.opcode == Op::TypeVector {
         match def.operands.first()? {
@@ -2320,7 +2367,7 @@ fn float_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {
     }
 }
 
-fn integer_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {
+pub(in crate::passes) fn integer_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {
     let definition = ctx
         .module
         .types_global_values
@@ -2349,6 +2396,27 @@ fn tess_coord_prefix_lanes(
         Some((component, Some(3))) if component == float_ty => Ok(None),
         Some((component, Some(2))) if component == float_ty => Ok(Some(2)),
         _ => Err("position_in_patch parameter must be float2 or float3".to_string()),
+    }
+}
+
+/// A per-patch input. The driver's tessellation control stage writes 32-bit components, so narrower ones are converted after the load.
+fn bind_patch_input(ctx: &mut Ctx, location: u32, param_ty: Word) -> ParamBinding {
+    let load_ty = byte_varying_interface_type(ctx, param_ty);
+    let pptr = ctx.ty_ptr(StorageClass::Input, load_ty);
+    let var = ctx.module.fresh_id();
+    ctx.new_globals.push(Instruction::new(
+        Op::Variable,
+        Some(pptr),
+        Some(var),
+        vec![Operand::StorageClass(StorageClass::Input)],
+    ));
+    decorate_location(&mut ctx.module, var, location);
+    decorate_patch(&mut ctx.module, var);
+    ctx.interface.push(var);
+    if load_ty == param_ty {
+        ParamBinding::LoadVar { var, ty: param_ty }
+    } else {
+        ParamBinding::LoadVarConverted { var, load_ty, param_ty }
     }
 }
 
@@ -2417,7 +2485,8 @@ fn lower_patch_control_point_calls(
         .copied()
         .zip(&tessellation.control_point_fields)
     {
-        let array_ty = ctx.ty_array(member_ty, tessellation.control_point_count);
+        let load_ty = byte_varying_interface_type(ctx, member_ty);
+        let array_ty = ctx.ty_array(load_ty, tessellation.control_point_count);
         let pointer_ty = ctx.ty_ptr(StorageClass::Input, array_ty);
         let var = ctx.module.fresh_id();
         ctx.new_globals.push(Instruction::new(
@@ -2428,7 +2497,7 @@ fn lower_patch_control_point_calls(
         ));
         decorate_location(&mut ctx.module, var, field.location);
         ctx.interface.push(var);
-        inputs.push((var, member_ty));
+        inputs.push((var, load_ty, member_ty));
     }
 
     for block_idx in 0..ctx.module.functions[entry_idx].blocks.len() {
@@ -2460,8 +2529,8 @@ fn lower_patch_control_point_calls(
                 .cloned()
                 .ok_or("tessellation control-point call has no index")?;
             let mut members = Vec::with_capacity(inputs.len());
-            for (var, member_ty) in &inputs {
-                let member_pointer_ty = ctx.ty_ptr(StorageClass::Input, *member_ty);
+            for (var, load_ty, member_ty) in &inputs {
+                let member_pointer_ty = ctx.ty_ptr(StorageClass::Input, *load_ty);
                 let pointer = ctx.module.fresh_id();
                 rewritten.push(Instruction::new(
                     Op::AccessChain,
@@ -2469,13 +2538,18 @@ fn lower_patch_control_point_calls(
                     Some(pointer),
                     vec![Operand::IdRef(*var), index.clone()],
                 ));
-                let member = ctx.module.fresh_id();
+                let mut member = ctx.module.fresh_id();
                 rewritten.push(Instruction::new(
                     Op::Load,
-                    Some(*member_ty),
+                    Some(*load_ty),
                     Some(member),
                     vec![Operand::IdRef(pointer)],
                 ));
+                if load_ty != member_ty {
+                    let loaded = std::mem::replace(&mut member, ctx.module.fresh_id());
+                    let op = if float_component_width(ctx, *member_ty).is_some() { Op::FConvert } else { Op::UConvert };
+                    rewritten.push(Instruction::new(op, Some(*member_ty), Some(member), vec![Operand::IdRef(loaded)]));
+                }
                 members.push(Operand::IdRef(member));
             }
             rewritten.push(Instruction::new(
@@ -2589,8 +2663,9 @@ pub(in crate::passes) fn bindless_heap_var(
         binding,
     );
     ctx.interface_buffer_var(var);
+    let multisampled = air_calls::image_type_is_multisampled(ctx, image_ty);
     ctx.image_array_vars
-        .insert(var, (image_ty, dims, comp, false));
+        .insert(var, (image_ty, dims, comp, multisampled));
     ctx.bindless_heap_vars.insert(image_ty, var);
     var
 }
@@ -2650,26 +2725,55 @@ pub(in crate::passes) fn bindless_storage_heap_var(
         binding,
     );
     ctx.interface_buffer_var(var);
+    let multisampled = air_calls::image_type_is_multisampled(ctx, image_ty);
     ctx.image_array_vars
-        .insert(var, (image_ty, dims, comp, false));
+        .insert(var, (image_ty, dims, comp, multisampled));
     ctx.bindless_heap_vars.insert(image_ty, var);
     var
+}
+
+/// A handle loaded from an argument buffer at a computed address (a `select` or `phi` of field or element addresses)
+/// matches no member above. The slot word read at that address names the texture, as for a handle behind a device
+/// address; without this the operand is taken for whichever single image is in scope.
+fn route_computed_address_handles(ctx: &mut Ctx, buffer_roots: &[Word]) {
+    let facts = &mut ctx.emit_sidecar;
+    let routed: crate::fxhash::HashSet<Word> = facts
+        .buffer_pointer_dynamic_field_loads
+        .iter()
+        .map(|f| (f.id, f.root))
+        .chain(facts.buffer_pointer_field_loads.iter().map(|f| (f.id, f.root)))
+        .filter(|(_, root)| !buffer_roots.contains(root))
+        .map(|(id, _)| id)
+        .collect();
+    let fixed: crate::fxhash::HashSet<Word> = facts
+        .buffer_pointer_field_loads
+        .iter()
+        .map(|f| f.id)
+        .collect();
+    for load in &facts.buffer_pointer_heap_loads {
+        if buffer_roots.contains(&load.root) && !routed.contains(&load.id) && !fixed.contains(&load.id) {
+            facts.device_handle_heap_loads.push(crate::emit_sidecar::DeviceHandleHeapLoad {
+                id: load.id,
+                slot: load.slot,
+                sampler: false,
+            });
+        }
+    }
 }
 
 fn register_embedded_textures(
     ctx: &mut Ctx,
     entry_idx: usize,
-    embedded: Option<&[crate::meta::EmbeddedTexture]>,
+    embedded: &[crate::meta::EmbeddedTexture],
+    buffer_sizes: &HashMap<u32, u32>,
 ) -> Result<(), String> {
     let descriptor_layout = ctx.descriptor_layout;
-    let Some(embedded) = embedded else {
-        return Ok(());
-    };
     if embedded.is_empty() {
         return Ok(());
     }
     let mut loads: Vec<Instruction> = vec![];
     let mut replacements = Vec::new();
+    let mut buffer_roots = Vec::new();
     for tex in embedded.iter().copied() {
         if tex.array_length == Some(0) {
             continue;
@@ -2681,6 +2785,7 @@ fn register_embedded_textures(
         else {
             continue;
         };
+        buffer_roots.push(buffer_root);
         let (image_ty, runtime_specialization) = if let Some(format) = tex.storage_format {
             let (format, state) = ctx.specialize_storage_image_format(
                 tex.synthetic_texture_index,
@@ -2688,26 +2793,34 @@ fn register_embedded_textures(
                 tex.comp,
             )?;
             (
-                ctx.ty_storage_image(tex.dim, tex.arrayed, format, tex.comp),
+                ctx.ty_storage_image_ms(tex.dim, tex.arrayed, format, tex.comp, tex.multisampled),
                 state,
             )
         } else {
-            (ctx.ty_image(tex.dim, tex.arrayed, tex.comp), None)
+            (ctx.ty_image_ms(tex.dim, tex.arrayed, tex.comp, tex.multisampled), None)
         };
         if crate::reflect::bindless_fixed_fields_on()
             && tex.storage_format.is_none()
-            && tex.array_length.is_none()
         {
             let off = u64::from(tex.field_offset);
+            // an array's element is a handle of its own, which the shader reads at whatever index it computes
+            let end = off + u64::from(tex.array_length.unwrap_or(1)) * 8;
+            // A constant record index contributes a whole number of argument-buffer strides.
+            let stride = buffer_sizes.get(&tex.buffer_param_index).copied().map(u64::from)
+                .filter(|size| *size >= end);
+            let ours = |root: Word, at: u64| {
+                let field = stride.map_or(at, |size| at % size);
+                root == buffer_root && (off..end).contains(&field) && (field - off) % 8 == 0
+            };
             let heap_ids: std::collections::BTreeSet<Word> = ctx
                 .emit_sidecar
                 .buffer_pointer_heap_loads
                 .iter()
-                .filter(|f| f.root == buffer_root && f.byte_offset == off)
+                .filter(|f| ours(f.root, f.byte_offset))
                 .map(|f| f.id)
                 .collect();
             let unrouted = ctx.emit_sidecar.buffer_pointer_field_loads.iter().any(|f| {
-                f.root == buffer_root && f.byte_offset == off && !heap_ids.contains(&f.id)
+                ours(f.root, f.byte_offset) && !heap_ids.contains(&f.id)
             });
             if !heap_ids.is_empty() && !unrouted {
                 let heap = bindless_heap_var(ctx, image_ty, (tex.dim, tex.arrayed), tex.comp);
@@ -2737,8 +2850,14 @@ fn register_embedded_textures(
                 continue;
             }
         }
+        // a written array is declared from the first storage binding, as an entry parameter's is
+        let storage_base = tex
+            .array_length
+            .filter(|_| tex.storage_format.is_some() && tex.synthetic_texture_index < 128)
+            .map(|_| tex.synthetic_texture_index);
         let binding_ty = tex
             .array_length
+            .map(|length| storage_base.map_or(length, |base| (base + length).min(128)))
             .map(|length| ctx.ty_array(image_ty, length))
             .unwrap_or(image_ty);
         let pptr = ctx.ty_ptr(StorageClass::UniformConstant, binding_ty);
@@ -2754,11 +2873,14 @@ fn register_embedded_textures(
         } else {
             texture_resource_binding(descriptor_layout, tex.synthetic_texture_index)?
         };
-        decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+        decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding - storage_base.unwrap_or(0));
         ctx.interface_buffer_var(var);
+        if let Some(base) = storage_base {
+            ctx.storage_array_base.insert(var, base);
+        }
         if let Some(length) = tex.array_length {
             ctx.image_array_vars
-                .insert(var, (image_ty, (tex.dim, tex.arrayed), tex.comp, false));
+                .insert(var, (image_ty, (tex.dim, tex.arrayed), tex.comp, tex.multisampled));
             ctx.register_runtime_storage_image_value(
                 var,
                 tex.synthetic_texture_index,
@@ -2819,6 +2941,9 @@ fn register_embedded_textures(
         ));
         ctx.image_dims.insert(lid, (tex.dim, tex.arrayed));
         ctx.image_comp.insert(lid, tex.comp);
+        if tex.multisampled {
+            ctx.image_multisampled.insert(lid);
+        }
         if tex.storage_format.is_some() {
             ctx.image_storage.insert(lid);
             ctx.register_runtime_storage_image_value(
@@ -2842,6 +2967,7 @@ fn register_embedded_textures(
                 .map(|fact| (fact.id, lid)),
         );
     }
+    route_computed_address_handles(ctx, &buffer_roots);
     for (placeholder, image) in replacements {
         replace_id_in_function(&mut ctx.module.functions[entry_idx], placeholder, image);
     }

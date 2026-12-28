@@ -84,7 +84,7 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
             let Some(Operand::IdRef(c_id)) = inst.operands.get(1) else {
                 continue;
             };
-            let Some(c) = const_u32(ctx, *c_id) else {
+            let Some(c) = signed_access_index(ctx, *c_id) else {
                 continue;
             };
             let Some(&(bbi, bii)) = def_pos.get(base) else {
@@ -118,7 +118,7 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
             let Some(Operand::IdRef(e0_id)) = bdef.operands.get(1) else {
                 continue;
             };
-            let Some(e0) = const_u32(ctx, *e0_id) else {
+            let Some(e0) = signed_access_index(ctx, *e0_id) else {
                 continue;
             };
             let Some(vdef) = defs.get(var) else {
@@ -150,12 +150,16 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
             if *arr_elem != elem_ty {
                 continue;
             }
-            let elem_bytes = elem_bits / 8;
-            let byteoff = c * (pw / 8);
+            let elem_bytes = i128::from(elem_bits / 8);
+            let byteoff = i128::from(c) * i128::from(pw / 8);
             if byteoff % elem_bytes != 0 {
                 continue;
             }
-            let start_elem = e0 + byteoff / elem_bytes;
+            // A negative step may still land inside the array. Only the final range must fit.
+            let range = |lanes| {
+                let start = u32::try_from(i128::from(e0) + byteoff / elem_bytes).ok()?;
+                Some((start, start.checked_add(lanes)?))
+            };
             let Some(rp_users) = users.get(&rp) else {
                 continue;
             };
@@ -180,8 +184,10 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
                 let Some(lanes) = vector_lanes_of(ctx, vty, elem_ty) else {
                     continue;
                 };
+                let (start_elem, end) = range(lanes)
+                    .ok_or("private byte aggregate: element range outside u32")?;
                 let entry = need_len.entry(*var).or_insert((0, elem_ty));
-                entry.0 = entry.0.max(start_elem + lanes);
+                entry.0 = entry.0.max(end);
                 accesses.push(PrivAggAccess {
                     remove: vec![(bi, ii)],
                     anchor: (ubi, uii),
@@ -234,8 +240,10 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
                 if lty != vec_pointee {
                     continue;
                 }
+                let (start_elem, end) = range(lanes)
+                    .ok_or("private byte aggregate: element range outside u32")?;
                 let entry = need_len.entry(*var).or_insert((0, elem_ty));
-                entry.0 = entry.0.max(start_elem + lanes);
+                entry.0 = entry.0.max(end);
                 accesses.push(PrivAggAccess {
                     remove: vec![(bi, ii), (ubi, uii)],
                     anchor: (lbi, lii),

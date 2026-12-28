@@ -243,12 +243,19 @@ pub(in crate::native) fn synth_two_target_dispatch(
                 {
                     return None;
                 }
+                // Another exit may lead on to this one: its edges carry the value too.
+                let onward = exits_leading_to(blocks, exits, preds, exit);
+                if !preds.iter().all(|(predecessor, target)| {
+                    !onward[*target] || forest.dominates(definition_block, predecessor)
+                }) {
+                    return None;
+                }
                 let carried = format!("%metal2vulkan.exitlive.{counter}");
                 *counter += 1;
                 let incoming = preds
                     .iter()
                     .map(|(predecessor, target)| {
-                        let incoming = if *target == exit_index {
+                        let incoming = if onward[*target] {
                             crate::native::ir::LlValue::Local(value.clone())
                         } else {
                             crate::native::ir::LlValue::Undef
@@ -392,12 +399,43 @@ pub(in crate::native) fn synth_two_target_dispatch(
     })
 }
 
+/// Which exits reach `exit` by a path that does not leave through the dispatch again.
+fn exits_leading_to(
+    blocks: &[BodyBlock],
+    exits: &[String],
+    preds: &[(String, usize)],
+    exit: &str,
+) -> Vec<bool> {
+    let mut sources: HashMap<String, Vec<&str>> = HashMap::default();
+    for block in blocks {
+        let funneled = preds
+            .iter()
+            .find(|(name, _)| *name == block.name)
+            .map(|(_, target)| exits[*target].as_str());
+        for successor in block_successors(block) {
+            if funneled != Some(successor.as_str()) {
+                sources.entry(successor).or_default().push(&block.name);
+            }
+        }
+    }
+    let mut reaching = crate::fxhash::set_from([exit]);
+    let mut pending = vec![exit];
+    while let Some(name) = pending.pop() {
+        for source in sources.get(name).into_iter().flatten() {
+            if reaching.insert(source) {
+                pending.push(source);
+            }
+        }
+    }
+    exits.iter().map(|other| reaching.contains(other.as_str())).collect()
+}
+
 fn dispatch_live_value_type(ty: &crate::native::ir::LlType) -> bool {
     use crate::native::ir::LlType;
     match ty {
         LlType::Void | LlType::Ptr(_) | LlType::Named(_) => false,
         LlType::Vector(element, _) | LlType::Array(element, _) => dispatch_live_value_type(element),
-        LlType::Struct(fields) => fields.iter().all(dispatch_live_value_type),
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.iter().all(dispatch_live_value_type),
         LlType::Bool | LlType::Float | LlType::Half | LlType::BFloat | LlType::Int(_) => true,
     }
 }
@@ -579,5 +617,38 @@ mod tests {
             before,
             "a declined funnel must not leave its critical-edge splits behind"
         );
+    }
+
+    #[test]
+    fn an_exit_that_leads_to_the_use_of_a_value_carries_it() {
+        let mut blocks = vec![
+            bb("%entry", &["br label %h"]),
+            bb("%h", &["br i1 %c0, label %b, label %x3"]),
+            bb("%b", &["%v = add i32 %p, 1", "br i1 %c1, label %latch, label %x2"]),
+            bb("%latch", &["br i1 %c2, label %h, label %x1"]),
+            bb("%x1", &["%u = add i32 %v, 1", "ret void"]),
+            bb("%x2", &["br label %x1"]),
+            bb("%x3", &["ret void"]),
+        ];
+        let forest = analyze(&blocks);
+        let exits = ["%x1", "%x2", "%x3"].map(String::from);
+        let merge = synth_multi_exit_merge(&mut blocks, &forest, "%h", &exits, &mut 0).expect("three exits funnel");
+
+        let carrier = blocks.iter().find(|b| b.name == merge).unwrap().typed.as_ref().unwrap();
+        let (_, incoming) = carrier
+            .insts
+            .iter()
+            .find(|i| i.result.as_deref().is_some_and(|name| name.contains("exitlive")))
+            .and_then(|i| i.phi_incoming().as_ref())
+            .expect("%v is not available on every exit, so it is carried");
+        for (value, pred) in incoming {
+            let expected = if *pred == "%h" {
+                crate::native::ir::LlValue::Undef
+            } else {
+                crate::native::ir::LlValue::Local("%v".to_string())
+            };
+            assert_eq!(value, &expected, "the edge from {pred}");
+        }
+        assert_eq!(incoming.len(), 3);
     }
 }

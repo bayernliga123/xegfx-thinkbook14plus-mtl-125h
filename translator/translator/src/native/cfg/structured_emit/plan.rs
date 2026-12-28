@@ -139,6 +139,11 @@ fn block_body_changed(left: &BodyBlock, right: &BodyBlock) -> bool {
 pub(in crate::native) fn structured_plan_direct_only(
     blocks: &[BodyBlock],
 ) -> Option<StructuredPlan> {
+    structured_plan_direct_only_any(blocks)
+        .filter(|plan| keeps_convergence(blocks, &plan.blocks, &plan.loop_merges))
+}
+
+fn structured_plan_direct_only_any(blocks: &[BodyBlock]) -> Option<StructuredPlan> {
     if blocks.len() > STRUCTURED_PLAN_MAX_BLOCKS {
         return None;
     }
@@ -156,6 +161,11 @@ pub(in crate::native) fn structured_plan_direct_only(
 }
 
 pub(in crate::native) fn structured_plan(blocks: &[BodyBlock]) -> Option<StructuredPlan> {
+    structured_plan_any(blocks)
+        .filter(|plan| keeps_convergence(blocks, &plan.blocks, &plan.loop_merges))
+}
+
+fn structured_plan_any(blocks: &[BodyBlock]) -> Option<StructuredPlan> {
     if blocks.len() > STRUCTURED_PLAN_MAX_BLOCKS {
         return None;
     }

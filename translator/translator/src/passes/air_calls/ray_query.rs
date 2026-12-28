@@ -1,5 +1,6 @@
 use super::block_split::{labelled_block, CallSiteSplit};
-use crate::fxhash::HashMap;
+use crate::fxhash::{HashMap, HashSet};
+use crate::passes::resources::{address_table_usable, ensure_address_table};
 use crate::passes::value_queries::type_def_of;
 use crate::passes::Ctx;
 use crate::spirv_module::{Instruction, Operand};
@@ -16,6 +17,7 @@ const RAY_FLAG_SKIP_TRIANGLES: u32 = 0x100;
 const RAY_FLAG_SKIP_AABBS: u32 = 0x200;
 
 struct IntersectionParams {
+    counterclockwise: bool,
     triangle_cull_mode: Word,
     geometry_cull_mode: Word,
     opacity_cull_mode: Word,
@@ -37,10 +39,11 @@ enum Family {
 }
 
 fn classify(name: &str) -> Option<Family> {
-    if name.starts_with("air.intersect.") {
+    if name == "air.intersect" || name.starts_with("air.intersect.") {
         return Some(Family::Intersect);
     }
-    if !name.contains("_intersection_query.") {
+    // A query without tags is `air.next_intersection_query`, with nothing after it.
+    if !(name.ends_with("_intersection_query") || name.contains("_intersection_query.")) {
         return None;
     }
     let stem = name.strip_prefix("air.")?;
@@ -58,7 +61,7 @@ fn classify(name: &str) -> Option<Family> {
         Family::CommitTriangle
     } else if stem.starts_with("commit_bounding_box_intersection_") {
         Family::CommitBoundingBox
-    } else if stem.starts_with("get_") {
+    } else if stem.starts_with("get_") || stem.starts_with("is_") {
         Family::Get
     } else {
         return None;
@@ -99,21 +102,21 @@ fn id_operand(inst: &Instruction, index: usize) -> Result<Word, String> {
 struct Lowering {
     rq_ptr_ty: Word,
     as_ty: Word,
-    as_ptr_ty: Word,
     uint: Word,
     bool_ty: Word,
     c0: Word,
     c1: Word,
     queries: HashMap<Word, Word>,
-    structures: HashMap<Word, Word>,
+    structure_roots: HashSet<Word>,
     dead_chains: Vec<Word>,
     query_sides: HashMap<Word, Word>,
+    counterclockwise: HashMap<Word, bool>,
     side: Option<(Word, Word)>,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Structure {
-    Variable(Word),
+    Buffer { root: Word, slot: u32 },
     Address {
         root: Word,
         storage: StorageClass,
@@ -131,7 +134,6 @@ impl Lowering {
         let rq_ty = ctx.get_or_create(Op::TypeRayQueryKHR, None, Vec::new());
         let rq_ptr_ty = ctx.ty_ptr(StorageClass::Function, rq_ty);
         let as_ty = ctx.get_or_create(Op::TypeAccelerationStructureKHR, None, Vec::new());
-        let as_ptr_ty = ctx.ty_ptr(StorageClass::UniformConstant, as_ty);
         let uint = ctx.ty_uint();
         let bool_ty = ctx.ty_bool();
         let c0 = ctx.const_uint(0);
@@ -139,15 +141,15 @@ impl Lowering {
         Self {
             rq_ptr_ty,
             as_ty,
-            as_ptr_ty,
             uint,
             bool_ty,
             c0,
             c1,
             queries: HashMap::default(),
-            structures: HashMap::default(),
+            structure_roots: HashSet::default(),
             dead_chains: Vec::new(),
             query_sides: HashMap::default(),
+            counterclockwise: HashMap::default(),
             side: None,
         }
     }
@@ -234,58 +236,55 @@ impl Lowering {
                             chain
                         ));
                     }
-                    let root = cursor;
-                    if let Some(&var) = self.structures.get(&root) {
-                        self.dead_chains.extend(chain);
-                        return Ok(Structure::Variable(var));
-                    }
-                    let var = ctx.module.fresh_id();
-                    ctx.new_globals.push(Instruction::new(
-                        Op::Variable,
-                        Some(self.as_ptr_ty),
-                        Some(var),
-                        vec![Operand::StorageClass(StorageClass::UniformConstant)],
-                    ));
-                    let copied: Vec<Instruction> = ctx
-                        .module
-                        .annotations
-                        .iter()
-                        .filter(|d| {
-                            d.class.opcode == Op::Decorate
-                                && d.operands.first() == Some(&Operand::IdRef(root))
-                                && matches!(
-                                    d.operands.get(1),
-                                    Some(Operand::Decoration(Decoration::DescriptorSet))
-                                        | Some(Operand::Decoration(Decoration::Binding))
-                                )
-                        })
-                        .cloned()
-                        .collect();
-                    if copied.len() != 2 {
+                    let layout = ctx.descriptor_layout;
+                    let slot = super::descriptor_binding(ctx, cursor)
+                        .filter(|binding| layout.buffers.contains(*binding))
+                        .map(|binding| binding - layout.buffers.start)
+                        .ok_or_else(|| {
+                            format!("ray query: acceleration structure %{cursor} has no buffer binding")
+                        })?;
+                    if !ctx.module.annotations.iter().any(|d| {
+                        d.class.opcode == Op::Decorate && d.operands == [
+                            Operand::IdRef(cursor),
+                            Operand::Decoration(Decoration::DescriptorSet),
+                            Operand::LiteralBit32(layout.set),
+                        ]
+                    }) {
                         return Err(format!(
-                            "ray query: the acceleration structure root %{root} carries {} of the 2 set/binding decorations",
-                            copied.len()
+                            "ray query: acceleration structure %{cursor} is outside descriptor set {}",
+                            layout.set
                         ));
                     }
-                    for mut d in copied {
-                        d.operands[0] = Operand::IdRef(var);
-                        ctx.module.annotations.push(d);
-                    }
-                    ctx.interface.push(var);
-                    self.structures.insert(root, var);
+                    self.structure_roots.insert(cursor);
                     self.dead_chains.extend(chain);
-                    return Ok(Structure::Variable(var));
+                    return Ok(Structure::Buffer { root: cursor, slot });
                 }
-                Op::AccessChain | Op::InBoundsAccessChain | Op::Bitcast | Op::CopyObject | Op::PtrAccessChain => {
+                _ if is_ulong(ctx, &def) => {
+                    self.dead_chains.extend(chain);
+                    return Ok(Structure::DeviceAddress(cursor));
+                }
+                Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain
+                | Op::InBoundsPtrAccessChain | Op::Bitcast | Op::CopyObject => {
+                    for i in 1..def.operands.len() {
+                        let index = id_operand(&def, i)?;
+                        if crate::passes::access::const_i64_value(ctx, index) != Some(0)
+                            && !type_def_of(ctx, index).is_some_and(|i| i.class.opcode == Op::ConstantNull)
+                        {
+                            return Err(format!(
+                                "ray query: acceleration structure %{operand} has a nonzero or dynamic pointer offset"
+                            ));
+                        }
+                    }
                     chain.push(cursor);
                     cursor = id_operand(&def, 0)?;
                 }
+                Op::Select | Op::Phi => {
+                    return Err(format!(
+                        "ray query: runtime selection of acceleration structure pointers via {:?} is unsupported",
+                        def.class.opcode
+                    ));
+                }
                 other => {
-                    // An operand that is already the structure's 64-bit device address, not a pointer to it.
-                    if is_ulong(ctx, &def) {
-                        self.dead_chains.extend(chain);
-                        return Ok(Structure::DeviceAddress(cursor));
-                    }
                     return Err(format!(
                         "ray query: the acceleration structure operand comes through {other:?}, which this pass does not follow"
                     ));
@@ -401,38 +400,39 @@ impl Lowering {
         out: &mut Vec<Instruction>,
         ctx: &mut Ctx,
         structure: Structure,
-    ) -> Word {
-        match structure {
-            Structure::DeviceAddress(address) => {
-                let id = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::ConvertUToAccelerationStructureKHR,
-                    Some(self.as_ty),
-                    Some(id),
-                    vec![Operand::IdRef(address)],
-                ));
-                id
-            }
-            Structure::Variable(var) => {
-                let id = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::Load,
-                    Some(self.as_ty),
-                    Some(id),
-                    vec![Operand::IdRef(var)],
-                ));
-                id
+    ) -> Result<Word, String> {
+        ctx.add_capability(Capability::Int64);
+        let ulong = ctx.ty_ulong();
+        let address = match structure {
+            Structure::DeviceAddress(address) => address,
+            Structure::Buffer { slot, .. } => {
+                if !address_table_usable(ctx) {
+                    return Err("ray query: acceleration structure requires the driver address table".into());
+                }
+                let (table, _, wide) = ensure_address_table(ctx)?;
+                let ty = wide.unwrap_or_else(|| ctx.ty_vec_uint(2));
+                let entry = self.load_element(out, ctx, table, StorageClass::StorageBuffer, ty, slot);
+                if ty == ulong {
+                    entry
+                } else {
+                    // The driver's uint2 entry stores the low word first.
+                    let address = ctx.module.fresh_id();
+                    out.push(Instruction::new(
+                        Op::Bitcast,
+                        Some(ulong),
+                        Some(address),
+                        vec![Operand::IdRef(entry)],
+                    ));
+                    address
+                }
             }
             Structure::Address {
                 root,
                 storage,
                 word_index,
             } => {
-                let word_ptr_ty = ctx.ty_ptr(storage, self.uint);
-                let low = self.load_word(out, ctx, root, word_ptr_ty, word_index);
-                let high = self.load_word(out, ctx, root, word_ptr_ty, word_index + 1);
-                ctx.add_capability(Capability::Int64);
-                let ulong = ctx.ty_ulong();
+                let low = self.load_element(out, ctx, root, storage, self.uint, word_index);
+                let high = self.load_element(out, ctx, root, storage, self.uint, word_index + 1);
                 let low64 = ctx.module.fresh_id();
                 out.push(Instruction::new(
                     Op::UConvert,
@@ -462,31 +462,34 @@ impl Lowering {
                     Some(address),
                     vec![Operand::IdRef(low64), Operand::IdRef(shifted)],
                 ));
-                let id = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::ConvertUToAccelerationStructureKHR,
-                    Some(self.as_ty),
-                    Some(id),
-                    vec![Operand::IdRef(address)],
-                ));
-                id
+                address
             }
-        }
+        };
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ConvertUToAccelerationStructureKHR,
+            Some(self.as_ty),
+            Some(id),
+            vec![Operand::IdRef(address)],
+        ));
+        Ok(id)
     }
 
-    fn load_word(
+    fn load_element(
         &self,
         out: &mut Vec<Instruction>,
         ctx: &mut Ctx,
         root: Word,
-        word_ptr_ty: Word,
-        word_index: u32,
+        storage: StorageClass,
+        ty: Word,
+        index: u32,
     ) -> Word {
-        let index = ctx.const_uint(word_index);
+        let ptr_ty = ctx.ty_ptr(storage, ty);
+        let index = ctx.const_uint(index);
         let ptr = ctx.module.fresh_id();
         out.push(Instruction::new(
             Op::AccessChain,
-            Some(word_ptr_ty),
+            Some(ptr_ty),
             Some(ptr),
             vec![
                 Operand::IdRef(root),
@@ -494,14 +497,14 @@ impl Lowering {
                 Operand::IdRef(index),
             ],
         ));
-        let word = ctx.module.fresh_id();
+        let value = ctx.module.fresh_id();
         out.push(Instruction::new(
             Op::Load,
-            Some(self.uint),
-            Some(word),
+            Some(ty),
+            Some(value),
             vec![Operand::IdRef(ptr)],
         ));
-        word
+        value
     }
 
     fn query_of(&self, operand: Word) -> Result<Word, String> {
@@ -584,9 +587,11 @@ impl Lowering {
             p.accept_any_intersection,
             RAY_FLAG_TERMINATE_ON_FIRST_HIT,
         );
-        let cull_front = self.equals(out, ctx, p.triangle_cull_mode, 1);
+        // Vulkan has no flag for the winding: the other one swaps which side each mode culls.
+        let (front, back) = if p.counterclockwise { (2, 1) } else { (1, 2) };
+        let cull_front = self.equals(out, ctx, p.triangle_cull_mode, front);
         flags = self.or_flag(out, ctx, flags, cull_front, RAY_FLAG_CULL_FRONT_FACING);
-        let cull_back = self.equals(out, ctx, p.triangle_cull_mode, 2);
+        let cull_back = self.equals(out, ctx, p.triangle_cull_mode, back);
         flags = self.or_flag(out, ctx, flags, cull_back, RAY_FLAG_CULL_BACK_FACING);
         let cull_opaque = self.equals(out, ctx, p.opacity_cull_mode, 1);
         flags = self.or_flag(out, ctx, flags, cull_opaque, RAY_FLAG_CULL_OPAQUE);
@@ -655,23 +660,13 @@ impl Lowering {
         ctx: &mut Ctx,
         structure: Structure,
     ) -> Result<Option<Word>, String> {
-        let Structure::Variable(var) = structure else {
+        let Structure::Buffer { root, .. } = structure else {
             return Ok(None);
         };
-        let root = self
-            .structures
-            .iter()
-            .find(|(_, v)| **v == var)
-            .map(|(r, _)| *r);
-        let Some(root) = root else { return Ok(None) };
         if let Some((served, block)) = self.side {
             return Ok((served == root).then_some(block));
         }
-        let set = ctx.module.annotations.iter().find_map(|d| match d.operands.as_slice() {
-            [Operand::IdRef(t), Operand::Decoration(Decoration::DescriptorSet), Operand::LiteralBit32(v)] if *t == var => Some(*v),
-            _ => None,
-        });
-        let Some(set) = set else { return Ok(None) };
+        let set = ctx.descriptor_layout.set;
         let reserved = crate::reflect::RAY_INSTANCE_USER_ID_TABLE_BINDING;
         for d in &ctx.module.annotations {
             if let [Operand::IdRef(var), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(binding)] =
@@ -800,32 +795,28 @@ impl Lowering {
                 Operand::IdRef(iid),
             ],
         ));
-        if rty == self.uint {
-            out.push(Instruction::new(
-                Op::Load,
-                Some(rty),
-                Some(res),
-                vec![Operand::IdRef(ptr)],
-            ));
-        } else {
-            let w = ctx.module.fresh_id();
-            out.push(Instruction::new(
-                Op::Load,
-                Some(self.uint),
-                Some(w),
-                vec![Operand::IdRef(ptr)],
-            ));
-            out.push(Instruction::new(
-                Op::Bitcast,
-                Some(rty),
-                Some(res),
-                vec![Operand::IdRef(w)],
-            ));
+        // The host binds the table of whichever structure was set last. Its low 24 bits are the custom index
+        // of the structure it was built with, so an entry that disagrees belongs to another one.
+        let word = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::Load, Some(self.uint), Some(word), vec![Operand::IdRef(ptr)]));
+        let custom = self.get(out, ctx, Op::RayQueryGetIntersectionInstanceCustomIndexKHR, self.uint, query, committed);
+        let low = ctx.module.fresh_id();
+        let mask = ctx.const_uint(0xff_ffff);
+        out.push(Instruction::new(Op::BitwiseAnd, Some(self.uint), Some(low),
+            vec![Operand::IdRef(word), Operand::IdRef(mask)]));
+        let same = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::IEqual, Some(self.bool_ty), Some(same),
+            vec![Operand::IdRef(low), Operand::IdRef(custom)]));
+        let value = if rty == self.uint { res } else { ctx.module.fresh_id() };
+        out.push(Instruction::new(Op::Select, Some(self.uint), Some(value),
+            vec![Operand::IdRef(same), Operand::IdRef(word), Operand::IdRef(custom)]));
+        if rty != self.uint {
+            out.push(Instruction::new(Op::Bitcast, Some(rty), Some(res), vec![Operand::IdRef(value)]));
         }
     }
 
     fn getter(&self, name: &str) -> Result<(Op, bool, bool), String> {
-        let stem = name.strip_prefix("air.get_").unwrap_or(name);
+        let stem = name.strip_prefix("air.get_").or_else(|| name.strip_prefix("air.is_")).unwrap_or(name);
         let (committed, prop) = if let Some(p) = stem.strip_prefix("committed_") {
             (true, p)
         } else if let Some(p) = stem.strip_prefix("candidate_") {
@@ -839,7 +830,7 @@ impl Lowering {
         } else {
             return Err(format!("ray query: getter {name} is not carried yet (object-space rays and transforms are v2)"));
         };
-        let prop = prop.split("_intersection_query.").next().unwrap_or(prop);
+        let prop = prop.split("_intersection_query").next().unwrap_or(prop);
         let op = match prop {
             "intersection_type" => return Ok((Op::RayQueryGetIntersectionTypeKHR, committed, true)),
             "distance" | "triangle_distance" | "bounding_box_distance" => Op::RayQueryGetIntersectionTKHR,
@@ -850,6 +841,7 @@ impl Lowering {
             "user_instance_id" => Op::RayQueryGetIntersectionInstanceCustomIndexKHR,
             "nvmtl_sbt_offset" => Op::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR,
             "triangle_front_facing" => Op::RayQueryGetIntersectionFrontFaceKHR,
+            "non_opaque_bounding_box" if !committed => Op::RayQueryGetIntersectionCandidateAABBOpaqueKHR,
             "ray_origin" => Op::RayQueryGetIntersectionObjectRayOriginKHR,
             "ray_direction" => Op::RayQueryGetIntersectionObjectRayDirectionKHR,
             "object_to_world_transform" => Op::RayQueryGetIntersectionObjectToWorldKHR,
@@ -943,6 +935,17 @@ impl Lowering {
             );
             return Ok(out);
         }
+        if op == Op::RayQueryGetIntersectionFrontFaceKHR {
+            let counterclockwise = self.counterclockwise.get(&query).copied().unwrap_or(false);
+            self.front_face(&mut out, ctx, rty, query, committed, counterclockwise, res);
+            return Ok(out);
+        }
+        if op == Op::RayQueryGetIntersectionCandidateAABBOpaqueKHR {
+            let opaque = ctx.module.fresh_id();
+            out.push(Instruction::new(op, Some(rty), Some(opaque), vec![Operand::IdRef(query)]));
+            out.push(Instruction::new(Op::LogicalNot, Some(rty), Some(res), vec![Operand::IdRef(opaque)]));
+            return Ok(out);
+        }
         if is_type && !committed {
             let raw = self.get(&mut out, ctx, op, rty, query, false);
             out.push(Instruction::new(
@@ -963,21 +966,49 @@ impl Lowering {
         Ok(out)
     }
 
-    fn params_from(&self, call: &Instruction, first: usize) -> Result<IntersectionParams, String> {
+    /// `first` is the winding operand; the culling and opacity modes follow it, and the accept-any flag is last.
+    fn params_from(&self, ctx: &Ctx, call: &Instruction, first: usize) -> Result<IntersectionParams, String> {
         let n = call.operands.len();
-        if n < first + 8 {
+        if n < first + 10 {
             return Err(format!(
                 "ray query: reset/intersect call has {n} operands, fewer than the {} expected",
-                first + 8
+                first + 10
             ));
         }
+        let winding = id_operand(call, first)?;
+        let counterclockwise = match crate::passes::access::const_i64_value(ctx, winding) {
+            Some(value) => value != 0,
+            None if type_def_of(ctx, winding).is_some_and(|i| i.class.opcode == Op::ConstantNull) => false,
+            None => return Err("ray query: a front-facing winding chosen at run time is unsupported".into()),
+        };
         Ok(IntersectionParams {
+            counterclockwise,
             triangle_cull_mode: id_operand(call, first + 1)?,
             geometry_cull_mode: id_operand(call, first + 2)?,
             opacity_cull_mode: id_operand(call, first + 3)?,
             forced_opacity: id_operand(call, first + 4)?,
             accept_any_intersection: id_operand(call, n - 1)?,
         })
+    }
+
+    /// An instancing reset carries the instance mask before its parameters; a primitive one has neither.
+    fn reset_operands(&self, ctx: &mut Ctx, name: &str, call: &Instruction) -> Result<(Word, usize), String> {
+        Ok(if name.contains(".instancing") {
+            (id_operand(call, 7)?, 8)
+        } else {
+            (ctx.const_uint(255), 7)
+        })
+    }
+
+    fn front_face(&self, out: &mut Vec<Instruction>, ctx: &mut Ctx, ty: Word, query: Word, committed: bool,
+        counterclockwise: bool, res: Word) {
+        let face = if counterclockwise { ctx.module.fresh_id() } else { res };
+        let which = if committed { self.c1 } else { self.c0 };
+        out.push(Instruction::new(Op::RayQueryGetIntersectionFrontFaceKHR, Some(ty), Some(face),
+            vec![Operand::IdRef(query), Operand::IdRef(which)]));
+        if counterclockwise {
+            out.push(Instruction::new(Op::LogicalNot, Some(ty), Some(res), vec![Operand::IdRef(face)]));
+        }
     }
 }
 
@@ -1130,6 +1161,19 @@ pub(in crate::passes) fn lower_ray_queries(
         }
     }
 
+    for (idx, function) in ctx.module.functions.iter().enumerate() {
+        if idx == entry_idx {
+            continue;
+        }
+        for inst in function.all_inst_iter() {
+            if inst.class.opcode == Op::FunctionCall {
+                if let Some((_, name)) = families.get(&id_operand(inst, 0)?) {
+                    return Err(format!("ray query: helper #{idx} calling {name} must be inlined"));
+                }
+            }
+        }
+    }
+
     let mut lw = Lowering::new(ctx);
     ctx.add_capability(Capability::RayQueryKHR);
     if !ctx.module.extensions.iter().any(|e| {
@@ -1162,6 +1206,23 @@ pub(in crate::passes) fn lower_ray_queries(
                 }
             }
             i += 1;
+        }
+    }
+
+    let resets = ctx.module.functions[entry_idx]
+        .all_inst_iter()
+        .filter(|inst| inst.class.opcode == Op::FunctionCall)
+        .filter_map(|inst| {
+            let (family, name) = families.get(&id_operand(inst, 0).ok()?)?;
+            (*family == Family::Reset).then(|| (name.clone(), inst.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (name, inst) in resets {
+        let query = lw.query_of(id_operand(&inst, 1)?)?;
+        let (_, first) = lw.reset_operands(ctx, &name, &inst)?;
+        let winding = lw.params_from(ctx, &inst, first)?.counterclockwise;
+        if lw.counterclockwise.insert(query, winding).is_some_and(|other| other != winding) {
+            return Err("ray query: one query reset with both front-facing windings is unsupported".into());
         }
     }
 
@@ -1199,10 +1260,10 @@ pub(in crate::passes) fn lower_ray_queries(
                     if let Some(side) = lw.side_table_for(ctx, structure_var)? {
                         lw.query_sides.insert(query, side);
                     }
-                    let mask = id_operand(&inst, 7)?;
-                    let params = lw.params_from(&inst, 8)?;
+                    let (mask, first) = lw.reset_operands(ctx, &name, &inst)?;
+                    let params = lw.params_from(ctx, &inst, first)?;
                     let mut out = Vec::new();
-                    let structure = lw.load_structure(&mut out, ctx, structure_var);
+                    let structure = lw.load_structure(&mut out, ctx, structure_var)?;
                     lw.initialize(
                         &mut out, ctx, query, structure, &params, mask, origin, tmin, dir, tmax,
                     );
@@ -1349,13 +1410,9 @@ pub(in crate::passes) fn lower_ray_queries(
         } else {
             id_operand(&call, 6)?
         };
-        let params = IntersectionParams {
-            triangle_cull_mode: id_operand(&call, n - 10)?,
-            geometry_cull_mode: id_operand(&call, n - 9)?,
-            opacity_cull_mode: id_operand(&call, n - 8)?,
-            forced_opacity: id_operand(&call, n - 7)?,
-            accept_any_intersection: id_operand(&call, n - 1)?,
-        };
+        // An instancing call ends with one more flag (identity transforms are assumed or not).
+        let instancing = family.instancing != crate::meta::AirIntersectionInstancing::None;
+        let params = lw.params_from(ctx, &call, n - if instancing { 11 } else { 10 })?;
         let mut split = CallSiteSplit::open(ctx, entry_idx, b, i, "air.intersect")?;
         let continuation = split.continuation(ctx);
         let query = lw.new_query_variable(ctx, entry_idx);
@@ -1367,7 +1424,7 @@ pub(in crate::passes) fn lower_ray_queries(
         let cont = ctx.module.fresh_id();
         let merge = ctx.module.fresh_id();
 
-        let structure = lw.load_structure(&mut split.prefix, ctx, structure_var);
+        let structure = lw.load_structure(&mut split.prefix, ctx, structure_var)?;
         lw.initialize(
             &mut split.prefix,
             ctx,
@@ -1550,6 +1607,11 @@ pub(in crate::passes) fn lower_ray_queries(
                         vec![Operand::IdRef(matrix), Operand::LiteralBit32(u32::from(column % 4))]));
                     value
                 }
+                Field::FrontFacing => {
+                    let value = ctx.module.fresh_id();
+                    lw.front_face(&mut m, ctx, field_ty, query, true, params.counterclockwise, value);
+                    value
+                }
                 Field::CurveParameter => {
                     // The driver's curve intersection leaves the curve parameter in the first barycentric of the committed hit.
                     let vec2 = ctx.get_or_create(Op::TypeVector, None,
@@ -1568,7 +1630,6 @@ pub(in crate::passes) fn lower_ray_queries(
                         Field::GeometryId => Op::RayQueryGetIntersectionGeometryIndexKHR,
                         Field::InstanceId => Op::RayQueryGetIntersectionInstanceIdKHR,
                         Field::Barycentrics => Op::RayQueryGetIntersectionBarycentricsKHR,
-                        Field::FrontFacing => Op::RayQueryGetIntersectionFrontFaceKHR,
                         _ => return Err("ray query: unhandled AIR result field".into()),
                     };
                     lw.get(&mut m, ctx, op, field_ty, query, true)
@@ -1611,13 +1672,13 @@ pub(in crate::passes) fn lower_ray_queries(
         split.finish(ctx, entry_idx, blocks);
     }
 
-    let dead = std::mem::take(&mut lw.dead_chains);
-    for id in dead.into_iter().rev() {
+    // The walk records users before their bases, including shared prefixes.
+    for id in lw.dead_chains {
         if !id_is_used(ctx, entry_idx, id) {
             remove_definition(ctx, entry_idx, id);
         }
     }
-    for root in lw.structures.keys() {
+    for root in &lw.structure_roots {
         if id_is_used(ctx, entry_idx, *root) {
             return Err(format!(
                 "ray query: the acceleration structure parameter %{root} is also used as ordinary memory; this pass carries it only as a structure"

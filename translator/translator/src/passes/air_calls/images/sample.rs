@@ -2,11 +2,11 @@ use super::*;
 
 use crate::reflect::{SamplerAddressMode, SamplerMipFilter};
 
-fn is_gradient_family(name: &str) -> bool {
+pub(in crate::passes) fn is_gradient_family(name: &str) -> bool {
     name.split('.').any(|token| token.ends_with("_grad"))
 }
 
-fn sample_gradient_pair(
+pub(in crate::passes) fn sample_gradient_pair(
     ctx: &Ctx,
     name: &str,
     arrayed: bool,
@@ -138,6 +138,20 @@ fn cube_direction_to_face_uv(ctx: &mut Ctx, coord: Word, out: &mut Vec<Instructi
     Ok((uv, face))
 }
 
+pub(in crate::passes) fn require_min_lod(ctx: &mut Ctx) {
+    let has = ctx.module.capabilities.iter().any(|inst| {
+        matches!(inst.operands.first(), Some(Operand::Capability(spirv::Capability::MinLod)))
+    });
+    if !has {
+        ctx.module.capabilities.push(Instruction::new(
+            Op::Capability,
+            None,
+            None,
+            vec![Operand::Capability(spirv::Capability::MinLod)],
+        ));
+    }
+}
+
 pub(in crate::passes) fn lower_sample(
     ctx: &mut Ctx,
     name: &str,
@@ -205,12 +219,8 @@ pub(in crate::passes) fn lower_sample(
             || sampler_state.uses_pixel_nearest()
             || arrayed;
         if pixel_linear || pixel_bicubic || pixel_fetch {
-            if is_gradient_family(name) {
-                return Err(format!(
-                    "{name} samples through a pixel-coordinate sampler, whose emulation has no \
-                     place for the gradient the call carries"
-                ));
-            }
+            // Metal gives a pixel-coordinate sampler one mip level, one filter for both directions and no
+            // anisotropy, so a gradient changes nothing here
             if pixel_linear && !arrayed && dim == Dim::Dim2D {
                 if let Some(uv) = pixel_linear_hw_coord(ctx, sampler_state, img, coord, args, &mut out) {
                     // The sampler behind a pixel-coordinate Metal sampler is a normalized VkSampler with the same filter
@@ -244,10 +254,8 @@ pub(in crate::passes) fn lower_sample(
                     return finish_sample_result(ctx, res, rty, color, sample_v4, out);
                 }
             }
-            let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
-                Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-                None => ctx.const_uint(0),
-            };
+            let lod = find_sample_lod(ctx, arrayed, args, &mut out);
+            let lod = sampler_fetch_level(ctx, sampler_state, img, lod, &mut out)?;
             if pixel_linear {
                 let color = lower_pixel_linear_sample(
                     ctx,
@@ -307,10 +315,12 @@ pub(in crate::passes) fn lower_sample(
         .filter(|state| state.uses_bicubic_filter())
     {
         if comp == crate::passes::ImageComp::Float && matches!(dim, Dim::Dim1D | Dim::Dim2D) {
-            let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
-                Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-                None => ctx.const_uint(0),
+            let lod = if is_gradient_family(name) {
+                None
+            } else {
+                emulated_sample_lod(ctx, sampler_state, img, samp, coord, arrayed, args, &mut out)?
             };
+            let lod = sampler_fetch_level(ctx, sampler_state, img, lod, &mut out)?;
             let color = lower_pixel_bicubic_sample(
                 ctx,
                 sampler_state,
@@ -331,18 +341,21 @@ pub(in crate::passes) fn lower_sample(
                 .into(),
         );
     }
-    if is_int_tex && is_gradient_family(name) {
+    // A gradient has no place in the nearest fetch below, so those calls go to the hardware sampler, as with a
+    // sampler the app binds. An opaque border colour is the one thing that differs there.
+    if is_int_tex
+        && is_gradient_family(name)
+        && ctx.sampler_states.get(&samp).is_some_and(|state| state.uses_opaque_border())
+    {
         return Err(format!(
-            "{name} samples an integer texture, whose nearest-fetch emulation has no place for \
-             the gradient the call carries"
+            "{name} samples an integer texture with an opaque border colour, which its gradient form \
+             cannot produce"
         ));
     }
-    if is_int_tex && matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D) {
+    if is_int_tex && !is_gradient_family(name) && matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D) {
         if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied() {
-            let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
-                Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-                None => ctx.const_uint(0),
-            };
+            let lod = emulated_sample_lod(ctx, sampler_state, img, samp, coord, arrayed, args, &mut out)?;
+            let lod = sampler_fetch_level(ctx, sampler_state, img, lod, &mut out)?;
             let fetch = build_normalized_nearest_fetch_coord(
                 ctx,
                 sampler_state,
@@ -364,6 +377,7 @@ pub(in crate::passes) fn lower_sample(
     let si_ty = ctx.ty_sampled_image(img_ty);
     let si = ctx.module.fresh_id();
     let color = ctx.module.fresh_id();
+    let static_sampler = ctx.sampler_states.get(&samp).copied();
     let samp = valid_sampler_value(ctx, samp, &mut out)?;
     out.push(Instruction::new(
         Op::SampledImage,
@@ -381,23 +395,17 @@ pub(in crate::passes) fn lower_sample(
         _ => spatial.unwrap_or(0),
     };
     let grad3 = sample_gradient_pair(ctx, name, arrayed, args, gradient_lanes)?;
-    let min_lod = grad3.and_then(|(_, _, clamp)| clamp);
-    let grad = grad3.map(|(dx, dy, _)| (dx, dy));
-    if min_lod.is_some() {
-        let has = ctx.module.capabilities.iter().any(|inst| {
-            matches!(
-                inst.operands.first(),
-                Some(Operand::Capability(spirv::Capability::MinLod))
-            )
-        });
-        if !has {
-            ctx.module.capabilities.push(Instruction::new(
-                Op::Capability,
-                None,
-                None,
-                vec![Operand::Capability(spirv::Capability::MinLod)],
-            ));
+    let min_lod = match grad3 {
+        Some((_, _, clamp)) => clamp,
+        None if matches!(ctx.stage, Stage::Fragment) => {
+            implicit_min_lod(ctx, arrayed, args)
         }
+        None => None,
+    };
+    let grad = grad3.map(|(dx, dy, _)| (dx, dy));
+    let min_lod = min_lod_without_mips(ctx, static_sampler, min_lod, &mut out);
+    if min_lod.is_some() {
+        require_min_lod(ctx);
     }
     let level = if grad.is_some() {
         None
@@ -419,6 +427,9 @@ pub(in crate::passes) fn lower_sample(
         (None, None)
     };
     if let (Some(spatial), Some(offset)) = (spatial, dynamic_offset) {
+        let offset_level = sampled_offset_level(
+            ctx, img, si, coord_for_sample, level, grad, min_lod, spatial, arrayed, &mut out,
+        )?;
         coord_for_sample = apply_dynamic_sample_offset(
             ctx,
             img,
@@ -426,6 +437,7 @@ pub(in crate::passes) fn lower_sample(
             coord_for_sample,
             offset,
             spatial,
+            offset_level,
             &mut out,
         )?;
     }
@@ -437,7 +449,7 @@ pub(in crate::passes) fn lower_sample(
         si,
         coord_for_sample,
         level,
-        is_int_tex,
+        false,
         const_offset,
         grad,
         min_lod,
@@ -496,7 +508,7 @@ fn lower_pixel_bicubic_sample(
             return Err("air.sample_texture bicubic coord component is not an id".into());
         };
         let component = if normalized_coordinates {
-            let extent = if spatial == 1 {
+            let extent = if spatial == 1 && !arrayed {
                 size
             } else {
                 let extent = ctx.module.fresh_id();
@@ -531,7 +543,7 @@ fn lower_pixel_bicubic_sample(
             sampler_state,
             component,
             size,
-            spatial > 1,
+            spatial > 1 || arrayed,
             axis as u32,
             out,
         );

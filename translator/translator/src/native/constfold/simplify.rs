@@ -375,31 +375,42 @@ pub(in crate::native) fn dce(module: &mut Module) -> bool {
     dce_preserving(module, &HashSet::default())
 }
 
+/// The chosen-pointer fallback leaves the pointer of a step unused, and one of a packed struct is not valid even so.
+fn removable_op(op: Op) -> bool {
+    is_pure(op) || (op == Op::ConvertUToPtr && crate::all_bda_on())
+}
+
+pub(in crate::native) fn live_ids<'a>(
+    instructions: impl Iterator<Item = &'a Instruction>,
+    mut work: Vec<Word>,
+) -> HashSet<Word> {
+    let mut pure_def = HashMap::default();
+    for inst in instructions {
+        let deps = inst.operands.iter().filter_map(|op| match op {
+            Operand::IdRef(id) => Some(*id),
+            _ => None,
+        });
+        if let Some(id) = inst.result_id.filter(|_| removable_op(inst.class.opcode)) {
+            pure_def.insert(id, deps.collect::<Vec<_>>());
+        } else {
+            work.extend(deps);
+        }
+    }
+    let mut live = HashSet::default();
+    while let Some(id) = work.pop() {
+        if live.insert(id) {
+            if let Some(deps) = pure_def.get(&id) {
+                work.extend(deps);
+            }
+        }
+    }
+    live
+}
+
 pub(in crate::native) fn dce_preserving(
     module: &mut Module,
     preserved_global_ids: &HashSet<Word>,
 ) -> bool {
-    let mut pure_def: HashMap<Word, Vec<Word>> = HashMap::default();
-    for f in &module.functions {
-        for b in &f.blocks {
-            for inst in &b.instructions {
-                if is_pure(inst.class.opcode) {
-                    if let Some(r) = inst.result_id {
-                        let deps = inst
-                            .operands
-                            .iter()
-                            .filter_map(|op| match op {
-                                Operand::IdRef(id) => Some(*id),
-                                _ => None,
-                            })
-                            .collect();
-                        pure_def.insert(r, deps);
-                    }
-                }
-            }
-        }
-    }
-
     let mut work: Vec<Word> = Vec::new();
     let seed = |ops: &[Operand], work: &mut Vec<Word>| {
         for op in ops {
@@ -422,37 +433,17 @@ pub(in crate::native) fn dce_preserving(
     for inst in &module.types_global_values {
         seed(&inst.operands, &mut work);
     }
-    for f in &module.functions {
-        for b in &f.blocks {
-            for inst in &b.instructions {
-                let is_pure_def = is_pure(inst.class.opcode) && inst.result_id.is_some();
-                if !is_pure_def {
-                    seed(&inst.operands, &mut work);
-                }
-            }
-        }
-    }
-
-    let mut live = HashSet::default();
-    while let Some(id) = work.pop() {
-        if !live.insert(id) {
-            continue;
-        }
-        if let Some(deps) = pure_def.get(&id) {
-            for &d in deps {
-                if !live.contains(&d) {
-                    work.push(d);
-                }
-            }
-        }
-    }
+    let live = live_ids(
+        module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions),
+        work,
+    );
 
     let mut any = false;
     for f in &mut module.functions {
         for b in &mut f.blocks {
             let before = b.instructions.len();
             b.instructions.retain(|inst| {
-                let removable = is_pure(inst.class.opcode)
+                let removable = removable_op(inst.class.opcode)
                     && inst.result_id.is_some_and(|r| !live.contains(&r));
                 !removable
             });

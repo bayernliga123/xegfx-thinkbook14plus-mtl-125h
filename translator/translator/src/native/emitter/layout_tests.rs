@@ -22,6 +22,13 @@ fn raw_rule_pads_vec3_and_keeps_element_array_align() {
     assert_eq!(raw(&LlType::Half), (2, 2));
     assert_eq!(raw(&LlType::BFloat), (2, 2));
     assert_eq!(raw(&LlType::Int(32)), (4, 4));
+    for (bits, size, align) in [(24, 3, 4), (40, 5, 8), (48, 6, 8), (56, 7, 8)] {
+        assert_eq!(raw(&LlType::Int(bits)), (size, align));
+        assert_eq!(raw(&LlType::Array(Box::new(LlType::Int(bits)), 2)), (2 * align, align));
+        let fields = vec![LlType::Int(bits), LlType::Int(8)];
+        assert_eq!(e.raw_struct_member(&fields, 1).unwrap().0, align);
+        assert_eq!(raw(&LlType::Struct(fields)), (2 * align, align));
+    }
     assert_eq!(raw(&LlType::Float), (4, 4));
     assert_eq!(raw(&LlType::Int(64)), (8, 8));
     assert_eq!(raw(&LlType::Ptr(1)), (8, 8));
@@ -51,7 +58,7 @@ fn raw_rule_pads_vec3_and_keeps_element_array_align() {
 #[test]
 fn raw_rule_errors_on_uncovered_types() {
     let e = emitter();
-    assert!(e.raw_type_size_align(&LlType::Int(24)).is_err());
+    assert!(e.raw_type_size_align(&LlType::Int(23)).is_err());
     assert!(e.raw_type_size_align(&LlType::Void).is_err());
 }
 

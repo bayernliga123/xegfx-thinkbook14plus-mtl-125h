@@ -227,9 +227,13 @@ pub(in crate::native) fn plan_self_check_reason(
 }
 
 pub(in crate::native) fn block_ends_in_void_return(blocks: &[BodyBlock], name: &str) -> bool {
-    let Some(block) = blocks.iter().find(|block| block.name == name) else {
-        return false;
-    };
+    blocks
+        .iter()
+        .find(|block| block.name == name)
+        .is_some_and(ends_in_void_return)
+}
+
+pub(in crate::native) fn ends_in_void_return(block: &BodyBlock) -> bool {
     block
         .typed
         .as_ref()

@@ -173,6 +173,26 @@ impl Emitter {
                 }
                 Ok(())
             }
+            // Members of a packed struct sit at their LLVM byte offsets, so store them one by one.
+            LlType::PackedStruct(fields) => {
+                for index in 0..fields.len() {
+                    let (offset, member) =
+                        self.raw_struct_member_layout(fields, index as u64, true)?;
+                    let member_ty = self.type_id(&member)?;
+                    let member_value = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::CompositeExtract,
+                        Some(member_ty),
+                        Some(member_value),
+                        vec![Operand::IdRef(value), Operand::LiteralBit32(index as u32)],
+                    ));
+                    let mut at = raw.clone();
+                    at.const_off += offset as i64;
+                    // The struct's alignment says nothing about a member at an odd offset.
+                    self.emit_raw_store_unchecked(&member, member_value, &at, None, instructions)?;
+                }
+                Ok(())
+            }
             scalar => self.emit_raw_scalar_store(scalar, value, raw, 0, access_align, instructions),
         }
     }
@@ -329,10 +349,33 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        if self.emit_raw_byte_array_integer_store(ty, value, raw, extra_byte, instructions)? {
+        if self.emit_raw_byte_array_integer_store(ty, value, raw, extra_byte, None, instructions)? {
             return Ok(());
         }
         match ty {
+            LlType::Bool => {
+                let byte_ty = self.type_id(&LlType::Int(8))?;
+                let one = self.const_int(8, 1)?;
+                let zero = self.const_int(8, 0)?;
+                let byte = self.fresh();
+                instructions.push(Self::inst(
+                    Op::Select,
+                    Some(byte_ty),
+                    Some(byte),
+                    vec![Operand::IdRef(value), Operand::IdRef(one), Operand::IdRef(zero)],
+                ));
+                if raw.device_addr_base.is_some() {
+                    let mut at = raw.clone();
+                    at.const_off = at
+                        .const_off
+                        .checked_add(extra_byte as i64)
+                        .ok_or("native emitter: device byte store offset overflow")?;
+                    return self.emit_device_addr_store(&LlType::Int(8), byte, &at, instructions);
+                }
+                self.emit_raw_scalar_store(
+                    &LlType::Int(8), byte, raw, extra_byte, access_align, instructions,
+                )
+            }
             LlType::Float => {
                 let word_ty = self.type_id(&LlType::Int(32))?;
                 let word = self.fresh();
@@ -516,14 +559,7 @@ impl Emitter {
     ) -> Result<(), String> {
         let uint_ty = self.type_id(&LlType::Int(32))?;
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
-        let word_index = self.fresh();
-        let word_shift = self.const_uint(2)?;
-        instructions.push(Self::inst(
-            Op::ShiftRightLogical,
-            Some(uint_ty),
-            Some(word_index),
-            vec![Operand::IdRef(byte_index), Operand::IdRef(word_shift)],
-        ));
+        let word_index = self.emit_raw_word_from_bytes(raw, byte_index, instructions)?;
         let (ptr, storage) =
             self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
 

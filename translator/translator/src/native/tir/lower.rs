@@ -7,6 +7,9 @@ use crate::native::parse::{
 };
 
 pub(in crate::native) fn ret_emit(terminator_text: &str) -> RetEmit {
+    if !terminator_text.trim_start().starts_with("ret ") {
+        return RetEmit::FromText;
+    }
     let fields = crate::native::lex::split_instruction_operands(terminator_text);
     let cleaned = fields.first().copied().unwrap_or("").trim();
     let Some(rest) = cleaned.strip_prefix("ret ") else {
@@ -106,7 +109,7 @@ pub(in crate::native) fn build(
     let mut cur_label = entry_label.to_string();
     let mut cur_insts: Vec<TirInst> = Vec::new();
     let mut cur_term: Option<TirTerminator> = None;
-    let mut cur_term_text = String::new();
+    let mut cur_term_text = "";
 
     for raw in body {
         let line = raw.trim();
@@ -123,14 +126,14 @@ pub(in crate::native) fn build(
                 )?);
                 cur_insts = Vec::new();
                 cur_term = None;
-                cur_term_text = String::new();
+                cur_term_text = "";
             }
             cur_label = label;
             continue;
         }
         if let Some(term) = parse_terminator(line) {
             cur_term = Some(term);
-            cur_term_text = line.to_string();
+            cur_term_text = line;
             continue;
         }
         push_inst_line(
@@ -171,15 +174,15 @@ fn finish_flat_block(
     label: String,
     insts: Vec<TirInst>,
     term: Option<TirTerminator>,
-    terminator_text: String,
+    terminator_text: &str,
 ) -> Result<TirBlock, String> {
     let terminator = term.ok_or_else(|| format!("native tir: block {label} has no terminator"))?;
     Ok(TirBlock {
         label,
         insts,
         terminator,
-        ret: ret_emit(&terminator_text),
-        switch: switch_emit(&terminator_text),
+        ret: ret_emit(terminator_text),
+        switch: switch_emit(terminator_text),
     })
 }
 
@@ -231,12 +234,13 @@ pub(in crate::native) fn lower_block<S: AsRef<str>>(
     value_types: Option<&mut HashMap<String, LlType>>,
     pointer_pointees: Option<&mut HashMap<String, LlType>>,
 ) -> Result<TirBlock, String> {
+    let lines = lines.iter().map(|line| line.as_ref().trim());
     lower_block_with_fast_math(name, lines, named_types, value_types, pointer_pointees, false)
 }
 
-pub(in crate::native) fn lower_block_with_fast_math<S: AsRef<str>>(
+fn lower_block_with_fast_math<'a>(
     name: &str,
-    lines: &[S],
+    lines: impl ExactSizeIterator<Item = &'a str>,
     named_types: &HashMap<String, LlType>,
     mut value_types: Option<&mut HashMap<String, LlType>>,
     mut pointer_pointees: Option<&mut HashMap<String, LlType>>,
@@ -244,15 +248,14 @@ pub(in crate::native) fn lower_block_with_fast_math<S: AsRef<str>>(
 ) -> Result<TirBlock, String> {
     let mut cur_insts: Vec<TirInst> = Vec::with_capacity(lines.len().saturating_sub(1));
     let mut cur_term: Option<TirTerminator> = None;
-    let mut cur_term_text = String::new();
-    for raw in lines {
-        let line = raw.as_ref().trim();
+    let mut cur_term_text = "";
+    for line in lines {
         if line.is_empty() {
             continue;
         }
         if let Some(term) = parse_terminator(line) {
             cur_term = Some(term);
-            cur_term_text = line.to_string();
+            cur_term_text = line;
             continue;
         }
         push_inst_line(
@@ -270,8 +273,8 @@ pub(in crate::native) fn lower_block_with_fast_math<S: AsRef<str>>(
         label: name.to_string(),
         insts: cur_insts,
         terminator,
-        ret: ret_emit(&cur_term_text),
-        switch: switch_emit(&cur_term_text),
+        ret: ret_emit(cur_term_text),
+        switch: switch_emit(cur_term_text),
     })
 }
 
@@ -280,6 +283,7 @@ pub(in crate::native) fn lower_block_carrier<S: AsRef<str>>(
     lines: &[S],
     named_types: &HashMap<String, LlType>,
 ) -> Option<TirBlock> {
+    let lines = lines.iter().map(|line| line.as_ref().trim());
     lower_block_with_fast_math(name, lines, named_types, None, None, false).ok()
 }
 
@@ -289,6 +293,8 @@ pub(in crate::native) fn lower_block_carrier_with_fast_math<S: AsRef<str>>(
     named_types: &HashMap<String, LlType>,
     air_fast_math_enable: bool,
 ) -> Option<TirBlock> {
+    // Source block splitting has already trimmed these lines.
+    let lines = lines.iter().map(AsRef::as_ref);
     lower_block_with_fast_math(name, lines, named_types, None, None, air_fast_math_enable).ok()
 }
 
@@ -318,7 +324,7 @@ pub(in crate::native) fn lower_block_carrier_from_suffix(
     let insts = source.insts.get(skip..)?.to_vec();
     let term = lower_block_carrier(
         name,
-        std::slice::from_ref(&terminator_line.to_string()),
+        std::slice::from_ref(&terminator_line),
         &HashMap::default(),
     )?;
     Some(TirBlock {
@@ -339,7 +345,7 @@ pub(in crate::native) fn lower_block_carrier_prefix(
     let insts = source.insts.get(..keep)?.to_vec();
     let term = lower_block_carrier(
         name,
-        std::slice::from_ref(&terminator_line.to_string()),
+        std::slice::from_ref(&terminator_line),
         &HashMap::default(),
     )?;
     Some(TirBlock {
@@ -349,6 +355,27 @@ pub(in crate::native) fn lower_block_carrier_prefix(
         ret: term.ret,
         switch: term.switch,
     })
+}
+
+// Preserve the base of a pointer difference without assigning the global an integer address.
+fn sub_ptrtoint_global(text: &str, bits: u32) -> Option<LlValue> {
+    let (_, rhs) = text.split_once(',')?;
+    let cast = rhs.trim().strip_prefix("ptrtoint (")?.strip_suffix(')')?;
+    let suffix = match bits {
+        32 => " to i32",
+        64 => " to i64",
+        _ => return None,
+    };
+    let source = parse_typed_value(cast.strip_suffix(suffix)?).ok()?;
+    match (source.ty, &source.value) {
+        (LlType::Ptr(2), LlValue::Global(_)) => Some(source.value),
+        (LlType::Ptr(2), LlValue::Gep(gep)) if matches!(gep.base.value, LlValue::Global(_))
+            && gep.indices.iter().all(|i| matches!(i.value, LlValue::Int(_) | LlValue::SignedInt(_))) =>
+        {
+            Some(source.value)
+        }
+        _ => None,
+    }
 }
 
 pub(in crate::native) fn push_inst_line(
@@ -366,102 +393,73 @@ pub(in crate::native) fn push_inst_line(
     // as a visible-function group call the emitter drops.
     let full_line = line;
     let line = crate::native::lex::instruction_without_attachments(line);
-    let rhs = rhs_of(line);
+    let (result, rhs) = split_assignment(line);
     let mut rhs_words = rhs.split_whitespace();
     let opcode = rhs_words.next().unwrap_or("");
-    let (fast_math, float_math_mode) = parse_float_fast_math(rhs, opcode, air_fast_math_enable);
+    let after_opcode = rhs[opcode.len()..].trim_start();
+    let (fast_math, float_math_mode) = parse_float_fast_math(rhs_words, opcode, air_fast_math_enable);
+    let result_ty = result.as_ref().and_then(|_| resolve_result_type(rhs, opcode, named_types));
+    if let (Some(map), Some(name), Some(ty)) = (value_types, &result, &result_ty) {
+        map.insert(name.clone(), ty.clone());
+    }
 
-    let mut pointer_pointee: Option<LlType> = None;
-    let (result, result_ty) = match resolve_result(line, named_types) {
-        Some((name, ty)) => {
-            if let (Some(map), Some(ty)) = (value_types, &ty) {
+    // A successfully parsed phi already carries its operands and uses.
+    let (incoming, parse_error) = if opcode == "phi" {
+        phi_incoming_parse(line)
+    } else {
+        (None, None)
+    };
+    let mut operands = if incoming.is_some() {
+        Vec::new()
+    } else {
+        operands_after_opcode(opcode, after_opcode)
+    };
+    let sub_base = match (opcode, operands.as_slice()) {
+        ("sub", [TirOperand::Value { ty: LlType::Int(bits), .. }, TirOperand::Unresolved]) => {
+            sub_ptrtoint_global(after_opcode, *bits)
+        }
+        _ => None,
+    };
+    if sub_base.is_some() {
+        operands.pop();
+    }
+    let uses = operands.iter().any(|o| matches!(o, TirOperand::Unresolved))
+        .then(|| instruction_uses(rhs, result.as_deref()));
+    let data = match opcode {
+        "sub" => sub_base.map_or(TirInstData::Plain, TirInstData::SubPtrToIntGlobal),
+        "icmp" | "fcmp" => TirInstData::Compare {
+            predicate: resolve_cmp_predicate(after_opcode),
+            rest: resolve_icmp_rest(line, opcode),
+        },
+        "load" | "store" => TirInstData::Memory {
+            align: resolve_mem_align(after_opcode),
+            load: resolve_load_inst(line, opcode).map(Box::new),
+            store: resolve_store(line, opcode).map(Box::new),
+        },
+        "getelementptr" => {
+            let pointee = if matches!(result_ty, Some(LlType::Ptr(_))) {
+                resolve_gep_pointee(rhs, named_types)
+            } else {
+                None
+            };
+            if let (Some(map), Some(name), Some(ty)) = (pointer_pointees, &result, &pointee) {
                 map.insert(name.clone(), ty.clone());
             }
-            if opcode == "getelementptr" && matches!(ty, Some(LlType::Ptr(_))) {
-                if let Some(pointee) = resolve_gep_pointee(rhs, named_types) {
-                    if let Some(map) = pointer_pointees {
-                        map.insert(name.clone(), pointee.clone());
-                    }
-                    pointer_pointee = Some(pointee);
-                }
+            TirInstData::Gep {
+                parsed: crate::native::parse::parse_gep(after_opcode).ok().map(Box::new),
+                pointee,
             }
-            (Some(name), ty)
-        }
-        None => (result_name(line), None),
-    };
-
-    let (operands, uses, data) = match opcode {
-        "icmp" | "fcmp" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (
-                operands,
-                uses,
-                TirInstData::Compare {
-                    predicate: resolve_cmp_predicate(line),
-                    rest: resolve_icmp_rest(line, opcode),
-                },
-            )
-        }
-        "load" | "store" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (
-                operands,
-                uses,
-                TirInstData::Memory {
-                    align: resolve_mem_align(line),
-                    load: if opcode == "load" {
-                        resolve_load_inst(line, opcode).map(Box::new)
-                    } else {
-                        None
-                    },
-                    store: if opcode == "store" {
-                        resolve_store(line, opcode).map(Box::new)
-                    } else {
-                        None
-                    },
-                },
-            )
-        }
-        "getelementptr" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (
-                operands,
-                uses,
-                TirInstData::Gep {
-                    parsed: resolve_gep(line).map(Box::new),
-                    pointee: pointer_pointee,
-                },
-            )
         }
         "call" | "tail" | "musttail" | "notail" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            let after_opcode = rhs[opcode.len()..].trim_start();
             let main_call_text = match opcode {
                 "call" => Some(after_opcode),
                 _ => after_opcode.strip_prefix("call ").map(str::trim_start),
             };
             let call = main_call_text.and_then(|t| parse_call(t).ok()).map(Box::new);
-            let cleaned = strip_comment(line).trim();
-            let alias_text = cleaned
-                .split_once(" = ")
-                .and_then(|(_, r)| strip_call_prefix(r.trim()))
-                .or_else(|| strip_call_prefix(cleaned));
+            let cleaned = line.trim();
+            let assignment = cleaned.split_once(" = ");
+            let assigned_call = assignment.and_then(|(_, r)| strip_call_prefix(r.trim()));
+            let alias_text = assigned_call.or_else(|| strip_call_prefix(cleaned));
             let (alias_from_parsed, alias_override) =
                 if call.is_some() && alias_text == main_call_text {
                     (true, None)
@@ -473,11 +471,7 @@ pub(in crate::native) fn push_inst_line(
             let emit_scan = if crate::native::parse::is_ignored_call_line(cleaned) {
                 EmitScanData::None
             } else {
-                let scan_text = if let Some((_, r)) = cleaned.split_once(" = ") {
-                    strip_call_prefix(r.trim())
-                } else {
-                    strip_call_prefix(cleaned)
-                };
+                let scan_text = if assignment.is_some() { assigned_call } else { alias_text };
                 match scan_text {
                     Some(t) if t.contains('@') => {
                         if call.is_some() && Some(t) == main_call_text {
@@ -501,126 +495,38 @@ pub(in crate::native) fn push_inst_line(
                 && result.is_some()
                 && call.is_none()
             {
-                cleaned
-                    .split_once(" = ")
-                    .and_then(|(_, r)| strip_call_prefix(r.trim()))
-                    .and_then(|text| parse_call(text).err())
+                assigned_call.and_then(|text| parse_call(text).err())
             } else {
                 None
             };
-            (
-                operands,
-                uses,
-                TirInstData::Call {
-                    parsed: call,
-                    void_line,
-                    value_error,
-                    alias_from_parsed,
-                    alias_override,
-                    emit_scan,
-                },
-            )
+            TirInstData::Call {
+                parsed: call,
+                void_line,
+                value_error,
+                alias_from_parsed,
+                alias_override,
+                emit_scan,
+            }
         }
-        "alloca" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (operands, uses, TirInstData::Alloca(resolve_alloca_ty(line)))
-        }
-        "phi" => {
-            let (phi_incoming, phi_parse_error) = phi_incoming_parse(line);
-            let (operands, uses, incoming_values) = if phi_incoming.is_some() {
-                (Vec::new(), None, None)
-            } else {
-                let operands = resolve_operands(line);
-                let uses = operands
-                    .iter()
-                    .any(|o| matches!(o, TirOperand::Unresolved))
-                    .then(|| instruction_uses(line, result.as_deref()));
-                (operands, uses, resolve_phi_incoming_values(line, opcode))
-            };
-            (
-                operands,
-                uses,
-                TirInstData::Phi {
-                    incoming: phi_incoming,
-                    incoming_values,
-                    parse_error: phi_parse_error,
-                },
-            )
-        }
+        "alloca" => TirInstData::Alloca(resolve_alloca_ty(line)),
+        "phi" => TirInstData::Phi {
+            incoming_values: if incoming.is_some() { None } else { resolve_phi_incoming_values(line, opcode) },
+            incoming,
+            parse_error,
+        },
         "extractvalue" | "insertvalue" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (
-                operands,
-                uses,
-                TirInstData::Aggregate(resolve_aggregate_indices(line, opcode)),
-            )
+            TirInstData::Aggregate(resolve_aggregate_indices(line, opcode))
         }
-        "extractelement" | "insertelement" | "shufflevector" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            let diag_line = Some(strip_comment(line).trim().to_string());
-            let shuffle_mask = if opcode == "shufflevector" {
-                resolve_shuffle_mask(line)
-            } else {
-                None
-            };
-            (
-                operands,
-                uses,
-                TirInstData::Element {
-                    diag_line,
-                    shuffle_mask,
-                },
-            )
-        }
-        "bitcast" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            let bitcast = resolve_bitcast(line, opcode);
-            let identity = resolve_identity_ptr_bitcast(line).is_some();
-            (
-                operands,
-                uses,
-                TirInstData::Bitcast {
-                    destination: bitcast.map(|parsed| parsed.1),
-                    identity,
-                },
-            )
-        }
-        "select" => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (
-                operands,
-                uses,
-                TirInstData::Select(resolve_select_arms(line, opcode).map(Box::new)),
-            )
-        }
-        _ => {
-            let operands = resolve_operands(line);
-            let uses = operands
-                .iter()
-                .any(|o| matches!(o, TirOperand::Unresolved))
-                .then(|| instruction_uses(line, result.as_deref()));
-            (operands, uses, TirInstData::Plain)
-        }
+        "extractelement" | "insertelement" | "shufflevector" => TirInstData::Element {
+            diag_line: Some(line.trim().to_string()),
+            shuffle_mask: if opcode == "shufflevector" { resolve_shuffle_mask(line) } else { None },
+        },
+        "bitcast" => TirInstData::Bitcast {
+            destination: resolve_bitcast(line, opcode).map(|parsed| parsed.1),
+            identity: resolve_identity_ptr_bitcast(line).is_some(),
+        },
+        "select" => TirInstData::Select(resolve_select_arms(line, opcode).map(Box::new)),
+        _ => TirInstData::Plain,
     };
     cur_insts.push(TirInst {
         result,
@@ -637,12 +543,10 @@ pub(in crate::native) fn push_inst_line(
 }
 
 fn parse_float_fast_math(
-    rhs: &str,
+    tokens: std::str::SplitWhitespace<'_>,
     opcode: &str,
     air_fast_math_enable: bool,
 ) -> (bool, Option<FloatMathMode>) {
-    let mut tokens = rhs.split_whitespace();
-    tokens.next();
     let mut any_flag = false;
     let mut has_fast = false;
     let mut has_afn = false;
@@ -654,7 +558,8 @@ fn parse_float_fast_math(
         allow_contract: false,
         allow_reassociate: false,
     };
-    for token in tokens {
+    // `tail call fast`: the flags follow the second word.
+    for token in tokens.skip_while(|&token| token == "call") {
         match token {
             "fast" => {
                 any_flag = true;

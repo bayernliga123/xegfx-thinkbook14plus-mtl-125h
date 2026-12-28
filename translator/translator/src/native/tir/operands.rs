@@ -1,6 +1,6 @@
 use super::*;
 use crate::fxhash::HashMap;
-use crate::native::ir::{LlGep, LlType, LlValue, TypedValue};
+use crate::native::ir::{LlType, LlValue, TypedValue};
 use crate::native::lex::{matching_paren, split_instruction_operands, strip_comment};
 use crate::native::parse::{
     parse_call, parse_constant_vector, parse_identity_ptr_bitcast, parse_load,
@@ -101,16 +101,6 @@ pub(in crate::native) fn resolve_emit_scan_call(line: &str) -> Option<Result<LlC
     Some(parse_call(call_text))
 }
 
-pub(in crate::native) fn resolve_gep(line: &str) -> Option<LlGep> {
-    let rhs = rhs_of(line);
-    let opcode = rhs.split_whitespace().next()?;
-    if opcode != "getelementptr" {
-        return None;
-    }
-    let after_opcode = rhs[opcode.len()..].trim_start();
-    crate::native::parse::parse_gep(after_opcode).ok()
-}
-
 #[allow(dead_code)]
 pub(in crate::native) fn resolve_call(line: &str) -> Option<LlCall> {
     let rhs = rhs_of(line);
@@ -184,13 +174,17 @@ pub(in crate::native) fn resolve_icmp_rest(line: &str, opcode: &str) -> Option<S
     Some(after_opcode.to_string())
 }
 
+#[cfg(test)]
 pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
     let rhs = rhs_of(line);
     let mut words = rhs.split_whitespace();
     let Some(opcode) = words.next() else {
         return Vec::new();
     };
-    let after_opcode = rhs[opcode.len()..].trim_start();
+    operands_after_opcode(opcode, rhs[opcode.len()..].trim_start())
+}
+
+pub(in crate::native) fn operands_after_opcode(opcode: &str, after_opcode: &str) -> Vec<TirOperand> {
     match opcode {
         "add" | "sub" | "mul" | "udiv" | "sdiv" | "urem" | "srem" | "and" | "or" | "xor"
         | "shl" | "lshr" | "ashr" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" => {
@@ -206,8 +200,8 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
         }
         "select" => split_top_level(after_opcode, ',')
             .iter()
-            .filter(|c| !c.trim_start().starts_with('!'))
-            .map(|c| operand_from_chunk(c.trim()))
+            .filter(|c| !c.starts_with('!'))
+            .map(|c| operand_from_chunk(c))
             .collect(),
         "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "fptoui" | "fptosi" | "uitofp"
         | "sitofp" | "ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast" => {
@@ -222,7 +216,7 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
         "load" => {
             let fields = split_top_level(skip_flag_tokens(after_opcode), ',');
             match fields.get(1) {
-                Some(ptr) => vec![operand_from_chunk(ptr.trim())],
+                Some(ptr) => vec![operand_from_chunk(ptr)],
                 None => vec![TirOperand::Unresolved],
             }
         }
@@ -230,7 +224,7 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
             let fields = split_top_level(skip_flag_tokens(after_opcode), ',');
             match (fields.first(), fields.get(1)) {
                 (Some(v), Some(p)) => {
-                    vec![operand_from_chunk(v.trim()), operand_from_chunk(p.trim())]
+                    vec![operand_from_chunk(v), operand_from_chunk(p)]
                 }
                 _ => vec![TirOperand::Unresolved],
             }
@@ -238,10 +232,10 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
         "phi" => resolve_phi_operands(after_opcode),
         "extractelement" | "insertelement" | "shufflevector" => split_instruction_operands(after_opcode)
             .iter()
-            .map(|c| operand_from_chunk(c.trim()))
+            .map(|c| operand_from_chunk(c))
             .collect(),
         "extractvalue" => match split_top_level(after_opcode, ',').first() {
-            Some(agg) => vec![operand_from_chunk(agg.trim())],
+            Some(agg) => vec![operand_from_chunk(agg)],
             None => vec![TirOperand::Unresolved],
         },
         "insertvalue" => {
@@ -249,8 +243,8 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
             match (chunks.first(), chunks.get(1)) {
                 (Some(agg), Some(elt)) => {
                     vec![
-                        operand_from_chunk(agg.trim()),
-                        operand_from_chunk(elt.trim()),
+                        operand_from_chunk(agg),
+                        operand_from_chunk(elt),
                     ]
                 }
                 _ => vec![TirOperand::Unresolved],
@@ -263,7 +257,7 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
             }
             chunks[1..]
                 .iter()
-                .map(|c| operand_from_chunk(c.trim()))
+                .map(|c| operand_from_chunk(c))
                 .collect()
         }
         "call" => resolve_call_operands(after_opcode),
@@ -272,8 +266,8 @@ pub(in crate::native) fn resolve_operands(line: &str) -> Vec<TirOperand> {
             None => vec![TirOperand::Unresolved],
         },
         "alloca" => match split_top_level(after_opcode, ',').get(1) {
-            Some(field) if !field.trim_start().starts_with("align") => {
-                vec![operand_from_chunk(field.trim())]
+            Some(field) if !field.starts_with("align") => {
+                vec![operand_from_chunk(field)]
             }
             _ => Vec::new(),
         },
@@ -303,7 +297,7 @@ pub(in crate::native) fn resolve_call_operands(after_call: &str) -> Vec<TirOpera
     }
     split_top_level(args_text, ',')
         .iter()
-        .map(|c| operand_from_chunk(c.trim()))
+        .map(|c| operand_from_chunk(c))
         .collect()
 }
 
@@ -323,17 +317,17 @@ pub(in crate::native) fn skip_flag_tokens(s: &str) -> &str {
 
 pub(in crate::native) fn two_operands_shared_type(region: &str) -> Vec<TirOperand> {
     let parts = split_top_level(region, ',');
-    let mut non_meta = parts.iter().copied().filter(|c| !c.trim_start().starts_with('!'));
+    let mut non_meta = parts.iter().copied().filter(|c| !c.starts_with('!'));
     let (Some(first), Some(second), None) = (non_meta.next(), non_meta.next(), non_meta.next()) else {
         return vec![TirOperand::Unresolved];
     };
-    let Ok(tv) = parse_typed_value(first.trim()) else {
+    let Ok(tv) = parse_typed_value(first) else {
         return vec![TirOperand::Unresolved, TirOperand::Unresolved];
     };
     let ty = tv.ty.clone();
     vec![
         operand_from_owned_typed_value(tv),
-        operand_from_bare(second.trim(), ty),
+        operand_from_bare(second, ty),
     ]
 }
 
@@ -398,8 +392,7 @@ pub(in crate::native) fn operand_from_typed_value(tv: &TypedValue) -> TirOperand
     }
 }
 
-pub(in crate::native) fn instruction_uses(line: &str, result: Option<&str>) -> Vec<String> {
-    let rhs = line.split_once('=').map(|(_, r)| r.trim()).unwrap_or(line);
+pub(in crate::native) fn instruction_uses(rhs: &str, result: Option<&str>) -> Vec<String> {
     let mut uses = Vec::new();
     if rhs.starts_with("phi ") {
         if let Some(open) = rhs.find('[') {
@@ -446,25 +439,21 @@ pub(in crate::native) fn dedup_keep_order(names: Vec<String>, result: Option<&st
 }
 
 pub(in crate::native) fn result_name(line: &str) -> Option<String> {
-    let (lhs, _) = line.split_once('=')?;
-    let lhs = lhs.trim();
-    if lhs.starts_with('%') {
-        Some(lhs.to_string())
-    } else {
-        None
-    }
+    split_assignment(line).0
 }
 
-pub(in crate::native) fn resolve_result(
-    line: &str,
-    named_types: &HashMap<String, LlType>,
-) -> Option<(String, Option<LlType>)> {
-    let name = result_name(line)?;
-    let (_, rhs) = line.split_once('=')?;
-    let rhs = rhs.trim();
-    let opcode = rhs.split_whitespace().next()?;
+pub(in crate::native) fn split_assignment(line: &str) -> (Option<String>, &str) {
+    let Some((lhs, rhs)) = line.split_once('=') else { return (None, line) };
+    let lhs = lhs.trim();
+    (lhs.starts_with('%').then(|| lhs.to_owned()), rhs.trim())
+}
 
-    let ty = match opcode {
+pub(in crate::native) fn resolve_result_type(
+    rhs: &str,
+    opcode: &str,
+    named_types: &HashMap<String, LlType>,
+) -> Option<LlType> {
+    match opcode {
         "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "lshr" | "ashr" | "udiv"
         | "sdiv" | "urem" | "srem" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" => {
             first_type_after_op(rhs)
@@ -472,7 +461,11 @@ pub(in crate::native) fn resolve_result(
         "load" => {
             let after = rhs.strip_prefix("load ")?;
             let ty_text = split_top_level(after, ',').into_iter().next()?;
-            parse_type(strip_keywords(ty_text).trim()).ok()
+            if !ty_text.contains(char::is_whitespace) && !is_flag_keyword(ty_text) {
+                parse_type(ty_text).ok()
+            } else {
+                parse_type(strip_keywords(ty_text).trim()).ok()
+            }
         }
         "bitcast" | "trunc" | "zext" | "sext" | "fptrunc" | "fpext" | "sitofp" | "uitofp"
         | "fptosi" | "fptoui" | "ptrtoint" | "inttoptr" | "addrspacecast" => {
@@ -514,7 +507,7 @@ pub(in crate::native) fn resolve_result(
             let parts = split_top_level(rhs, ',');
             let elem = match first_type_after_op(rhs) {
                 Some(LlType::Vector(e, _)) => *e,
-                _ => return Some((name, None)),
+                _ => return None,
             };
             let mask_len = parts.last().and_then(|m| match first_type_token(m.trim()) {
                 Some(LlType::Vector(_, n)) => Some(n),
@@ -529,8 +522,7 @@ pub(in crate::native) fn resolve_result(
                 .map(|base| LlType::Ptr(operand_addrspace(base)))
         }
         _ => None,
-    };
-    Some((name, ty))
+    }
 }
 
 pub(in crate::native) fn first_type_after_op(rhs: &str) -> Option<LlType> {
@@ -573,21 +565,24 @@ fn first_type_from(toks: &[&str], candidate: &mut String) -> Option<LlType> {
         toks[first].as_bytes().first(),
         Some(b'v' | b'm' | b'f' | b'h' | b'b' | b'i' | b'%' | b'p' | b'<' | b'{' | b'[')
     );
-    let mut star = false;
-    for end in 1..=toks.len() {
-        star |= toks[end - 1].contains('*');
-        if end <= first || !(opens || star) {
-            continue;
-        }
-        candidate.clear();
-        for (i, tok) in toks[..end].iter().enumerate() {
-            if i > 0 {
-                candidate.push(' ');
-            }
-            candidate.push_str(tok);
-        }
-        if let Ok(ty) = parse_type(candidate.trim_end_matches(',')) {
+    let start = if opens { first } else { first.max(toks.iter().position(|t| t.contains('*'))?) };
+    if start == 0 {
+        if let Ok(ty) = parse_type(toks[0].trim_end_matches(',')) {
             return Some(ty);
+        }
+    }
+    if toks.len() == 1 {
+        return None;
+    }
+    candidate.clear();
+    candidate.push_str(toks[0]);
+    for (i, token) in toks.iter().enumerate().skip(1) {
+        candidate.push(' ');
+        candidate.push_str(token);
+        if i >= start {
+            if let Ok(ty) = parse_type(candidate.trim_end_matches(',')) {
+                return Some(ty);
+            }
         }
     }
     None
@@ -603,7 +598,7 @@ pub(in crate::native) fn extract_aggregate_member(
             ty = named_types.get(name).cloned()?;
         }
         ty = match ty {
-            LlType::Struct(members) => members.into_iter().nth(idx?)?,
+            LlType::Struct(members) | LlType::PackedStruct(members) => members.into_iter().nth(idx?)?,
             LlType::Array(elem, _) => *elem,
             LlType::Vector(elem, _) => *elem,
             _ => return None,

@@ -91,7 +91,7 @@ pub(crate) fn module_has_an_observable_effect(module: &Module) -> bool {
     })
 }
 
-fn is_atomic_read_modify_write(opcode: Op) -> bool {
+pub(crate) fn is_atomic_read_modify_write(opcode: Op) -> bool {
     matches!(
         opcode,
         Op::AtomicExchange

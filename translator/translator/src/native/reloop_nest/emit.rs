@@ -47,6 +47,7 @@ pub(super) struct Emitter<'a, 'b> {
     block_order: Vec<Word>,
     phi_loads: HashMap<Word, Vec<(Word, Word, Word)>>,
     edge_values: HashMap<Word, (Word, Word)>,
+    dead_ends: HashSet<Word>,
     phi_slots: Vec<(Word, Word, Word)>,
     phi_stores: HashMap<(Word, Word), Vec<(Word, Word)>>,
     flow_var: Option<Word>,
@@ -81,6 +82,7 @@ pub(super) fn structure_function(
         terms: HashMap::default(),
         phi_loads: HashMap::default(),
         edge_values: HashMap::default(),
+        dead_ends: HashSet::default(),
         phi_slots: Vec::new(),
         phi_stores: HashMap::default(),
         flow_var: None,
@@ -136,6 +138,11 @@ pub(super) fn structure_function(
     })
 }
 
+/// A block that holds nothing but `OpUnreachable`.
+pub(super) fn is_dead_end(block: &Block, kept: &[Instruction]) -> bool {
+    block.label.is_some() && matches!(kept, [only] if only.class.opcode == Op::Unreachable)
+}
+
 impl Emitter<'_, '_> {
 
     fn index(&mut self, function: &Function) -> Result<(), String> {
@@ -156,6 +163,9 @@ impl Emitter<'_, '_> {
                     Op::SelectionMerge | Op::LoopMerge => {}
                     _ => kept.push(instruction),
                 }
+            }
+            if is_dead_end(&block, &kept) {
+                self.dead_ends.insert(label);
             }
             block.instructions = kept;
             self.blocks.insert(label, block);
@@ -229,6 +239,7 @@ impl Emitter<'_, '_> {
                 let local = next.as_ref().map(|next| next.entry_labels());
                 let targets = graph.succ(*label).to_vec();
                 let divergent = targets.len() > 1;
+                let mut leaves = false;
                 for target in targets {
                     if local.as_ref().is_some_and(|local| local.contains(&target)) {
                         if let Some(next) = next {
@@ -237,9 +248,18 @@ impl Emitter<'_, '_> {
                         continue;
                     }
                     self.classify(target, divergent, stack)?;
+                    leaves |= stack.last().is_some_and(|frame| !frame.is_loop);
                 }
                 if let Some(next) = next {
                     self.analyze(next, graph, stack)?;
+                    // Such an edge goes out through the merge of the switch it starts in, so the
+                    // construct behind that merge has to send it on.
+                    if leaves
+                        && matches!(**next, Shape::Multiple { .. })
+                        && self.emits_switch(*label, Some(next))
+                    {
+                        self.facts.entry(next.id()).or_default().forwards = true;
+                    }
                 }
             }
             Shape::Loop {
@@ -616,6 +636,11 @@ impl Emitter<'_, '_> {
         local: Option<&Shape>,
         stack: &[Frame],
     ) -> Result<Action, String> {
+        // A dead end is in no shape: every edge to one gets its own, inside whatever construct the edge leaves.
+        if self.dead_ends.contains(&target) {
+            let label = self.fresh_unreachable();
+            return Ok(Action { label, flow: None });
+        }
         if let Some(local) = local {
             if local.entry_labels().contains(&target) {
                 return self.enter(local, target);
@@ -765,8 +790,9 @@ impl Emitter<'_, '_> {
                     self.finish_single_edge(label, on_true, action, block);
                     return Ok(());
                 }
-                let true_label = self.edge_label(label, on_true, next, stack)?;
-                let false_label = self.edge_label(label, on_false, next, stack)?;
+                let out_by_merge = self.emits_switch(label, next);
+                let true_label = self.edge_label(label, on_true, next, stack, out_by_merge)?;
+                let false_label = self.edge_label(label, on_false, next, stack, out_by_merge)?;
                 let merge = self.selection_merge(next)?;
                 block.instructions.push(Instruction::new(
                     Op::SelectionMerge,
@@ -805,10 +831,10 @@ impl Emitter<'_, '_> {
                 Ok(())
             }
             Term::Switch(selector, default, cases) => {
-                let default_label = self.edge_label(label, default, next, stack)?;
+                let default_label = self.edge_label(label, default, next, stack, true)?;
                 let mut operands = vec![Operand::IdRef(selector), Operand::IdRef(default_label)];
                 for (literal, target) in &cases {
-                    let case_label = self.edge_label(label, *target, next, stack)?;
+                    let case_label = self.edge_label(label, *target, next, stack, true)?;
                     operands.push(if *literal > u64::from(u32::MAX) {
                         Operand::LiteralBit64(*literal)
                     } else {
@@ -831,6 +857,14 @@ impl Emitter<'_, '_> {
                     .push(Instruction::new(Op::Switch, None, None, operands));
                 Ok(())
             }
+        }
+    }
+
+    fn emits_switch(&self, label: Word, next: Option<&Shape>) -> bool {
+        match self.terms.get(&label) {
+            Some(Term::Switch(..)) => true,
+            Some(Term::BranchCond(..)) => self.needs_switch(next),
+            _ => false,
         }
     }
 
@@ -872,8 +906,24 @@ impl Emitter<'_, '_> {
         target: Word,
         next: Option<&Shape>,
         stack: &[Frame],
+        from_switch: bool,
     ) -> Result<Word, String> {
-        let action = self.resolve(target, next, stack)?;
+        let mut action = self.resolve(target, next, stack)?;
+        // An OpSwitch may be left only through its own merge or for the enclosing loop. An edge
+        // bound for a further merge stops at this one, with the flow value that says where to.
+        if let (true, Some(Shape::Multiple { id, .. }), Some(frame)) =
+            (from_switch, next, stack.last())
+        {
+            if frame.continue_label.is_none()
+                && action.label == frame.merge_label
+                && !self.dead_ends.contains(&target)
+            {
+                action = Action {
+                    label: self.merge_of(*id)?,
+                    flow: Some(self.flow_id_of(target)),
+                };
+            }
+        }
         let stores = self
             .phi_stores
             .get(&(from, target))

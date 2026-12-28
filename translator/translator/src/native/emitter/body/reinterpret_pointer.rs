@@ -140,6 +140,13 @@ impl Emitter {
         if *bits == 0 || bits % 32 != 0 {
             return Ok(false);
         }
+        // Let the ordinary equal-width path bitcast the whole vector in one access.
+        if matches!(pointee, LlType::Vector(_, 2..=4))
+            && bitcast_width(pointee) == Some(*bits)
+            && self.is_typed_local(ptr_value)?
+        {
+            return Ok(false);
+        }
         let byte_count = u64::from(bits / 8);
         let Some(fields) = self.leading_i32_scalar_accesses(pointee, byte_count)? else {
             return Ok(false);
@@ -229,23 +236,74 @@ impl Emitter {
         if !matches!(object_ty, LlType::Ptr(_)) {
             return Ok(false);
         }
-        let leaf = if local_pointer_field_pointee(pointee) {
-            None
-        } else {
-            match first_field_pointer_leaf(pointee) {
-                Some((_, leaf)) => Some(leaf.clone()),
-                None => return Ok(false),
-            }
-        };
-        let pointee = leaf.as_ref().unwrap_or(pointee);
-        let Some(key) = self.local_pointer_field_key(ptr)? else {
+        let field = first_field_pointer_leaf(pointee);
+        if !local_pointer_field_pointee(pointee) && field.is_none() {
+            return Ok(false);
+        }
+        let LlType::Ptr(ptr_as) = self.resolve_type(&ptr.ty)? else {
             return Ok(false);
         };
+        let storage = self.pointer_storage_for(&ptr.value, ptr_as)?;
+        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
+            return Ok(false);
+        }
+        let key = self.local_pointer_field_key(ptr)?;
+        // Only the retry of a module that already failed may refuse: elsewhere a later pass resolves the placeholder.
+        let strict = self.bda_device_pointers
+            && crate::local_table_bda_on()
+            && storage == StorageClass::Function;
+        if key.is_none() && !strict {
+            return Ok(false);
+        }
 
         let ptr_id = self.value_id(&ptr.value, &ptr.ty)?;
-        if self.bda_device_pointers && *pointee == LlType::Int(64) {
-            if let LlValue::Local(object_name) = &object.value {
-                if let Some(address) = self.bda_direct_addresses.get(object_name).copied() {
+        // Function storage represents both pointer fields and their i64 views as i64.
+        if self.bda_device_pointers {
+            let is_opaque = matches!(&object.value, LlValue::Local(n) if self.opaque_resource_pointers.contains(n));
+            let is_deferred_table_ptr = key.is_some()
+                && matches!(&object.value, LlValue::Local(n) if self.unmodeled_pointers.contains(n))
+                && !self.emit_sidecar.buffer_pointer_field_loads.is_empty();
+            let address = if !strict {
+                match &object.value {
+                    LlValue::Local(object_name) => {
+                        self.materialize_named_device_address(object_name, instructions)?
+                    }
+                    _ => None,
+                }
+            } else if matches!(object_ty, LlType::Ptr(1 | 2)) && !is_opaque && !is_deferred_table_ptr {
+                Some(match &object.value {
+                    LlValue::Zero => self.const_signed_int(64, 0)?,
+                    LlValue::Undef => self.undef_id(&LlType::Int(64))?,
+                    LlValue::Local(object_name) => self
+                        .materialize_named_device_address(object_name, instructions)?
+                        .ok_or_else(|| {
+                            format!(
+                                "native emitter: cannot materialize device address for {object_name} stored into a local pointer slot"
+                            )
+                        })?,
+                    _ => {
+                        return Err(
+                            "native emitter: cannot materialize constant device address stored into a local pointer slot"
+                                .to_string(),
+                        );
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(address) = address {
+                let ptr_id = if let Some((path, _)) = field {
+                    self.emit_aggregate_field_pointer(
+                        storage,
+                        &LlType::Int(64),
+                        ptr_id,
+                        &path,
+                        instructions,
+                    )?
+                } else {
+                    ptr_id
+                };
+                if let Some(key) = key {
                     self.emit_sidecar.local_pointer_field_stores.push(
                         crate::emit_sidecar::LocalPointerFieldStore {
                             id: address,
@@ -254,17 +312,27 @@ impl Emitter {
                             indices: key.indices.clone(),
                         },
                     );
-                    instructions.push(Self::inst(
-                        Op::Store,
-                        None,
-                        None,
-                        vec![Operand::IdRef(ptr_id), Operand::IdRef(address)],
-                    ));
                     self.local_pointer_fields.insert(key, object.clone());
-                    return Ok(true);
                 }
+                instructions.push(Self::inst(
+                    Op::Store,
+                    None,
+                    None,
+                    vec![Operand::IdRef(ptr_id), Operand::IdRef(address)],
+                ));
+                return Ok(true);
+            }
+            // Non-device pointers never reach a retry (stores_non_device_pointer_on_stack); handles are not addresses.
+            if strict && is_opaque {
+                return Err(
+                    "native emitter: cannot store a non-device pointer into a local device-pointer table"
+                        .to_string(),
+                );
             }
         }
+        let Some(key) = key else {
+            return Ok(false);
+        };
         let zero_ty = self.type_id(&LlType::Int(64))?;
         let zero = self.fresh();
         self.module.types_global_values.push(Self::inst(
@@ -305,7 +373,7 @@ impl Emitter {
         pointee: &LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        let LlType::Ptr(_addrspace) = result_ty else {
+        let LlType::Ptr(addrspace) = result_ty else {
             return Ok(false);
         };
         if !local_pointer_field_pointee(pointee) {
@@ -317,10 +385,18 @@ impl Emitter {
         let pointer_table = self.bda_device_pointers
             && matches!(result_ty, LlType::Ptr(0))
             && self.bda_pointer_tables.contains(result_name)
+            // Reading the slot is always right; only a value whose store the emitter has modeled may replace it.
+            && !(self.local_pointer_fields.contains_key(&key)
+                && self.local_slot_reaching.has_unique_load(result_name));
+        // No store in this function reaches the slot and none is recorded for it: a caller wrote it (a record
+        // handed to a helper). Read it; the placeholder used otherwise is a null that nothing ever replaces.
+        let written_elsewhere = self.bda_device_pointers
+                        && matches!(self.local_slot_reaching.load(result_name), Some(crate::slot_reaching::SlotLoadResult::Unwritten))
             && !self.local_pointer_fields.contains_key(&key);
-        if pointer_table || self.bda_forwards_local_pointer_field(result_name, result_ty) {
+        if pointer_table || written_elsewhere || self.bda_forwards_local_pointer_field(result_name, result_ty) {
             let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
-            self.emit_bda_address_from_field(result_name, pointer, instructions)?;
+            let bda_as = if *addrspace == 0 { 1 } else { *addrspace };
+            self.emit_bda_address_from_field(result_name, pointer, bda_as, instructions)?;
             return Ok(true);
         }
         self.emit_pointer_from_local_field_key(result_name, result, result_ty, &key, instructions)?;
@@ -341,6 +417,7 @@ impl Emitter {
         &mut self,
         result_name: &str,
         field_pointer: Word,
+        addrspace: u32,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let address_type = self.type_id(&LlType::Int(64))?;
@@ -354,7 +431,7 @@ impl Emitter {
         self.bda_address_values.insert(address);
         self.bda_direct_addresses
             .insert(result_name.to_string(), address);
-        let mut raw = RawBufferOffset::root(format!(".bda_{address}"), 1);
+        let mut raw = RawBufferOffset::root(format!(".bda_{address}"), addrspace);
         raw.device_addr_base = Some(address);
         self.raw_offsets.insert(result_name.to_string(), raw);
         self.pointer_storage
@@ -364,6 +441,32 @@ impl Emitter {
         self.emit_device_address_nullness(result_name, address, instructions)?;
         self.used_device_address = true;
         Ok(())
+    }
+
+    fn is_local_multidynamic_field_ptr(&self, ptr: &TypedValue) -> Result<bool, String> {
+        let LlValue::Local(pointer_name) = &ptr.value else {
+            return Ok(false);
+        };
+        let Some(provenance) = self.gep_provenance.get(pointer_name) else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.resolve_type(&provenance.source_ty)?,
+            LlType::Array(_, _) | LlType::Struct(_)
+        ) {
+            return Ok(false);
+        }
+        let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
+            return Ok(false);
+        };
+        if self.pointer_storage_for(&ptr.value, addrspace)? != StorageClass::Function {
+            return Ok(false);
+        }
+        let mut indices = provenance.indices.as_slice();
+        if indices.len() > 1 && const_index(indices.first()) == Some(0) {
+            indices = &indices[1..];
+        }
+        Ok(indices.iter().filter(|idx| const_index(Some(idx)).is_none()).count() >= 2)
     }
 
     pub(in crate::native::emitter) fn emit_pointer_from_local_field_key(
@@ -379,11 +482,18 @@ impl Emitter {
                 "native emitter: local pointer field loaded as non-pointer {result_ty:?}"
             ));
         };
-        let stored = self
-            .local_pointer_fields
-            .get(key)
-            .cloned()
-            .filter(|stored| {
+        if self.local_slot_reaching.is_ambiguous_non_deferred(result_name) {
+            return Err(format!(
+                "native emitter: local pointer slot for {result_name} has no unique reaching store"
+            ));
+        }
+        // The analysis does not follow every address the emitter knows; without an answer the recorded store counts.
+        let stored = match self.local_slot_reaching.load(result_name) {
+            Some(crate::slot_reaching::SlotLoadResult::Unique(value)) => Some(value.clone()),
+            Some(crate::slot_reaching::SlotLoadResult::Ambiguous) => None,
+            _ => self.local_pointer_fields.get(key).cloned(),
+        }
+        .filter(|stored| {
                 if !self
                     .ir
                     .preinlined_helper_pointer_loads
@@ -457,16 +567,9 @@ impl Emitter {
             .unwrap_or(LlType::Int(8));
         let address = if self.bda_device_pointers {
             match &stored.value {
-                LlValue::Local(source_name) => self
-                    .bda_direct_addresses
-                    .get(source_name)
-                    .copied()
-                    .or_else(|| {
-                        self.raw_offsets.get(source_name).and_then(|raw| {
-                            raw.device_addr_base
-                                .or_else(|| self.bda_direct_addresses.get(&raw.root).copied())
-                        })
-                    }),
+                LlValue::Local(source_name) => {
+                    self.materialize_named_device_address(source_name, instructions)?
+                }
                 _ => None,
             }
         } else {
@@ -532,12 +635,48 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
         staged_emit(instructions, |instructions| {
-            let LlType::Ptr(_) = result_ty else {
+            let LlType::Ptr(result_addrspace) = result_ty else {
                 return Ok(false);
             };
-            let Some((root, prefix, index, suffix)) =
-                self.local_pointer_dynamic_field_index(ptr)?
-            else {
+            let dynamic_info = self.local_pointer_dynamic_field_index(ptr)?;
+            if crate::local_table_bda_on() {
+                let is_multidynamic =
+                    dynamic_info.is_none() && self.is_local_multidynamic_field_ptr(ptr)?;
+                if self.bda_forwards_local_pointer_field(result_name, result_ty)
+                    && (dynamic_info.is_some() || is_multidynamic)
+                {
+                    let pointee = self.pointer_pointee_for_value(&ptr.value)?;
+                    let field_path = pointee
+                        .as_ref()
+                        .and_then(|p| first_field_pointer_leaf(p).map(|(path, _)| path));
+                    if pointee.as_ref().is_some_and(local_pointer_field_pointee)
+                        || field_path.is_some()
+                    {
+                        let mut slot = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+                        if let Some(path) = field_path {
+                            slot = self.emit_aggregate_field_pointer(
+                                StorageClass::Function,
+                                &LlType::Int(64),
+                                slot,
+                                &path,
+                                instructions,
+                            )?;
+                        }
+                        self.emit_bda_address_from_field(
+                            result_name,
+                            slot,
+                            *result_addrspace,
+                            instructions,
+                        )?;
+                        return Ok(true);
+                    }
+                    return Err(
+                        "native emitter: dynamic load from local device-pointer slot has unsupported pointee"
+                            .to_string(),
+                    );
+                }
+            }
+            let Some((root, prefix, index, suffix)) = dynamic_info else {
                 return self.emit_pointer_from_local_multidynamic_field_load(
                     result_name,
                     result,
@@ -546,18 +685,29 @@ impl Emitter {
                     instructions,
                 );
             };
-            let values = self
-                .local_pointer_fields
-                .iter()
-                .filter_map(|(key, value)| {
+            if self.local_slot_reaching.is_ambiguous_non_deferred(result_name) {
+                return Err(format!(
+                    "native emitter: local pointer slot for {result_name} has no unique reaching store"
+                ));
+            }
+            let values = match self.local_slot_reaching.dynamic_load(result_name) {
+                Some(crate::slot_reaching::DynamicLoadResult::Unique(entries)) => {
                     let suffix_start = prefix.len() + 1;
-                    (key.root == root
-                        && key.indices.len() == suffix_start + suffix.len()
-                        && key.indices.starts_with(&prefix)
-                        && &key.indices[suffix_start..] == suffix.as_slice())
-                    .then(|| (key.indices[prefix.len()], value.clone()))
-                })
-                .collect::<Vec<_>>();
+                    entries
+                        .iter()
+                        .filter_map(|(slot, value)| {
+                            // a pointer wrapped in structs is stored at its first leaf: only zeros may follow
+                            let end = suffix_start + suffix.len();
+                            (slot.len() >= end
+                                && slot.starts_with(&prefix)
+                                && slot[suffix_start..end] == suffix[..]
+                                && slot[end..].iter().all(|&i| i == 0))
+                            .then(|| (slot[prefix.len()], value.clone()))
+                        })
+                        .collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            };
             let index_id = self.value_id_in(&index.value, &index.ty, instructions)?;
             let dynamic_field_load = crate::emit_sidecar::LocalPointerDynamicFieldLoad {
                 id: result,
@@ -570,6 +720,15 @@ impl Emitter {
                 let LlType::Ptr(addrspace) = result_ty else {
                     return Ok(false);
                 };
+                if self.bda_device_pointers
+                    && crate::local_table_bda_on()
+                    && matches!(addrspace, 1 | 2)
+                {
+                    return Err(
+                        "native emitter: dynamic load from local device-pointer slot has no modeled device address"
+                            .to_string(),
+                    );
+                }
                 self.emit_unmodeled_byte_pointer_copy(
                     result_name,
                     result,
@@ -686,6 +845,14 @@ impl Emitter {
         let Some(provenance) = self.gep_provenance.get(pointer_name).cloned() else {
             return Ok(false);
         };
+        if crate::local_table_bda_on()
+            && !matches!(
+                self.resolve_type(&provenance.source_ty)?,
+                LlType::Array(_, _) | LlType::Struct(_)
+            )
+        {
+            return Ok(false);
+        }
         let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
             return Ok(false);
         };
@@ -705,20 +872,27 @@ impl Emitter {
             return Ok(false);
         }
 
-        let mut values = self
-            .local_pointer_fields
-            .iter()
-            .filter_map(|(key, value)| {
-                if key.root != provenance.root || key.indices.len() != indices.len() {
-                    return None;
-                }
-                let matches_constants = indices.iter().enumerate().all(|(position, index)| {
-                    const_index(Some(index)).is_none()
-                        || const_index(Some(index)) == Some(key.indices[position])
-                });
-                matches_constants.then(|| (key.indices.clone(), value.clone()))
-            })
-            .collect::<Vec<_>>();
+        if self.local_slot_reaching.is_ambiguous_non_deferred(result_name) {
+            return Err(format!(
+                "native emitter: local pointer slot for {result_name} has no unique reaching store"
+            ));
+        }
+        let mut values = match self.local_slot_reaching.dynamic_load(result_name) {
+            Some(crate::slot_reaching::DynamicLoadResult::Unique(entries)) => entries
+                .iter()
+                .filter_map(|(slot, value)| {
+                    if slot.len() < indices.len() || slot[indices.len()..].iter().any(|&i| i != 0) {
+                        return None;
+                    }
+                    let matches_constants = indices.iter().enumerate().all(|(position, index)| {
+                        const_index(Some(index)).is_none()
+                            || const_index(Some(index)) == Some(slot[position])
+                    });
+                    matches_constants.then(|| (slot.clone(), value.clone()))
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         if values.is_empty() {
             return Ok(false);
         }
@@ -1040,6 +1214,13 @@ impl Emitter {
             return Ok(false);
         };
         if *bits == 0 || bits % 32 != 0 {
+            return Ok(false);
+        }
+        // Let the ordinary equal-width path bitcast the whole vector in one access.
+        if matches!(pointee, LlType::Vector(_, 2..=4))
+            && bitcast_width(pointee) == Some(*bits)
+            && self.is_typed_local(ptr)?
+        {
             return Ok(false);
         }
         let byte_count = u64::from(bits / 8);
@@ -1622,6 +1803,15 @@ impl Emitter {
         if indices.len() > 1 && indices.first() == Some(&0) {
             indices.remove(0);
         }
+        if crate::local_table_bda_on() && storage == StorageClass::Function {
+            if let Some((extra, _)) = self
+                .pointer_pointees
+                .get(name)
+                .and_then(first_field_pointer_leaf)
+            {
+                indices.extend(extra);
+            }
+        }
         Ok(Some(LocalPointerField {
             root: provenance.root,
             indices,
@@ -1638,6 +1828,14 @@ impl Emitter {
         let Some(provenance) = self.gep_provenance.get(name) else {
             return Ok(None);
         };
+        if crate::local_table_bda_on() {
+            match self.resolve_type(&provenance.source_ty)? {
+                LlType::Array(_, _) | LlType::Struct(_) => {}
+                // A step of one pointer-sized element is one slot; a byte step is not.
+                LlType::Int(64) | LlType::Ptr(_) if provenance.indices.len() == 1 => {}
+                _ => return Ok(None),
+            }
+        }
         let LlType::Ptr(addrspace) = self.resolve_type(&ptr.ty)? else {
             return Err(format!(
                 "native emitter: local pointer dynamic field key for non-pointer {:?}",
@@ -1712,9 +1910,59 @@ fn local_pointer_field_pointee(pointee: &LlType) -> bool {
 fn first_field_pointer_leaf(pointee: &LlType) -> Option<(Vec<u32>, &LlType)> {
     let mut indices = Vec::new();
     let mut leaf = pointee;
-    while let LlType::Struct(members) = leaf {
-        leaf = members.first()?;
+    loop {
+        match leaf {
+            LlType::Struct(members) => leaf = members.first()?,
+            LlType::Array(elem, len) if *len > 0 && crate::local_table_bda_on() => leaf = elem,
+            _ => break,
+        }
         indices.push(0);
     }
     (!indices.is_empty() && local_pointer_field_pointee(leaf)).then_some((indices, leaf))
+}
+
+impl Emitter {
+    /// True when one constant slot of a stack object receives a non-device pointer and is loaded as a device
+    /// pointer. No translation of that load is right, so it is refused on every pass.
+    pub(in crate::native::emitter) fn stack_slot_puns_device_pointer(
+        tir: &crate::native::tir::TirFunction,
+    ) -> bool {
+        let mut slots: HashMap<&str, (&str, Vec<u32>)> = HashMap::default();
+        let (mut stored, mut loaded) = (HashSet::default(), HashSet::default());
+        for inst in tir.blocks.iter().flat_map(|b| &b.insts) {
+            if let (Some(name), Some(_)) = (inst.result.as_deref(), inst.alloca_ty().as_ref()) {
+                slots.insert(name, (name, Vec::new()));
+            } else if let (Some(name), Some(gep)) = (inst.result.as_deref(), inst.gep().as_deref()) {
+                let LlValue::Local(base) = &gep.base.value else {
+                    continue;
+                };
+                let Some((root, mut path)) = slots.get(base.as_str()).cloned() else {
+                    continue;
+                };
+                let Some(indices) = gep
+                    .indices
+                    .iter()
+                    .map(|idx| const_index(Some(idx)))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                if indices.first() == Some(&0) {
+                    path.extend_from_slice(&indices[1..]);
+                    slots.insert(name, (root, path));
+                }
+            } else if let Some((object, ptr)) = inst.store().as_deref() {
+                if let (LlType::Ptr(addrspace), LlValue::Local(p)) = (&object.ty, &ptr.value) {
+                    if !matches!(addrspace, 1 | 2) {
+                        stored.extend(slots.get(p.as_str()).cloned());
+                    }
+                }
+            } else if let Some(load) = inst.load().as_deref() {
+                if let (LlType::Ptr(1 | 2), LlValue::Local(p)) = (&load.result_ty, &load.ptr.value) {
+                    loaded.extend(slots.get(p.as_str()).cloned());
+                }
+            }
+        }
+        stored.intersection(&loaded).next().is_some()
+    }
 }

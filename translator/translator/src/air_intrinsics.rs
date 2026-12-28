@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-pub(crate) fn integer_atomic_rmw(name: &str) -> Option<(spirv::Op, u32)> {
+pub(crate) fn word_atomic(name: &str) -> Option<(spirv::Op, u32)> {
     let rest = name.strip_prefix("air.atomic.")?;
     let rest = rest
         .strip_prefix("global.")
@@ -8,12 +8,10 @@ pub(crate) fn integer_atomic_rmw(name: &str) -> Option<(spirv::Op, u32)> {
     let (operation, width) = rest.rsplit_once('.')?;
     let width = match width {
         "i32" => 32,
-        "i64" => 64,
+        "f32" if matches!(operation, "store" | "load" | "xchg" | "cmpxchg.weak") => 32,
+        "i64" if matches!(operation, "max.s" | "max.u" | "min.s" | "min.u") => 64,
         _ => return None,
     };
-    if width == 64 && !matches!(operation, "max.s" | "max.u" | "min.s" | "min.u") {
-        return None;
-    }
     let opcode = match operation {
         "add.s" | "add.u" => spirv::Op::AtomicIAdd,
         "sub.s" | "sub.u" => spirv::Op::AtomicISub,
@@ -24,7 +22,10 @@ pub(crate) fn integer_atomic_rmw(name: &str) -> Option<(spirv::Op, u32)> {
         "and.u" | "and.s" => spirv::Op::AtomicAnd,
         "or.u" | "or.s" => spirv::Op::AtomicOr,
         "xor.u" | "xor.s" => spirv::Op::AtomicXor,
+        "store" => spirv::Op::AtomicStore,
+        "load" => spirv::Op::AtomicLoad,
         "xchg" => spirv::Op::AtomicExchange,
+        "cmpxchg.weak" => spirv::Op::AtomicCompareExchange,
         _ => return None,
     };
     Some((opcode, width))
@@ -167,7 +168,7 @@ pub fn air_call_counts(ll: &str) -> BTreeMap<String, usize> {
     calls
 }
 
-fn direct_callees(line: &str) -> Vec<String> {
+pub(crate) fn direct_callees(line: &str) -> Vec<String> {
     if ![
         "call ", "call\t", "invoke ", "invoke\t", "callbr ", "callbr\t",
     ]
@@ -347,13 +348,11 @@ pub(crate) fn is_texture_atomic(name: &str) -> bool {
 pub(crate) fn air_image_intrinsic(name: &str) -> bool {
     is_image_sample_count_query(name)
         || is_texture_atomic(name)
-        || matches!(
-            name,
-            "air.calculate_unclamped_lod_texture_2d" | "air.calculate_clamped_lod_texture_2d"
-        )
         || any_prefix(
             name,
             &[
+                "air.calculate_unclamped_lod_",
+                "air.calculate_clamped_lod_",
                 "air.fence_texture",
                 "air.sample_texture",
                 "air.sample_depth",
@@ -370,6 +369,7 @@ pub(crate) fn air_image_intrinsic(name: &str) -> bool {
                 "air.get_height_texture",
                 "air.get_depth_texture",
                 "air.get_array_size_texture",
+                "air.get_array_size_depth",
                 "air.get_width_depth",
                 "air.get_height_depth",
                 "air.get_depth_depth",
@@ -380,6 +380,14 @@ pub(crate) fn air_image_intrinsic(name: &str) -> bool {
                 "air.get_null_texture",
             ],
         )
+}
+
+/// Null tests use the handle word, and a texture fence only emits a barrier.
+pub(crate) fn needs_texture_image(name: &str) -> bool {
+    air_image_intrinsic(name)
+        && !name.starts_with("air.is_null_texture")
+        && !name.starts_with("air.get_null_texture")
+        && !name.starts_with("air.fence_texture")
 }
 
 pub(crate) fn is_image_sample_count_query(name: &str) -> bool {
@@ -431,11 +439,11 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
         return Some(RequiresResourceModel);
     }
 
-    if name.starts_with("air.intersect.") {
+    if name == "air.intersect" || name.starts_with("air.intersect.") {
         return Some(LoweredOrStaticLinkage);
     }
 
-    if name.contains("_intersection_query.") {
+    if name.ends_with("_intersection_query") || name.contains("_intersection_query.") {
         return Some(Lowered);
     }
 
@@ -463,7 +471,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
         return Some(StaticLinkage);
     }
 
-    if integer_atomic_rmw(name).is_some() {
+    if word_atomic(name).is_some() {
         return Some(Lowered);
     }
 
@@ -472,49 +480,26 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
         "air.simdgroup.barrier"
             | "air.wg.barrier"
             | "air.atomic.fence"
-            | "air.atomic.local.store.i32"
-            | "air.atomic.global.store.i32"
-            | "air.atomic.local.load.i32"
-            | "air.atomic.global.load.i32"
-            | "air.atomic.local.cmpxchg.weak.i32"
-            | "air.atomic.global.cmpxchg.weak.i32"
             | "air.atomic.global.add.f32"
             | "air.atomic.global.sub.f32"
-            | "air.atomic.local.add.s.i32"
-            | "air.atomic.local.add.u.i32"
-            | "air.atomic.local.sub.s.i32"
-            | "air.atomic.local.sub.u.i32"
-            | "air.atomic.local.max.s.i32"
-            | "air.atomic.local.max.u.i32"
-            | "air.atomic.local.min.s.i32"
-            | "air.atomic.local.min.u.i32"
-            | "air.atomic.local.and.u.i32"
-            | "air.atomic.local.or.u.i32"
-            | "air.atomic.local.xor.u.i32"
-            | "air.atomic.local.xchg.i32"
-            | "air.atomic.global.add.s.i32"
-            | "air.atomic.global.add.u.i32"
-            | "air.atomic.global.and.u.i32"
-            | "air.atomic.global.or.u.i32"
-            | "air.atomic.global.or.s.i32"
-            | "air.atomic.global.and.s.i32"
-            | "air.atomic.global.xor.s.i32"
-            | "air.atomic.global.xchg.i32"
-            | "air.atomic.global.max.s.i32"
-            | "air.atomic.global.max.u.i32"
-            | "air.atomic.global.min.s.i32"
-            | "air.atomic.global.min.u.i32"
-            | "air.atomic.global.sub.s.i32"
-            | "air.atomic.global.sub.u.i32"
-            | "air.atomic.global.xor.u.i32"
             | "air.simd_any"
             | "air.simd_all"
             | "air.simd_ballot.i64"
             | "air.simd_ballot.i32"
+            | "air.simd_active_threads_mask.i64"
+            | "air.simd_active_threads_mask.i32"
+            | "air.simd_vote_all.i64"
+            | "air.simd_vote_all.i32"
+            | "air.simd_vote_any.i64"
+            | "air.simd_vote_any.i32"
+            | "air.quad_vote_all"
+            | "air.quad_vote_any"
             | "air.quad_all"
             | "air.quad_any"
             | "air.quad_active_threads_mask"
             | "air.quad_is_first"
+            | "air.quad_is_helper_thread"
+            | "air.quad_ballot"
             | "air.simd_is_first"
             | "air.simd_is_helper_thread"
             | "air.is_function_constant_defined"
@@ -548,6 +533,10 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
                 "air.interpolate_center_",
                 "air.simdgroup_matrix_8x8_load.",
                 "air.simdgroup_matrix_8x8_store.",
+                "air.simdgroup_matrix_8x8_load_cell",
+                "air.simdgroup_matrix_8x8_cells.",
+                "air.simdgroup_matrix_8x8_store_cell.",
+                "air.simdgroup_matrix_8x8_store_value.",
                 "air.simdgroup_matrix_8x8_init_diag.",
                 "air.simdgroup_matrix_8x8_init_filled.",
                 "air.simdgroup_async_copy_2d.",
@@ -629,6 +618,22 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             "air.quad_shuffle_rotate_down",
             "air.quad_shuffle_up",
             "air.quad_shuffle_down",
+            "air.quad_shuffle_rotate_up",
+            "air.quad_shuffle_and_fill_down",
+            "air.quad_shuffle_and_fill_up",
+            "air.quad_broadcast_first",
+            "air.quad_product",
+            "air.quad_and",
+            "air.quad_or",
+            "air.quad_xor",
+            "air.quad_prefix_inclusive_sum",
+            "air.quad_prefix_exclusive_sum",
+            "air.quad_prefix_inclusive_product",
+            "air.quad_prefix_exclusive_product",
+            "air.simd_shuffle_rotate_up",
+            "air.simd_product",
+            "air.simd_prefix_inclusive_product",
+            "air.simd_prefix_exclusive_product",
             "air.simd_prefix_exclusive_sum",
             "air.simd_prefix_inclusive_sum",
             "air.simd_sum",
@@ -658,10 +663,13 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
             "air.min3.u",
             "air.max3.s",
             "air.min3.s",
+            "air.median3.u",
+            "air.median3.s",
             "air.fmax3",
             "air.fmin3",
             "air.fmedian3",
             "air.ldexp",
+            "air.nextafter",
             "air.atan2",
             "air.asin",
             "air.acos",
@@ -715,7 +723,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
         .is_some_and(|tail| {
         [
             "sincos", "cospi", "sinpi", "tanpi", "exp10", "fmod", "log10", "fmax3", "fmin3",
-            "fmedian3", "ldexp", "atan2", "asin", "acos", "atan", "fmax", "max", "fmin", "min",
+            "fmedian3", "ldexp", "nextafter", "atan2", "asin", "acos", "atan", "fmax", "max", "fmin", "min",
             "sqrt", "rsqrt", "fabs", "pow", "powr", "sign", "mix", "floor", "ceil", "round",
             "rint", "trunc", "tan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "sin",
             "cos", "exp2", "exp", "log2", "log", "fract", "fma", "clamp", "saturate",
@@ -739,20 +747,22 @@ mod tests {
     #[test]
     fn integer_atomic_abi_preserves_width_opcode_and_unknown_families() {
         assert_eq!(
-            integer_atomic_rmw("air.atomic.global.xor.u.i32"),
+            word_atomic("air.atomic.global.xor.u.i32"),
             Some((spirv::Op::AtomicXor, 32))
         );
         assert_eq!(
-            integer_atomic_rmw("air.atomic.global.max.u.i64"),
+            word_atomic("air.atomic.global.max.u.i64"),
             Some((spirv::Op::AtomicUMax, 64))
         );
         for unknown in [
             "air.atomic.global.add.u.i64",
+            "air.atomic.global.xor.u.f32",
+            "air.atomic.global.cmpxchg.f32",
             "air.atomic.global.max.u.i16",
             "air.atomic.future.max.u.i64",
             "air.atomic.global.future.u.i64",
         ] {
-            assert_eq!(integer_atomic_rmw(unknown), None, "{unknown}");
+            assert_eq!(word_atomic(unknown), None, "{unknown}");
             assert_eq!(air_intrinsic_disposition(unknown), None, "{unknown}");
         }
     }

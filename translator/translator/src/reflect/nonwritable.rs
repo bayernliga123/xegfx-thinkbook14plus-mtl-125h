@@ -28,13 +28,13 @@ fn storage_buffer_descriptor_variables(module: &Module) -> Vec<(Word, Descriptor
         .collect()
 }
 
-fn decorate_unwritten_storage_buffers(module: &mut Module) {
+pub(crate) fn unwritten_storage_buffers(module: &Module) -> Vec<Word> {
     if !addressing_is_logical(module) {
-        return;
+        return Vec::new();
     }
     let variables = storage_buffer_descriptor_variables(module);
     if variables.is_empty() {
-        return;
+        return Vec::new();
     }
     let targets = variables
         .iter()
@@ -48,10 +48,14 @@ fn decorate_unwritten_storage_buffers(module: &mut Module) {
         .copied()
         .collect::<BTreeSet<_>>();
 
-    for (id, key) in variables {
-        if !unwritten.contains(&key) {
-            continue;
-        }
+    variables
+        .into_iter()
+        .filter_map(|(id, key)| unwritten.contains(&key).then_some(id))
+        .collect()
+}
+
+fn decorate_unwritten_storage_buffers(module: &mut Module) {
+    for id in unwritten_storage_buffers(module) {
         module.annotations.push(Instruction::new(
             Op::Decorate,
             None,

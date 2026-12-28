@@ -11,9 +11,9 @@ const KERNEL: &str = include_str!("fixtures/gl/kernel_stage_in_three_attributes.
 
 fn layout(stride: u32, offsets: [u32; 3]) -> KernelStageIn {
     let mut s = KernelStageIn::default();
-    s.attributes[0] = Some(StageInAttribute { attribute: 0, buffer_index: 1, offset: offsets[0], format: StageInFormat::Float3 });
-    s.attributes[1] = Some(StageInAttribute { attribute: 1, buffer_index: 1, offset: offsets[1], format: StageInFormat::UChar4Normalized });
-    s.attributes[2] = Some(StageInAttribute { attribute: 2, buffer_index: 1, offset: offsets[2], format: StageInFormat::Float2 });
+    s.attributes[0] = Some(StageInAttribute { attribute: 0, buffer_index: 1, offset: offsets[0], format: StageInFormat::from_metal(30).unwrap() });
+    s.attributes[1] = Some(StageInAttribute { attribute: 1, buffer_index: 1, offset: offsets[1], format: StageInFormat::from_metal(9).unwrap() });
+    s.attributes[2] = Some(StageInAttribute { attribute: 2, buffer_index: 1, offset: offsets[2], format: StageInFormat::from_metal(29).unwrap() });
     s.layouts[0] = Some(StageInLayout { buffer_index: 1, stride, step: StageInStep::GridX, rate: 1 });
     s
 }
@@ -88,7 +88,7 @@ const ONE_FLOAT3: &str = include_str!("fixtures/gl/kernel_stage_in_one_float3.ll
 
 fn one_float3(stride: u32) -> Result<Vec<u8>, String> {
     let mut s = KernelStageIn::default();
-    s.attributes[0] = Some(StageInAttribute { attribute: 0, buffer_index: 1, offset: 0, format: StageInFormat::Float3 });
+    s.attributes[0] = Some(StageInAttribute { attribute: 0, buffer_index: 1, offset: 0, format: StageInFormat::from_metal(30).unwrap() });
     s.layouts[0] = Some(StageInLayout { buffer_index: 1, stride, step: StageInStep::GridX, rate: 1 });
     translate_native_no_retry_constructed_with_options(
         ONE_FLOAT3,

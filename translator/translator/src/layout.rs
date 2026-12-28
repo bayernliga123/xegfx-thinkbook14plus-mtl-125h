@@ -82,11 +82,145 @@ pub(super) fn scalar_storage_size(
     }
 }
 
+// Packing removes alignment between members, but each field keeps its allocation size. That is more than the size of an
+// i24 or i56, which bit-fields are made of: bytes may follow them.
+pub(crate) fn struct_field_layout((size, align): (u64, u64), packed: bool) -> (u64, u64) {
+    (round_up_u64(size, align), if packed { 1 } else { align })
+}
+
+fn vector_align(store_bits: u32, data_layout: Option<&AirDataLayout>) -> u32 {
+    data_layout
+        .map(|layout| layout.vector_align_bytes(store_bits))
+        .unwrap_or_else(|| store_bits.next_power_of_two() / 8)
+}
+
+pub(crate) fn vector_size_align(
+    elem_size: u64,
+    lanes: u32,
+    data_layout: Option<&AirDataLayout>,
+) -> Option<(u64, u64)> {
+    let store_size = elem_size.checked_mul(u64::from(lanes))?;
+    let store_bits = u32::try_from(store_size.checked_mul(8)?).ok()?;
+    let align = u64::from(vector_align(store_bits, data_layout));
+    Some((round_up_u64(store_size, align), align))
+}
+
+pub(crate) fn vector_stride_in_scalars(
+    elem_size: u64,
+    lanes: u32,
+    data_layout: Option<&AirDataLayout>,
+) -> Option<u32> {
+    let (size, _) = vector_size_align(elem_size, lanes, data_layout)?;
+    if elem_size == 0 || !size.is_multiple_of(elem_size) {
+        return None;
+    }
+    u32::try_from(size / elem_size).ok()
+}
+
+pub(crate) fn check_type_expansion(types: &HashMap<String, LlType>) -> Result<(), String> {
+    // GEP and slot inference expand named fields into owned trees. Count the DAG before copying it.
+    fn expanded_size<'a>(
+        ty: &'a LlType, types: &'a HashMap<String, LlType>, sizes: &mut HashMap<&'a str, Option<usize>>,
+    ) -> Option<usize> {
+        let children = match ty {
+            LlType::Named(name) => {
+                if let Some(size) = sizes.get(name.as_str()) {
+                    return *size;
+                }
+                let Some(body) = types.get(name) else { return Some(1) };
+                sizes.insert(name, None);
+                let size = expanded_size(body, types, sizes)?;
+                sizes.insert(name, Some(size));
+                return Some(size);
+            }
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.as_slice(),
+            LlType::Array(elem, _) | LlType::Vector(elem, _) => std::slice::from_ref(elem.as_ref()),
+            _ => return Some(1),
+        };
+        children.iter().try_fold(1usize, |n, child| {
+            let total = n.checked_add(expanded_size(child, types, sizes)?)?;
+            (total <= 65_535).then_some(total)
+        })
+    }
+    let mut sizes = HashMap::default();
+    if types.values().any(|ty| expanded_size(ty, types, &mut sizes).is_none()) {
+        return Err("cyclic or excessive named type expansion".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn type_size_align_in(
+    ty: &LlType,
+    types: &HashMap<String, LlType>,
+    data_layout: Option<&AirDataLayout>,
+    depth: usize,
+) -> Option<(u64, u64)> {
+    if depth > 64 {
+        return None;
+    }
+    match ty {
+        LlType::Named(name) => type_size_align_in(types.get(name)?, types, data_layout, depth + 1),
+        LlType::Bool => Some((1, 1)),
+        LlType::Int(bits) => {
+            let bytes = u64::from(*bits).div_ceil(8).max(1);
+            Some((bytes, bytes.next_power_of_two().min(8)))
+        }
+        LlType::Half | LlType::BFloat => Some((2, 2)),
+        LlType::Float => Some((4, 4)),
+        LlType::Ptr(_) => Some((8, 8)),
+        LlType::Vector(elem, lanes) => {
+            let (elem_size, _) = type_size_align_in(elem, types, data_layout, depth + 1)?;
+            vector_size_align(elem_size, *lanes, data_layout)
+        }
+        LlType::Array(elem, len) => {
+            let (elem_size, elem_align) = type_size_align_in(elem, types, data_layout, depth + 1)?;
+            Some((
+                round_up_u64(elem_size, elem_align).checked_mul(u64::from(*len))?,
+                elem_align,
+            ))
+        }
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+            let (_, size, align) = struct_layout_in(
+                fields,
+                matches!(ty, LlType::PackedStruct(_)),
+                types,
+                data_layout,
+                depth + 1,
+            )?;
+            Some((size, align))
+        }
+        LlType::Void => None,
+    }
+}
+
+pub(crate) fn struct_layout_in(
+    fields: &[LlType],
+    packed: bool,
+    types: &HashMap<String, LlType>,
+    data_layout: Option<&AirDataLayout>,
+    depth: usize,
+) -> Option<(Vec<u64>, u64, u64)> {
+    let mut offsets = Vec::with_capacity(fields.len());
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    for field in fields {
+        let (size, align) =
+            struct_field_layout(type_size_align_in(field, types, data_layout, depth)?, packed);
+        max_align = max_align.max(align);
+        offset = round_up_u64(offset, align);
+        offsets.push(offset);
+        offset = offset.checked_add(size)?;
+    }
+    Some((offsets, round_up_u64(offset, max_align), max_align))
+}
+
 pub(super) fn native_size_align(
     ty: &LlType,
     resolve: &impl Fn(&LlType) -> LlType,
 ) -> Option<(u64, u64)> {
-    match resolve(ty) {
+    let ty = resolve(ty);
+    let packed = matches!(ty, LlType::PackedStruct(_));
+    match ty {
         LlType::Bool => Some((1, 1)),
         LlType::Int(bits) => {
             let bytes = u64::from(bits).div_ceil(8).max(1);
@@ -103,11 +237,12 @@ pub(super) fn native_size_align(
             let (elem_size, elem_align) = native_size_align(&elem, resolve)?;
             Some((round_up_u64(elem_size, elem_align) * len as u64, elem_align))
         }
-        LlType::Struct(fields) => {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
             let mut offset = 0u64;
             let mut max_align = 1u64;
             for field in fields {
-                let (size, align) = native_size_align(&field, resolve)?;
+                let (size, align) =
+                    struct_field_layout(native_size_align(&field, resolve)?, packed);
                 max_align = max_align.max(align);
                 offset = round_up_u64(offset, align);
                 offset += size;
@@ -123,7 +258,9 @@ pub(super) fn memcpy_size_align(
     resolve: &impl Fn(&LlType) -> LlType,
     data_layout: Option<&AirDataLayout>,
 ) -> Option<(u64, u64)> {
-    match resolve(ty) {
+    let ty = resolve(ty);
+    let packed = matches!(ty, LlType::PackedStruct(_));
+    match ty {
         LlType::Bool => Some((1, 1)),
         LlType::Int(bits) => {
             let bytes = u64::from(bits).div_ceil(8).max(1);
@@ -133,25 +270,19 @@ pub(super) fn memcpy_size_align(
         LlType::Float => Some((4, 4)),
         LlType::Ptr(_) => Some((8, 8)),
         LlType::Vector(elem, lanes) => {
-            let (elem_size, _elem_align) = memcpy_size_align(&elem, resolve, data_layout)?;
-            let store_size = elem_size.checked_mul(u64::from(lanes))?;
-            let store_bits = u32::try_from(store_size.checked_mul(8)?).ok()?;
-            let align = u64::from(
-                data_layout
-                    .map(|layout| layout.vector_align_bytes(store_bits))
-                    .unwrap_or_else(|| store_bits.next_power_of_two() / 8),
-            );
-            Some((round_up_u64(store_size, align), align))
+            let (elem_size, _) = memcpy_size_align(&elem, resolve, data_layout)?;
+            vector_size_align(elem_size, lanes, data_layout)
         }
         LlType::Array(elem, len) => {
             let (elem_size, elem_align) = memcpy_size_align(&elem, resolve, data_layout)?;
             Some((round_up_u64(elem_size, elem_align) * len as u64, elem_align))
         }
-        LlType::Struct(fields) => {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
             let mut offset = 0u64;
             let mut max_align = 1u64;
             for field in fields {
-                let (size, align) = memcpy_size_align(&field, resolve, data_layout)?;
+                let (size, align) =
+                    struct_field_layout(memcpy_size_align(&field, resolve, data_layout)?, packed);
                 max_align = max_align.max(align);
                 offset = round_up_u64(offset, align);
                 offset += size;
@@ -167,38 +298,33 @@ pub(super) fn raw_size_align(
     resolve: &impl Fn(&LlType) -> Result<LlType, String>,
     data_layout: Option<&AirDataLayout>,
 ) -> Result<(u64, u64), String> {
-    match resolve(ty)? {
+    let ty = resolve(ty)?;
+    let packed = matches!(ty, LlType::PackedStruct(_));
+    match ty {
         LlType::Bool | LlType::Int(1) | LlType::Int(8) => Ok((1, 1)),
         LlType::Half | LlType::BFloat | LlType::Int(16) => Ok((2, 2)),
         LlType::Float | LlType::Int(32) => Ok((4, 4)),
+        LlType::Int(24) => Ok((3, 4)),
+        LlType::Int(bits @ (40 | 48 | 56)) => Ok((u64::from(bits / 8), 8)),
         LlType::Int(64) => Ok((8, 8)),
         LlType::Ptr(_) => Ok((8, 8)),
         LlType::Vector(elem, lanes) => {
             let (elem_size, _) = raw_size_align(&elem, resolve, data_layout)?;
-            let store_size = elem_size * u64::from(lanes);
-            let store_bits =
-                u32::try_from(store_size.checked_mul(8).ok_or_else(|| {
-                    "native emitter: raw vector store width overflow".to_string()
-                })?)
-                .map_err(|_| "native emitter: raw vector store width overflow".to_string())?;
-            let align = u64::from(
-                data_layout
-                    .map(|layout| layout.vector_align_bytes(store_bits))
-                    .unwrap_or_else(|| store_bits.next_power_of_two() / 8),
-            );
-            Ok((round_up_u64(store_size, align), align))
+            vector_size_align(elem_size, lanes, data_layout)
+                .ok_or_else(|| "native emitter: raw vector store width overflow".to_string())
         }
         LlType::Array(elem, len) => {
             let (elem_size, elem_align) = raw_size_align(&elem, resolve, data_layout)?;
             let stride = round_up_u64(elem_size, elem_align);
             Ok((stride * len as u64, elem_align))
         }
-        LlType::Struct(fields) => {
+        LlType::Struct(fields) | LlType::PackedStruct(fields) => {
             let mut off = 0;
             let mut max_align = 1;
             for field in fields {
-                let (size, align) = raw_size_align(&field, resolve, data_layout)?;
-                off = round_up_u64(off, align) + size;
+                let (size, align) =
+                    struct_field_layout(raw_size_align(&field, resolve, data_layout)?, packed);
+                off = round_up_u64(off, align) + round_up_u64(size, align);
                 max_align = max_align.max(align);
             }
             Ok((round_up_u64(off, max_align), max_align))
@@ -220,13 +346,19 @@ pub(super) fn air_metadata_size_align(
             let mut max_align = 1u64;
             for member in members {
                 let (size, align) = air_metadata_size_align(&member.ty, resolve, data_layout)?;
-                max_align = max_align.max(align);
+                max_align = max_align.max(member_align(u64::from(member.offset), align));
                 end = end.max(u64::from(member.offset) + size);
             }
             Some((round_up_u64(end, max_align), max_align))
         }
         _ => memcpy_size_align(&ll_type_from_air_type(ty), resolve, data_layout),
     }
+}
+
+/// What a member asks of its struct: a packed struct puts members off their natural alignment, and the size of an
+/// array element must not be rounded up to an alignment that the struct does not keep.
+pub(crate) fn member_align(offset: u64, align: u64) -> u64 {
+    if offset % align == 0 { align } else { 1 << offset.trailing_zeros() }
 }
 
 pub(crate) fn air_metadata_extent(ty: &AirType) -> Option<u64> {
@@ -275,12 +407,6 @@ impl<'a> SpirvLayout<'a> {
     fn supports_runtime_array(self) -> bool {
         self.runtime_arrays_have_one_element_extent
     }
-
-    fn vector_align(self, store_bits: u32) -> u32 {
-        self.data_layout
-            .map(|layout| layout.vector_align_bytes(store_bits))
-            .unwrap_or_else(|| store_bits.next_power_of_two() / 8)
-    }
 }
 
 pub(crate) fn spirv_size_align(
@@ -292,6 +418,7 @@ pub(crate) fn spirv_size_align(
         return (4, 4);
     };
     match def.class.opcode {
+        Op::TypeBool => (1, 1),
         Op::TypeFloat | Op::TypeInt => {
             let width = match def.operands.first() {
                 Some(Operand::LiteralBit32(bits)) => *bits / 8,
@@ -309,7 +436,7 @@ pub(crate) fn spirv_size_align(
                 _ => 4,
             };
             let (elem_size, _) = spirv_size_align(elem, defs, rule);
-            let align = rule.vector_align(elem_size * lanes * 8);
+            let align = vector_align(elem_size * lanes * 8, rule.data_layout);
             (elem_size * lanes, align)
         }
         Op::TypeArray | Op::TypeRuntimeArray if rule.supports_runtime_array() => {
@@ -350,7 +477,7 @@ pub(crate) fn spirv_size_align(
                     .unwrap_or_else(|| round_up_u32(cursor, align));
                 end = end.max(member_offset + alloc);
                 cursor = member_offset + alloc;
-                max_align = max_align.max(align);
+                max_align = max_align.max(member_align(u64::from(member_offset), u64::from(align)) as u32);
             }
             (round_up_u32(end, max_align), max_align)
         }
@@ -407,6 +534,18 @@ pub(crate) fn round_up_u32(value: u32, align: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_after_a_bit_field_start_behind_its_allocation() {
+        // struct { char; ushort; ulong : 56; uint : 24; char[2] } as LLVM lays it out
+        let bytes = |n| LlType::Array(Box::new(LlType::Int(8)), n);
+        let fields = [LlType::Int(8), LlType::Int(16), LlType::Int(56), bytes(3), bytes(2)];
+        let layout = struct_layout_in(&fields, false, &HashMap::default(), None, 0).unwrap();
+        assert_eq!(layout, (vec![0, 2, 8, 16, 19], 24, 8));
+        let whole = LlType::Struct(vec![LlType::Int(24), LlType::Int(8)]);
+        assert_eq!(native_size_align(&whole, &|ty| ty.clone()), Some((8, 4)));
+        assert_eq!(memcpy_size_align(&whole, &|ty| ty.clone(), None), Some((8, 4)));
+    }
 
     #[test]
     fn air_metadata_extent_strides_arrays_tightly_and_takes_the_furthest_reach() {

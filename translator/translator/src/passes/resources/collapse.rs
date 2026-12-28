@@ -1,7 +1,7 @@
 use super::rewrites::*;
 use super::*;
 use crate::passes::access::{is_unsigned_byte_scalar, single_member_array_scalar_elem};
-use crate::passes::stage_input::{const_ivec, BufWrap, ParamBinding};
+use crate::passes::stage_input::{const_ivec, float_component_width, integer_component_width, BufWrap, ParamBinding};
 
 pub(in crate::passes) fn apply_bindings(
     ctx: &mut Ctx,
@@ -759,6 +759,8 @@ pub(in crate::passes) fn apply_bindings(
                     Some(lid),
                     vec![Operand::IdRef(iptr)],
                 ));
+                // The descriptor index is a heap handle, not the Metal argument index.
+                ctx.heap_image_slots.insert(lid, slot);
                 ctx.image_dims.insert(lid, dim);
                 ctx.image_comp.insert(lid, comp);
                 if multisampled {
@@ -1080,7 +1082,6 @@ pub(in crate::passes) fn apply_bindings(
             StorageClass::Workgroup,
             defs,
         )?;
-        rewrite_flattened_workgroup_leaf_accesses(ctx, entry_idx, &workgroup_vars, defs);
     }
     rewrite_structural_result_types(ctx, entry_idx, defs);
     rewrite_ulong_uint2_memory_reinterprets(ctx, entry_idx, defs);
@@ -1511,7 +1512,8 @@ pub(in crate::passes) fn collapse_resource_wrappers(
 
     let func = &ctx.module.functions[entry_idx];
     let mut paths: HashMap<Word, HashMap<Vec<u32>, Word>> = HashMap::default();
-    let mut inserts: HashMap<Word, (Word, Vec<u32>)> = HashMap::default();
+    let defs = func.blocks.iter().flat_map(|b| &b.instructions)
+        .filter_map(|i| Some((i.result_id?, i))).collect::<HashMap<_, _>>();
     let mut extract_bases: Vec<(Word, Word)> = vec![];
     let mut replacements: Vec<(Word, Word)> = vec![];
     let mut direct_resource_inserts: Vec<(Word, Word, Word)> = vec![];
@@ -1524,6 +1526,14 @@ pub(in crate::passes) fn collapse_resource_wrappers(
                 .insert(fact.indices.clone(), fact.source);
         }
     }
+
+    let source = |id, path| super::discovery::resource_source(&defs, id, path, false, |id, field| {
+        if field.is_empty() && resource_values.contains(&id) {
+            Some(id)
+        } else {
+            paths.get(&id)?.get(field).copied()
+        }
+    });
 
     for blk in &func.blocks {
         for inst in &blk.instructions {
@@ -1538,87 +1548,30 @@ pub(in crate::passes) fn collapse_resource_wrappers(
                     let Some(Operand::IdRef(base)) = inst.operands.get(1) else {
                         continue;
                     };
-                    let path = literal_path(&inst.operands[2..]);
-                    inserts.insert(result, (*base, path.clone()));
                     if resource_values.contains(object) {
                         direct_resource_inserts.push((result, *base, *object));
                     }
-                    let mut result_paths = paths.get(base).cloned().unwrap_or_default();
-                    insert_resource_path(
-                        &mut result_paths,
-                        &path,
-                        *object,
-                        &paths,
-                        resource_values,
-                    );
-                    if !result_paths.is_empty() {
-                        paths.insert(result, result_paths);
-                    }
-                }
-                Op::CompositeConstruct => {
-                    let mut result_paths = HashMap::default();
-                    for (idx, operand) in inst.operands.iter().enumerate() {
-                        let Operand::IdRef(object) = operand else {
-                            continue;
-                        };
-                        insert_resource_path(
-                            &mut result_paths,
-                            &[idx as u32],
-                            *object,
-                            &paths,
-                            resource_values,
-                        );
-                    }
-                    if !result_paths.is_empty() {
-                        paths.insert(result, result_paths);
-                    }
-                }
-                Op::CopyObject => {
-                    let Some(Operand::IdRef(source)) = inst.operands.first() else {
-                        continue;
-                    };
-                    if let Some(source_paths) = paths.get(source).cloned() {
-                        paths.insert(result, source_paths);
-                    } else if resource_values.contains(source) {
-                        let mut result_paths = HashMap::default();
-                        result_paths.insert(vec![], *source);
-                        paths.insert(result, result_paths);
-                    }
                 }
                 Op::CompositeExtract => {
-                    let Some(Operand::IdRef(composite)) = inst.operands.first() else {
-                        continue;
-                    };
+                    let Some(Operand::IdRef(original)) = inst.operands.first() else { continue };
                     let path = literal_path(&inst.operands[1..]);
-                    let original_composite = *composite;
-                    let mut composite = original_composite;
-                    while paths.contains_key(&composite) {
-                        let Some((base, inserted_path)) = inserts.get(&composite) else {
-                            break;
-                        };
-                        if !composite_paths_are_disjoint(inserted_path, &path) {
+                    let mut composite = *original;
+                    let mut seen = HashSet::default();
+                    while seen.insert(composite) {
+                        let Some(insert) = defs.get(&composite) else { break };
+                        let [Operand::IdRef(object), Operand::IdRef(base), indices @ ..] = &insert.operands[..] else { break };
+                        if insert.class.opcode != Op::CompositeInsert || source(*object, Vec::new()).is_none()
+                            || !composite_paths_are_disjoint(&literal_path(indices), &path)
+                        {
                             break;
                         }
                         composite = *base;
                     }
-                    if composite != original_composite {
+                    if composite != *original {
                         extract_bases.push((result, composite));
                     }
-                    let Some(composite_paths) = paths.get(&composite) else {
-                        continue;
-                    };
-                    if let Some(resource) = composite_paths.get(&path).copied() {
+                    if let Some(resource) = source(composite, path) {
                         replacements.push((result, resource));
-                        continue;
-                    }
-                    let mut result_paths = HashMap::default();
-                    for (resource_path, resource) in composite_paths {
-                        if let Some(suffix) = path_suffix(resource_path, &path) {
-                            result_paths.insert(suffix.to_vec(), *resource);
-                        }
-                    }
-                    if !result_paths.is_empty() {
-                        paths.insert(result, result_paths);
                     }
                 }
                 _ => {}
@@ -1794,25 +1747,6 @@ fn composite_paths_are_disjoint(left: &[u32], right: &[u32]) -> bool {
     !left.starts_with(right) && !right.starts_with(left)
 }
 
-pub(in crate::passes) fn insert_resource_path(
-    out: &mut HashMap<Vec<u32>, Word>,
-    prefix: &[u32],
-    value: Word,
-    paths: &HashMap<Word, HashMap<Vec<u32>, Word>>,
-    resource_values: &HashSet<Word>,
-) {
-    if resource_values.contains(&value) {
-        out.insert(prefix.to_vec(), value);
-    }
-    if let Some(value_paths) = paths.get(&value) {
-        for (suffix, resource) in value_paths {
-            let mut full = prefix.to_vec();
-            full.extend(suffix);
-            out.insert(full, *resource);
-        }
-    }
-}
-
 pub(in crate::passes) fn literal_path(operands: &[Operand]) -> Vec<u32> {
     operands
         .iter()
@@ -1821,13 +1755,6 @@ pub(in crate::passes) fn literal_path(operands: &[Operand]) -> Vec<u32> {
             _ => None,
         })
         .collect()
-}
-
-pub(in crate::passes) fn path_suffix<'a>(path: &'a [u32], prefix: &[u32]) -> Option<&'a [u32]> {
-    if path.len() < prefix.len() || &path[..prefix.len()] != prefix {
-        return None;
-    }
-    Some(&path[prefix.len()..])
 }
 
 pub(in crate::passes) fn remove_dead_resource_wrapper_ops(
@@ -2492,8 +2419,8 @@ fn load_stage_in_attribute(
     attribute: crate::passes::StageInAttribute,
     layout: crate::passes::StageInLayout,
 ) -> Result<Word, String> {
-    use crate::passes::air_calls::GLSLstd450;
-    use crate::passes::{StageInFormat as F, StageInStep};
+    use crate::passes::air_calls::{lower_unpack_rg11b10f, lower_unpack_rgb9e5, GLSLstd450};
+    use crate::passes::{StageInKind as K, StageInStep};
     let uint_ty = ctx.ty_uint();
     let v3u = ctx.ty_vec_uint(3);
     let emit = |ctx: &mut Ctx, loads: &mut Vec<Instruction>, op: Op, ty: Word, operands: Vec<Operand>| {
@@ -2510,7 +2437,9 @@ fn load_stage_in_attribute(
             let absolute = match dispatch_var {
                 Some(dispatch) => {
                     let base = load_kernel_dispatch_component(ctx, loads, dispatch, 3 + axis);
-                    emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(relative), Operand::IdRef(base)])
+                    let position = emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(relative), Operand::IdRef(base)]);
+                    let origin = load_kernel_dispatch_component(ctx, loads, dispatch, 15 + axis);
+                    emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(position), Operand::IdRef(origin)])
                 }
                 None => relative,
             };
@@ -2522,33 +2451,67 @@ fn load_stage_in_attribute(
             }
         }
     };
-    let stride_words = ctx.const_uint(layout.stride / 4);
-    let scaled = emit(ctx, loads, Op::IMul, uint_ty, vec![Operand::IdRef(element), Operand::IdRef(stride_words)]);
-    let offset_words = ctx.const_uint(attribute.offset / 4);
-    let first = emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(scaled), Operand::IdRef(offset_words)]);
+    let binary = |ctx: &mut Ctx, loads: &mut Vec<Instruction>, op: Op, a: Word, b: Word| {
+        let id = ctx.module.fresh_id();
+        loads.push(Instruction::new(op, Some(uint_ty), Some(id), vec![Operand::IdRef(a), Operand::IdRef(b)]));
+        id
+    };
+    // The largest alignment every element is known to have; below 4 bytes the element is shifted out of its words.
+    let alignment = [layout.stride, attribute.offset].iter().map(|n| if *n == 0 { 4 } else { 1 << n.trailing_zeros().min(2) }).min().unwrap_or(4);
+    let bytes = attribute.format.bytes();
+    let (first, shift) = if alignment == 4 {
+        let stride = ctx.const_uint(layout.stride / 4);
+        let scaled = binary(ctx, loads, Op::IMul, element, stride);
+        let offset = ctx.const_uint(attribute.offset / 4);
+        (binary(ctx, loads, Op::IAdd, scaled, offset), None)
+    } else {
+        let stride = ctx.const_uint(layout.stride);
+        let scaled = binary(ctx, loads, Op::IMul, element, stride);
+        let offset = ctx.const_uint(attribute.offset);
+        let address = binary(ctx, loads, Op::IAdd, scaled, offset);
+        let (two, three) = (ctx.const_uint(2), ctx.const_uint(3));
+        let rest = binary(ctx, loads, Op::BitwiseAnd, address, three);
+        (binary(ctx, loads, Op::ShiftRightLogical, address, two), Some(binary(ctx, loads, Op::ShiftLeftLogical, rest, three)))
+    };
 
-    let word_count = attribute.format.bytes() / 4;
+    let loaded_count = if shift.is_some() { (4 - alignment + bytes).div_ceil(4) } else { bytes.div_ceil(4) };
     let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, uint_ty);
     let zero = ctx.const_uint(0);
     let mut words = Vec::new();
-    for k in 0..word_count {
+    for k in 0..loaded_count {
         let index = if k == 0 {
             first
         } else {
             let step = ctx.const_uint(k);
-            emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(first), Operand::IdRef(step)])
+            binary(ctx, loads, Op::IAdd, first, step)
         };
         let pointer = emit(ctx, loads, Op::AccessChain, ptr_ty, vec![Operand::IdRef(var), Operand::IdRef(zero), Operand::IdRef(index)]);
         words.push(emit(ctx, loads, Op::Load, uint_ty, vec![Operand::IdRef(pointer)]));
+    }
+    if let Some(shift) = shift {
+        let (one, top) = (ctx.const_uint(1), ctx.const_uint(31));
+        for k in 0..words.len() {
+            let low = binary(ctx, loads, Op::ShiftRightLogical, words[k], shift);
+            words[k] = match words.get(k + 1).copied() {
+                // two shifts, because a shift by 32 is undefined
+                Some(next) => {
+                    let most = binary(ctx, loads, Op::ISub, top, shift);
+                    let high = binary(ctx, loads, Op::ShiftLeftLogical, next, most);
+                    let high = binary(ctx, loads, Op::ShiftLeftLogical, high, one);
+                    binary(ctx, loads, Op::BitwiseOr, low, high)
+                }
+                None => low,
+            };
+        }
     }
 
     let (element_ty, lanes) = scalar_or_vector_component_live(ctx, value_ty)
         .ok_or_else(|| format!("kernel stage_in attribute {} has a parameter type that is not a scalar or vector", attribute.attribute))?;
     let float_ty = ctx.ty_float();
-    let want_float = element_ty == float_ty;
-    let int_class = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4 | F::UInt | F::UInt2 | F::UInt3 | F::UInt4);
-    let signed_format = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4);
-    if int_class == want_float {
+    let float_width = float_component_width(ctx, element_ty);
+    let want_float = float_width.is_some();
+    let kind = attribute.format.kind;
+    if matches!(kind, K::SInt | K::UInt) == want_float {
         return Err(format!(
             "kernel stage_in attribute {} is {:?} but the shader takes {}",
             attribute.attribute,
@@ -2556,60 +2519,95 @@ fn load_stage_in_attribute(
             if want_float { "floats" } else { "integers" }
         ));
     }
+    // (first bit, width) of every lane the format has
+    let fields: Vec<(u32, u32)> = match kind {
+        K::SNorm1010102 | K::UNorm1010102 => vec![(0, 10), (10, 10), (20, 10), (30, 2)],
+        K::Rg11b10Float | K::Rgb9e5Float => vec![],
+        K::UNormBgra => [2, 1, 0, 3].map(|lane| (lane * 8, 8)).to_vec(),
+        _ => (0..attribute.format.lanes).map(|lane| (lane * attribute.format.bits, attribute.format.bits)).collect(),
+    };
     let mut components: Vec<Word> = Vec::new();
-    match attribute.format {
-        F::Float | F::Float2 | F::Float3 | F::Float4 => {
-            for w in &words {
-                components.push(emit(ctx, loads, Op::Bitcast, float_ty, vec![Operand::IdRef(*w)]));
-            }
-        }
-        F::Int | F::Int2 | F::Int3 | F::Int4 | F::UInt | F::UInt2 | F::UInt3 | F::UInt4 => {
-            let sint_ty = ctx.ty_sint();
-            let component_ty = if signed_format { sint_ty } else { uint_ty };
-            for w in &words {
-                if component_ty == uint_ty {
-                    components.push(*w);
-                } else {
-                    components.push(emit(ctx, loads, Op::Bitcast, component_ty, vec![Operand::IdRef(*w)]));
-                }
-            }
-            if element_ty != component_ty {
-                for c in components.iter_mut() {
-                    *c = emit(ctx, loads, Op::Bitcast, element_ty, vec![Operand::IdRef(*c)]);
-                }
-            }
-        }
-        F::Half2 | F::Half4 => {
-            let v2 = ctx.ty_vecf(2);
-            let ext = ctx.glsl();
-            for w in &words {
+    for (bit, width) in fields {
+        let signed = matches!(kind, K::SInt | K::SNorm | K::SNorm1010102);
+        let word = words[(bit / 32) as usize];
+        let raw = if width == 32 {
+            word
+        } else {
+            let (at, count) = (ctx.const_uint(bit % 32), ctx.const_uint(width));
+            let op = if signed { Op::BitFieldSExtract } else { Op::BitFieldUExtract };
+            emit(ctx, loads, op, uint_ty, vec![Operand::IdRef(word), Operand::IdRef(at), Operand::IdRef(count)])
+        };
+        components.push(match kind {
+            K::SInt | K::UInt => raw,
+            K::Float if width == 32 => emit(ctx, loads, Op::Bitcast, float_ty, vec![Operand::IdRef(raw)]),
+            K::Float => {
+                let v2 = ctx.ty_vecf(2);
+                let ext = ctx.glsl();
                 let pair = emit(ctx, loads, Op::ExtInst, v2, vec![
                     Operand::IdRef(ext),
                     Operand::LiteralExtInstInteger(GLSLstd450::UnpackHalf2x16 as u32),
-                    Operand::IdRef(*w),
+                    Operand::IdRef(raw),
                 ]);
-                for lane in 0..2 {
-                    components.push(emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(pair), Operand::LiteralBit32(lane)]));
+                emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(pair), Operand::LiteralBit32(0)])
+            }
+            _ => {
+                let max = ctx.const_float(((1u32 << (width - u32::from(signed))) - 1) as f32);
+                let number = if signed {
+                    let sint_ty = ctx.ty_sint();
+                    let value = emit(ctx, loads, Op::Bitcast, sint_ty, vec![Operand::IdRef(raw)]);
+                    emit(ctx, loads, Op::ConvertSToF, float_ty, vec![Operand::IdRef(value)])
+                } else {
+                    emit(ctx, loads, Op::ConvertUToF, float_ty, vec![Operand::IdRef(raw)])
+                };
+                let scaled = emit(ctx, loads, Op::FDiv, float_ty, vec![Operand::IdRef(number), Operand::IdRef(max)]);
+                if signed {
+                    let (ext, least) = (ctx.glsl(), ctx.const_float(-1.0));
+                    emit(ctx, loads, Op::ExtInst, float_ty, vec![
+                        Operand::IdRef(ext),
+                        Operand::LiteralExtInstInteger(GLSLstd450::FMax as u32),
+                        Operand::IdRef(scaled),
+                        Operand::IdRef(least),
+                    ])
+                } else {
+                    scaled
                 }
             }
+        });
+    }
+    if matches!(kind, K::Rg11b10Float | K::Rgb9e5Float) {
+        let v3 = ctx.ty_vecf(3);
+        let vector = ctx.module.fresh_id();
+        let unpack = if kind == K::Rg11b10Float { lower_unpack_rg11b10f } else { lower_unpack_rgb9e5 };
+        loads.extend(unpack(ctx, vector, v3, &[words[0]])?);
+        for lane in 0..3 {
+            components.push(emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(vector), Operand::LiteralBit32(lane)]));
         }
-        F::UChar4Normalized => {
-            let v4 = ctx.ty_vecf(4);
-            let ext = ctx.glsl();
-            let quad = emit(ctx, loads, Op::ExtInst, v4, vec![
-                Operand::IdRef(ext),
-                Operand::LiteralExtInstInteger(GLSLstd450::UnpackUnorm4x8 as u32),
-                Operand::IdRef(words[0]),
-            ]);
-            for lane in 0..4 {
-                components.push(emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(quad), Operand::LiteralBit32(lane)]));
-            }
+    }
+    let convert = if want_float {
+        (float_width != Some(32)).then_some(Op::FConvert)
+    } else if element_ty == uint_ty {
+        None
+    } else if integer_component_width(ctx, element_ty) == Some(32) {
+        Some(Op::Bitcast)
+    } else {
+        Some(Op::UConvert)
+    };
+    if let Some(op) = convert {
+        for c in components.iter_mut() {
+            *c = emit(ctx, loads, op, element_ty, vec![Operand::IdRef(*c)]);
         }
     }
     let wanted = lanes.unwrap_or(1) as usize;
     while components.len() < wanted {
         let fill = if components.len() == 3 { 1 } else { 0 };
-        let constant = if want_float { ctx.const_float(fill as f32) } else { ctx.const_int_of(element_ty, fill) };
+        let constant = match float_width {
+            Some(32) => ctx.const_float(fill as f32),
+            Some(_) => {
+                let wide = ctx.const_float(fill as f32);
+                emit(ctx, loads, Op::FConvert, element_ty, vec![Operand::IdRef(wide)])
+            }
+            None => ctx.const_int_of(element_ty, fill),
+        };
         components.push(constant);
     }
     components.truncate(wanted);

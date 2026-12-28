@@ -453,14 +453,18 @@ pub(in crate::native) fn loop_exit_selection_convergence(
         .collect();
     candidates.sort_by_key(|(candidate, depth)| (*depth, *candidate));
 
+    let mut by_name = HashMap::<&str, &BodyBlock>::default();
+    for block in blocks {
+        by_name.entry(block.name.as_str()).or_insert(block);
+    }
     let mut best: Option<(usize, usize, &str)> = None;
     for (candidate, depth) in candidates {
         let mut valid = true;
         let mut reaching_arms = 0usize;
         for arm in &arms {
             let mut reached = false;
-            let mut seen: HashSet<String> = HashSet::default();
-            let mut stack = vec![arm.clone()];
+            let mut seen: HashSet<&str> = HashSet::default();
+            let mut stack = vec![arm.as_str()];
             while let Some(node) = stack.pop() {
                 if node == candidate {
                     reached = true;
@@ -469,28 +473,25 @@ pub(in crate::native) fn loop_exit_selection_convergence(
                 if node == info.merge || node == info.continue_target || node == loop_info.header {
                     continue;
                 }
-                if block_ends_in_void_return(blocks, &node)
-                    || block_ends_in_unreachable(blocks, &node)
-                {
+                if !seen.insert(node) {
                     continue;
                 }
-                if !seen.insert(node.clone()) {
+                let block = by_name.get(node).copied();
+                if block.is_some_and(|block| ends_in_void_return(block) || is_bare_unreachable(block)) {
                     continue;
                 }
-                if !loop_body.contains(node.as_str()) || nested_loop_nodes.contains(node.as_str()) {
+                if !loop_body.contains(node) || nested_loop_nodes.contains(node) {
                     valid = false;
                     break;
                 }
-                let Some(block) = blocks.iter().find(|block| block.name == node) else {
-                    valid = false;
-                    break;
-                };
-                let successors = block_successors(block);
-                if successors.is_empty() {
+                let pending = stack.len();
+                if let Some(block) = block {
+                    super::super::blocks::visit_block_successors(block, |successor| stack.push(successor));
+                }
+                if stack.len() == pending {
                     valid = false;
                     break;
                 }
-                stack.extend(successors);
             }
             if !valid {
                 valid = false;
@@ -569,10 +570,10 @@ pub(in crate::native) fn header_owned_merge_predecessors(
     blocks
         .iter()
         .filter(|block| {
-            block.role != BlockRole::ConstructTreeRoute
-                && block_successors(block)
-                    .iter()
-                    .any(|target| target == natural)
+            let mut enters = false;
+            super::super::blocks::visit_block_successors(block, |target| enters |= target == natural);
+            enters
+                && block.role != BlockRole::ConstructTreeRoute
                 && forest.dominates(header, &block.name)
         })
         .map(|block| block.name.clone())
@@ -1080,7 +1081,7 @@ fn first_enclosing_selection_region_exit(
     let by_name = blocks
         .iter()
         .enumerate()
-        .map(|(index, block)| (block.name.clone(), index))
+        .map(|(index, block)| (block.name.as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut seen = HashSet::default();
     let mut stack = vec![target.to_string()];
@@ -1146,7 +1147,7 @@ pub(in crate::native) fn ordinary_selection_enclosing_boundary_target(
     let by_name = blocks
         .iter()
         .enumerate()
-        .map(|(index, block)| (block.name.clone(), index))
+        .map(|(index, block)| (block.name.as_str(), index))
         .collect::<HashMap<_, _>>();
     let header_block = &blocks[*by_name.get(header)?];
     let (true_target, false_target) = conditional_branch_targets(header_block)?;
@@ -1242,6 +1243,7 @@ fn dominated_region_exits(
 
 #[derive(Default)]
 pub(in crate::native) struct PureEnclosingSelectionOwners {
+    source_blocks: usize,
     dependents_by_owner: HashMap<String, HashSet<String>>,
 }
 
@@ -1277,6 +1279,7 @@ pub(in crate::native) fn pure_enclosing_selection_owners(
         }
     }
     PureEnclosingSelectionOwners {
+        source_blocks: blocks.len(),
         dependents_by_owner,
     }
 }
@@ -1333,21 +1336,21 @@ pub(in crate::native) fn materialize_pure_enclosing_selection_routes_for_owner_c
         let by_name = blocks
             .iter()
             .enumerate()
-            .map(|(index, block)| (block.name.clone(), index))
+            .map(|(index, block)| (block.name.as_str(), index))
             .collect::<HashMap<_, _>>();
         let mut eligible = header_merges
             .iter()
             .filter_map(|(header, merge)| {
                 dependents.contains(header).then_some(())?;
                 (!declined.contains(header)).then_some(())?;
-                let block = &blocks[*by_name.get(header)?];
+                let block = &blocks[*by_name.get(header.as_str())?];
                 let (left, right) = conditional_branch_targets(block)?;
                 let other = match (left == *merge, right == *merge) {
                     (true, false) => right,
                     (false, true) => left,
                     _ => return None,
                 };
-                let merge_block = by_name.get(merge).map(|index| &blocks[*index])?;
+                let merge_block = by_name.get(merge.as_str()).map(|index| &blocks[*index])?;
                 let merge_successors = block_successors(merge_block);
                 let [merge_successor] = merge_successors.as_slice() else {
                     return None;
@@ -1469,6 +1472,11 @@ pub(in crate::native) fn materialize_pure_enclosing_selection_routes_for_owner_c
             declined.insert(header);
             continue;
         };
+        // Clones become candidates themselves. Charge them to the original selection plan.
+        if selection_synth_growth_exceeds_ladder_cap(indexed_owners.source_blocks, next_blocks.len()) {
+            declined.insert(header);
+            continue;
+        }
         *blocks = next_blocks;
         for (_, cloned_owner, _) in &cloned_merges {
             dependents.insert(cloned_owner.clone());
@@ -1559,7 +1567,7 @@ pub(in crate::native) fn bare_enclosing_selection_region_escape(
     let by_name = blocks
         .iter()
         .enumerate()
-        .map(|(index, block)| (block.name.clone(), index))
+        .map(|(index, block)| (block.name.as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut current = Some(source);
     while let Some(candidate) = current {
@@ -1590,7 +1598,7 @@ fn exits_to_enclosing_selection_region(
     blocks: &[BodyBlock],
     forest: &LoopForest,
     selection_merges: &HashMap<String, String>,
-    by_name: &HashMap<String, usize>,
+    by_name: &HashMap<&str, usize>,
     b: &str,
     target: &str,
 ) -> bool {

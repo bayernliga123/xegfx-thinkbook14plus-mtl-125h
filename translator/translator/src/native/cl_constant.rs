@@ -42,7 +42,10 @@ fn rewrite_node(line: &str) -> Option<String> {
 }
 
 pub(crate) fn lower_cl_int24(san_ll: &str) -> std::borrow::Cow<'_, str> {
-    if !san_ll.contains("@air.mul24.") && !san_ll.contains("@air.mad24.") {
+    if !san_ll.match_indices("@air.m").any(|(at, _)| {
+        let tail = &san_ll[at..];
+        tail.starts_with("@air.mul24.") || tail.starts_with("@air.mad24.")
+    }) {
         return std::borrow::Cow::Borrowed(san_ll);
     }
     let mut out = String::with_capacity(san_ll.len());
@@ -68,10 +71,13 @@ fn rewrite_int24(line: &str) -> Option<String> {
     let ty = rhs[call + 5..at - (line.len() - rhs.len())].trim();
     let open = line[at..].find('(')? + at;
     let close = line.rfind(')')?;
-    let args: Vec<String> = line[open + 1..close]
-        .split(',')
-        .map(|arg| arg.split_whitespace().last().unwrap_or("").to_string())
-        .collect();
+    let args = super::lex::split_top_level(&line[open + 1..close], ',')
+        .into_iter()
+        .map(|arg| {
+            let value = arg.trim().strip_prefix(ty)?.trim_start();
+            Some(value.strip_prefix("noundef ").unwrap_or(value))
+        })
+        .collect::<Option<Vec<_>>>()?;
     let nl = if line.ends_with('\n') { "\n" } else { "" };
     match (mad, args.as_slice()) {
         (false, [a, b]) => Some(format!("{indent}{res} = mul {ty} {a}, {b}{nl}")),
@@ -90,6 +96,12 @@ mod int24_tests {
     fn a_cl_mul24_is_a_plain_multiply() {
         let src = "  %7 = tail call i32 @air.mul24.u.i32(i32 %5, i32 noundef %6) #3\n";
         assert_eq!(lower_cl_int24(src), "  %7 = mul i32 %5, %6\n");
+    }
+
+    #[test]
+    fn a_vector_constant_keeps_its_commas() {
+        let src = "  %r = call <2 x i32> @air.mul24.u.v2i32(<2 x i32> %a, <2 x i32> <i32 3, i32 5>)\n";
+        assert_eq!(lower_cl_int24(src), "  %r = mul <2 x i32> %a, <i32 3, i32 5>\n");
     }
 
     #[test]

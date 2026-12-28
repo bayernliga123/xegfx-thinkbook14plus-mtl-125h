@@ -1159,6 +1159,17 @@ fn rewrite_scalar_slot_array_overindex_lowers_union_element_load() {
         }],
     });
 
+    for n in [u32::MAX, 1 << 27] {
+        let mut invalid = module.clone();
+        let index = invalid.types_global_values.iter_mut()
+            .find(|i| i.result_id == Some(uint_1)).unwrap();
+        index.operands[0] = Operand::LiteralBit32(n);
+        let mut ctx = crate::passes::Ctx::new(invalid);
+        rewrite_scalar_slot_array_overindex(&mut ctx, 0).unwrap();
+        assert!(ctx.module.functions[0].blocks[0].instructions.iter()
+            .any(|i| i.result_id == Some(chain)));
+    }
+
     let mut ctx = crate::passes::Ctx::new(module);
     run_idempotent(&mut ctx, |c| {
         rewrite_scalar_slot_array_overindex(c, 0).unwrap();
@@ -2596,6 +2607,14 @@ fn lower_cross_member_subword_load_assembles_spanned_bytes() {
         }],
     });
 
+    let mut edge = module.clone();
+    edge.types_global_values[3].operands[1] = Operand::IdRef(ushort);
+    edge.annotations[0].operands[3] = Operand::LiteralBit32(u32::MAX - 2);
+    edge.annotations[1].operands[3] = Operand::LiteralBit32(u32::MAX - 1);
+    let mut edge = crate::passes::Ctx::new(edge);
+    lower_cross_member_subword_load(&mut edge, 0).unwrap();
+    assert_eq!(edge.module.functions[0].blocks[0].instructions.len(), 2);
+
     let mut ctx = crate::passes::Ctx::new(module);
     run_idempotent(&mut ctx, |c| {
         lower_cross_member_subword_load(c, 0).unwrap();
@@ -2753,6 +2772,24 @@ fn lower_cross_member_subword_store_splits_into_members() {
             ],
         }],
     });
+
+    let mut edge = module.clone();
+    edge.types_global_values[2].operands[1] = Operand::IdRef(ulong);
+    edge.annotations[0].operands[3] = Operand::LiteralBit32(u32::MAX - 8);
+    edge.annotations[1].operands[3] = Operand::LiteralBit32(u32::MAX - 4);
+    let mut edge = crate::passes::Ctx::new(edge);
+    lower_cross_member_subword_store(&mut edge, 0);
+    assert_eq!(edge.module.functions[0].blocks[0].instructions.len(), 2);
+
+    // A second word at offset zero is not adjacent to the last word in u32 space.
+    let mut wide = module.clone();
+    wide.annotations[0].operands[3] = Operand::LiteralBit32(u32::MAX - 3);
+    wide.annotations[1].operands[3] = Operand::LiteralBit32(0);
+    wide.functions[0].blocks[0].instructions[1] =
+        Instruction::new(Op::Load, Some(ulong), Some(61), vec![Operand::IdRef(60)]);
+    let mut wide = crate::passes::Ctx::new(wide);
+    rewrite_reinterpret_scalar_loads(&mut wide, 0);
+    assert_eq!(wide.module.functions[0].blocks[0].instructions.len(), 2);
 
     let mut ctx = crate::passes::Ctx::new(module);
     run_idempotent(&mut ctx, |c| lower_cross_member_subword_store(c, 0));
@@ -2919,6 +2956,29 @@ fn lower_private_byte_aggregate_reinterpret_splits_v2half_store() {
             ],
         }],
     });
+
+    // Two 16-bit steps back from element one of a 32-bit array.
+    let mut wider = module.clone();
+    wider.types_global_values[0].operands[0] = Operand::LiteralBit32(32);
+    wider.types_global_values[2].operands[0] = Operand::LiteralBit32(16);
+    let mut backwards = crate::passes::Ctx::new(wider);
+    let one = backwards.const_uint(1);
+    let back = backwards.const_uint((-2i32) as u32);
+    let body = &mut backwards.module.functions[0].blocks[0].instructions;
+    body[1].operands[1] = Operand::IdRef(one);
+    body[2].operands[1] = Operand::IdRef(back);
+    lower_private_byte_aggregate_reinterpret(&mut backwards, 0).unwrap();
+    let indices: Vec<_> = backwards.module.functions[0].blocks[0].instructions.iter()
+        .filter(|i| i.class.opcode == Op::InBoundsAccessChain && i.result_id != Some(61))
+        .map(|i| access_index_u32(&backwards, &i.operands[1]).unwrap()).collect();
+    assert_eq!(indices, [0, 1]);
+
+    let mut overflow = crate::passes::Ctx::new(module.clone());
+    let ulong = overflow.ty_ulong();
+    let last = overflow.const_int_of(ulong, i64::from(u32::MAX) - 2);
+    overflow.module.functions[0].blocks[0].instructions[1].operands[1] = Operand::IdRef(last);
+    let err = lower_private_byte_aggregate_reinterpret(&mut overflow, 0).unwrap_err();
+    assert!(err.contains("element range"), "{err}");
 
     let mut ctx = crate::passes::Ctx::new(module);
     lower_private_byte_aggregate_reinterpret(&mut ctx, 0).unwrap();
@@ -6738,4 +6798,2058 @@ fn recover_inlined_dynamic_pointer_table_selects_exact_stored_sources() {
             .count(),
         2
     );
+}
+
+#[test]
+fn texture_handle_stored_on_one_path_queries_real_image_not_zero() {
+    use crate::fxhash::{HashMap, HashSet};
+    use spirv::Word;
+
+    let ll = include_str!("../../tests/fixtures/local_pointer_fields/texture_handle_one_path.ll");
+    let tmp = std::env::temp_dir().join(format!(
+        "m2v_texture_handle_one_path_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = crate::translate_sanitized_native_reflected(
+        ll,
+        crate::passes::Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (spv, _reflection) =
+        result.expect("texture handle stored on one path must translate cleanly");
+    let module = crate::spirv_module::load_bytes(&spv).expect("load translated SPIR-V");
+    let asm = module.disassemble();
+
+    // Every texture comes from one shared runtime array with a computed index, so there is no per-texture
+    // variable: the check is that the two size queries read two different image loads.
+    let mut defs: HashMap<Word, &Instruction> = HashMap::default();
+    for func in &module.functions {
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if let Some(id) = inst.result_id {
+                    defs.insert(id, inst);
+                }
+            }
+        }
+    }
+    let image_types: HashSet<Word> = module
+        .types_global_values
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::TypeImage)
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    let entry_id = module
+        .entry_points
+        .first()
+        .and_then(|entry| match entry.operands.get(1) {
+            Some(Operand::IdRef(id)) => Some(*id),
+            _ => None,
+        })
+        .expect("module must have an entry point");
+    let entry = module
+        .functions
+        .iter()
+        .find(|func| func.def.as_ref().and_then(|def| def.result_id) == Some(entry_id))
+        .expect("entry function must exist");
+    let queries: Vec<&Instruction> = entry
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter())
+        .filter(|inst| inst.class.opcode == Op::ImageQuerySizeLod)
+        .collect();
+    assert_eq!(
+        queries.len(),
+        2,
+        "the fixture holds two size queries and both must be in the entry function:\n{asm}"
+    );
+    let mut loads: Vec<Word> = Vec::new();
+    for query in &queries {
+        let Some(Operand::IdRef(mut cur)) = query.operands.first().cloned() else {
+            panic!("size query without an image operand: {query:?}\n{asm}");
+        };
+        let load = loop {
+            let def = defs
+                .get(&cur)
+                .unwrap_or_else(|| panic!("query image id {cur} has no definition:\n{asm}"));
+            match def.class.opcode {
+                Op::CopyObject => match def.operands.first() {
+                    Some(Operand::IdRef(src)) => cur = *src,
+                    _ => panic!("malformed OpCopyObject {def:?}\n{asm}"),
+                },
+                Op::Load if def.result_type.is_some_and(|ty| image_types.contains(&ty)) => {
+                    break cur;
+                }
+                _ => panic!("size query image {cur} is not an image OpLoad: {def:?}\n{asm}"),
+            }
+        };
+        loads.push(load);
+    }
+    assert_ne!(
+        loads[0], loads[1],
+        "both size queries read the same image load, so one texture's width stands in for the other:\n{asm}"
+    );
+    let chain_index = |load: Word| match defs[&load].operands.first() {
+        Some(Operand::IdRef(ptr)) => defs.get(ptr).and_then(|chain| match chain.operands.get(1) {
+            Some(Operand::IdRef(index)) => Some(*index),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (chain_index(loads[0]), chain_index(loads[1])) {
+        assert_ne!(a, b, "both image loads use the same array index:\n{asm}");
+    }
+
+    let zero_consts: HashSet<Word> = module
+        .types_global_values
+        .iter()
+        .filter(|inst| match inst.class.opcode {
+            Op::ConstantNull => true,
+            Op::Constant => matches!(
+                inst.operands.first(),
+                Some(Operand::LiteralBit32(0)) | Some(Operand::LiteralBit64(0))
+            ),
+            _ => false,
+        })
+        .filter_map(|inst| inst.result_id)
+        .collect();
+
+    let iadds: Vec<&Instruction> = module
+        .functions
+        .iter()
+        .flat_map(|func| func.blocks.iter())
+        .flat_map(|block| block.instructions.iter())
+        .filter(|inst| inst.class.opcode == Op::IAdd)
+        .collect();
+    assert!(
+        !iadds.is_empty(),
+        "expected an OpIAdd for the sum of texture widths:\n{asm}"
+    );
+    for iadd in iadds {
+        for op in &iadd.operands {
+            let Operand::IdRef(arg) = op else {
+                continue;
+            };
+            let mut cur = *arg;
+            for _ in 0..8 {
+                assert!(
+                    !zero_consts.contains(&cur),
+                    "constant 0 (or OpCopyObject of constant 0) feeds OpIAdd {iadd:?}:\n{asm}"
+                );
+                let Some(def) = defs.get(&cur) else {
+                    break;
+                };
+                if matches!(def.class.opcode, Op::CopyObject | Op::Bitcast) {
+                    if let Some(Operand::IdRef(src)) = def.operands.first() {
+                        cur = *src;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn texture_handle_stored_differently_on_two_paths_is_refused() {
+    let ll = include_str!("../../tests/fixtures/local_pointer_fields/texture_handle_one_path.ll");
+    let two_handles = ll.replace(
+        "skip:\n  br label %join",
+        "skip:\n  store ptr addrspace(1) %tex1, ptr %slot, align 8\n  br label %join",
+    );
+    assert_ne!(two_handles, ll, "fixture must contain the skip block");
+    let tmp = std::env::temp_dir().join(format!(
+        "m2v_texture_handle_two_paths_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = crate::translate_sanitized_native_reflected(
+        &two_handles,
+        crate::passes::Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        result.is_err(),
+        "two different texture handles stored on two paths must be refused"
+    );
+}
+
+#[test]
+fn selected_texture_from_local_array_translates_with_real_size_queries() {
+    let ll = include_str!("../../tests/fixtures/selected_texture/case.ll");
+    let tmp = std::env::temp_dir().join(format!(
+        "m2v_selected_texture_case_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = crate::translate_sanitized_native_reflected(
+        ll,
+        crate::passes::Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (spv, _reflection) = result.expect("a selected texture handle must translate");
+    let module = crate::spirv_module::load_bytes(&spv).expect("load translated SPIR-V");
+    let asm = module.disassemble();
+
+    // One query of the selected handle is enough: its descriptor index must come from an OpSelect, and the
+    // stored value must come from the query.
+    let defs: std::collections::HashMap<spirv::Word, _> = module
+        .all_inst_iter()
+        .filter_map(|inst| Some((inst.result_id?, inst)))
+        .collect();
+    let reaches = |from: spirv::Word, op: Op| {
+        let mut seen = std::collections::HashSet::new();
+        let mut work = vec![from];
+        while let Some(id) = work.pop() {
+            let Some(inst) = defs.get(&id).filter(|_| seen.insert(id)) else { continue };
+            if inst.class.opcode == op {
+                return true;
+            }
+            work.extend(inst.operands.iter().filter_map(|operand| match operand {
+                Operand::IdRef(id) => Some(*id),
+                _ => None,
+            }));
+        }
+        false
+    };
+    let queries: Vec<_> = module
+        .all_inst_iter()
+        .filter(|inst| inst.class.opcode == Op::ImageQuerySizeLod)
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    assert!(!queries.is_empty() && queries.iter().all(|&q| reaches(q, Op::Select)), "{asm}");
+    let last_store = module
+        .all_inst_iter()
+        .filter(|inst| inst.class.opcode == Op::Store)
+        .last()
+        .expect("the width is stored");
+    let Operand::IdRef(width) = last_store.operands[1] else { panic!("{last_store:?}") };
+    assert!(reaches(width, Op::ImageQuerySizeLod), "{asm}");
+}
+
+#[test]
+fn recover_inlined_local_pointer_fields_reemits_non_dominating_unwritten_global_load() {
+    let float = 1;
+    let image = 2;
+    let ptr_uc_image = 3;
+    let ptr_fn_struct = 4;
+    let ptr_fn_ulong = 5;
+    let ulong = 6;
+    let uint = 7;
+    let bool_ty = 8;
+    let struct_ty = 9;
+    let c0 = 10;
+    let zero_marker = 11;
+    let global_tex = 12;
+    let cond = 13;
+    let ptr_priv_u8 = 14;
+    let u8_ty = 15;
+    let placeholder_var = 16;
+
+    let mut module = Module::new();
+    module.header = Some(ModuleHeader::new(200));
+    module.types_global_values = vec![
+        Instruction::new(
+            Op::TypeFloat,
+            None,
+            Some(float),
+            vec![Operand::LiteralBit32(32)],
+        ),
+        Instruction::new(
+            Op::TypeImage,
+            None,
+            Some(image),
+            vec![
+                Operand::IdRef(float),
+                Operand::Dim(spirv::Dim::Dim2D),
+                Operand::LiteralBit32(0),
+                Operand::LiteralBit32(0),
+                Operand::LiteralBit32(0),
+                Operand::LiteralBit32(1),
+                Operand::ImageFormat(spirv::ImageFormat::Unknown),
+            ],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_uc_image),
+            vec![
+                Operand::StorageClass(StorageClass::UniformConstant),
+                Operand::IdRef(image),
+            ],
+        ),
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(ulong),
+            vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::TypeStruct,
+            None,
+            Some(struct_ty),
+            vec![Operand::IdRef(ulong)],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_fn_struct),
+            vec![
+                Operand::StorageClass(StorageClass::Function),
+                Operand::IdRef(struct_ty),
+            ],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_fn_ulong),
+            vec![
+                Operand::StorageClass(StorageClass::Function),
+                Operand::IdRef(ulong),
+            ],
+        ),
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(uint),
+            vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(Op::TypeBool, None, Some(bool_ty), vec![]),
+        Instruction::new(
+            Op::Constant,
+            Some(uint),
+            Some(c0),
+            vec![Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(Op::ConstantNull, Some(ulong), Some(zero_marker), vec![]),
+        Instruction::new(
+            Op::Variable,
+            Some(ptr_uc_image),
+            Some(global_tex),
+            vec![Operand::StorageClass(StorageClass::UniformConstant)],
+        ),
+        Instruction::new(
+            Op::TypeInt,
+            None,
+            Some(u8_ty),
+            vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)],
+        ),
+        Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_priv_u8),
+            vec![
+                Operand::StorageClass(StorageClass::Private),
+                Operand::IdRef(u8_ty),
+            ],
+        ),
+        Instruction::new(
+            Op::Variable,
+            Some(ptr_priv_u8),
+            Some(placeholder_var),
+            vec![Operand::StorageClass(StorageClass::Private)],
+        ),
+    ];
+
+    let local_ctx = 50;
+    let slot = 51;
+    let loaded_img_in_init = 52;
+    let placeholder_load = 53;
+    let consumer = 54;
+    module.functions.push(Function {
+        def: Some(Instruction::new(
+            Op::Function,
+            Some(float),
+            Some(40),
+            vec![
+                Operand::FunctionControl(FunctionControl::NONE),
+                Operand::IdRef(41),
+            ],
+        )),
+        parameters: vec![Instruction::new(
+            Op::FunctionParameter,
+            Some(bool_ty),
+            Some(cond),
+            vec![],
+        )],
+        blocks: vec![
+            Block {
+                label: Some(Instruction::new(Op::Label, None, Some(60), vec![])),
+                instructions: vec![
+                    Instruction::new(
+                        Op::Variable,
+                        Some(ptr_fn_struct),
+                        Some(local_ctx),
+                        vec![Operand::StorageClass(StorageClass::Function)],
+                    ),
+                    Instruction::new(
+                        Op::AccessChain,
+                        Some(ptr_fn_ulong),
+                        Some(slot),
+                        vec![Operand::IdRef(local_ctx), Operand::IdRef(c0)],
+                    ),
+                    Instruction::new(
+                        Op::BranchConditional,
+                        None,
+                        None,
+                        vec![
+                            Operand::IdRef(cond),
+                            Operand::IdRef(61),
+                            Operand::IdRef(62),
+                        ],
+                    ),
+                ],
+            },
+            Block {
+                label: Some(Instruction::new(Op::Label, None, Some(61), vec![])),
+                instructions: vec![
+                    Instruction::new(
+                        Op::Load,
+                        Some(image),
+                        Some(loaded_img_in_init),
+                        vec![Operand::IdRef(global_tex)],
+                    ),
+                    Instruction::new(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(slot), Operand::IdRef(zero_marker)],
+                    ),
+                    Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(63)]),
+                ],
+            },
+            Block {
+                label: Some(Instruction::new(Op::Label, None, Some(62), vec![])),
+                instructions: vec![Instruction::new(
+                    Op::Branch,
+                    None,
+                    None,
+                    vec![Operand::IdRef(63)],
+                )],
+            },
+            Block {
+                label: Some(Instruction::new(Op::Label, None, Some(63), vec![])),
+                instructions: vec![
+                    Instruction::new(
+                        Op::CopyObject,
+                        Some(ptr_priv_u8),
+                        Some(placeholder_load),
+                        vec![Operand::IdRef(placeholder_var)],
+                    ),
+                    Instruction::new(
+                        Op::CopyObject,
+                        Some(image),
+                        Some(consumer),
+                        vec![Operand::IdRef(placeholder_load)],
+                    ),
+                    Instruction::new(Op::Return, None, None, vec![]),
+                ],
+            },
+        ],
+        end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
+    });
+
+    let mut ctx = crate::passes::Ctx::new(module);
+    ctx.image_dims
+        .insert(loaded_img_in_init, (spirv::Dim::Dim2D, false));
+    ctx.emit_sidecar.local_pointer_field_stores.push(
+        crate::emit_sidecar::LocalPointerFieldStore {
+            id: zero_marker,
+            source: loaded_img_in_init,
+            root: local_ctx,
+            indices: vec![0],
+        },
+    );
+    ctx.emit_sidecar.local_pointer_field_loads.push(
+        crate::emit_sidecar::LocalPointerFieldLoad {
+            id: placeholder_load,
+            root: local_ctx,
+            indices: vec![0],
+        },
+    );
+
+    run_idempotent(&mut ctx, |c| recover_inlined_local_pointer_fields(c, 0));
+
+    let join = &ctx.module.functions[0].blocks[3].instructions;
+    let consumer_inst = join
+        .iter()
+        .find(|inst| inst.result_id == Some(consumer))
+        .expect("consumer instruction");
+    let [Operand::IdRef(reloaded)] = consumer_inst.operands.as_slice() else {
+        panic!("expected consumer to reference a re-emitted global load");
+    };
+    assert_ne!(
+        *reloaded, loaded_img_in_init,
+        "must not reference the non-dominating load from the init branch"
+    );
+    assert_ne!(*reloaded, placeholder_load);
+    let reloaded_pos = join
+        .iter()
+        .position(|inst| {
+            inst.result_id == Some(*reloaded)
+                && inst.class.opcode == Op::Load
+                && inst.result_type == Some(image)
+                && inst.operands == vec![Operand::IdRef(global_tex)]
+        })
+        .expect("re-emitted OpLoad of global_tex in join block");
+    let consumer_pos = join
+        .iter()
+        .position(|inst| inst.result_id == Some(consumer))
+        .expect("consumer position");
+    assert!(
+        reloaded_pos < consumer_pos,
+        "re-emitted load must precede its consumer"
+    );
+    assert_eq!(
+        ctx.image_dims.get(reloaded),
+        Some(&(spirv::Dim::Dim2D, false)),
+        "re-emitted image load keeps image_dims metadata"
+    );
+}
+
+#[test]
+fn switched_off_texture_array_elements_are_null_with_width_zero() {
+    let translate = |ll: &str, name: &str| {
+        let tmp = std::env::temp_dir().join(format!("m2v_{name}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let result = crate::translate_sanitized_native_reflected(
+            ll,
+            crate::passes::Stage::Kernel,
+            &tmp,
+            crate::passes::TransformOptions::default(),
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (spv, _reflection) = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+        crate::spirv_module::load_bytes(&spv).expect("load translated SPIR-V")
+    };
+
+    let module = translate(
+        include_str!("../../tests/fixtures/absent_texture_array_queries.ll"),
+        "absent_texture_array",
+    );
+    let asm = module.disassemble();
+    let instructions: Vec<&Instruction> = module
+        .types_global_values
+        .iter()
+        .chain(module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions))
+        .collect();
+    let constant_of = |mut id: spirv::Word| loop {
+        let def = instructions
+            .iter()
+            .find(|inst| inst.result_id == Some(id))
+            .unwrap_or_else(|| panic!("id {id} has no definition:\n{asm}"));
+        match (def.class.opcode, def.operands.first()) {
+            (Op::CopyObject, Some(Operand::IdRef(source))) => id = *source,
+            (Op::Constant, Some(Operand::LiteralBit32(value))) => break *value,
+            _ => panic!("stored value is not a constant: {def:?}\n{asm}"),
+        }
+    };
+    let stored: Vec<u32> = instructions
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::Store)
+        .filter_map(|inst| match inst.operands.get(1) {
+            Some(Operand::IdRef(value)) => Some(constant_of(*value)),
+            _ => None,
+        })
+        .collect();
+    // width, is_null of the first element, then of an indexed element
+    assert_eq!(stored, [0, 1, 0, 1], "{asm}");
+
+    // A texture lost on the way through a local field is still not answered with 0.
+    let module = translate(
+        include_str!("../../tests/fixtures/local_pointer_fields/texture_handle_one_path.ll"),
+        "lost_local_texture",
+    );
+    let queries = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter(|inst| inst.class.opcode == Op::ImageQuerySizeLod)
+        .count();
+    assert_eq!(queries, 2, "{}", module.disassemble());
+}
+
+fn translate_texture_fixture(ll: &str, name: &str) -> (crate::spirv_module::Module, crate::reflect::ShaderReflection) {
+    translate_texture_stage(ll, name, crate::passes::Stage::Kernel)
+}
+
+fn translate_texture_stage(ll: &str, name: &str, stage: crate::passes::Stage) -> (Module, crate::reflect::ShaderReflection) {
+    let tmp = std::env::temp_dir().join(format!("m2v_{name}_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let result = crate::translate_sanitized_native_reflected(
+        ll,
+        stage,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (spv, reflection) = result.unwrap_or_else(|error| panic!("{name}: {error}"));
+    let module = crate::spirv_module::load_bytes(&spv).expect("load translated SPIR-V");
+    (module, reflection)
+}
+
+#[test]
+fn null_query_of_a_merged_texture_follows_each_choice() {
+    let (module, _) = translate_texture_fixture(
+        include_str!("../../tests/fixtures/merged_texture_null/case.ll"),
+        "merged_texture_null",
+    );
+    let asm = module.disassemble();
+    let instructions: Vec<&Instruction> = module
+        .types_global_values
+        .iter()
+        .chain(module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions))
+        .collect();
+    let definition = |mut id: spirv::Word| loop {
+        let def = *instructions
+            .iter()
+            .find(|inst| inst.result_id == Some(id))
+            .unwrap_or_else(|| panic!("id {id} has no definition:\n{asm}"));
+        match (def.class.opcode, def.operands.first()) {
+            (Op::CopyObject, Some(Operand::IdRef(source))) => id = *source,
+            _ => break def,
+        }
+    };
+    let id = |operand: &Operand| match operand {
+        Operand::IdRef(id) => *id,
+        other => panic!("not an id: {other:?}\n{asm}"),
+    };
+    let stored: Vec<&Instruction> = instructions
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::Store)
+        .map(|inst| definition(id(&inst.operands[1])))
+        .collect();
+    assert_eq!(stored.len(), 2, "{asm}");
+    // the null constant: its zext folds to 1
+    assert_eq!(stored[1].class.opcode, Op::Constant, "{asm}");
+    assert_eq!(stored[1].operands[0], Operand::LiteralBit32(1), "{asm}");
+    // the other is `select answer, 1, 0`
+    let answer = definition(id(&stored[0].operands[0]));
+    // select second, (phi of the presence bits of a and b), true
+    assert_eq!(answer.class.opcode, Op::Select, "{asm}");
+    assert_eq!(definition(id(&answer.operands[2])).class.opcode, Op::ConstantTrue, "{asm}");
+    let phi = definition(id(&answer.operands[1]));
+    assert_eq!(phi.class.opcode, Op::Phi, "{asm}");
+    let arms: Vec<&Instruction> = phi.operands.iter().step_by(2).map(|o| definition(id(o))).collect();
+    assert!(arms.iter().all(|arm| arm.class.opcode == Op::IEqual), "{asm}");
+    assert_ne!(arms[0].result_id, arms[1].result_id, "{asm}");
+}
+
+const LOAD_TEXTURE: &str = "  %tex = load ptr addrspace(1), ptr addrspace(2) %args, align 8";
+
+fn argument_texture_air(texture: &str, body: &str, declarations: &str) -> String {
+    let count = if texture.starts_with("array<") { 2 } else { 1 };
+    let bytes = 8 * count;
+    format!(r#"
+define void @k(ptr addrspace(2) %args, ptr addrspace(1) %out) {{
+entry:
+{LOAD_TEXTURE}
+{body}
+  ret void
+}}
+{declarations}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !6}}
+!3 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 {bytes}, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}}
+!4 = !{{i32 0, i32 {bytes}, i32 0, !"{texture}", !"t", !"air.indirect_argument", !5}}
+!5 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 {count}, !"air.read", !"air.arg_type_name", !"{texture}", !"air.arg_name", !"t"}}
+!6 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}}
+"#)
+}
+
+fn check_argument_fetch(module: &Module, arrayed: bool, ms: bool) -> &Instruction {
+    let fetch = module.all_inst_iter().find(|i| i.class.opcode == Op::ImageFetch)
+        .unwrap_or_else(|| panic!("missing fetch\n{}", module.disassemble()));
+    let image = pointer_def(module, &fetch.operands[0]);
+    assert_eq!(image.class.opcode, Op::Load);
+    let ty = pointer_def(module, &Operand::IdRef(image.result_type.unwrap()));
+    assert_eq!(ty.class.opcode, Op::TypeImage);
+    assert_eq!(ty.operands[1], Operand::Dim(spirv::Dim::Dim2D));
+    assert_eq!(ty.operands[3], Operand::LiteralBit32(arrayed as u32));
+    assert_eq!(ty.operands[4], Operand::LiteralBit32(ms as u32));
+    assert_eq!(ty.operands[5], Operand::LiteralBit32(1));
+    let operand = if ms { spirv::ImageOperands::SAMPLE } else { spirv::ImageOperands::LOD };
+    assert_eq!(fetch.operands[2], Operand::ImageOperands(operand));
+    if ms {
+        assert_eq!(pointer_literal(module, &fetch.operands[3]), 3);
+    }
+    ty
+}
+
+#[test]
+fn argument_buffer_depth_read_without_sampling() {
+    use crate::passes::Stage;
+    for (shape, extra, types) in [
+        ("2d", "<2 x i32> zeroinitializer, i32 0", "<2 x i32>, i32"),
+        ("2d_array", "i32 1, <2 x i32> zeroinitializer, i32 0", "i32, <2 x i32>, i32"),
+        ("cube", "i32 2, i32 0", "i32, i32"),
+        ("cube_array", "i32 2, i32 1, i32 0", "i32, i32, i32"),
+        ("2d_ms", "i32 3", "i32"),
+        ("2d_ms_array", "i32 1, i32 3", "i32, i32"),
+    ] {
+        let ll = argument_texture_air(
+            &format!("depth{shape}<float, read>"),
+            &format!(r#"  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call {{ float, i8 }} @air.read_depth_{shape}.f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, i32 1, <2 x i32> zeroinitializer, {extra}, i32 1)
+  %d = extractvalue {{ float, i8 }} %r, 0
+  store float %d, ptr addrspace(1) %out, align 4"#),
+            &format!(r#"declare ptr addrspace(2) @air.get_read_sampler()
+declare {{ float, i8 }} @air.read_depth_{shape}.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x i32>, {types}, i32)"#),
+        );
+        for (stage, key) in [(Stage::Kernel, "kernel"), (Stage::Vertex, "vertex"), (Stage::Fragment, "fragment")] {
+            let (module, reflection) = translate_texture_stage(
+                &ll.replace("!air.kernel", &format!("!air.{key}")), &format!("depth_{shape}_{key}"), stage,
+            );
+            let binding = reflection.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 0).unwrap();
+            let arrayed = shape.ends_with("_array");
+            let ms = shape.contains("_ms");
+            assert_eq!(binding.texture_shape.unwrap().multisampled, ms);
+            if shape.starts_with("cube") {
+                assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::ImageSampleExplicitLod));
+                assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::TypeImage
+                    && i.operands[1] == Operand::Dim(spirv::Dim::DimCube)
+                    && i.operands[3] == Operand::LiteralBit32(arrayed as u32)));
+            } else {
+                check_argument_fetch(&module, arrayed, ms);
+            }
+        }
+    }
+}
+
+#[test]
+fn argument_buffer_ms_read_uses_sample() {
+    for (scalar, element, suffix) in [("float", "float", "v4f32"), ("uint", "i32", "u.v4i32"), ("int", "i32", "s.v4i32")] {
+        for (shape, layer, layer_ty) in [("2d_ms", "", ""), ("2d_ms_array", "i32 1, ", "i32, ")] {
+            let ll = argument_texture_air(
+                &format!("texture{shape}<{scalar}, read>"),
+                &format!(r#"  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call {{ <4 x {element}>, i8 }} @air.read_texture_{shape}.{suffix}(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x i32> zeroinitializer, {layer}i32 3, i32 1)
+  %v = extractvalue {{ <4 x {element}>, i8 }} %r, 0
+  store <4 x {element}> %v, ptr addrspace(1) %out, align 16"#),
+                &format!(r#"declare ptr addrspace(2) @air.get_read_sampler()
+declare {{ <4 x {element}>, i8 }} @air.read_texture_{shape}.{suffix}(ptr addrspace(1), ptr addrspace(2), <2 x i32>, {layer_ty}i32, i32)"#),
+            );
+            let (module, reflection) = translate_texture_fixture(&ll, &format!("ms_{scalar}_{shape}"));
+            let ty = check_argument_fetch(&module, !layer.is_empty(), true);
+            let component = pointer_def(&module, &ty.operands[0]);
+            if scalar == "float" {
+                assert_eq!(component.class.opcode, Op::TypeFloat);
+            } else {
+                assert_eq!(component.class.opcode, Op::TypeInt);
+                assert_eq!(component.operands[1], Operand::LiteralBit32((scalar == "int") as u32));
+            }
+            let binding = reflection.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 0).unwrap();
+            assert!(binding.texture_shape.unwrap().multisampled);
+        }
+    }
+}
+
+#[test]
+fn argument_buffer_ms_queries_without_reads() {
+    for family in ["texture", "depth"] {
+        let name = format!("{family}_2d_ms_array");
+        let ll = argument_texture_air(
+            &format!("array<{family}2d_ms_array<float, read>, 2>"),
+            &format!(r#"  %w = call i32 @air.get_width_{name}(ptr addrspace(1) %tex)
+  %h = call i32 @air.get_height_{name}(ptr addrspace(1) %tex)
+  %n = call i32 @air.get_num_samples_{name}(ptr addrspace(1) %tex)
+  %s = add i32 %w, %h
+  %v = add i32 %s, %n
+  store i32 %v, ptr addrspace(1) %out, align 4"#),
+            &format!(r#"declare i32 @air.get_width_{name}(ptr addrspace(1))
+declare i32 @air.get_height_{name}(ptr addrspace(1))
+declare i32 @air.get_num_samples_{name}(ptr addrspace(1))"#),
+        );
+        for record in ["0", "1", "%index"] {
+            let source = ll.replace(LOAD_TEXTURE, &format!(r#"  %field = getelementptr [2 x ptr addrspace(1)], ptr addrspace(2) %args, i32 {record}, i32 1
+  %tex = load ptr addrspace(1), ptr addrspace(2) %field, align 8"#));
+            let source = source.replace("%out) {", "%out, i32 %index) {")
+                .replace("!2 = !{!3, !6}", "!2 = !{!3, !6, !7}")
+                + r#"!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
+"#;
+            let (module, reflection) = translate_texture_fixture(&source, &format!("queries_{name}_{record}"));
+            let shape = reflection.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 0)
+                .unwrap().texture_shape.unwrap();
+            assert_eq!(shape.array_length, Some(2));
+            assert!(shape.multisampled && shape.arrayed);
+            let count = |op| module.all_inst_iter().filter(|i| i.class.opcode == op).count();
+            assert_eq!(count(Op::ImageQuerySizeLod), 0);
+            assert_eq!(count(Op::ImageQuerySize), 2);
+            assert_eq!(count(Op::ImageQuerySamples), 1);
+        }
+    }
+}
+
+#[test]
+fn argument_buffer_ms_query_before_typed_heap_read() {
+    let ll = argument_texture_air(
+        "texture2d_ms_array<int, read>",
+        r#"  %w = call i32 @air.get_width_texture_2d_ms_array(ptr addrspace(1) %tex)
+  %layer = and i32 %w, 1
+  %r = call { <4 x i32>, i8 } @air.read_texture_2d_ms_array.s.v4i32(ptr addrspace(1) %tex, <2 x i32> zeroinitializer, i32 %layer, i32 3, i32 1)
+  %v = extractvalue { <4 x i32>, i8 } %r, 0
+  store <4 x i32> %v, ptr addrspace(1) %out, align 16"#,
+        r#"declare i32 @air.get_width_texture_2d_ms_array(ptr addrspace(1))
+declare { <4 x i32>, i8 } @air.read_texture_2d_ms_array.s.v4i32(ptr addrspace(1), <2 x i32>, i32, i32, i32)"#,
+    ).replace(LOAD_TEXTURE, r#"  %word = load i64, ptr addrspace(2) %args, align 8
+  %tex = inttoptr i64 %word to ptr addrspace(1)"#);
+    let (module, _) = translate_texture_fixture(&ll, "ms_heap_query_first");
+    let ty = check_argument_fetch(&module, true, true);
+    let component = pointer_def(&module, &ty.operands[0]);
+    assert_eq!(component.class.opcode, Op::TypeInt);
+    assert_eq!(component.operands[1], Operand::LiteralBit32(1));
+    assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::ImageQuerySize));
+}
+
+#[test]
+fn argument_buffer_textures_only_asked_for_their_size_are_bound() {
+    let ll = include_str!("../../tests/fixtures/argument_texture_queries/case.ll");
+    let (module, reflection) = translate_texture_fixture(ll, "argument_texture_queries");
+    let asm = module.disassemble();
+    let body: Vec<&Instruction> = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .collect();
+    let count = |op: Op| body.iter().filter(|inst| inst.class.opcode == op).count();
+    assert_eq!(count(Op::ImageQuerySizeLod), 2, "{asm}");
+    // the heap slot of the chosen texture, then the zext of its null query (slot 0)
+    assert_eq!(count(Op::Select), 2, "{asm}");
+
+    let with_read = ll.replace(
+        "  ret void\n}",
+        "  %v = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %h0, <2 x i32> zeroinitializer, i32 0, i32 0)\n  %e = extractvalue { <4 x float>, i8 } %v, 0\n  %f = extractelement <4 x float> %e, i32 0\n  %g3 = getelementptr inbounds float, ptr addrspace(1) %r, i64 3\n  store float %f, ptr addrspace(1) %g3, align 4\n  ret void\n}",
+    ) + "\ndeclare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32, i32)\n";
+    let (_, read_reflection) = translate_texture_fixture(&with_read, "argument_texture_read");
+    // the buffers differ (the read variant stores one more word); the textures must not
+    let textures = |reflection: &crate::reflect::ShaderReflection| {
+        reflection
+            .bindings
+            .iter()
+            .filter(|binding| binding.texture_shape.is_some())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(textures(&reflection).len(), 2);
+    assert_eq!(textures(&reflection), textures(&read_reflection));
+}
+
+#[test]
+fn argument_buffer_textures_merged_by_a_phi_follow_the_branch_taken() {
+    let (module, _) = translate_texture_fixture(
+        include_str!("../../tests/fixtures/argument_texture_phi/case.ll"),
+        "argument_texture_phi",
+    );
+    let asm = module.disassemble();
+    let blocks: Vec<_> = module.functions.iter().flat_map(|f| &f.blocks).collect();
+    let body: Vec<&Instruction> = blocks.iter().flat_map(|b| &b.instructions).collect();
+    let uint = module
+        .types_global_values
+        .iter()
+        .find(|inst| {
+            inst.class.opcode == Op::TypeInt && inst.operands.first() == Some(&Operand::LiteralBit32(32))
+        })
+        .and_then(|inst| inst.result_id);
+    let phis: Vec<&&Instruction> = body
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::Phi && inst.result_type == uint)
+        .collect();
+    assert_eq!(phis.len(), 1, "{asm}");
+    assert_eq!(phis[0].operands.len(), 4, "{asm}");
+    // each slot word is defined in the predecessor block the phi names for it
+    for pair in phis[0].operands.chunks_exact(2) {
+        let [Operand::IdRef(slot), Operand::IdRef(predecessor)] = pair else {
+            panic!("malformed phi: {asm}");
+        };
+        let block = blocks
+            .iter()
+            .find(|b| b.label.as_ref().and_then(|l| l.result_id) == Some(*predecessor))
+            .unwrap_or_else(|| panic!("no predecessor {predecessor}: {asm}"));
+        assert!(block.instructions.iter().any(|i| i.result_id == Some(*slot)), "{asm}");
+    }
+    assert!(body.iter().any(|i| i.class.opcode == Op::ImageQuerySizeLod), "{asm}");
+}
+
+fn pointer_fixture(ll: &str) -> Module {
+    crate::spirv_module::load_bytes(crate::native::emit_vulkan_spirv(ll).unwrap()).unwrap()
+}
+
+fn pointer_def<'a>(m: &'a Module, operand: &Operand) -> &'a Instruction {
+    let Operand::IdRef(mut id) = *operand else { panic!("expected ID, got {operand:?}") };
+    loop {
+        let inst = m.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap();
+        match (inst.class.opcode, inst.operands.first()) {
+            (Op::CopyObject, Some(Operand::IdRef(source))) => id = *source,
+            _ => return inst,
+        }
+    }
+}
+
+fn pointer_literal(m: &Module, operand: &Operand) -> u64 {
+    let inst = pointer_def(m, operand);
+    assert_eq!(inst.class.opcode, Op::Constant);
+    match inst.operands[0] {
+        Operand::LiteralBit32(v) => u64::from(v),
+        Operand::LiteralBit64(v) => v,
+        _ => panic!("expected integer constant"),
+    }
+}
+
+#[test]
+fn nested_selected_words_keep_roots_and_indices() {
+    let ll = include_str!("../../tests/fixtures/t1217.ll");
+    for ty in ["float", "<2 x i16>", "<4 x i8>"] {
+        let m = pointer_fixture(&ll.replace("float", ty));
+        let def = |op| pointer_def(&m, op);
+        let store = m.all_inst_iter().find(|i| i.class.opcode == Op::Store).unwrap();
+        let outer = def(&def(&store.operands[1]).operands[0]);
+        let middle = def(&outer.operands[0]);
+        let inner = def(&middle.operands[0]);
+        for phi in [outer, middle, inner] {
+            assert_eq!(phi.class.opcode, Op::Phi);
+        }
+        // The three choices are ((a[z], b[2]), a[0]), b[2].
+        for (arm, param, word) in [
+            (&inner.operands[0], 0usize, None), (&inner.operands[2], 1, Some(2)),
+            (&middle.operands[2], 0, Some(0)), (&outer.operands[2], 1, Some(2)),
+        ] {
+            let cast = def(arm);
+            assert_eq!(cast.class.opcode, Op::Bitcast);
+            let load = def(&cast.operands[0]);
+            assert_eq!(load.class.opcode, Op::Load);
+            let ptr = def(&load.operands[0]);
+            assert_eq!(def(&ptr.operands[0]).result_id, m.functions[0].parameters[param].result_id);
+            let index = ptr.operands.last().unwrap();
+            if let Some(word) = word {
+                assert_eq!(pointer_literal(&m, index), word);
+            } else {
+                let add = def(index);
+                assert_eq!(add.class.opcode, Op::IAdd);
+                assert_eq!(pointer_literal(&m, &add.operands[0]), 0);
+                assert_eq!(def(&add.operands[1]).class.opcode, Op::UConvert);
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_overwrite_returns_old_word() {
+    let m = pointer_fixture(include_str!("../../tests/fixtures/t1402.ll"));
+    let def = |op| pointer_def(&m, op);
+    let stores: Vec<_> = m.all_inst_iter().filter(|i| i.class.opcode == Op::Store).collect();
+    let old = def(&def(&stores.last().unwrap().operands[1]).operands[0]);
+    assert_eq!(old.class.opcode, Op::Phi);
+    for (arm, index) in old.operands.chunks_exact(2).zip([2, 6]) {
+        let read = def(&def(&arm[0]).operands[0]);
+        assert_eq!(read.class.opcode, Op::Load);
+        let ptr = def(&read.operands[0]);
+        assert_eq!(pointer_literal(&m, ptr.operands.last().unwrap()), index);
+        assert!(stores.iter().any(|s| {
+            let dst = def(&s.operands[0]);
+            dst.operands == ptr.operands && def(&s.operands[1]).class.opcode == Op::Bitcast
+        }));
+    }
+}
+
+#[test]
+fn selected_raw_access_rejects_pointer_reconstruction() {
+    let ll = include_str!("../../tests/fixtures/t1217.ll").replace(
+        "  ret void", "  %address = load ptr addrspace(1), ptr addrspace(1) %p2, align 8\n  ret void",
+    );
+    let error = crate::native::emit_vulkan_spirv(&ll).unwrap_err();
+    assert!(error.contains("cannot reconstruct a pointer"), "{error}");
+}
+
+#[test]
+fn selected_replay_rejects_missing_buffer_arm() {
+    let ll = include_str!("../../tests/fixtures/t1217.ll")
+        .replace("define void @k", "@private = internal addrspace(1) global i32 7, align 4\ndefine void @k")
+        .replace("  ret void", "  %s = select i1 %cond, ptr addrspace(1) @private, ptr addrspace(1) %p2\n  %r = load float, ptr addrspace(1) %s, align 4\n  ret void");
+    assert!(crate::native::emit_vulkan_spirv(&ll).is_err());
+}
+
+#[test]
+fn selected_odd_width_load_assembles_only_requested_bytes() {
+    let ll = include_str!("../../tests/fixtures/t1218.ll");
+    for bytes in [3u32, 5, 7] {
+        let shader = if bytes == 3 {
+            ll.to_owned()
+        } else {
+            ll.replace("zext i24", "trunc i24").replace("i24", &format!("i{}", bytes * 8))
+        };
+        let m = pointer_fixture(&shader);
+        let outer = m.all_inst_iter().filter(|i| i.class.opcode == Op::Phi).last().unwrap();
+        // The false arm is b + 8. Walk the little-endian OR chain from high byte to low.
+        let mut value = pointer_def(&m, &outer.operands[2]);
+        for lane in (0..bytes).rev() {
+            let term = if lane == 0 {
+                value
+            } else {
+                assert_eq!(value.class.opcode, Op::BitwiseOr);
+                let shift = pointer_def(&m, &value.operands[1]);
+                assert_eq!(shift.class.opcode, Op::ShiftLeftLogical);
+                assert_eq!(pointer_literal(&m, &shift.operands[1]), u64::from(8 * lane));
+                value = pointer_def(&m, &value.operands[0]);
+                pointer_def(&m, &shift.operands[0])
+            };
+            assert_eq!(term.class.opcode, Op::UConvert);
+            let byte = pointer_def(&m, &term.operands[0]);
+            let (load, index) = if byte.class.opcode == Op::CompositeExtract {
+                assert_eq!(byte.operands[1], Operand::LiteralBit32(lane % 4));
+                let cast = pointer_def(&m, &byte.operands[0]);
+                (pointer_def(&m, &cast.operands[0]), 2 + lane / 4)
+            } else {
+                (byte, 8 + lane)
+            };
+            assert_eq!(load.class.opcode, Op::Load);
+            let ptr = pointer_def(&m, &load.operands[0]);
+            assert_eq!(pointer_literal(&m, ptr.operands.last().unwrap()), u64::from(index));
+            assert_eq!(pointer_def(&m, &ptr.operands[0]).result_id, m.functions[0].parameters[1].result_id);
+        }
+    }
+}
+
+#[test]
+fn selected_gep_scales_each_arm_without_moving_base() {
+    // The guarded reads may be merged by phis or by slots, so only the byte step of each arm is checked:
+    // %p + 6 is word 1, high half, of the dynamic arm and word 5 of the fixed one.
+    let m = pointer_fixture(include_str!("../../tests/fixtures/t1230.ll"));
+    let words: Vec<_> = m.all_inst_iter()
+        .filter(|i| matches!(i.class.opcode, Op::AccessChain | Op::InBoundsAccessChain))
+        .map(|i| pointer_def(&m, i.operands.last().unwrap()))
+        .collect();
+    let literal = |i: &&Instruction, n| i.class.opcode == Op::Constant && i.operands[0] == Operand::LiteralBit32(n);
+    assert!([4, 5].iter().all(|n| words.iter().any(|w| literal(w, *n))), "{}", m.disassemble());
+    assert!(words.iter().any(|w| w.class.opcode == Op::IAdd
+        && w.operands.iter().any(|o| literal(&pointer_def(&m, o), 1))), "{}", m.disassemble());
+}
+
+#[test]
+fn selected_nonbyte_width_and_conflicting_gep_stay_refused() {
+    let bits = include_str!("../../tests/fixtures/t1218.ll").replace("i24", "i12");
+    assert!(crate::native::emit_vulkan_spirv(&bits).is_err());
+    let conflict = include_str!("../../tests/fixtures/t1230.ll")
+        .replace("load i16", "load float").replace("zext i16", "bitcast float");
+    let error = crate::native::emit_vulkan_spirv(&conflict).unwrap_err();
+    assert!(error.contains("cannot apply Int(16) indices"), "{error}");
+}
+
+#[test]
+fn selected_pointer_order_compares_bytes_to_base() {
+    let ll = include_str!("../../tests/fixtures/t1233.ll");
+    let nested = ll.replace("  %c6 = icmp sgt ptr addrspace(1) %lo, %a",
+        "  %pick = select i1 %c2, ptr addrspace(1) %a, ptr addrspace(1) %lo\n  %c6 = icmp ugt ptr addrspace(1) %pick, %a");
+    for (shader, extra_choice) in [(ll, false), (nested.as_str(), true)] {
+        let m = pointer_fixture(shader);
+        let def = |op| pointer_def(&m, op);
+        let cmp = m.all_inst_iter().find(|i| i.class.opcode == Op::SGreaterThan).unwrap();
+        assert_eq!(pointer_literal(&m, &cmp.operands[1]), 0);
+        let mut choice = def(&cmp.operands[0]);
+        if extra_choice {
+            assert_eq!(choice.class.opcode, Op::Select);
+            assert_eq!(pointer_literal(&m, &choice.operands[1]), 0);
+            choice = def(&choice.operands[2]);
+        }
+        assert_eq!(choice.class.opcode, Op::Select);
+    }
+}
+
+#[test]
+fn reloaded_pointer_compares_at_the_stored_displacement() {
+    let ll = include_str!("../../tests/fixtures/t2213.ll");
+    for (rhs, expected) in [("%a2", 8), ("%a5", 20)] {
+        let m = pointer_fixture(&ll.replace("%p0, %a2", &format!("%p0, {rhs}")));
+        let cmp = m.all_inst_iter().filter(|i| i.class.opcode == Op::IEqual).last().unwrap();
+        for (operand, bytes) in cmp.operands.iter().zip([8, expected]) {
+            let offset = pointer_def(&m, operand);
+            assert_eq!(offset.class.opcode, Op::IAdd);
+            assert_eq!(pointer_literal(&m, &offset.operands[0]), 0);
+            assert_eq!(pointer_literal(&m, &offset.operands[1]), bytes);
+        }
+    }
+    let unrelated = ll.replace("%p0, %a2", "%p0, %b2");
+    assert!(crate::native::emit_vulkan_spirv(&unrelated).is_err());
+}
+
+#[test]
+fn mixed_buffer_offsets_do_not_establish_pointer_identity_or_order() {
+    let ll = include_str!("../../tests/fixtures/m02.ll");
+    for pred in ["eq", "ne", "ult", "sge"] {
+        let shader = ll.replace("icmp eq ptr", &format!("icmp {pred} ptr"));
+        let error = crate::native::emit_vulkan_spirv(&shader).unwrap_err();
+        assert!(error.contains("pointer icmp") && error.contains("%p, %q"), "{error}");
+    }
+}
+
+fn check_argument_texture_address(ll: &str, name: &str, merge: Op, offsets: [u32; 2]) {
+    let (module, reflection) = translate_texture_fixture(ll, name);
+    let fields: Vec<_> = reflection.bindings.iter()
+        .filter(|binding| binding.kind == crate::reflect::ResourceKind::EmbeddedArgBufferTexture)
+        .map(|binding| {
+            let source = binding.embedded_source.as_ref().unwrap();
+            assert_eq!(source.buffer_param_index, 0);
+            assert!(binding.descriptor.is_some());
+            source.field_offset
+        })
+        .collect();
+    assert_eq!(fields, offsets);
+
+    let asm = module.disassemble();
+    let def = |operand: &Operand| {
+        let Operand::IdRef(id) = operand else { panic!("expected id: {asm}") };
+        module.all_inst_iter().find(|i| i.result_id == Some(*id)).unwrap()
+    };
+    let query = module.all_inst_iter().find(|i| i.class.opcode == Op::ImageQuerySizeLod).unwrap();
+    let image = def(&query.operands[0]);
+    assert_eq!(image.class.opcode, Op::Load, "{asm}");
+    let heap = def(&image.operands[0]);
+    let slot = heap.operands.last().unwrap();
+    let mask = def(slot);
+    assert_eq!(mask.class.opcode, Op::BitwiseAnd, "{asm}");
+    assert_eq!(def(&mask.operands[1]).operands, [Operand::LiteralBit32(crate::reflect::BINDLESS_HEAP_SLOTS - 1)]);
+    assert!(module.all_inst_iter().any(|i| i.class.opcode == Op::IEqual
+        && &i.operands[0] == slot && def(&i.operands[1]).operands == [Operand::LiteralBit32(0)]), "{asm}");
+
+    // Follow the slot load back through the raw buffer's base + word index.
+    let mut word = def(&mask.operands[0]);
+    if word.class.opcode == Op::UConvert {
+        // the handle was loaded as an i64: low word | high word << 32
+        word = def(&def(&def(&word.operands[0]).operands[0]).operands[0]);
+    }
+    assert_eq!(word.class.opcode, Op::Load, "{asm}");
+    let address = def(&word.operands[0]);
+    let mut index = def(address.operands.last().unwrap());
+    while matches!(index.class.opcode, Op::IAdd | Op::CopyObject) {
+        index = def(index.operands.last().unwrap());
+    }
+    assert_eq!(index.class.opcode, merge, "{asm}");
+    if merge == Op::Select {
+        assert_eq!(def(&index.operands[1]).operands, [Operand::LiteralBit32(0)]);
+        assert_eq!(def(&index.operands[2]).operands, [Operand::LiteralBit32(2)]);
+    } else {
+        assert_eq!(index.operands.len(), 4);
+        assert_ne!(index.operands[0], index.operands[2]);
+    }
+}
+
+#[test]
+fn argument_buffer_texture_selected_by_field_address() {
+    let ll = include_str!("../../tests/fixtures/argument_texture_address/absel.ll");
+    check_argument_texture_address(ll, "absel", Op::Select, [0, 8]);
+}
+
+#[test]
+fn argument_buffer_texture_loaded_through_a_phi_of_field_addresses() {
+    let ll = include_str!("../../tests/fixtures/argument_texture_address/phi.ll");
+    check_argument_texture_address(ll, "field_phi", Op::Phi, [8, 24]);
+}
+
+#[test]
+fn argument_buffer_texture_addresses_are_followed_in_every_stage() {
+    let loaded_as_pointer = |ll: &str| {
+        let ll = ll.replace("load i64, ptr addrspace(2) %2", "load ptr addrspace(1), ptr addrspace(2) %2");
+        ll.replace("  %4 = inttoptr i64 %3 to ptr addrspace(1)\n", "").replace("readonly %4", "readonly %3")
+    };
+    let integer = include_str!("../../tests/fixtures/argument_texture_address/absel.ll");
+    for (form, ll) in [("integer", integer.to_string()), ("pointer", loaded_as_pointer(integer))] {
+        for (stage, key) in [
+            (crate::passes::Stage::Kernel, "!air.kernel"),
+            (crate::passes::Stage::Fragment, "!air.fragment"),
+            (crate::passes::Stage::Vertex, "!air.vertex"),
+        ] {
+            let tmp = std::env::temp_dir().join(format!("m2v_stage_{form}_{key}_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&tmp);
+            let result = crate::translate_sanitized_native_reflected(
+                &ll.replace("!air.kernel", key),
+                stage,
+                &tmp,
+                crate::passes::TransformOptions::default(),
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            let (spv, reflection) = result.unwrap_or_else(|error| panic!("{form} {key}: {error}"));
+            let textures = reflection.bindings.iter().filter(|b| b.texture_shape.is_some()).count();
+            assert_eq!(textures, 2, "{form} {key}");
+            let module = crate::spirv_module::load_bytes(&spv).expect("load translated SPIR-V");
+            // the queried image comes out of the heap, indexed by the slot word
+            let asm = module.disassemble();
+            let def = |operand: &Operand| {
+                let Operand::IdRef(id) = operand else { panic!("expected id: {asm}") };
+                module.all_inst_iter().find(|i| i.result_id == Some(*id)).unwrap()
+            };
+            let query = module.all_inst_iter().find(|i| i.class.opcode == Op::ImageQuerySizeLod).unwrap();
+            assert_eq!(def(&def(&query.operands[0]).operands[0]).class.opcode, Op::AccessChain, "{form} {key}: {asm}");
+        }
+    }
+}
+
+const ROW_FILL: &str = include_str!("../../tests/fixtures/block-memory/t2601.ll");
+
+fn memory_module(ll: &str) -> Module {
+    crate::spirv_module::load_bytes(crate::native::emit_vulkan_spirv(ll).unwrap()).unwrap()
+}
+
+fn memory_defs(module: &Module) -> crate::fxhash::HashMap<u32, &Instruction> {
+    module.all_inst_iter().filter_map(|i| Some((i.result_id?, i))).collect()
+}
+
+fn memory_id(op: &Operand) -> u32 {
+    let Operand::IdRef(id) = op else { panic!("expected id, got {op:?}") };
+    *id
+}
+
+fn memory_constant(i: &Instruction) -> u32 {
+    assert_eq!(i.class.opcode, Op::Constant);
+    match i.operands[0] {
+        Operand::LiteralBit32(v) => v,
+        Operand::LiteralBit64(v) => v.try_into().unwrap(),
+        ref op => panic!("expected integer, got {op:?}"),
+    }
+}
+
+fn null_store_paths(ll: &str, storage: StorageClass) -> Vec<Vec<u32>> {
+    let m = memory_module(ll);
+    let defs = memory_defs(&m);
+    m.all_inst_iter().filter(|i| i.class.opcode == Op::Store).filter_map(|i| {
+        let value = defs[&memory_id(&i.operands[1])];
+        if value.class.opcode != Op::ConstantNull {
+            return None;
+        }
+        let ptr = defs[&memory_id(&i.operands[0])];
+        let ty = defs[&ptr.result_type.unwrap()];
+        assert_eq!(ty.operands[0], Operand::StorageClass(storage));
+        assert_eq!(memory_id(&ty.operands[1]), value.result_type.unwrap());
+        if ptr.class.opcode == Op::Variable {
+            return Some(vec![]);
+        }
+        assert_eq!(ptr.class.opcode, Op::InBoundsAccessChain);
+        assert_eq!(defs[&memory_id(&ptr.operands[0])].class.opcode, Op::Variable);
+        Some(ptr.operands[1..].iter().map(|op| memory_constant(defs[&memory_id(op)])).collect())
+    }).collect()
+}
+
+#[test]
+fn memset_spans_rows() {
+    assert_eq!(null_store_paths(ROW_FILL, StorageClass::Function), [vec![1], vec![2]]);
+    let full = ROW_FILL.replace("i64 1, i64 0\n  call", "i64 0, i64 0\n  call")
+        .replace("i8 0, i64 32", "i8 0, i64 48");
+    assert_eq!(null_store_paths(&full, StorageClass::Function), [Vec::<u32>::new()]);
+}
+
+#[test]
+fn memset_crosses_workgroup_fields() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%R = type { [4 x i16], <2 x float>, i32 }
+@tile = internal addrspace(3) global %R zeroinitializer, align 8
+define void @main() {
+entry:
+  %p = getelementptr %R, ptr addrspace(3) @tile, i64 0, i32 0, i64 3
+  call void @llvm.memset.p3.i64(ptr addrspace(3) %p, i8 0, i64 10, i1 false)
+  ret void
+}
+declare void @llvm.memset.p3.i64(ptr addrspace(3), i8, i64, i1)
+"#;
+    assert_eq!(null_store_paths(ll, StorageClass::Workgroup), [vec![0, 3], vec![1]]);
+    let gap = ll.replace("[4 x i16]", "[3 x i16]").replace("i64 3\n", "i64 2\n");
+    assert!(crate::native::emit_vulkan_spirv(&gap).is_err());
+}
+
+#[test]
+fn memset_refuses_uncovered_ranges() {
+    for bytes in [31, 36, 48] {
+        let ll = ROW_FILL.replace("i8 0, i64 32", &format!("i8 0, i64 {bytes}"));
+        assert!(crate::native::emit_vulkan_spirv(&ll).unwrap_err().contains("memset"));
+    }
+    for ll in [
+        ROW_FILL.replace("i64 32, i1 false", "i64 32, i1 true"),
+        ROW_FILL.replace("i64 1, i64 0\n  call", "i32 %i, i64 0\n  call"),
+        ROW_FILL.replace("i8 0, i64 32", "i8 0, i32 %i").replace("memset.p0.i64", "memset.p0.i32")
+            .replace("ptr, i8, i64, i1", "ptr, i8, i32, i1"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&ll).is_err());
+    }
+}
+
+const LONG_COPY: &str = include_str!("../../tests/fixtures/block-memory/t2701.ll");
+
+fn local_memory_stores(m: &Module) -> Vec<&Instruction> {
+    memory_ops(m, Op::Store, StorageClass::Function)
+}
+
+fn memory_ops(m: &Module, op: Op, storage: StorageClass) -> Vec<&Instruction> {
+    let defs = memory_defs(m);
+    m.all_inst_iter().filter(|i| {
+        if i.class.opcode != op {
+            return false;
+        }
+        let ptr = defs[&memory_id(&i.operands[0])];
+        let ty = defs[&ptr.result_type.unwrap()];
+        ty.operands[0] == Operand::StorageClass(storage)
+    }).collect()
+}
+
+fn check_subword_copy(ll: &str, count: u32, width: u32, offset: u32) {
+    let m = memory_module(ll);
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), count as usize);
+    for (i, store) in (0..count).zip(stores) {
+        let ptr = defs[&memory_id(&store.operands[0])];
+        assert_eq!(ptr.operands.len(), 2);
+        assert_eq!(memory_constant(defs[&memory_id(&ptr.operands[1])]), i);
+        let extract = defs[&memory_id(&store.operands[1])];
+        let byte = offset + i * width;
+        assert_eq!(extract.class.opcode, Op::CompositeExtract);
+        assert_eq!(extract.operands[1], Operand::LiteralBit32((byte % 4) / width));
+        let cast = defs[&memory_id(&extract.operands[0])];
+        assert_eq!(cast.class.opcode, Op::Bitcast);
+        let load = defs[&memory_id(&cast.operands[0])];
+        assert_eq!(load.class.opcode, Op::Load);
+        let src = defs[&memory_id(&load.operands[0])];
+        assert_eq!(memory_constant(defs[&memory_id(src.operands.last().unwrap())]), byte / 4);
+    }
+}
+
+#[test]
+fn memcpy_over_256_elements() {
+    check_subword_copy(LONG_COPY, 300, 1, 64);
+}
+
+#[test]
+fn memcpy_large_halfwords_start_high() {
+    let ll = LONG_COPY.replace("[300 x i8]", "[300 x i16]")
+        .replace("i64 64\n", "i64 66\n").replace("i64 300,", "i64 600,")
+        .replace("load i8,", "load i16,").replace("zext i8", "zext i16");
+    check_subword_copy(&ll, 300, 2, 66);
+}
+
+#[test]
+fn memcpy_large_range_guards() {
+    for ll in [
+        LONG_COPY.replace("i64 300,", "i64 301,"),
+        LONG_COPY.replace("i64 64\n", "i32 %i\n"),
+        LONG_COPY.replace("i64 300, i1 false", "i64 300, i1 true"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&ll).is_err());
+    }
+}
+
+const SELECTED_SLOTS: &str = include_str!("../../tests/fixtures/block-memory/t2302.ll");
+
+fn selected_word_pairs(ll: &str) -> Vec<(u32, u32)> {
+    let module = crate::with_wider_memory(|| memory_module(ll));
+    let defs = memory_defs(&module);
+    let word = |op: &Operand| {
+        let value = defs[&memory_id(op)];
+        let index = match value.class.opcode {
+            Op::Constant => value,
+            Op::Load => {
+                let ptr = defs[&memory_id(&value.operands[0])];
+                let Operand::IdRef(index) = ptr.operands.last()? else { return None };
+                defs[index]
+            }
+            _ => return None,
+        };
+        (index.class.opcode == Op::Constant).then(|| memory_constant(index))
+    };
+    module.all_inst_iter().filter(|i| i.class.opcode == Op::Select).filter_map(|i| {
+        Some((word(&i.operands[1])?, word(&i.operands[2])?))
+    }).collect()
+}
+
+#[test]
+fn selected_slots_keep_arm_offsets() {
+    assert!(selected_word_pairs(SELECTED_SLOTS).contains(&(2, 5)));
+    let helper = include_str!("../../tests/fixtures/block-memory/t2307.ll");
+    assert!(selected_word_pairs(helper).contains(&(2, 3)));
+}
+
+#[test]
+fn selected_slots_read_each_snapshot() {
+    let ll = SELECTED_SLOTS.replace("[3 x ptr", "[12 x ptr")
+        .replace("i64 0, i64 2\n", "i64 0, i64 11\n")
+        .replace("  ret void", "  store ptr addrspace(1) %b2, ptr %t0, align 8
+  %next = load ptr addrspace(1), ptr %sp, align 8
+  %again = load i32, ptr addrspace(1) %next, align 4
+  store i32 %again, ptr addrspace(1) %out, align 4
+  ret void");
+    let pairs = selected_word_pairs(&ll);
+    assert!(pairs.contains(&(2, 5)) && pairs.contains(&(3, 5)), "{pairs:?}");
+}
+
+#[test]
+fn selected_slots_refuse_unproven_arms() {
+    let store = "store ptr addrspace(1) %a5, ptr %t2, align 8";
+    for replacement in ["", "store i64 0, ptr %t2, align 8",
+        "store ptr addrspace(1) null, ptr %t2, align 8",
+        "store ptr addrspace(2) null, ptr %t2, align 8"] {
+        let ll = SELECTED_SLOTS.replace(store, replacement);
+        assert!(crate::with_wider_memory(|| crate::native::emit_vulkan_spirv(&ll)).is_err(), "{replacement}");
+    }
+    let dynamic = SELECTED_SLOTS.replace("ptr %t0, ptr %t2",
+        "ptr %t0, ptr %dynamic").replace("  %sp =", "  %dynamic = getelementptr [3 x ptr addrspace(1)], ptr %t, i64 0, i64 %one\n  %sp =");
+    assert!(crate::with_wider_memory(|| crate::native::emit_vulkan_spirv(&dynamic)).is_err());
+}
+
+#[test]
+fn a_store_of_another_width_than_the_step_to_its_place_uses_words() {
+    // `((device char *)o)[4] = 31`: Metal's compiler steps with the type of the buffer and casts the pointer
+    for (value, width) in [("i8 31", 1), ("half 0xH3C00", 2), ("<2 x i64> <i64 5, i64 6>", 16), ("<2 x i8> <i8 1, i8 2>", 2)] {
+        let ll = format!("define void @k(ptr addrspace(1) %o) {{
+  store i32 7, ptr addrspace(1) %o, align 4
+  %p = getelementptr inbounds i32, ptr addrspace(1) %o, i64 4
+  %q = bitcast ptr addrspace(1) %p to ptr addrspace(1)
+  store {value}, ptr addrspace(1) %q, align {width}
+  ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3}}
+!3 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"o\"}}
+");
+        let bytes = crate::translate_sanitized_native(&ll, crate::passes::Stage::Kernel, std::path::Path::new("")).unwrap();
+        assert!(!bytes.is_empty(), "{value}");
+    }
+}
+
+const TAIL_COPY: &str = include_str!("../../tests/fixtures/block-memory/t2801.ll");
+
+fn copied_byte_source(defs: &crate::fxhash::HashMap<u32, &Instruction>, store: &Instruction) -> u32 {
+    extracted_byte_offset(defs, defs[&memory_id(&store.operands[1])])
+}
+
+fn extracted_byte_offset(defs: &crate::fxhash::HashMap<u32, &Instruction>, extract: &Instruction) -> u32 {
+    assert_eq!(extract.class.opcode, Op::CompositeExtract);
+    let Operand::LiteralBit32(lane) = extract.operands[1] else { panic!("missing byte lane") };
+    let cast = defs[&memory_id(&extract.operands[0])];
+    assert_eq!(cast.class.opcode, Op::Bitcast);
+    let load = defs[&memory_id(&cast.operands[0])];
+    assert_eq!(load.class.opcode, Op::Load);
+    let ptr = defs[&memory_id(&load.operands[0])];
+    4 * memory_constant(defs[&memory_id(ptr.operands.last().unwrap())]) + lane
+}
+
+fn check_byte_run(ll: &str, initial: usize, dst: u32, src: u32, len: u32) {
+    let m = memory_module(ll);
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), initial + len as usize);
+    for (i, store) in (0..len).zip(&stores[initial..]) {
+        let ptr = defs[&memory_id(&store.operands[0])];
+        assert_eq!(ptr.operands.len(), 2);
+        assert_eq!(memory_constant(defs[&memory_id(&ptr.operands[1])]), dst + i);
+        assert_eq!(copied_byte_source(&defs, store), src + i);
+    }
+}
+
+#[test]
+fn memcpy_preserves_last_element_suffix() {
+    for len in [3, 6, 14] {
+        let ll = TAIL_COPY.replace("i64 6,", &format!("i64 {len},"));
+        check_byte_run(&ll, 16, 0, 0, len);
+    }
+}
+
+#[test]
+fn memcpy_cuts_a_vector_lane() {
+    let (head, body) = TAIL_COPY.split_once("entry:").unwrap();
+    let (_, tail) = body.split_once("  ret void").unwrap();
+    for elem in ["<2 x half>", "<3 x float>", "<4 x i16>", "i64"] {
+        let ll = format!("{head}entry:
+  %arr = alloca [4 x {elem}], align 16
+  %src = getelementptr i8, ptr addrspace(1) %a, i64 3
+  call void @llvm.memcpy.p0.p1.i64(ptr %arr, ptr addrspace(1) %src, i64 7, i1 false)
+  ret void{tail}");
+        check_byte_run(&ll, 0, 0, 3, 7);
+    }
+}
+
+#[test]
+fn memcpy_partial_range_guards() {
+    let offset = |index: &str| TAIL_COPY.replace("  call void", &format!(
+        "  %src = getelementptr i8, ptr addrspace(1) %a, {index}\n  call void"))
+        .replace("%a, i64 6,", "%src, i64 6,");
+    for ll in [
+        TAIL_COPY.replace("i64 6,", "i64 17,"),
+        TAIL_COPY.replace("i64 6, i1 false", "i64 6, i1 true"),
+        offset("i32 %i"), offset("i64 -1"), offset("i64 4294967294"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&ll).is_err());
+    }
+}
+
+const ROW_COPY: &str = include_str!("../../tests/fixtures/block-memory/t2607.ll");
+const INDEX_COPY: &str = include_str!("../../tests/fixtures/block-memory/t337.ll");
+
+#[test]
+fn memcpy_crosses_inner_arrays() {
+    check_byte_run(ROW_COPY, 48, 16, 0, 32);
+    let middle = ROW_COPY.replace("i64 1, i64 0\n  call", "i64 0, i64 2\n  %src = getelementptr i32, ptr addrspace(1) %b, i64 1\n  call")
+        .replace("%b, i64 32,", "%src, i64 16,");
+    check_byte_run(&middle, 48, 8, 4, 16);
+    let other = middle.replace("[3 x [4 x i32]]", "[3 x [5 x i32]]")
+        .replace("i64 0, i64 2\n  %src", "i64 1, i64 2\n  %src");
+    check_byte_run(&other, 48, 28, 4, 16);
+}
+
+#[test]
+fn memcpy_scales_bounded_destination_index() {
+    let m = memory_module(INDEX_COPY);
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), 32 + 16);
+    for (i, store) in (0..16).zip(&stores[32..]) {
+        assert_eq!(copied_byte_source(&defs, store), i);
+        let ptr = defs[&memory_id(&store.operands[0])];
+        let sum = defs[&memory_id(&ptr.operands[1])];
+        assert_eq!(sum.class.opcode, Op::IAdd);
+        assert_eq!(memory_constant(defs[&memory_id(&sum.operands[0])]), i);
+        let scaled = defs[&memory_id(&sum.operands[1])];
+        assert_eq!(scaled.class.opcode, Op::IMul);
+        assert_eq!(memory_constant(defs[&memory_id(&scaled.operands[1])]), 4);
+    }
+}
+
+#[test]
+fn memcpy_rejects_overrunning_destinations_but_trusts_dynamic_indices() {
+    let ll = ROW_COPY.replace("%b, i64 32,", "%b, i64 33,");
+    assert!(crate::native::emit_vulkan_spirv(&ll).unwrap_err().contains("memcpy"));
+    // As for any load or store, the program keeps a dynamic index in range.
+    for ll in [
+        INDEX_COPY.replace("and i32 %i, 3", "and i32 %i, 7"),
+        INDEX_COPY.replace("zext i32 %m", "sext i32 %i"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&ll).is_ok());
+    }
+}
+
+#[test]
+fn memcpy_keeps_record_padding_and_member_offsets() {
+    let sample = include_str!("../../tests/fixtures/block-memory/t1640.ll");
+    let wider = sample.replace("{ i32, i16, i8 }",
+        "{ i32, i16, i8, i8, i8, i8, i8, i8, i8, i8, i8, i8 }")
+        .replace("%src, i64 32,", "%src, i64 64,");
+    for (ll, stride) in [(sample, 8), (wider.as_str(), 16)] {
+        check_byte_run(ll, 0, 0, 8, stride * 4);
+        let m = memory_module(ll);
+        let defs = memory_defs(&m);
+        let mut offsets = Vec::new();
+        for load in m.all_inst_iter().filter(|i| i.class.opcode == Op::Load) {
+            let ptr = defs[&memory_id(&load.operands[0])];
+            let ty = defs[&ptr.result_type.unwrap()];
+            if ty.operands[0] != Operand::StorageClass(StorageClass::Function) { continue; }
+            let sum = defs[&memory_id(&ptr.operands[1])];
+            assert_eq!(sum.class.opcode, Op::IAdd);
+            let mul = defs[&memory_id(&sum.operands[1])];
+            assert_eq!(mul.class.opcode, Op::IMul);
+            assert_eq!(memory_constant(defs[&memory_id(&mul.operands[1])]), stride);
+            offsets.push(memory_constant(defs[&memory_id(&sum.operands[0])]));
+        }
+        assert_eq!(offsets, [0, 1, 2, 3, 4, 5, 6]);
+    }
+    let overrun = sample.replace("%src, i64 32,", "%src, i64 33,");
+    assert!(crate::native::emit_vulkan_spirv(&overrun).is_err());
+    let typed_source = sample.replace("define void @k", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndefine void @k")
+        .replace("  %m = and", "  %other = alloca [4 x { i32, i16, i8 }], align 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %other, i64 32, i1 false)
+  %m = and");
+    assert!(crate::native::emit_vulkan_spirv(&typed_source).is_err());
+}
+
+const BYTE_FILL: &str = include_str!("../../tests/fixtures/block-memory/t322.ll");
+
+#[test]
+fn memset_fills_only_the_requested_suffix() {
+    check_byte_fill(BYTE_FILL, 32, 5..8, 7);
+    check_byte_fill(&BYTE_FILL.replace("i8 7, i64 3,", "i8 7, i64 2,"), 32, 5..7, 7);
+}
+
+fn check_byte_fill(ll: &str, initial: usize, range: std::ops::Range<u32>, byte: u32) {
+    let m = memory_module(ll);
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), initial + range.len());
+    for (index, store) in range.zip(&stores[initial..]) {
+        let ptr = defs[&memory_id(&store.operands[0])];
+        assert_eq!(memory_constant(defs[&memory_id(&ptr.operands[1])]), index);
+        assert_eq!(memory_constant(defs[&memory_id(&store.operands[1])]), byte);
+    }
+}
+
+#[test]
+fn memset_preserves_high_bytes_of_the_last_word() {
+    let ll = include_str!("../../tests/fixtures/block-memory/c10.ll");
+    check_byte_fill(ll, 16, 0..10, 0x3c);
+    let middle = ll.replace("ptr %s, i8 60, i64 10", "ptr %pf1, i8 -91, i64 9");
+    check_byte_fill(&middle, 16, 4..13, 0xa5);
+    let zero = ll.replace("i8 60,", "i8 0,");
+    assert_eq!(null_store_paths(&zero, StorageClass::Function), (0..10).map(|i| vec![i]).collect::<Vec<_>>());
+    assert!(crate::native::emit_vulkan_spirv(&middle.replace("i64 9,", "i64 13,")).is_err());
+}
+
+#[test]
+fn memset_repeats_bits_in_each_vector_lane() {
+    let (head, body) = BYTE_FILL.split_once("entry:").unwrap();
+    let (_, tail) = body.split_once("  ret void").unwrap();
+    let ll = format!("{head}entry:
+  %arr = alloca [4 x <4 x i16>], align 8
+  %d = getelementptr [4 x <4 x i16>], ptr %arr, i64 0, i64 2
+  call void @llvm.memset.p0.i64(ptr %d, i8 53, i64 8, i1 false)
+  ret void{tail}");
+    let m = memory_module(&ll);
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), 1);
+    let ptr = defs[&memory_id(&stores[0].operands[0])];
+    assert_eq!(memory_constant(defs[&memory_id(&ptr.operands[1])]), 2);
+    let vector = defs[&memory_id(&stores[0].operands[1])];
+    assert_eq!(vector.class.opcode, Op::ConstantComposite);
+    assert_eq!(vector.operands.len(), 4);
+    for lane in &vector.operands {
+        assert_eq!(memory_constant(defs[&memory_id(lane)]), 0x3535);
+    }
+}
+
+#[test]
+fn memset_suffix_guards() {
+    for ll in [
+        BYTE_FILL.replace("i8 7, i64 3,", "i8 7, i64 28,"),
+        BYTE_FILL.replace("ptr %arr, i64 5", "ptr %arr, i64 33"),
+        BYTE_FILL.replace("ptr %arr, i64 5", "ptr %arr, i32 %i"),
+        BYTE_FILL.replace("i64 3, i1 false", "i64 3, i1 true"),
+        BYTE_FILL.replace("  %d =", "  %x = trunc i32 %i to i8\n  %d =").replace("i8 7,", "i8 %x,"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&ll).is_err());
+    }
+}
+
+const VECTOR_MOVE: &str = include_str!("../../tests/fixtures/block-memory/t338.ll");
+
+#[test]
+fn memmove_snapshots_whole_vectors() {
+    let left = VECTOR_MOVE.replace("ptr %d, ptr %arr", "ptr %arr, ptr %d")
+        .replace("<2 x i32>", "<4 x i16>")
+        .replace("%v = load <4 x i16>, ptr %r, align 8",
+            "%raw = load <4 x i16>, ptr %r, align 8\n  %v = bitcast <4 x i16> %raw to <2 x i32>")
+        .replace("extractelement <4 x i16>", "extractelement <2 x i32>");
+    for (ll, src, dst, lanes) in [(VECTOR_MOVE, 0, 1, 2), (left.as_str(), 1, 0, 4)] {
+        let m = memory_module(ll);
+        let defs = memory_defs(&m);
+        let stores = local_memory_stores(&m);
+        assert_eq!(stores.len(), 6);
+        let index = |op: &Operand| {
+            let ptr = defs[&memory_id(op)];
+            memory_constant(defs[&memory_id(&ptr.operands[1])])
+        };
+        let mut loaded = Vec::new();
+        for inst in m.all_inst_iter() {
+            if std::ptr::eq(inst, stores[4]) { break; }
+            if inst.class.opcode != Op::Load { continue; }
+            let ptr = defs[&memory_id(&inst.operands[0])];
+            if defs[&ptr.result_type.unwrap()].operands[0] != Operand::StorageClass(StorageClass::Function) {
+                continue;
+            }
+            let ty = defs[&inst.result_type.unwrap()];
+            if ty.class.opcode == Op::TypeVector {
+                assert_eq!(ty.operands[1], Operand::LiteralBit32(lanes));
+                loaded.push((index(&inst.operands[0]), inst.result_id.unwrap()));
+            }
+        }
+        assert_eq!(loaded.len(), 2);
+        for (i, store) in (0..2).zip(&stores[4..]) {
+            assert_eq!(index(&store.operands[0]), dst + i);
+            assert_eq!(loaded[i as usize], (src + i, memory_id(&store.operands[1])));
+        }
+    }
+}
+
+#[test]
+fn memmove_vector_range_guards() {
+    let uninitialized = VECTOR_MOVE.replace(
+        "  call void @llvm.memcpy.p0.p1.i64(ptr %arr, ptr addrspace(1) %b, i64 32, i1 false)", "");
+    for (ll, stores) in [
+        (uninitialized.replace("<2 x i32>", "<3 x i32>").replace("i64 16,", "i64 32,"), 2),
+        (uninitialized.replace("[4 x", "[130 x").replace("i64 16,", "i64 1032,"), 129),
+        (VECTOR_MOVE.replace("i64 0, i64 1", "i64 0, i64 2"), 6),
+        (VECTOR_MOVE.replace("  %d =", "  %other = alloca [4 x <2 x i32>], align 8\n  %d =")
+            .replace("ptr %d, ptr %arr", "ptr %d, ptr %other"), 6),
+    ] {
+        assert_eq!(local_memory_stores(&memory_module(&ll)).len(), stores);
+    }
+    for ll in [
+        VECTOR_MOVE.replace("i64 16, i1 false", "i64 15, i1 false"),
+        VECTOR_MOVE.replace("i64 16, i1 false", "i64 32, i1 false"),
+        VECTOR_MOVE.replace("i64 16, i1 false", "i64 16, i1 true"),
+        VECTOR_MOVE.replace("i64 0, i64 1", "i64 0, i32 %i"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&ll).unwrap_err().contains("memmove"));
+    }
+}
+
+fn block_copy_kernel(body: &str) -> String {
+    let (head, rest) = TAIL_COPY.split_once("entry:").unwrap();
+    let (_, tail) = rest.split_once("  ret void").unwrap();
+    let head = head.replace("define void @k", "declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
+declare void @llvm.memcpy.p1.p0.i64(ptr addrspace(1), ptr, i64, i1)
+declare void @llvm.memset.p1.i64(ptr addrspace(1), i8, i64, i1)
+@tg = internal addrspace(3) global [3 x <4 x i8>] undef, align 4
+define void @k");
+    format!("{head}entry:\n{body}\n  ret void{tail}")
+}
+
+fn buffer_byte_stores(m: &Module) -> Vec<bool> {
+    let defs = memory_defs(m);
+    m.all_inst_iter().filter(|i| i.class.opcode == Op::Store).filter_map(|i| {
+        let ptr = defs[&memory_id(&i.operands[0])];
+        let ty = defs[&ptr.result_type?];
+        let pointee = defs[&memory_id(&ty.operands[1])];
+        (ty.operands[0] == Operand::StorageClass(StorageClass::StorageBuffer)
+            && pointee.class.opcode == Op::TypeInt && pointee.operands[0] == Operand::LiteralBit32(8))
+            .then(|| defs[&memory_id(&i.operands[1])].class.opcode == Op::ConstantNull)
+    }).collect()
+}
+
+#[test]
+fn odd_length_buffer_copies_and_fills_write_exactly_their_bytes() {
+    for (call, bytes) in [
+        // Used to be dropped without an error: the source has no word-aligned byte offset.
+        ("  %s = getelementptr [3 x half], ptr addrspace(1) %a, i64 17
+  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %out, ptr addrspace(1) %s, i64 1, i1 false)", 1),
+        // Used to copy whole words.
+        ("  %s = getelementptr i8, ptr addrspace(1) %a, i64 4
+  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %out, ptr addrspace(1) %s, i64 10, i1 false)", 10),
+        ("  call void @llvm.memset.p1.i64(ptr addrspace(1) %out, i8 -91, i64 6, i1 false)", 6),
+    ] {
+        let m = memory_module(&block_copy_kernel(call));
+        // A byte goes out as a uchar store, or into a word buffer with an atomic and/or pair.
+        let merged = m.all_inst_iter().filter(|i| i.class.opcode == Op::AtomicOr).count();
+        assert_eq!(buffer_byte_stores(&m).len() + merged, bytes, "{call}");
+    }
+}
+
+#[test]
+fn memcpy_never_reads_the_placeholder_of_a_pointer() {
+    // A byte pointer into a word array has no SPIR-V value of its own; the copy used to store its zero stand-in.
+    let m = memory_module(&block_copy_kernel("  %l = alloca [3 x i32], align 4
+  call void @llvm.memcpy.p0.p1.i64(ptr %l, ptr addrspace(1) %a, i64 12, i1 false)
+  %p = getelementptr i8, ptr %l, i64 3
+  call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) %out, ptr %p, i64 1, i1 false)"));
+    assert!(!buffer_byte_stores(&m).contains(&true));
+}
+
+#[test]
+fn threadgroup_byte_step_names_the_element_and_lane_it_reaches() {
+    let ll = block_copy_kernel("  %x = load i8, ptr addrspace(1) %a, align 1
+  %p = getelementptr i8, ptr addrspace(3) @tg, i64 5
+  store i8 %x, ptr addrspace(3) %p, align 1");
+    let m = memory_module(&ll);
+    let defs = memory_defs(&m);
+    let stores = memory_ops(&m, Op::Store, StorageClass::Workgroup);
+    assert_eq!(stores.len(), 1);
+    let path = defs[&memory_id(&stores[0].operands[0])].operands[1..].iter()
+        .map(|index| memory_constant(defs[&memory_id(index)])).collect::<Vec<_>>();
+    assert_eq!(path, [1, 1]);
+}
+
+#[test]
+fn memcpy_threadgroup_record_and_suffix_use_the_selected_element() {
+    let fields = [vec![0], vec![1], vec![2], vec![3], vec![4, 0], vec![4, 1], vec![4, 2]];
+    for (ll, reads) in [
+        (include_str!("../../tests/fixtures/block-memory/q02.ll"), 7),
+        (include_str!("../../tests/fixtures/block-memory/q09.ll"), 2),
+        (include_str!("../../tests/fixtures/block-memory/q15.ll"), 0),
+    ] {
+        let m = memory_module(ll);
+        assert!(!m.all_inst_iter().any(|i| i.class.opcode == Op::FunctionCall));
+        let defs = memory_defs(&m);
+        let loads = memory_ops(&m, Op::Load, StorageClass::Workgroup);
+        let stores = memory_ops(&m, Op::Store, StorageClass::Workgroup);
+        assert_eq!(loads.len(), reads);
+        if reads == 0 {
+            assert!(stores.is_empty());
+            continue;
+        }
+        // The first element can be addressed directly from the array variable.
+        let path = |inst: &Instruction| {
+            let mut ptr = defs[&memory_id(&inst.operands[0])];
+            let mut indices = Vec::new();
+            while ptr.class.opcode == Op::InBoundsAccessChain {
+                indices.extend(ptr.operands[1..].iter().rev().map(memory_id));
+                ptr = defs[&memory_id(&ptr.operands[0])];
+            }
+            assert_eq!(ptr.class.opcode, Op::Variable);
+            indices.reverse();
+            indices
+        };
+        assert_eq!(stores.len(), 14);
+        for (i, store) in stores.iter().enumerate() {
+            let indices: Vec<_> = path(store).iter().map(|id| memory_constant(defs[id])).collect();
+            assert_eq!(indices[0], (i / 7) as u32);
+            assert_eq!(indices[1..], fields[i % 7][..]);
+        }
+        if reads == 7 {
+            let index = path(loads[0])[0];
+            assert_ne!(defs[&index].class.opcode, Op::Constant);
+            for (load, field) in loads.iter().zip(fields.iter()) {
+                let indices = path(load);
+                assert_eq!(indices[0], index);
+                let members: Vec<_> = indices[1..].iter().map(|id| memory_constant(defs[id])).collect();
+                assert_eq!(&members, field);
+            }
+        }
+    }
+}
+
+#[test]
+fn memcpy_nested_records_and_whole_threadgroup_globals() {
+    for (ll, loads, stores) in [
+        (include_str!("../../tests/fixtures/block-memory/tg02.ll"), 7, 7),
+        (include_str!("../../tests/fixtures/block-memory/tg03.ll"), 2, 14),
+        (include_str!("../../tests/fixtures/block-memory/tg04.ll"), 7, 15),
+        (include_str!("../../tests/fixtures/block-memory/tg07.ll"), 14, 3),
+        (include_str!("../../tests/fixtures/block-memory/tg09.ll"), 2, 21),
+        (include_str!("../../tests/fixtures/block-memory/tg12.ll"), 3, 7),
+    ] {
+        let m = memory_module(ll);
+        assert!(!m.all_inst_iter().any(|i| i.class.opcode == Op::FunctionCall));
+        assert_eq!(memory_ops(&m, Op::Load, StorageClass::Workgroup).len(), loads);
+        assert_eq!(memory_ops(&m, Op::Store, StorageClass::Workgroup).len(), stores);
+    }
+}
+
+#[test]
+fn memcpy_from_first_byte_includes_sibling_array_and_local_edit() {
+    // An unknown index of the first member would make the record words.
+    let m = memory_module(&include_str!("../../tests/fixtures/block-memory/tg06.ll")
+        .replace("%idxprom = zext i32 %mul to", "%lane = and i32 %mul, 7\n  %idxprom = zext i32 %lane to"));
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), 15);
+    // Four copied words and two output scalars.
+    assert_eq!(memory_ops(&m, Op::Store, StorageClass::UniformConstant).len(), 6);
+    assert!(!m.all_inst_iter().any(|i| i.class.opcode == Op::AtomicOr));
+    let edit = defs[&memory_id(&stores[14].operands[0])];
+    assert_ne!(defs[&memory_id(edit.operands.last().unwrap())].class.opcode, Op::Constant);
+    let loads = memory_ops(&m, Op::Load, StorageClass::Function);
+    assert_eq!(loads.len(), 14);
+    for (index, (store, load)) in stores.iter().zip(loads).enumerate() {
+        for inst in [*store, load] {
+            let ptr = defs[&memory_id(&inst.operands[0])];
+            let path: Vec<_> = ptr.operands[1..].iter().map(|op| memory_constant(defs[&memory_id(op)])).collect();
+            assert_eq!(path, [(index / 12) as u32, (index % 12) as u32]);
+        }
+    }
+    assert!(!m.all_inst_iter().any(|i| i.class.opcode == Op::FunctionCall));
+}
+
+#[test]
+fn memcpy_packs_mixed_words_in_both_directions() {
+    let ll = block_copy_kernel("  %index = and i32 %i, 1
+  %p = getelementptr [2 x %R], ptr addrspace(3) @tg, i64 0, i32 %index, i32 1
+  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) %p, ptr addrspace(1) %a, i64 12, i1 false)
+  call void @llvm.memcpy.p1.p3.i64(ptr addrspace(1) %out, ptr addrspace(3) %p, i64 12, i1 false)")
+        .replace("@tg = internal addrspace(3) global [3 x <4 x i8>]",
+            "%R = type { i32, i16, i8, i8, half, half, [4 x i8] }
+declare void @llvm.memcpy.p3.p1.i64(ptr addrspace(3), ptr addrspace(1), i64, i1)
+declare void @llvm.memcpy.p1.p3.i64(ptr addrspace(1), ptr addrspace(3), i64, i1)
+@tg = internal addrspace(3) global [2 x %R]");
+    let m = memory_module(&ll);
+    let defs = memory_defs(&m);
+    for op in [Op::Load, Op::Store] {
+        assert_eq!(memory_ops(&m, op, StorageClass::UniformConstant).len(), 3);
+        assert_eq!(memory_ops(&m, op, StorageClass::Workgroup).len(), 9);
+    }
+    let ops: Vec<_> = m.all_inst_iter().map(|i| i.class.opcode)
+        .filter(|op| matches!(op, Op::Load | Op::Store)).collect();
+    assert_eq!(ops, [[Op::Load; 3].as_slice(), &[Op::Store; 9], &[Op::Load; 9], &[Op::Store; 3]].concat());
+    // Two halves change representation in each direction without floating-point conversion.
+    assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::Bitcast).count(), 4);
+    for op in [Op::ShiftRightLogical, Op::ShiftLeftLogical] {
+        let shifts: Vec<_> = m.all_inst_iter().filter(|i| i.class.opcode == op)
+            .map(|i| memory_constant(defs[&memory_id(&i.operands[1])])).collect();
+        assert_eq!(shifts, [16, 24, 16, 8, 16, 24]);
+    }
+    assert!(!m.all_inst_iter().any(|i| matches!(i.class.opcode, Op::AtomicAnd | Op::AtomicOr | Op::FunctionCall)));
+    let cut = ll.replace("i64 12, i1 false", "i64 5, i1 false");
+    assert!(crate::native::emit_vulkan_spirv(&cut).unwrap_err().contains("threadgroup"));
+}
+
+#[test]
+fn memcpy_packs_only_complete_aligned_words() {
+    for (ty, len, offset, words, bytes) in [
+        ("[12 x i8]", 12, 0, 3, 0),
+        ("{ i8, i8, i16, i8 }", 5, 0, 1, 1),
+        ("{ i8, i16 }", 4, 0, 0, 3),
+        ("{ i16, i8, i8 }", 4, 1, 0, 4),
+    ] {
+        let ll = block_copy_kernel(&format!("  %t = alloca {ty}, align 4
+  %dst = getelementptr i8, ptr addrspace(1) %out, i64 {offset}
+  call void @llvm.memcpy.p0.p1.i64(ptr %t, ptr addrspace(1) %a, i64 {len}, i1 false)
+  call void @llvm.memcpy.p1.p0.i64(ptr addrspace(1) %dst, ptr %t, i64 {len}, i1 false)"));
+        let m = memory_module(&ll);
+        assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::AtomicOr).count(), bytes, "{ty}");
+        if bytes == 0 {
+            assert_eq!(memory_ops(&m, Op::Load, StorageClass::UniformConstant).len(), words);
+        }
+        // The padded record can also seed its padding from the input.
+        if ty != "{ i8, i16 }" {
+            assert_eq!(memory_ops(&m, Op::Store, StorageClass::UniformConstant).len(), words, "{ty}");
+        }
+    }
+}
+
+fn assert_memcpy_refused(ll: &str, expected: &str) {
+    let Ok(bytes) = crate::native::emit_vulkan_spirv(ll) else { return };
+    // Finalization rejects a called declaration. An unused name alone would hide a dropped copy.
+    let m = crate::spirv_module::load_bytes(bytes).unwrap();
+    let id = m.debug_names.iter().find_map(|i| match i.operands.as_slice() {
+        [Operand::IdRef(id), Operand::LiteralString(name)]
+            if i.class.opcode == Op::Name && name == expected => Some(*id),
+        _ => None,
+    }).unwrap_or_else(|| panic!("missing unresolved {expected}"));
+    assert!(m.functions.iter().any(|f| {
+        f.blocks.is_empty() && f.def.as_ref().and_then(|d| d.result_id) == Some(id)
+    }));
+    assert!(m.all_inst_iter().any(|i| {
+        i.class.opcode == Op::FunctionCall && i.operands.first() == Some(&Operand::IdRef(id))
+    }));
+}
+
+#[test]
+fn memcpy_mixed_width_record_round_trip() {
+    let ll = include_str!("../../tests/fixtures/block-memory/c04.ll");
+    let m = memory_module(ll);
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    let fields: Vec<_> = stores.iter().map(|store| {
+        let ptr = defs[&memory_id(&store.operands[0])];
+        memory_constant(defs[&memory_id(&ptr.operands[1])])
+    }).collect();
+    assert_eq!(fields, [0, 1, 2, 3]);
+    assert_eq!(copied_byte_source(&defs, stores[1]), 16 + 4);
+    assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::AtomicOr).count(), 3);
+    assert_memcpy_refused(&ll.replace("%src, i64 16,", "%src, i64 17,"), "llvm.memcpy.p0.p1.i64");
+    assert_memcpy_refused(&ll.replace("%out, ptr %s, i64 16,", "%out, ptr %s, i64 13,"), "llvm.memcpy.p1.p0.i64");
+    assert_memcpy_refused(&ll.replace("i64 16, i1 false", "i64 16, i1 true"), "llvm.memcpy.p0.p1.i64");
+}
+
+const PREFIX_COPY: &str = include_str!("../../tests/fixtures/block-memory/c08.ll");
+
+fn device_word_indices(m: &Module, op: Op) -> Vec<u32> {
+    let defs = memory_defs(m);
+    // Before resource binding, the buffer is a UniformConstant block with its words in member zero.
+    memory_ops(m, op, StorageClass::UniformConstant).into_iter().map(|inst| {
+        let ptr = defs[&memory_id(&inst.operands[0])];
+        assert_eq!(ptr.class.opcode, Op::InBoundsAccessChain);
+        let [_, member, word] = ptr.operands.as_slice() else { panic!("unexpected chain {ptr:?}") };
+        assert_eq!(memory_constant(defs[&memory_id(member)]), 0);
+        memory_constant(defs[&memory_id(word)])
+    }).collect()
+}
+
+#[test]
+fn memcpy_array_prefix_reads_each_input_word_once() {
+    let m = memory_module(PREFIX_COPY);
+    assert_eq!(device_word_indices(&m, Op::Load), [8, 9, 10, 11, 12]);
+    assert!(!m.all_inst_iter().any(|i| matches!(i.class.opcode, Op::AtomicOr | Op::AtomicAnd | Op::FunctionCall)));
+}
+
+#[test]
+fn memcpy_array_prefix_through_two_locals() {
+    let ll = PREFIX_COPY;
+    for words in [1, 3, 5] {
+        let m = memory_module(&ll.replace("i64 20,", &format!("i64 {},", words * 4))
+            .replace("i64 0, i64 4", &format!("i64 0, i64 {}", words - 1)));
+        let defs = memory_defs(&m);
+        let stores = local_memory_stores(&m);
+        assert_eq!(stores.len(), words * 2);
+        for (i, store) in stores.iter().enumerate() {
+            let ptr = defs[&memory_id(&store.operands[0])];
+            assert_eq!(memory_constant(defs[&memory_id(&ptr.operands[1])]), (i % words) as u32);
+        }
+        let indices = device_word_indices(&m, Op::Store);
+        assert_eq!(indices, (0..words as u32).chain([5]).collect::<Vec<_>>());
+    }
+    let partial = memory_module(&ll.replace("i64 20,", "i64 19,").replace("i64 0, i64 4", "i64 0, i64 3"));
+    assert_eq!(local_memory_stores(&partial).len(), 38);
+    assert_eq!(partial.all_inst_iter().filter(|i| i.class.opcode == Op::AtomicOr).count(), 19);
+    assert_memcpy_refused(&ll.replace("%out, ptr %t, i64 20,", "%out, ptr %t, i64 25,"), "llvm.memcpy.p1.p0.i64");
+}
+
+fn check_device_move(ll: &str, src: u32, dst: u32, words: usize) {
+    let m = memory_module(ll);
+    let defs = memory_defs(&m);
+    let mut ops = m.all_inst_iter().filter(|i| matches!(i.class.opcode, Op::Load | Op::Store));
+    let index = |inst: &Instruction| {
+        let ptr = defs[&memory_id(&inst.operands[0])];
+        memory_constant(defs[&memory_id(ptr.operands.last().unwrap())])
+    };
+    let mut values = Vec::new();
+    for i in 0..words {
+        let load = ops.next().unwrap();
+        assert_eq!(load.class.opcode, Op::Load);
+        assert_eq!(index(load), src + i as u32);
+        values.push(load.result_id.unwrap());
+    }
+    for (i, value) in values.into_iter().enumerate() {
+        let store = ops.next().unwrap();
+        assert_eq!(store.class.opcode, Op::Store);
+        assert_eq!(index(store), dst + i as u32);
+        assert_eq!(memory_id(&store.operands[1]), value);
+    }
+    assert_eq!(ops.next().unwrap().class.opcode, Op::Load);
+}
+
+#[test]
+fn memmove_snapshots_device_words_even_with_overlap() {
+    let ll = include_str!("../../tests/fixtures/block-memory/q01.ll");
+    check_device_move(ll, 0, 0, 11);
+    let overlap = ll.replace("entry:", "entry:\n  %d = getelementptr i8, ptr addrspace(1) %s, i64 4")
+        .replace("(44) %s,", "(44) %d,").replace("(44) %a,", "(44) %s,");
+    check_device_move(&overlap, 0, 1, 11);
+    for invalid in [
+        ll.replace("i64 44, i1 false", "i64 44, i1 true"),
+        ll.replace("i64 44, i1 false", "i64 1028, i1 false"),
+        overlap.replace("%s, i64 4\n", "%s, i64 -4\n"),
+    ] {
+        assert!(crate::native::emit_vulkan_spirv(&invalid).unwrap_err().contains("memmove"));
+    }
+}
+
+#[test]
+fn memmove_preserves_the_device_source_offset_before_indexed_reads() {
+    let ll = include_str!("../../tests/fixtures/block-memory/q07.ll");
+    check_device_move(ll, 15, 0, 5);
+    let shifted = ll.replace("%a, i64 60", "%a, i64 16");
+    check_device_move(&shifted, 4, 0, 5);
+    let backwards = ll.replace("%a, i64 60", "%s, i64 4");
+    check_device_move(&backwards, 1, 0, 5);
+}
+
+#[test]
+fn memmove_packed_bytes_before_vector_and_halfword_reads() {
+    let ll = include_str!("../../tests/fixtures/block-memory/q12.ll");
+    check_device_move(ll, 3, 0, 3);
+    let unaligned = ll.replace("%a, i64 12", "%s, i64 1")
+        .replace("align 4 dereferenceable(12)", "align 1 dereferenceable(11)")
+        .replace("i64 12, i1 false", "i64 11, i1 false");
+    let m = memory_module(&unaligned);
+    let defs = memory_defs(&m);
+    let reads: Vec<_> = m.all_inst_iter().take_while(|i| i.class.opcode != Op::AtomicAnd)
+        .filter(|i| i.class.opcode == Op::CompositeExtract)
+        .map(|i| extracted_byte_offset(&defs, i)).collect();
+    assert_eq!(reads, (1..12).collect::<Vec<_>>());
+    assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::AtomicOr).count(), 11);
 }

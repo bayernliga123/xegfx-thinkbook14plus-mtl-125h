@@ -2,8 +2,8 @@ use super::*;
 use crate::emission_order::dedup_in_encounter_order;
 use crate::passes::access::direct_scalar_width;
 
-pub(in crate::passes) fn rewrite_private_zero_root_loads(ctx: &mut Ctx, roots: &[Word]) {
-    let mut roots = roots.iter().copied().collect::<HashSet<_>>();
+/// Adds to `roots` every copy, cast, phi, select and helper parameter that can only hold one of them.
+pub(in crate::passes) fn close_over_aliases(ctx: &Ctx, mut roots: HashSet<Word>) -> HashSet<Word> {
     let function_parameters = ctx
         .module
         .functions
@@ -83,6 +83,37 @@ pub(in crate::passes) fn rewrite_private_zero_root_loads(ctx: &mut Ctx, roots: &
             changed |= roots.insert(id);
         }
     }
+    roots
+}
+
+pub(in crate::passes) fn rewrite_private_zero_root_loads(ctx: &mut Ctx, roots: &[Word]) {
+    // A load from the variable of a switched-off texture becomes a null constant that every null of its type shares, so
+    // the load's own result is what keeps the fact that this handle is one Metal itself left absent.
+    let absent_roots = roots
+        .iter()
+        .copied()
+        .filter(|root| ctx.variant_absent_texture_values.contains(root))
+        .collect();
+    let absent_roots = close_over_aliases(ctx, absent_roots);
+    let roots = close_over_aliases(ctx, roots.iter().copied().collect());
+    // A zero in place of a used load through a placeholder is refused after the pointer recoveries.
+    let origins = placeholder_derived_pointers(ctx);
+    if ctx.zeroed_placeholder_load.is_none() && !origins.is_empty() {
+        let used = used_ids(ctx);
+        ctx.zeroed_placeholder_load = ctx
+            .module
+            .functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instructions)
+            .filter(|inst| inst.class.opcode == Op::Load && inst.result_id.is_some_and(|id| used.contains(&id)))
+            .find_map(|inst| match inst.operands.first() {
+                Some(Operand::IdRef(id)) if roots.contains(id) && !absent_roots.contains(id) => {
+                    origins.get(id).map(|&origin| (*id, origin))
+                }
+                _ => None,
+            });
+    }
     let result_types = dedup_in_encounter_order(
         ctx.module
             .functions
@@ -117,6 +148,13 @@ pub(in crate::passes) fn rewrite_private_zero_root_loads(ctx: &mut Ctx, roots: &
                 else {
                     continue;
                 };
+                if let (Some(Operand::IdRef(pointer)), Some(result)) =
+                    (instruction.operands.first(), instruction.result_id)
+                {
+                    if absent_roots.contains(pointer) {
+                        ctx.variant_absent_texture_values.insert(result);
+                    }
+                }
                 instruction.class.opcode = Op::CopyObject;
                 instruction.operands = vec![Operand::IdRef(null)];
             }
@@ -869,7 +907,8 @@ pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
                     types,
                     crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
                 );
-                offset += const_u32(types, *index)? * round_up(size, align);
+                offset = offset
+                    .checked_add(const_u32(types, *index)?.checked_mul(round_up(size, align))?)?;
                 ty = elem;
             }
             Op::TypeVector => {
@@ -882,7 +921,7 @@ pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
                     types,
                     crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
                 );
-                offset += const_u32(types, *index)? * size;
+                offset = offset.checked_add(const_u32(types, *index)?.checked_mul(size)?)?;
                 ty = elem;
             }
             _ => return None,

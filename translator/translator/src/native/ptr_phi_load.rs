@@ -319,13 +319,6 @@ pub(crate) fn sink_pointer_phi_loads(ll: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(crate) fn sink_pointer_phi_loads_owned(ll: String) -> String {
-    match rewrite(&ll) {
-        Some(out) => out,
-        None => ll,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

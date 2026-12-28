@@ -20,7 +20,6 @@ pub(in crate::native) fn parse_block_label(line: &str) -> Option<String> {
 }
 
 pub(in crate::native) fn parse_terminator(line: &str) -> Option<TirTerminator> {
-    let line = line.trim();
     if line == "unreachable" {
         return Some(TirTerminator::Unreachable);
     }
@@ -36,7 +35,7 @@ pub(in crate::native) fn parse_terminator(line: &str) -> Option<TirTerminator> {
     if let Some(rest) = line.strip_prefix("br ") {
         let labels = collect_labels(rest);
         match labels.len() {
-            1 => return Some(TirTerminator::Br(labels[0].clone())),
+            1 => return Some(TirTerminator::Br(labels[0].to_owned())),
             2 => {
                 let head = &rest[..rest.find("label ").unwrap_or(rest.len())];
                 let cond = head
@@ -47,8 +46,8 @@ pub(in crate::native) fn parse_terminator(line: &str) -> Option<TirTerminator> {
                     .to_string();
                 return Some(TirTerminator::BrCond {
                     cond,
-                    t: labels[0].clone(),
-                    f: labels[1].clone(),
+                    t: labels[0].to_owned(),
+                    f: labels[1].to_owned(),
                 });
             }
             _ => return None,
@@ -60,12 +59,11 @@ pub(in crate::native) fn parse_terminator(line: &str) -> Option<TirTerminator> {
     None
 }
 
-pub(in crate::native) fn collect_labels(s: &str) -> Vec<String> {
+pub(in crate::native) fn collect_labels(s: &str) -> Vec<&str> {
     s.split("label ")
         .skip(1)
         .filter_map(|chunk| chunk.split([',', ' ', '\t']).next())
         .filter(|l| !l.is_empty())
-        .map(str::to_string)
         .collect()
 }
 
@@ -108,26 +106,14 @@ pub(in crate::native) const OPERAND_FLAG_TOKENS: &[&str] = &[
     "disjoint", "volatile",
 ];
 
-pub(in crate::native) fn resolve_cmp_predicate(line: &str) -> Option<String> {
-    let rhs = rhs_of(line);
-    let opcode = rhs.split_whitespace().next()?;
-    if opcode != "icmp" && opcode != "fcmp" {
-        return None;
-    }
-    let after_opcode = rhs[opcode.len()..].trim_start();
+pub(in crate::native) fn resolve_cmp_predicate(after_opcode: &str) -> Option<String> {
     skip_flag_tokens(after_opcode)
         .split_whitespace()
         .next()
         .map(|t| t.to_string())
 }
 
-pub(in crate::native) fn resolve_mem_align(line: &str) -> Option<u64> {
-    let rhs = rhs_of(line);
-    let opcode = rhs.split_whitespace().next()?;
-    if opcode != "load" && opcode != "store" {
-        return None;
-    }
-    let after_opcode = rhs[opcode.len()..].trim_start();
+pub(in crate::native) fn resolve_mem_align(after_opcode: &str) -> Option<u64> {
     let parts = split_top_level(after_opcode, ',');
     parse_memory_alignment(parts.get(2..).unwrap_or(&[]))
         .ok()

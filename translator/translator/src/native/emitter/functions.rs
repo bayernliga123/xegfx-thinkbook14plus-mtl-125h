@@ -1,8 +1,501 @@
 use super::*;
 use crate::fxhash::{HashMap, HashSet};
 use crate::native::cfg::BodyBlock;
-use crate::native::tir::{TirFunction, TirOpcode, TirOperand, TirTerminator};
+use crate::native::tir::{TirFunction, TirInst, TirOpcode, TirOperand, TirTerminator};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Keep an upper bound only while scaling cannot set the index's sign bit.
+fn index_bound(inst: &TirInst, bounds: &HashMap<String, u64>, allow_type_bound: bool) -> Option<u64> {
+    let Some(LlType::Int(bits)) = inst.result_ty else { return None };
+    let bound = |operand: &TirOperand| match operand {
+        TirOperand::Value { name, .. } => bounds.get(name).copied(),
+        TirOperand::Const { value: LlValue::Int(n) | LlValue::Hex(n), .. } => Some(*n),
+        TirOperand::Const { value: LlValue::SignedInt(n), .. } => u64::try_from(*n).ok(),
+        _ => None,
+    };
+    let max = match (&inst.opcode, inst.operands.as_slice()) {
+        (TirOpcode::ZExt, [a @ TirOperand::Value { ty: LlType::Int(width), .. }]) => {
+            bound(a).or_else(|| allow_type_bound.then_some(1u64.checked_shl(*width)? - 1))?
+        }
+        (TirOpcode::SExt, [a]) => bound(a)?,
+        (TirOpcode::And, [a, b]) => bound(a).into_iter().chain(bound(b)).min()?,
+        (TirOpcode::URem, [a, b @ TirOperand::Const { .. }]) => {
+            let last = bound(b)?.checked_sub(1)?;
+            bound(a).map_or(last, |n| n.min(last))
+        }
+        (TirOpcode::Add, [a, b]) => bound(a)?.checked_add(bound(b)?)?,
+        // a walk that counts down: `last - i`
+        (TirOpcode::Sub, [a @ TirOperand::Const { .. }, b]) => {
+            let from = bound(a)?;
+            (bound(b)? <= from).then_some(from)?
+        }
+        (TirOpcode::Mul, [a, b]) => bound(a)?.checked_mul(bound(b)?)?,
+        (TirOpcode::Shl, [a, b]) => {
+            let shift = u32::try_from(bound(b)?).ok()?;
+            bound(a)?.checked_mul(1u64.checked_shl(shift)?)?
+        }
+        _ => return None,
+    };
+    (max < 1u64.checked_shl(bits.checked_sub(1)?)?).then_some(max)
+}
+
+fn loop_index_bound(
+    f: &LlFunction, header: &str, phi: &TirInst, defs: &HashMap<&str, &TirInst>,
+) -> Option<u64> {
+    let (LlType::Int(bits), incoming) = phi.phi_incoming().as_ref()? else { return None };
+    let (start, next, latch) = match incoming.as_slice() {
+        [(LlValue::Int(start), _), (LlValue::Local(next), latch)]
+        | [(LlValue::Local(next), latch), (LlValue::Int(start), _)] => (*start, next, latch),
+        _ => return None,
+    };
+    let add = defs.get(next.as_str())?;
+    if let (TirOpcode::Add, [TirOperand::Value { name, .. }, TirOperand::Const { value: LlValue::SignedInt(..=-1), .. }]) =
+        (&add.opcode, add.operands.as_slice())
+    {
+        // Counting down, the first turn has the largest index.
+        return (phi.result.as_ref() == Some(name) && start < 1u64.checked_shl(bits.checked_sub(1)?)?).then_some(start);
+    }
+    let step = match (&add.opcode, add.operands.as_slice()) {
+        (TirOpcode::Add, [TirOperand::Value { name, .. }, TirOperand::Const { value: LlValue::Int(n), .. }])
+        | (TirOpcode::Add, [TirOperand::Const { value: LlValue::Int(n), .. }, TirOperand::Value { name, .. }])
+            if phi.result.as_ref() == Some(name) && *n > 0 => *n,
+        _ => return None,
+    };
+    let block = f.blocks.iter().find(|b| &b.name == latch)?.typed.as_deref()?;
+    let TirTerminator::BrCond { cond, t, f } = &block.terminator else { return None };
+    let cmp = defs.get(cond.as_str())?;
+    let [TirOperand::Value { name, .. }, TirOperand::Const { value: LlValue::Int(end), .. }] =
+        cmp.operands.as_slice() else { return None };
+    if cmp.opcode != TirOpcode::ICmp || name != next || t == f {
+        return None;
+    }
+    let distance = end.checked_sub(start)?;
+    match cmp.cmp_predicate().as_deref()? {
+        "eq" if f == header && distance % step == 0 => {}
+        "ne" if t == header && distance % step == 0 => {}
+        "ult" if t == header => {}
+        _ => return None,
+    }
+    let last = start + (distance.checked_sub(1)? / step) * step;
+    // A wrapping increment need not take the exit.
+    (last.checked_add(step)? <= 1u64.checked_shl(bits.checked_sub(1)?)?).then_some(last)
+}
+
+/// The array or the vector inside a struct member that the last index of a path counts in. Its elements may be wrapped:
+/// `{i32}`, as in an array of atomics.
+struct MemberRow<'a> {
+    index: &'a TypedValue,
+    len: u32,
+    lanes: bool,
+    /// The path up to the last index is the place of the record itself: a pointer to the record may have this type.
+    first: bool,
+}
+
+fn member_row<'a>(ir: &LlModule, gep: &'a LlGep) -> Option<MemberRow<'a>> {
+    if !matches!(gep.base.ty, LlType::Ptr(0 | 3)) || gep.indices.len() < 3 {
+        return None;
+    }
+    let last = gep.indices.iter().rposition(|index| const_index(Some(index)) != Some(0))?;
+    let mut found = None;
+    let mut ty = &gep.source_ty;
+    // elements of the member per element of `ty`; none outside of a member and in a row that is chosen at run time
+    let (mut rows, mut first) = (None::<u32>, false);
+    for (i, index) in gep.indices.iter().enumerate().skip(1) {
+        while let LlType::Named(name) = ty {
+            ty = ir.types.get(name)?;
+        }
+        ty = match ty {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+                let field = const_index(Some(index))? as usize;
+                if fields.len() > 1 {
+                    if found.is_some() {
+                        return None;
+                    }
+                    (rows, first) = (Some(1), field == 0);
+                }
+                fields.get(field)?
+            }
+            LlType::Array(elem, n) | LlType::Vector(elem, n) => {
+                if i > last {
+                    return None;
+                }
+                if i == last {
+                    // a row of three lanes takes the room of four
+                    let len = if matches!(ty, LlType::Vector(_, 3)) { (rows? - 1).checked_mul(4)?.checked_add(3)? } else { n.checked_mul(rows?)? };
+                    found = Some(MemberRow { index, len, lanes: matches!(ty, LlType::Vector(..)), first });
+                }
+                // `m[0][0]` with a last index past the first row still counts from the start of the member
+                rows = rows.filter(|_| const_index(Some(index)) == Some(0)).and_then(|rows| n.checked_mul(rows));
+                elem
+            }
+            _ => return None,
+        };
+    }
+    found
+}
+
+/// A constant last index that leaves the member its rows are in: `{[2 x <4 x i8>], ..}, 0, 0, 0, 16` is byte 16 of the
+/// record, in another member or in a part of one. A run-time row is taken as row 0. Answers the element and the count.
+pub(in crate::native) fn constant_overrun(ir: &LlModule, source: &LlType, indices: &[TypedValue]) -> Option<(u64, u64)> {
+    let last = u64::from(const_index(indices.last())?);
+    let (mut ty, mut member, mut at, mut len) = (source, false, 0u64, 1u64);
+    for (i, index) in indices.iter().enumerate().skip(1) {
+        while let LlType::Named(name) = ty {
+            ty = ir.types.get(name)?;
+        }
+        ty = match ty {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+                if fields.len() > 1 {
+                    (member, at, len) = (true, 0, 1);
+                }
+                fields.get(const_index(Some(index))? as usize)?
+            }
+            LlType::Array(elem, n) | LlType::Vector(elem, n) => {
+                let n = if matches!(ty, LlType::Vector(_, 3)) { 4 } else { u64::from(*n) };
+                let index = if i + 1 == indices.len() { last } else { u64::from(const_index(Some(index)).unwrap_or(0)) };
+                (at, len) = (at.checked_mul(n)?.checked_add(index)?, len.checked_mul(n)?);
+                elem
+            }
+            _ => return None,
+        };
+    }
+    (member && at >= len).then_some((at, len))
+}
+
+// AIR also spells the word index as (c << 2) + k or (c << 2) | ((k + c) & 3).
+// The low bits alone can cross the member, even when the record number is unknown. Also answers whether the bound is
+// that of the whole index.
+fn member_index(
+    index: &TypedValue, bounds: &HashMap<String, u64>, defs: &HashMap<&str, &TirInst>,
+) -> Option<(u64, bool)> {
+    let LlValue::Local(local) = &index.value else {
+        return Some((u64::try_from(const_index_i64(index)?).ok()?, true));
+    };
+    let mut name = local;
+    for _ in 0..defs.len() {
+        if let Some(&max) = bounds.get(name) {
+            return Some((max, true));
+        }
+        let inst = defs.get(name.as_str())?;
+        match (&inst.opcode, inst.operands.as_slice()) {
+            (TirOpcode::ZExt, [TirOperand::Value { name: src, .. }]) => name = src,
+            (TirOpcode::Add | TirOpcode::Or, [TirOperand::Value { name: a, .. }, TirOperand::Value { name: b, .. }]) => {
+                for (hi, lo) in [(a, b), (b, a)] {
+                    let Some(shift) = defs.get(hi.as_str()) else { continue };
+                    if let (TirOpcode::Shl, [_, TirOperand::Const { value: LlValue::Int(n), .. }]) =
+                        (&shift.opcode, shift.operands.as_slice())
+                    {
+                        return bounds.get(lo).copied().filter(|max| *n < 64 && *max < (1u64 << *n)).map(|max| (max, false));
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The largest value of a lane number that a compiler has proven to be one, beyond what `index_bound` follows.
+fn lane_bound(value: &LlValue, bounds: &HashMap<String, u64>, defs: &HashMap<&str, &TirInst>, depth: u32) -> Option<u64> {
+    let name = match value {
+        LlValue::Local(name) => name,
+        LlValue::Int(n) => return Some(*n),
+        _ => return None,
+    };
+    if let Some(&max) = bounds.get(name) {
+        return Some(max);
+    }
+    let inst = defs.get(name.as_str()).filter(|_| depth < 8)?;
+    let of = |value: &LlValue| lane_bound(value, bounds, defs, depth + 1);
+    let operand = |n: usize| inst.operands.get(n).and_then(TirOperand::as_typed_value);
+    match inst.opcode {
+        TirOpcode::ZExt | TirOpcode::Trunc | TirOpcode::Freeze => {
+            let from = operand(0)?;
+            of(&from.value).or_else(|| (from.ty == LlType::Int(1)).then_some(1))
+        }
+        TirOpcode::SExt | TirOpcode::UDiv => of(&operand(0)?.value),
+        TirOpcode::And => of(&operand(0)?.value).into_iter().chain(of(&operand(1)?.value)).min(),
+        TirOpcode::URem => of(&operand(1)?.value)?.checked_sub(1),
+        TirOpcode::Or | TirOpcode::Xor => Some((of(&operand(0)?.value)? | of(&operand(1)?.value)?).checked_add(1)?.checked_next_power_of_two()? - 1),
+        TirOpcode::Add => of(&operand(0)?.value)?.checked_add(of(&operand(1)?.value)?),
+        TirOpcode::LShr => {
+            let (from, LlValue::Int(shift)) = (operand(0)?, operand(1)?.value) else { return None };
+            let LlType::Int(bits @ 1..=64) = from.ty else { return None };
+            of(&from.value).unwrap_or(u64::MAX >> (64 - bits)).checked_shr(shift.try_into().ok()?)
+        }
+        TirOpcode::Select | TirOpcode::Phi => {
+            // Phis that only pass on each other's values are one choice.
+            let (mut seen, mut at, mut max) = (vec![name.as_str()], 0, 0);
+            while let Some(&choice) = seen.get(at) {
+                at += 1;
+                let inst = defs.get(choice)?;
+                let values: Vec<&LlValue> = if let Some(arms) = inst.select_arms().as_deref() {
+                    vec![&arms.0.value, &arms.1.value]
+                } else {
+                    inst.phi_incoming().as_ref()?.1.iter().map(|(value, _)| value).collect()
+                };
+                for value in values {
+                    match value {
+                        LlValue::Local(name) if !bounds.contains_key(name)
+                            && defs.get(name.as_str()).is_some_and(|inst| matches!(inst.opcode, TirOpcode::Select | TirOpcode::Phi)) =>
+                        {
+                            if !seen.contains(&name.as_str()) {
+                                seen.push(name);
+                            }
+                        }
+                        value => max = of(value)?.max(max),
+                    }
+                }
+            }
+            Some(max)
+        }
+        _ => {
+            let call = inst.call().as_deref()?;
+            let arg = |n: usize| call.args.get(n).and_then(|arg| of(&arg.value));
+            if call.callee.starts_with("air.min.u.") || call.callee.starts_with("llvm.umin.") {
+                arg(0).into_iter().chain(arg(1)).min()
+            } else if call.callee.starts_with("air.clamp.") {
+                arg(2)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// What keeps a value small on the way to a block.
+struct Guards<'a, 'b> {
+    bounds: &'b HashMap<String, u64>,
+    defs: &'b HashMap<&'a str, &'a TirInst>,
+    ends: HashMap<&'a str, &'a TirTerminator>,
+    before: HashMap<&'a str, Vec<&'a str>>,
+    phi_blocks: HashMap<&'a str, &'a str>,
+}
+
+impl<'a, 'b> Guards<'a, 'b> {
+    fn new(f: &'a LlFunction, bounds: &'b HashMap<String, u64>, defs: &'b HashMap<&'a str, &'a TirInst>) -> Self {
+        let mut all = Guards { bounds, defs, ends: HashMap::default(), before: HashMap::default(), phi_blocks: HashMap::default() };
+        for (b, t) in f.blocks.iter().filter_map(|b| Some((b, b.typed.as_deref()?))) {
+            all.ends.insert(&b.name, &t.terminator);
+            for to in t.terminator.successors() {
+                all.before.entry(to).or_default().push(&b.name);
+            }
+            all.phi_blocks.extend(t.insts.iter().filter(|i| i.opcode == TirOpcode::Phi).filter_map(|i| Some((i.result.as_deref()?, b.name.as_str()))));
+        }
+        all
+    }
+
+    /// Whether the value is below `len` in `block`: by its own bound, by a branch before it, or because every value a loop
+    /// gives it is. `next`: on the way from `block` to that one. `phis` are the choices that the answer is asked for: their earlier values are below already.
+    fn below(&self, block: &str, next: Option<&str>, value: &LlValue, len: u64, phis: &mut Vec<(String, u64)>) -> bool {
+        if lane_bound(value, self.bounds, self.defs, 0).is_some_and(|max| max < len) {
+            return true;
+        }
+        let (mut names, mut value, mut last) = (HashSet::default(), value.clone(), None);
+        while let LlValue::Local(name) = value {
+            last = self.defs.get(name.as_str());
+            value = match last {
+                Some(inst) if matches!(inst.opcode, TirOpcode::ZExt | TirOpcode::SExt | TirOpcode::Freeze) => {
+                    inst.operands.first().and_then(TirOperand::as_typed_value).map_or(LlValue::Undef, |from| from.value)
+                }
+                _ => LlValue::Undef,
+            };
+            names.insert(name);
+        }
+        if next.is_some_and(|next| self.branch_below(block, next, &names, len)) {
+            return true;
+        }
+        let mut at = block;
+        for _ in 0..16 {
+            let Some(&[from]) = self.before.get(at).map(Vec::as_slice) else { break };
+            if self.branch_below(from, at, &names, len) {
+                return true;
+            }
+            at = from;
+        }
+        let Some(inst) = last else { return false };
+        match (&inst.opcode, inst.operands.as_slice()) {
+            (TirOpcode::Phi, _) => {
+                let Some((name, (_, arms))) = inst.result.as_ref().zip(inst.phi_incoming().as_ref()) else { return false };
+                if phis.iter().any(|(phi, below)| phi == name && *below == len) {
+                    return true;
+                }
+                if phis.len() == 6 {
+                    return false;
+                }
+                phis.push((name.clone(), len));
+                let to = self.phi_blocks[name.as_str()];
+                let all = arms.iter().all(|(value, from)| self.below(from, Some(to), value, len, phis));
+                phis.pop();
+                all
+            }
+            (TirOpcode::Add, [x, TirOperand::Const { value: LlValue::Int(step), .. }]) if *step < len => {
+                x.as_typed_value().is_some_and(|x| self.below(block, next, &x.value, len - step, phis))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the branch from one block to the next is only taken with one of the names below `len`.
+    fn branch_below(&self, from: &str, to: &str, names: &HashSet<String>, len: u64) -> bool {
+        let Some(TirTerminator::BrCond { cond, t, f }) = self.ends.get(from) else { return false };
+        let Some(cmp) = self.defs.get(cond.as_str()).filter(|cmp| cmp.opcode == TirOpcode::ICmp && t != f) else { return false };
+        let [TirOperand::Value { name, .. }, TirOperand::Const { value: LlValue::Int(end), .. }] = cmp.operands.as_slice() else { return false };
+        let end = match (cmp.cmp_predicate().as_deref(), t == to) {
+            (Some("ult" | "slt"), true) | (Some("uge" | "sge"), false) => Some(*end),
+            (Some("ule" | "sle"), true) | (Some("ugt" | "sgt"), false) => end.checked_add(1),
+            _ => None,
+        };
+        names.contains(name) && end.is_some_and(|end| end <= len)
+    }
+}
+
+/// Where a constant path ends in the arrays or the vector of a member: the element from the start of the member, the
+/// elements of the member, and whether the member may be meant for the record itself.
+fn place_in_member(ir: &LlModule, gep: &LlGep) -> Option<(i64, u32, bool)> {
+    let (mut ty, mut place) = (&gep.source_ty, None::<(i64, u32, bool)>);
+    for index in gep.indices.iter().skip(1) {
+        while let LlType::Named(name) = ty {
+            ty = ir.types.get(name)?;
+        }
+        ty = match ty {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
+                let field = const_index(Some(index))? as usize;
+                if fields.len() > 1 {
+                    place = Some((0, 1, field == 0));
+                }
+                fields.get(field)?
+            }
+            LlType::Array(elem, n) | LlType::Vector(elem, n) => {
+                let lanes = matches!(ty, LlType::Vector(..));
+                if let Some((at, len, first)) = place {
+                    let row = if lanes && *n == 3 { 4 } else { *n };
+                    let len = len.checked_mul(row)?.checked_sub(row - *n)?;
+                    place = Some((at.checked_mul(row.into())?.checked_add(const_index(Some(index))?.into())?, len, first || lanes));
+                }
+                elem
+            }
+            _ => return None,
+        };
+    }
+    place
+}
+
+/// Pointers that a loop moves on from a place in a member: `for (..) p += 3`. Those that leave the member, and those in a
+/// first member whose number of turns is not known.
+fn walking_pointers<'a>(
+    ir: &LlModule, f: &'a LlFunction, bounds: &HashMap<String, u64>, defs: &HashMap<&'a str, &'a TirInst>,
+) -> Vec<(&'a str, &'a LlGep, u64, u32)> {
+    let mut found = Vec::new();
+    for t in f.blocks.iter().filter_map(|b| b.typed.as_deref()) {
+        for phi in t.insts.iter().filter(|inst| inst.opcode == TirOpcode::Phi && matches!(inst.result_ty, Some(LlType::Ptr(0 | 3)))) {
+            let Some((name, (_, arms))) = phi.result.as_deref().zip(phi.phi_incoming().as_ref()) else { continue };
+            let (mut start, mut step, mut next) = (None, None, "");
+            for (value, _) in arms {
+                if let LlValue::Local(value) = value {
+                    next = value;
+                }
+                let gep = match value {
+                    LlValue::Local(value) => defs.get(value.as_str()).and_then(|inst| inst.gep().as_deref()),
+                    LlValue::Gep(gep) => Some(gep.as_ref()),
+                    _ => None,
+                };
+                match gep {
+                    Some(gep) if gep.indices.len() == 1 && gep.base.value == LlValue::Local(name.to_owned()) => step = gep.indices.first().map(|step| (step, next)),
+                    Some(gep) => start = place_in_member(ir, gep).map(|place| (gep, place)).or(start),
+                    None => {}
+                }
+            }
+            let (Some((gep, (at, len, first))), Some((step, next))) = (start, step) else { continue };
+            // The turns are those of a counter in the same block.
+            let last = t.insts.iter().filter(|inst| inst.opcode == TirOpcode::Phi).find_map(|counter| {
+                let last = bounds.get(counter.result.as_deref()?)?;
+                let by = counter.phi_incoming().as_ref()?.1.iter().find_map(|(next, _)| match next {
+                    LlValue::Local(next) => match defs.get(next.as_str())?.operands.as_slice() {
+                        [_, TirOperand::Const { value: LlValue::Int(by), .. }] => Some(*by),
+                        _ => None,
+                    },
+                    _ => None,
+                })?;
+                last.checked_div(by)
+            });
+            // `p += 3; *p = x` goes one step further.
+            let moved = f.carrier_insts().any(|inst| {
+                let mut used = false;
+                inst.visit_uses(|name| used |= name == next);
+                used && inst.result != phi.result && inst.opcode != TirOpcode::ICmp
+            });
+            let last = last.map(|last| last + u64::from(moved));
+            let end = last.zip(const_index_i64(step)).and_then(|(turns, step)| at.checked_add(step.checked_mul(turns.try_into().ok()?)?));
+            match end {
+                Some(end) if (0..i64::from(len)).contains(&end) => {}
+                Some(end) => found.push((name, gep, end.unsigned_abs(), len)),
+                None if first => found.push((name, gep, u64::MAX, len)),
+                None => {}
+            }
+        }
+    }
+    found
+}
+
+// Inspect the original backedge before structured emission splits the latch.
+// `certain`: a mask or a remainder does not count, because the index may never reach its limit.
+pub(in crate::native) fn member_overruns<'a>(
+    ir: &LlModule, f: &'a LlFunction, certain: bool,
+) -> Vec<(&'a str, &'a LlGep, u64, u32)> {
+    let insts = f.blocks.iter().flat_map(|b| b.typed.iter().flat_map(move |t| t.insts.iter().map(move |inst| (b.name.as_str(), inst))));
+    let candidates: Vec<_> = insts.filter_map(|(block, inst)| {
+        let gep = inst.gep().as_deref()?;
+        let row = member_row(ir, gep)?;
+        // `neighbour_member_gep` names the member that a constant step reaches.
+        if const_index(Some(row.index)).is_some() {
+            return None;
+        }
+        Some((block, inst.result.as_deref()?, gep, row))
+    }).collect();
+    if candidates.is_empty() && !f.carrier_insts().any(|inst| inst.opcode == TirOpcode::Phi && matches!(inst.result_ty, Some(LlType::Ptr(0 | 3)))) {
+        return Vec::new();
+    }
+    let defs = f.carrier_insts().filter_map(|inst| Some((inst.result.as_deref()?, inst))).collect();
+    let mut bounds = HashMap::default();
+    for block in f.blocks.iter().filter_map(|b| b.typed.as_deref()) {
+        for inst in &block.insts {
+            let Some(result) = &inst.result else { continue };
+            let max = if inst.opcode == TirOpcode::Phi {
+                loop_index_bound(f, &block.label, inst, &defs)
+            } else if certain && matches!(inst.opcode, TirOpcode::And | TirOpcode::URem) {
+                None
+            } else {
+                // A zext's type ceiling alone says nothing about the values used.
+                index_bound(inst, &bounds, false)
+            };
+            if let Some(max) = max {
+                bounds.insert(result.clone(), max);
+            }
+        }
+    }
+    let guards = Guards::new(f, &bounds, &defs);
+    candidates.iter().filter_map(|(block, name, gep, row)| {
+        let (index, len) = (row.index, u64::from(row.len));
+        let walk = Some((*name, *gep, u64::MAX, row.len));
+        match member_index(index, &bounds, &defs) {
+            Some((max, _)) if max >= len => return Some((*name, *gep, max, row.len)),
+            Some((_, true)) => return None,
+            _ => {}
+        }
+        // A pointer to the first scalar of a record looks like one to an element of its first member. No compiler makes
+        // a pointer to a lane whose number it cannot prove (`v[k]` is an extractelement).
+        if !(row.lanes || row.first) || guards.below(block, None, &index.value, len, &mut Vec::new()) {
+            return None;
+        }
+        // `r.m1[k]` next to it keeps `r.m0[k]` inside the member too.
+        let shared = candidates.iter().any(|(other, .., row)| {
+            other == block && !row.first && !row.lanes && u64::from(row.len) <= len && row.index == index
+        });
+        walk.filter(|_| !shared)
+    }).chain(walking_pointers(ir, f, &bounds, &defs)).collect()
+}
 
 fn ordinary_cfg_shape_key(blocks: &[BodyBlock]) -> String {
     let labels = blocks
@@ -201,31 +694,48 @@ fn bda_forward_address_values(
 }
 
 pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool {
-    callee.starts_with("air.sample_texture")
-        || callee.starts_with("air.sample_depth")
-        || callee.starts_with("air.sample_compare_depth")
-        || callee.starts_with("air.gather_texture")
-        || callee.starts_with("air.gather_depth")
-        || callee.starts_with("air.gather_compare_depth")
-        || callee.starts_with("air.read_texture")
-        || callee.starts_with("air.read_depth")
-        || callee.starts_with("air.write_texture")
-        || callee.starts_with("air.write_imageblock_slice_to_texture")
-        || crate::air_intrinsics::is_texture_atomic(callee)
-        || callee.starts_with("air.get_width_texture")
-        || callee.starts_with("air.get_height_texture")
-        || callee.starts_with("air.get_depth_texture")
-        || callee.starts_with("air.get_array_size_texture")
-        || callee.starts_with("air.get_width_depth")
-        || callee.starts_with("air.get_height_depth")
-        || callee.starts_with("air.get_depth_depth")
-        || callee.starts_with("air.get_num_mip_levels_texture")
-        || callee.starts_with("air.get_num_mip_levels_depth")
-        || crate::air_intrinsics::is_image_sample_count_query(callee)
-        || callee.starts_with("air.calculate_unclamped_lod_texture")
-        || callee.starts_with("air.calculate_clamped_lod_texture")
-        || callee.starts_with("air.is_null_texture")
-        || callee.starts_with("air.fence_texture")
+    crate::air_intrinsics::air_image_intrinsic(callee) && !callee.starts_with("air.get_null_texture")
+}
+
+/// The `ptr addrspace(1)` values that reach a texture operand through `phi` and `select`, in the body as it is
+/// emitted: restructuring the control flow adds phis that the module-wide set of texture pointers does not name.
+fn texture_merge_values(tir: &crate::native::tir::TirFunction, textures: &HashSet<String>) -> HashSet<String> {
+    let mut out = textures.clone();
+    let insts = || tir.blocks.iter().flat_map(|block| &block.insts);
+    for call in insts().filter_map(|inst| inst.call().as_ref()) {
+        if is_air_texture_operation(&call.callee) {
+            for argument in &call.args {
+                if let (LlValue::Local(name), LlType::Ptr(1)) = (&argument.value, &argument.ty) {
+                    out.insert(name.clone());
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for inst in insts() {
+            if !inst.result.as_ref().is_some_and(|result| out.contains(result)) {
+                continue;
+            }
+            // the result type of a phi or select is on its operands
+            let mut sources = Vec::new();
+            if let Some((LlType::Ptr(1), incoming)) = &inst.phi_incoming() {
+                sources.extend(incoming.iter().map(|(value, _)| value.clone()));
+            }
+            if let Some((when_true, when_false)) = inst.select_arms().as_deref() {
+                if matches!(when_true.ty, LlType::Ptr(1)) {
+                    sources.extend([when_true.value.clone(), when_false.value.clone()]);
+                }
+            }
+            for source in sources {
+                if let LlValue::Local(name) = source {
+                    changed |= out.insert(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn sampler_operand_values(function: &LlFunction) -> HashSet<String> {
@@ -366,8 +876,42 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
 }
 
 impl Emitter {
+    pub(super) fn prepare_member_walks(&mut self) -> Result<(), String> {
+        let mut params = Vec::new();
+        for f in &self.ir.functions {
+            for (name, gep, max, len) in member_overruns(&self.ir, f, crate::loose_walks_on()) {
+                let key = match &gep.base.value {
+                    LlValue::Local(base) => (f.name.clone(), base.clone()),
+                    LlValue::Global(base) => (String::new(), base.clone()),
+                    _ => continue,
+                };
+                if self.ir.byte_storage_roots.contains(&key) {
+                    continue;
+                }
+                // Threadgroup arguments have no declaration for byte_locals to flatten.
+                if f.params.iter().any(|(p, ty)| p == &key.1 && *ty == LlType::Ptr(3)) {
+                    params.push(key);
+                    continue;
+                }
+                let max = if max == u64::MAX { "any element".to_string() } else { max.to_string() };
+                return Err(format!(
+                    "native emitter: GEP {name} index can reach {max}, {} {len}", crate::MEMBER_WALK
+                ));
+            }
+        }
+        if !params.is_empty() {
+            let ir = Rc::make_mut(&mut self.ir);
+            ir.raw_buffer_params.extend(params.iter().cloned());
+            ir.byte_addressed_raw_params.extend(params.iter().cloned());
+            ir.byte_storage_roots.extend(params);
+            ir.propagate_raw_buffer_params();
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_function(&mut self, f: &LlFunction) -> Result<(), String> {
         let _plan_cache = crate::native::cfg::PlanCacheScope::enter();
+        let _convergence = crate::native::cfg::ConvergenceScope::enter(&self.convergent_calls);
         self.values.clear();
         self.loop_controls = f.loop_controls.clone();
         self.fast_float_products.clear();
@@ -379,28 +923,39 @@ impl Emitter {
         self.tir_aligns.clear();
         self.tir_gep_source_types.clear();
         self.tir_use_pointees.clear();
+        self.tir_member_pointers.clear();
         self.tir_direct_load_pointers.clear();
+        self.tir_other_uses.clear();
         self.byte_view_pointers.clear();
         self.network_pointees.clear();
         self.null_rooted_pointer_values.clear();
         self.null_rooted_pointer_peers.clear();
         self.gep_provenance.clear();
+        self.table_bytes.clear();
+        self.guessed_provenance.clear();
         self.workgroup_padding_byte_pointers.clear();
         self.selected_pointers.clear();
         self.selected_load_pointers.clear();
         self.selected_access_trees.clear();
+        self.table_elements.clear();
+        self.table_ptrtoints.clear();
+        self.table_arrays = Default::default();
         self.vector_word_roots.clear();
         self.vector_word_pointers.clear();
         self.local_pointer_fields.clear();
+        self.local_slot_reaching = crate::native::tir::TirSlotReaching::default();
         self.unresolved_local_field_loads.clear();
         self.pointer_forward_values.clear();
         self.raw_memcpy_shadows.clear();
+        self.raw_memcpy_shadow_reaching.clear();
+        self.current_tir_inst = (0, 0);
         self.dynamic_pointer_tables.clear();
         self.forward_geps.clear();
         self.forward_pointer_selects.clear();
         self.forward_pointer_select_conditions.clear();
         self.pointer_storage.clear();
         self.pointer_pointees.clear();
+        self.local_array_elements.clear();
         self.local_alloca_pointees = self
             .ir
             .local_alloca_pointees
@@ -432,18 +987,34 @@ impl Emitter {
         self.pointer_phi_incoming_values.clear();
         self.tir_phi_incomings.clear();
         self.phi_edge_instructions.clear();
+        self.at_definition.clear();
+        self.entry_address_instructions.clear();
         self.phi_result_instructions.clear();
+        self.argument_texture_phis.clear();
+        self.tir_inst_sites.clear();
         self.direct_param_values.clear();
         self.direct_param_indices.clear();
         self.param_values.clear();
         self.current_parameter_types.clear();
         self.inline_parameter_substitutions.clear();
         self.raw_offsets.clear();
+        for (func, root) in &self.ir.byte_storage_roots {
+            if func == &f.name && !f.params.iter().any(|(name, _)| name == root) {
+                self.raw_offsets.insert(root.clone(), RawBufferOffset::root(root.clone(), 0));
+            }
+        }
         self.symbolic_buffer_addresses.clear();
+        self.unresolved_ptrtoints.clear();
         self.int_alignments.clear();
+        self.buffer_index_alignments.clear();
+        self.index_bounds.clear();
+        self.zext_values.clear();
         self.unmodeled_pointers.clear();
-        for global in &self.ir.globals.clone() {
+        for global in &self.ir.globals {
             let pointee = self.global_declared_pointee(global)?;
+            if global.addrspace == 3 && self.ir.byte_storage_roots.contains(&(String::new(), global.name.clone())) {
+                self.raw_offsets.insert(global.name.clone(), RawBufferOffset::root(global.name.clone(), 3));
+            }
             self.pointer_pointees.insert(global.name.clone(), pointee);
             self.pointer_storage.insert(
                 global.name.clone(),
@@ -484,6 +1055,7 @@ impl Emitter {
         };
         let mut body_blocks =
             crate::native::tir::prune_literal_branch_dead_blocks(switch_ready_blocks);
+        self.prepare_local_padding(f, &mut body_blocks)?;
         body_blocks = crate::native::tir::prune_unused_geps(body_blocks);
         let buffer_params = f
             .params
@@ -513,7 +1085,10 @@ impl Emitter {
             shared_raw_roots.insert(name.clone(), canonical.clone());
         }
         for name in reinterpret_mix_roots {
-            self.ir.raw_buffer_params.insert((f.name.clone(), name));
+            let key = (f.name.clone(), name);
+            if !self.ir.raw_buffer_params.contains(&key) {
+                Rc::make_mut(&mut self.ir).raw_buffer_params.insert(key);
+            }
         }
         let buffer_pointer_params = f
             .params
@@ -526,7 +1101,10 @@ impl Emitter {
             &buffer_pointer_params,
             &self.ir.types,
         ) {
-            self.ir.raw_buffer_params.insert((f.name.clone(), name));
+            let key = (f.name.clone(), name);
+            if !self.ir.raw_buffer_params.contains(&key) {
+                Rc::make_mut(&mut self.ir).raw_buffer_params.insert(key);
+            }
         }
         self.raw_buffer_params = self
             .ir
@@ -594,6 +1172,7 @@ impl Emitter {
             ],
         ));
         let mut params = Vec::with_capacity(function_param_types.len());
+        let mut parameter_masks = Vec::new();
         for (param_index, ((name, ty), type_id)) in
             f.params.iter().zip(param_types.iter()).enumerate()
         {
@@ -606,6 +1185,19 @@ impl Emitter {
                 vec![],
             ));
             let resolved_ty = self.resolve_type(ty)?;
+            let id = if let Some(bits) = nonstandard_scalar_int_bits(&resolved_ty) {
+                let masked = self.fresh();
+                let mask = self.const_int(bits, u64::MAX)?;
+                parameter_masks.push(Self::inst(
+                    Op::BitwiseAnd,
+                    Some(*type_id),
+                    Some(masked),
+                    vec![Operand::IdRef(id), Operand::IdRef(mask)],
+                ));
+                masked
+            } else {
+                id
+            };
             self.values.insert(name.clone(), (id, resolved_ty.clone()));
             if let LlType::Ptr(addrspace) = resolved_ty {
                 let bda_data_buffer_parameter = self.bda_device_pointers
@@ -637,7 +1229,11 @@ impl Emitter {
                         .function_param_nonnull
                         .contains(&(f.name.clone(), param_index))
                 {
-                    let is_null = self.const_bool(false)?;
+                    let disabled = self
+                        .ir
+                        .metadata_disabled_buffer_params
+                        .contains(&(f.name.clone(), name.clone()));
+                    let is_null = self.const_bool(disabled)?;
                     self.record_pointer_nullness(name.clone(), is_null);
                 }
                 let concrete_workgroup_raw_param = addrspace == 3
@@ -645,7 +1241,12 @@ impl Emitter {
                         .concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                         .is_some();
                 if self.is_raw_buffer_param(name) {
-                    let pointee = if addrspace == 3 {
+                    let pointee = if let Some(bytes) = self.byte_param_type(&f.name, name, addrspace) {
+                        if addrspace == 3 && self.ir.entry_functions.contains(&f.name) {
+                            self.emit_sidecar.flat_raw_buffer_params.insert(param_index as u32);
+                        }
+                        bytes
+                    } else if addrspace == 3 {
                         self.concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                             .unwrap_or_else(raw_workgroup_array_type)
                     } else {
@@ -665,6 +1266,11 @@ impl Emitter {
                     .cloned()
                 {
                     self.pointer_pointees.insert(name.clone(), pointee);
+                }
+                if addrspace == 3 && self.ir.entry_functions.contains(&f.name) {
+                    if let Some(ty) = self.pointer_pointees.get(name).cloned() {
+                        self.reserve_variable_address(id, &ty);
+                    }
                 }
                 if self.is_raw_buffer_param(name) && !concrete_workgroup_raw_param {
                     let mut raw = self
@@ -1079,8 +1685,13 @@ impl Emitter {
                     refunnel_one_deep_shared_arm(&body_blocks, &mut refunnel_counter)
                 {
                     let ordinary_refunnelled = crate::native::cfg::structured_plan(&refunnelled);
-                    let construct_tree_refunnelled = ordinary_refunnelled.is_none();
+                    let construct_tree_refunnelled = ordinary_refunnelled.is_none()
+                        && (!crate::native::cfg::has_convergent_call(&refunnelled)
+                            || crate::plans_large_trees());
                     let plan = ordinary_refunnelled.or_else(|| {
+                        if !construct_tree_refunnelled {
+                            return None;
+                        }
                         crate::native::cfg::structured_plan_construct_tree(&refunnelled)
                     });
                     if let Some(plan) = plan {
@@ -1129,7 +1740,13 @@ impl Emitter {
         let finalized_defuse = ReorderDefUse::from_blocks(&body_blocks)?;
         reorder_forward_local_def_blocks(&mut body_blocks, &finalized_defuse)?;
         crate::native::tir::canonicalize_single_predecessor_phis(&mut body_blocks);
+        if crate::wider_memory_on() && !self.bda_device_pointers {
+            crate::native::tir::forward_selected_slots(
+                &mut body_blocks, &f.params, &self.ir, &self.local_alloca_pointees, &self.slot_params,
+            )?;
+        }
         let tir = crate::native::tir::build_from_blocks(&body_blocks)?;
+        self.note_padding_data_sites(&tir);
         {
             let tir = &tir;
             let mut fast_products = HashMap::default();
@@ -1244,6 +1861,8 @@ impl Emitter {
                 }
             }
             self.tir_use_pointees = tir.use_pointees.clone();
+            self.table_arrays = pointers::constant_table::table_arrays(&tir);
+            self.tir_member_pointers = self.member_pointers(&tir);
             // A pointer is load-only when every use is the address of a load, or the base of a GEP whose result
             // is itself load-only. The incompatible-pointee select reads this set: it lowers a select of two
             // pointers with different element types to a select of the values loaded through each arm, which is
@@ -1277,8 +1896,11 @@ impl Emitter {
                     if let (Some(base), Some(result)) = (&gep_base, &inst.result) {
                         gep_children.entry(base.clone()).or_default().push(result.clone());
                     }
+                    let difference = inst.sub_ptrtoint_global().is_some()
+                        || inst.opcode == "sub" && inst.result_ty == Some(LlType::Int(64))
+                        || inst.opcode == "trunc" && inst.result_ty == Some(LlType::Int(32));
                     inst.visit_uses(|name| {
-                        if load_pointer != Some(name) && gep_base.as_deref() != Some(name) {
+                        if !difference && load_pointer != Some(name) && gep_base.as_deref() != Some(name) {
                             other_pointer_uses.insert(name.to_string());
                         }
                     });
@@ -1304,12 +1926,16 @@ impl Emitter {
                 }
             }
             self.tir_direct_load_pointers = direct_load_pointers;
+            self.tir_other_uses = other_pointer_uses;
             self.byte_view_pointers = tir.byte_view_pointers.clone();
             self.pointer_phi_values = tir.pointer_phi_results.clone();
             self.pointer_phi_incoming_values = tir.pointer_phi_incoming.clone();
             self.forward_geps = tir.forward_geps.clone();
-            for block in &tir.blocks {
-                for inst in &block.insts {
+            for (block_idx, block) in tir.blocks.iter().enumerate() {
+                for (inst_idx, inst) in block.insts.iter().enumerate() {
+                    if let Some(result) = &inst.result {
+                        self.tir_inst_sites.insert(result.clone(), (block_idx, inst_idx));
+                    }
                     if self.bda_device_pointers && inst.opcode == "inttoptr" {
                         if let (Some(result), Some(source)) = (
                             inst.result.as_ref(),
@@ -1393,6 +2019,12 @@ impl Emitter {
                             self.tir_gep_source_types
                                 .insert(result.clone(), src.clone());
                         }
+                        if inst.opcode == TirOpcode::ZExt {
+                            self.zext_values.insert(result.clone());
+                        }
+                        if let Some(max) = index_bound(inst, &self.index_bounds, true) {
+                            self.index_bounds.insert(result.clone(), max);
+                        }
                     }
                 }
             }
@@ -1472,9 +2104,33 @@ impl Emitter {
                     &self.opaque_resource_pointers,
                 ));
         }
+        if Self::stack_slot_puns_device_pointer(&tir) {
+            return Err(
+                "native emitter: cannot load a device address from a local slot that holds a non-device pointer"
+                    .to_string(),
+            );
+        }
         let mut use_counts = HashMap::<String, usize>::default();
+        self.tir_null_only_selects = self.forward_pointer_selects.keys().cloned().collect();
         for inst in tir.blocks.iter().flat_map(|block| &block.insts) {
-            inst.visit_uses(|name| *use_counts.entry(name.to_string()).or_default() += 1);
+            let null_check = matches!(inst.cmp_predicate().as_deref(), Some("eq" | "ne"))
+                && inst.operands.iter().any(|op| {
+                    matches!(op, TirOperand::Const { ty: LlType::Ptr(0), value: LlValue::Zero })
+                });
+            inst.visit_uses(|name| {
+                *use_counts.entry(name.to_string()).or_default() += 1;
+                if !null_check {
+                    self.tir_null_only_selects.remove(name);
+                }
+            });
+        }
+        if !self.tir_null_only_selects.is_empty() {
+            let mut returned = HashSet::default();
+            for block in &tir.blocks {
+                terminator_local_uses(&block.terminator, &mut returned);
+            }
+            self.tir_null_only_selects
+                .retain(|name| use_counts.contains_key(name) && !returned.contains(name));
         }
         self.opaque_resource_payload_loads
             .extend(
@@ -1490,6 +2146,7 @@ impl Emitter {
                     }),
             );
         self.seed_network_storage(&tir, &body_blocks, &f.params);
+        self.pointer_access_alignments = super::pointer_network::access_alignments(&body_blocks);
         for network in
             crate::native::emitter::pointer_network::null_rooted_pointer_networks(&body_blocks)
         {
@@ -1500,6 +2157,23 @@ impl Emitter {
             }
         }
         self.seed_network_pointees(&body_blocks);
+        self.local_slot_reaching = crate::native::tir::analyze_tir_local_pointer_slots(
+            &tir.blocks,
+            &f.params,
+            Some(&self.ir),
+            &self.ir.types,
+            &self.pointer_pointees,
+            &self.local_alloca_pointees,
+            &self.slot_params,
+            crate::local_table_bda_on(),
+        );
+        self.raw_memcpy_shadow_reaching = crate::native::tir::analyze_tir_raw_memcpy_shadows(
+            &tir.blocks,
+            &self.ir.types,
+            &self.pointer_pointees,
+            &self.local_alloca_pointees,
+        );
+        self.argument_texture_names = texture_merge_values(&tir, &self.opaque_resource_pointers);
         for block in &body_blocks {
             let id = self.fresh();
             self.block_labels.insert(block.name.clone(), id);
@@ -1531,9 +2205,15 @@ impl Emitter {
                     .filter_map(|(name, raw)| {
                         let &param_index = self.direct_param_indices.get(name)?;
                         (raw.root == *name
+                            && !self
+                                .ir
+                                .metadata_disabled_buffer_params
+                                .contains(&(f.name.clone(), name.clone()))
                             && raw.const_off == 0
                             && raw.dyn_terms.is_empty()
                             && (self.data_buffer_params.contains(name)
+                                // the chosen-pointer fallback reads every buffer's address
+                                || (crate::all_bda_on() && matches!(raw.addrspace, 1 | 2))
                                 || (reaching_helpers.contains(name)
                                     && (!self.ir.has_kernel_metadata
                                         || self
@@ -1557,11 +2237,42 @@ impl Emitter {
                     self.known_nonnull_bda_bases.insert(address);
                     self.bda_direct_addresses.insert(name, address);
                 }
+                // A disabled argument has no buffer, yet a branch that never runs may still pass it to a helper
+                // that takes an address (MPSNDArray matrix multiply): it is null.
+                for (name, _) in &f.params {
+                    if self
+                        .ir
+                        .metadata_disabled_buffer_params
+                        .contains(&(f.name.clone(), name.clone()))
+                    {
+                        let null = self.const_signed_int(64, 0)?;
+                        self.bda_direct_addresses.insert(name.clone(), null);
+                    }
+                }
             }
             self.block_nonnull_bda_bases.clear();
             let tir_block = &tir.blocks[block_idx];
-            for inst in &tir_block.insts {
+            let mut last_store = None;
+            for (inst_idx, inst) in tir_block.insts.iter().enumerate() {
+                self.current_tir_inst = (block_idx, inst_idx);
                 self.emit_body_inst(inst, &mut instructions)?;
+                if let Some(name) = inst.result.as_ref().filter(|name| {
+                    self.selected_pointers.contains_key(*name) || self.forward_pointer_selects.contains_key(*name)
+                }) {
+                    instructions.push(definition_marker(name));
+                }
+                if !self.pointer_phi_values.is_empty() {
+                    self.record_buffer_index_alignment(inst, last_store);
+                    if inst.opcode != TirOpcode::Load {
+                        last_store = inst.store().as_deref();
+                    }
+                }
+            }
+            if block_idx == 0 && !parameter_masks.is_empty() {
+                let start = instructions.iter()
+                    .take_while(|inst| matches!(inst.class.opcode, Op::Variable | Op::Phi))
+                    .count();
+                instructions.splice(start..start, parameter_masks.drain(..));
             }
             self.coalesce_block_null_bda_loads(&mut instructions)?;
             let phi_count = instructions
@@ -1581,6 +2292,9 @@ impl Emitter {
             });
         }
         self.attach_phi_edge_instructions(&mut blocks)?;
+        self.place_at_definition(&mut blocks)?;
+        self.finish_argument_texture_phis(&mut blocks)?;
+        self.check_guessed_provenance()?;
         let inline_parameter_substitutions = self
             .inline_parameter_substitutions
             .iter()
@@ -1634,6 +2348,39 @@ impl Emitter {
         }
         self.current_block = None;
 
+        // Buffer subtraction and round trips consume provenance, leaving the integer unused.
+        if !self.unresolved_ptrtoints.is_empty() {
+            // a texture's heap slot is used by the pass that makes the load, not by an instruction yet
+            let slots = self.emit_sidecar.device_handle_heap_loads.iter().map(|load| load.slot).collect();
+            let live = crate::native::constfold::live_ids(
+                blocks.iter().flat_map(|block| &block.instructions), slots,
+            );
+            for (name, (id, _)) in &self.unresolved_ptrtoints {
+                if live.contains(id) {
+                    return Err(format!(
+                        "native emitter: ptrtoint {name} has no known address or byte offset"
+                    ));
+                }
+            }
+        }
+        if !self.symbolic_buffer_addresses.is_empty() {
+            for (phi_name, incoming) in &self.tir_phi_incomings {
+                if !matches!(
+                    self.tir_result_types
+                        .get(phi_name)
+                        .and_then(|ty| self.resolve_type(ty).ok()),
+                    Some(LlType::Ptr(_))
+                ) && incoming
+                    .iter()
+                    .any(|(value, _)| self.symbolic_buffer_address_for_value(value).is_some())
+                {
+                    return Err(format!(
+                        "native emitter: phi ({phi_name}) cannot merge a symbolic buffer address placeholder without a device address"
+                    ));
+                }
+            }
+        }
+
         if crate::env_vars::ptr_network_why() {
             self.report_pointer_networks(&f.name, &body_blocks);
         }
@@ -1671,8 +2418,12 @@ impl Emitter {
             let Some(address) = raw.device_addr_base else {
                 continue;
             };
+            // Only an unstepped pointer can be replaced by its base in a late insert.
+            if raw.unmodelable || raw.const_off != 0 || !raw.dyn_terms.is_empty() {
+                continue;
+            }
             if let Some((pointer, LlType::Ptr(_))) = self.values.get(name) {
-                self.bda_pointer_addresses.insert(*pointer, address);
+                self.bda_pointer_addresses.entry(*pointer).or_insert(address);
             }
         }
         self.opaque_resource_ids.extend(
@@ -1861,6 +2612,51 @@ impl Emitter {
                 self.used_device_address = true;
                 instruction_index += 2;
             }
+        }
+        Ok(())
+    }
+
+    /// Where code that builds `name` belongs: at its definition when another instruction asks for it.
+    pub(in crate::native) fn built_at_definition(&self, name: &str) -> bool {
+        self.tir_inst_sites
+            .get(name)
+            .is_some_and(|site| *site != self.current_tir_inst)
+    }
+
+    fn place_at_definition(&mut self, blocks: &mut [Block]) -> Result<(), String> {
+        for block in blocks.iter_mut() {
+            let mut at = 0;
+            while at < block.instructions.len() {
+                let inst = &block.instructions[at];
+                let marker = match (inst.class.opcode, inst.operands.first()) {
+                    (Op::Nop, Some(Operand::LiteralString(name))) => Some(name.clone()),
+                    _ => None,
+                };
+                let Some(name) = marker else {
+                    at += 1;
+                    continue;
+                };
+                let code = self.at_definition.remove(&name).unwrap_or_default();
+                let len = code.len();
+                block.instructions.splice(at..=at, code);
+                at += len;
+            }
+        }
+        // Parameter addresses depend on nothing, so they lead the entry block.
+        if let Some(entry) = blocks.first_mut() {
+            let start = entry
+                .instructions
+                .iter()
+                .take_while(|inst| matches!(inst.class.opcode, Op::Variable | Op::Phi))
+                .count();
+            entry
+                .instructions
+                .splice(start..start, self.entry_address_instructions.drain(..));
+        }
+        if let Some(name) = self.at_definition.keys().next() {
+            return Err(format!(
+                "native emitter: pointer {name} is used where its definition cannot reach"
+            ));
         }
         Ok(())
     }
@@ -2434,8 +3230,21 @@ impl Emitter {
             .collect()
     }
 
-    pub(super) fn global_declared_pointee(&mut self, global: &LlGlobal) -> Result<LlType, String> {
+    pub(super) fn byte_storage_type(&self, ty: &LlType) -> Result<LlType, String> {
+        let (size, align) = self.raw_type_size_align(ty)?;
+        let len = u32::try_from(round_up_u64(size, align))
+            .map_err(|_| "native emitter: byte allocation too large")?;
+        if len == 0 || self.ir.type_contains_pointer(ty) {
+            return Err(format!("native emitter: unsupported byte allocation {ty:?}"));
+        }
+        Ok(LlType::Array(Box::new(LlType::Int(8)), len))
+    }
+
+    pub(super) fn global_declared_pointee(&self, global: &LlGlobal) -> Result<LlType, String> {
         let ty = self.resolve_type(&global.ty)?;
+        if global.addrspace == 3 && self.ir.byte_storage_roots.contains(&(String::new(), global.name.clone())) {
+            return self.byte_storage_type(&ty);
+        }
         if global.addrspace == 3
             && ty == LlType::Float
             && self.int_atomic_reinterpret_globals.contains(&global.name)
@@ -2455,13 +3264,13 @@ impl Emitter {
         Ok(ty)
     }
 
-    pub(super) fn scan_byte_view_reinterpret_globals(&mut self) -> Result<HashSet<String>, String> {
-        let globals = self.ir.globals.clone();
-        let functions = self.ir.functions.clone();
+    pub(super) fn scan_byte_view_reinterpret_globals(&self) -> Result<HashSet<String>, String> {
+        let globals = &self.ir.globals;
+        let functions = &self.ir.functions;
         let mut reinterpreted = HashSet::default();
         let declared: HashMap<&str, &LlType> =
             globals.iter().map(|g| (g.name.as_str(), &g.ty)).collect();
-        for function in &functions {
+        for function in functions {
             for block in &function.blocks {
                 let Some(carrier) = &block.typed else {
                     continue;
@@ -2486,16 +3295,16 @@ impl Emitter {
     }
 
     pub(super) fn scan_flat_scalar_reinterpret_globals(
-        &mut self,
+        &self,
     ) -> Result<HashMap<String, LlType>, String> {
-        let globals = self.ir.globals.clone();
-        let functions = self.ir.functions.clone();
+        let globals = &self.ir.globals;
+        let functions = &self.ir.functions;
         let mut reinterpreted = HashMap::default();
         let declared: HashMap<&str, &LlType> =
             globals.iter().map(|g| (g.name.as_str(), &g.ty)).collect();
         let functions_by_name: HashMap<&str, &LlFunction> =
             functions.iter().map(|f| (f.name.as_str(), f)).collect();
-        for function in &functions {
+        for function in functions {
             for block in &function.blocks {
                 let Some(carrier) = &block.typed else {
                     continue;
@@ -2672,6 +3481,7 @@ impl Emitter {
                 Operand::LiteralString(global.name.trim_start_matches('@').to_string()),
             ],
         ));
+        self.reserve_variable_address(id, &global.ty);
         self.global_values
             .insert(global.name.clone(), (id, LlType::Ptr(global.addrspace)));
         self.pointer_pointees.insert(global.name.clone(), ty);
@@ -2783,7 +3593,7 @@ impl Emitter {
                 }
                 Ok(LlValue::Array(elems))
             }
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 let mut elems = Vec::with_capacity(fields.len());
                 for field in fields {
                     let field = self.resolve_type(&field)?;
@@ -2912,6 +3722,19 @@ impl Emitter {
         reaching
     }
 
+    pub(super) fn byte_param_type(&self, func: &str, name: &str, space: u32) -> Option<LlType> {
+        if !self.ir.byte_storage_roots.contains(&(func.to_string(), name.to_string())) {
+            return None;
+        }
+        let byte = Box::new(LlType::Int(8));
+        Some(if space == 3 {
+            // Preserve the default 2048-word workgroup allocation.
+            LlType::Array(byte, 8192)
+        } else {
+            LlType::Struct(vec![LlType::Array(byte, 0)])
+        })
+    }
+
     pub(super) fn param_type_id(
         &mut self,
         func: &str,
@@ -2945,6 +3768,13 @@ impl Emitter {
                     && !self.ir.entry_functions.contains(func)
                 {
                     return self.type_id(&LlType::Int(64));
+                }
+                if let Some(bytes) = self.byte_param_type(func, name, *addrspace) {
+                    if *addrspace != 3 {
+                        self.require_extension("SPV_KHR_8bit_storage");
+                        self.require_capability(Capability::StorageBuffer8BitAccess);
+                    }
+                    return self.ptr_type_id(llvm_pointer_storage(*addrspace)?, &bytes);
                 }
                 if *addrspace == 3 {
                     if let Some(pointee) =
@@ -3549,6 +4379,110 @@ mod tests {
     }
 
     #[test]
+    fn bda_insertvalue_keeps_stepped_address_in_payload_and_map() {
+        let ll = r#"
+%struct.T = type { ptr addrspace(1), ptr addrspace(1) }
+@shared = internal addrspace(3) global i32 undef, align 4
+define void @k(ptr addrspace(2) %arg, ptr addrspace(1) %out, i32 %i) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %arg, align 8
+  %q0 = getelementptr i8, ptr addrspace(1) %p, i64 16
+  %s = insertvalue { ptr addrspace(1), i32 } undef, ptr addrspace(1) %q0, 0
+  %sn = insertvalue { ptr addrspace(1), i32 } undef, ptr addrspace(1) null, 0
+  %su = insertvalue { ptr addrspace(1), i32 } undef, ptr addrspace(1) undef, 0
+  %sg = insertvalue { ptr addrspace(3), i32 } undef, ptr addrspace(3) @shared, 0
+  %q = extractvalue { ptr addrspace(1), i32 } %s, 0
+  %v = load float, ptr addrspace(1) %q, align 4
+  store float %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+"#;
+        let mut ir = LlModule::parse(ll).unwrap();
+        let module = Rc::make_mut(&mut ir);
+        let f = &module.functions[0];
+        for (name, ty) in &f.params {
+            if matches!(ty, LlType::Ptr(_)) {
+                module.raw_buffer_params.insert((f.name.clone(), name.clone()));
+            }
+        }
+        let e = Emitter::new(ir)
+            .with_bda_device_pointers()
+            .emit_inner()
+            .map_err(|failure| failure.error)
+            .unwrap();
+        let pointer = e.values["%q0"].0;
+        let base = e.raw_offsets["%q0"].device_addr_base.unwrap();
+        let late_addr = *e.bda_pointer_addresses.get(&pointer).unwrap();
+        assert_ne!(late_addr, base);
+        assert!(e.module.all_inst_iter().any(|i| {
+            i.result_id == Some(late_addr) && i.class.opcode == Op::IAdd
+        }));
+        let s_id = e.values["%s"].0;
+        let insert = e.module.all_inst_iter()
+            .find(|i| i.result_id == Some(s_id) && i.class.opcode == Op::CompositeInsert)
+            .unwrap();
+        let address = e.bda_aggregate_addresses["%s"][&vec![0]];
+        assert_eq!(insert.operands[0], Operand::IdRef(address));
+        assert!(e.module.all_inst_iter().any(|i| {
+            i.result_id == Some(address) && i.class.opcode == Op::IAdd
+        }));
+    }
+
+    #[test]
+    fn bda_insertvalue_refuses_unknown_device_pointer_and_converts_selected_psb() {
+        let bad = r#"
+%struct.T = type { ptr addrspace(1), ptr addrspace(1) }
+define void @k(ptr addrspace(2) %arg, ptr addrspace(1) %out, i32 %i) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %arg, align 8
+  %s = insertvalue { ptr addrspace(1), i32 } undef, ptr addrspace(1) getelementptr (i8, ptr addrspace(1) null, i64 16), 0
+  store i32 %i, ptr addrspace(1) %out, align 4
+  ret void
+}
+"#;
+        let mut ir = LlModule::parse(bad).unwrap();
+        let module = Rc::make_mut(&mut ir);
+        for (name, ty) in &module.functions[0].params {
+            if matches!(ty, LlType::Ptr(_)) {
+                module.raw_buffer_params.insert((module.functions[0].name.clone(), name.clone()));
+            }
+        }
+        assert!(Emitter::new(ir).with_bda_device_pointers().emit_inner().is_err());
+
+        let selected = r#"
+%struct.T = type { ptr addrspace(1), ptr addrspace(1) }
+define void @k(ptr addrspace(2) %arg, ptr addrspace(1) %out, i32 %i) {
+  %p = load ptr addrspace(1), ptr addrspace(2) %arg, align 8
+  %qa = getelementptr %struct.T, ptr addrspace(2) %arg, i64 0, i32 1
+  %q = load ptr addrspace(1), ptr addrspace(2) %qa, align 8
+  %p1 = getelementptr float, ptr addrspace(1) %p, i64 4
+  %q1 = getelementptr float, ptr addrspace(1) %q, i64 8
+  %c = icmp ugt i32 %i, 1
+  %sel = select i1 %c, ptr addrspace(1) %p1, ptr addrspace(1) %q1
+  %s = insertvalue { ptr addrspace(1), i32 } undef, ptr addrspace(1) %sel, 0
+  %r = extractvalue { ptr addrspace(1), i32 } %s, 0
+  %v = load float, ptr addrspace(1) %r, align 4
+  store float %v, ptr addrspace(1) %out, align 4
+  ret void
+}
+"#;
+        let mut ir = LlModule::parse(selected).unwrap();
+        let module = Rc::make_mut(&mut ir);
+        for (name, ty) in &module.functions[0].params {
+            if matches!(ty, LlType::Ptr(_)) {
+                module.raw_buffer_params.insert((module.functions[0].name.clone(), name.clone()));
+            }
+        }
+        let e = Emitter::new(ir)
+            .with_bda_device_pointers()
+            .emit_inner()
+            .map_err(|failure| failure.error)
+            .unwrap();
+        let address = e.bda_aggregate_addresses["%s"][&vec![0]];
+        assert!(e.module.all_inst_iter().any(|i| {
+            i.result_id == Some(address) && i.class.opcode == Op::ConvertPtrToU
+        }));
+    }
+
+    #[test]
     fn bda_forward_addresses_cross_grounded_pointer_state_cycles() {
         let lines = [
             "%slot = phi ptr addrspace(1) [ undef, %pre ], [ %next, %continue ]",
@@ -3750,4 +4684,9 @@ mod tests {
         assert!(debug_names.is_empty());
         assert!(annotations.is_empty());
     }
+}
+
+/// Stands for `Emitter::at_definition[name]` until the function body is complete.
+fn definition_marker(name: &str) -> Instruction {
+    Instruction::new(Op::Nop, None, None, vec![Operand::LiteralString(name.to_string())])
 }

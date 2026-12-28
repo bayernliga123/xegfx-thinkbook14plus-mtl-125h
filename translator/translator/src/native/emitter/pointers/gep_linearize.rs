@@ -13,7 +13,9 @@ impl Emitter {
         let Some(flat) =
             self.linearize_gep_indices_in_scalar_units(source_ty, indices, pointee, instructions)?
         else {
-            return Ok(None);
+            return Err(format!(
+                "native emitter: cannot express {source_ty:?} GEP path in whole {pointee:?} slots"
+            ));
         };
         let flat_id = self.value_id(&flat.value, &flat.ty)?;
         let result = self.fresh();
@@ -148,11 +150,12 @@ impl Emitter {
                 if stride_bytes % scalar_size != 0 {
                     return Ok(None);
                 }
-                let stride_units = (stride_bytes / scalar_size) as u32;
+                let stride_units = u32::try_from(stride_bytes / scalar_size)
+                    .map_err(|_| "native emitter: scalar GEP stride exceeds u32")?;
                 self.scale_gep_index(idx, stride_units, "sel.flat0", instructions)?
             } else {
                 match &cur {
-                    LlType::Struct(fields) => {
+                    LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                         let Some(member_i) = const_index(Some(idx)) else {
                             return Ok(None);
                         };
@@ -167,7 +170,9 @@ impl Emitter {
                                 Ok(sa) => sa,
                                 Err(_) => return Ok(None),
                             };
-                            let align = falign.max(1);
+                            let (fsz, align) = crate::layout::struct_field_layout(
+                                (fsz, falign.max(1)), matches!(cur, LlType::PackedStruct(_)),
+                            );
                             offset = offset.div_ceil(align) * align;
                             if fi as u32 == member_i {
                                 member_ty = Some(field);
@@ -200,7 +205,8 @@ impl Emitter {
                         if stride_bytes % scalar_size != 0 {
                             return Ok(None);
                         }
-                        let stride_units = (stride_bytes / scalar_size) as u32;
+                        let stride_units = u32::try_from(stride_bytes / scalar_size)
+                            .map_err(|_| "native emitter: scalar GEP stride exceeds u32")?;
                         let scaled =
                             self.scale_gep_index(idx, stride_units, "sel.flati", instructions)?;
                         cur = elem;

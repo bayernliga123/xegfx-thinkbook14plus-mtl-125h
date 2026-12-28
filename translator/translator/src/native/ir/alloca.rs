@@ -13,16 +13,24 @@ impl LlModule {
                 .map(|name| (name.clone(), name.clone()))
                 .collect();
             let mut alias_roots: HashMap<String, String> = roots.clone();
+            let mut geps: HashMap<&str, &LlGep> = HashMap::default();
+            let mut dynamic = HashSet::default();
             let mut sources: HashMap<String, HashSet<LlType>> = HashMap::default();
             let mut changed = true;
             while changed {
                 changed = false;
                 for inst in f.carrier_insts() {
                     if let Some((res, base)) = inst.identity_ptr_bitcast() {
+                        if let Some(gep) = geps.get(base).copied() {
+                            changed |= geps.insert(res, gep).is_none();
+                        }
                         if let Some(root) = roots.get(base).cloned() {
                             if roots.insert(res.to_string(), root).is_none() {
                                 changed = true;
                             }
+                        }
+                        if dynamic.contains(base) && dynamic.insert(res.to_string()) {
+                            changed = true;
                         }
                         if let Some(root) = alias_roots.get(base).cloned() {
                             if alias_roots.insert(res.to_string(), root).is_none() {
@@ -42,6 +50,12 @@ impl LlModule {
                         let Some(root) = roots.get(base).cloned() else {
                             continue;
                         };
+                        geps.insert(res.as_str(), gep.as_ref());
+                        if (dynamic.contains(base) || gep.indices.iter().any(|i| typed_value_u64(i).is_none()))
+                            && dynamic.insert(res.clone())
+                        {
+                            changed = true;
+                        }
                         sources
                             .entry(root.clone())
                             .or_default()
@@ -119,6 +133,40 @@ impl LlModule {
                 let Some(call) = inst.call().as_deref() else {
                     continue;
                 };
+                if call.callee.starts_with("llvm.memcpy.p0.p1.")
+                    || call.callee.starts_with("llvm.memcpy.p0.p0.")
+                    || call.callee.starts_with("llvm.memcpy.p1.p0.")
+                    || call.callee.starts_with("llvm.memset.p0.")
+                {
+                    let [dst, src, length, volatile] = call.args.as_slice() else { continue };
+                    let Some(len) = typed_value_u64(length) else { continue };
+                    if len == 0 || !matches!(volatile.value, LlValue::Bool(false)) { continue }
+                    let from_device = src.ty == LlType::Ptr(1);
+                    for ptr in [dst, src] {
+                        let (LlType::Ptr(0), LlValue::Local(name)) = (&ptr.ty, &ptr.value) else { continue };
+                        let Some(root) = roots.get(name) else { continue };
+                        let ty = &allocas[root];
+                        let LlType::Array(elem, _) = self.resolve_known_type(ty) else { continue };
+                        let Some((size, align)) = self.native_memcpy_type_size_align(&elem) else { continue };
+                        let stride = round_up_u64(size, align);
+                        // Byte storage preserves both neighbours of a cut copy or fill.
+                        let needs_bytes = match elem.as_ref() {
+                            LlType::Array(..) | LlType::Struct(_) | LlType::PackedStruct(_) => {
+                                if !from_device { continue }
+                                true
+                            }
+                            LlType::Vector(scalar, lanes) if from_device => self.native_memcpy_type_size_align(scalar)
+                                .is_some_and(|(width, _)| width * u64::from(*lanes) != stride),
+                            _ => false,
+                        };
+                        if stride != 0 && (needs_bytes || (from_device && dynamic.contains(name))
+                            || !len.is_multiple_of(stride)) && !self.type_contains_pointer(ty)
+                        {
+                            self.byte_storage_roots.insert((f.name.clone(), root.clone()));
+                        }
+                    }
+                    continue;
+                }
                 let Some(callee) = self.functions.iter().find(|g| g.name == call.callee) else {
                     continue;
                 };
@@ -245,7 +293,7 @@ impl LlModule {
         if self.type_contains_pointer(&original) || self.type_contains_pointer(&candidate) {
             return false;
         }
-        if matches!(&original, LlType::Struct(fields) if fields.as_slice() == std::slice::from_ref(&candidate)) {
+        if matches!(&original, LlType::Struct(fields) | LlType::PackedStruct(fields) if fields.as_slice() == std::slice::from_ref(&candidate)) {
             return false;
         }
         let Some((original_size, _)) = self.native_memcpy_type_size_align(&original) else {
@@ -261,7 +309,7 @@ impl LlModule {
         match self.resolve_known_type(ty) {
             LlType::Int(8) => true,
             LlType::Array(elem, len) => len > 0 && self.is_pure_byte_image(&elem),
-            LlType::Struct(fields) => {
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => {
                 !fields.is_empty() && fields.iter().all(|f| self.is_pure_byte_image(f))
             }
             _ => false,
@@ -283,7 +331,7 @@ impl LlModule {
             LlType::Array(elem, len) => {
                 LlType::Array(Box::new(self.resolve_known_type(elem)), *len)
             }
-            LlType::Struct(fields) => LlType::Struct(
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => ty.with_struct_fields(
                 fields
                     .iter()
                     .map(|field| self.resolve_known_type(field))

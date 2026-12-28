@@ -31,6 +31,9 @@
 //!     same `T` and the same base for every store;
 //!   * that base, after no-op bitcasts, is a function argument or a global, so it dominates every load.
 
+mod merges;
+pub(crate) use merges::offset_pointer_merges;
+
 const LIFETIME: [&str; 2] = ["call void @llvm.lifetime.start.p0(", "call void @llvm.lifetime.end.p0("];
 
 /// `%name` as an operand, so `%7` does not match `%70`.
@@ -100,28 +103,9 @@ fn table_alloca(rhs: &str) -> Option<(String, String)> {
     (rest.is_empty() || rest.starts_with(',')).then_some((n.to_string(), k.to_string()))
 }
 
-fn analyse(lines: &[&str], span: (usize, usize), alloca: usize, count: &str, space: &str) -> Option<Table> {
+fn table_accesses(lines: &[&str], span: (usize, usize), alloca: usize, count: &str, ptr_ty: &str) -> Option<Table> {
     let (name, _) = def(lines[alloca])?;
-    let ptr_ty = format!("ptr addrspace({space})");
     let table_ty = format!("[{count} x {ptr_ty}]");
-    let defs: std::collections::HashMap<&str, (usize, &str)> =
-        (span.0 + 1..span.1).filter_map(|i| def(lines[i]).map(|(n, r)| (n, (i, r)))).collect();
-    let roots: Vec<String> = params(lines[span.0]);
-    let root_of = |v: &str| -> Option<String> {
-        let mut v = v.to_string();
-        for _ in 0..8 {
-            if v.starts_with('@') || roots.iter().any(|r| *r == v) {
-                return Some(v);
-            }
-            let (_, rhs) = defs.get(v.as_str())?;
-            let src = rhs.strip_prefix(&format!("bitcast {ptr_ty} "))?;
-            let (src, to) = src.split_once(" to ")?;
-            (to.trim() == ptr_ty).then_some(())?;
-            v = src.trim().to_string();
-        }
-        None
-    };
-
     let mut slots = vec![(alloca, name.to_string())];
     let mut views: Vec<usize> = Vec::new();
     for i in span.0 + 1..span.1 {
@@ -154,8 +138,6 @@ fn analyse(lines: &[&str], span: (usize, usize), alloca: usize, count: &str, spa
 
     let mut stores = Vec::new();
     let mut loads = Vec::new();
-    let mut base: Option<String> = None;
-    let mut elem: Option<String> = None;
     for (si, slot) in &slots {
         for i in span.0 + 1..span.1 {
             if i == *si || !uses_value(lines[i], slot) {
@@ -172,26 +154,7 @@ fn analyse(lines: &[&str], span: (usize, usize), alloca: usize, count: &str, spa
                 let (value, rest) = rest.split_once(", ptr ")?;
                 (rest.split(',').next()?.trim() == slot).then_some(())?;
                 (!uses_value(value, slot)).then_some(())?;
-                let (b, e, idx) = if let Some(r) = root_of(value.trim()) {
-                    (r, None, "0".to_string())
-                } else {
-                    let (_, rhs) = defs.get(value.trim())?;
-                    let g = rhs.strip_prefix("getelementptr inbounds ")?;
-                    let (ty, rest) = g.split_once(&format!(", {ptr_ty} "))?;
-                    let (p, idx) = rest.split_once(", i64 ")?;
-                    (!idx.contains(',')).then_some(())?;
-                    (ty.trim() != "" && !ty.contains(&ptr_ty)).then_some(())?;
-                    (root_of(p.trim())?, Some(ty.trim().to_string()), idx.trim().to_string())
-                };
-                if base.get_or_insert_with(|| b.clone()) != &b {
-                    return None;
-                }
-                if let Some(e) = e {
-                    if elem.get_or_insert_with(|| e.clone()) != &e {
-                        return None;
-                    }
-                }
-                stores.push((i, idx));
+                stores.push((i, value.trim().to_string()));
                 continue;
             }
             let (d, rhs) = def(lines[i])?;
@@ -206,13 +169,64 @@ fn analyse(lines: &[&str], span: (usize, usize), alloca: usize, count: &str, spa
     Some(Table {
         alloca,
         count: count.to_string(),
-        space: space.to_string(),
+        space: String::new(),
         slots,
         stores,
         loads,
-        base: base?,
-        elem: elem.unwrap_or_else(|| "i8".to_string()),
+        base: String::new(),
+        elem: String::new(),
     })
+}
+
+fn analyse(lines: &[&str], span: (usize, usize), alloca: usize, count: &str, space: &str) -> Option<Table> {
+    let ptr_ty = format!("ptr addrspace({space})");
+    let mut table = table_accesses(lines, span, alloca, count, &ptr_ty)?;
+    let defs: std::collections::HashMap<&str, (usize, &str)> =
+        (span.0 + 1..span.1).filter_map(|i| def(lines[i]).map(|(n, r)| (n, (i, r)))).collect();
+    let roots: Vec<String> = params(lines[span.0]);
+    let root_of = |v: &str| -> Option<String> {
+        let mut v = v.to_string();
+        for _ in 0..8 {
+            if v.starts_with('@') || roots.iter().any(|r| *r == v) {
+                return Some(v);
+            }
+            let (_, rhs) = defs.get(v.as_str())?;
+            let src = rhs.strip_prefix(&format!("bitcast {ptr_ty} "))?;
+            let (src, to) = src.split_once(" to ")?;
+            (to.trim() == ptr_ty).then_some(())?;
+            v = src.trim().to_string();
+        }
+        None
+    };
+
+    let mut base: Option<String> = None;
+    let mut elem: Option<String> = None;
+    for (_, value) in &mut table.stores {
+        let (b, e, idx) = if let Some(r) = root_of(value.trim()) {
+            (r, None, "0".to_string())
+        } else {
+            let (_, rhs) = defs.get(value.trim())?;
+            let g = rhs.strip_prefix("getelementptr inbounds ")?;
+            let (ty, rest) = g.split_once(&format!(", {ptr_ty} "))?;
+            let (p, idx) = rest.split_once(", i64 ")?;
+            (!idx.contains(',')).then_some(())?;
+            (ty.trim() != "" && !ty.contains(&ptr_ty)).then_some(())?;
+            (root_of(p.trim())?, Some(ty.trim().to_string()), idx.trim().to_string())
+        };
+        if base.get_or_insert_with(|| b.clone()) != &b {
+            return None;
+        }
+        if let Some(e) = e {
+            if elem.get_or_insert_with(|| e.clone()) != &e {
+                return None;
+            }
+        }
+        *value = idx;
+    }
+    table.space = space.to_string();
+    table.base = base?;
+    table.elem = elem.unwrap_or_else(|| "i8".to_string());
+    Some(table)
 }
 
 fn rewrite(ll: &str) -> Option<String> {
@@ -290,13 +304,6 @@ pub(crate) fn offset_pointer_tables(ll: &str) -> std::borrow::Cow<'_, str> {
     match rewrite(ll) {
         Some(out) => std::borrow::Cow::Owned(out),
         None => std::borrow::Cow::Borrowed(ll),
-    }
-}
-
-pub(crate) fn offset_pointer_tables_owned(ll: String) -> String {
-    match rewrite(&ll) {
-        Some(out) => out,
-        None => ll,
     }
 }
 

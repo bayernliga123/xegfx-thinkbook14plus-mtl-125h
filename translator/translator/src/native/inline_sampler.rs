@@ -190,6 +190,7 @@ mod tests {
     fn an_inline_sampler_word_becomes_a_global_and_a_metadata_entry() {
         let ll = legacy_module(&inline_constant(GAME_WORD));
         let lowered = lower_inline_sampler_constants(&ll);
+        assert_eq!(super::super::lower_air_text_owned(ll.clone()), lowered.as_ref());
         let lowered = lowered.as_ref();
         assert!(!lowered.contains("inttoptr"), "{lowered}");
         assert!(

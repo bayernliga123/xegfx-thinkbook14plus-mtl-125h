@@ -54,6 +54,31 @@ mod tests {
     }
 
     #[test]
+    fn constant_index_past_u32_bytes_has_no_offset() {
+        let mut module = Module::new();
+        let int = |id, width| {
+            let operands = vec![Operand::LiteralBit32(width), Operand::LiteralBit32(0)];
+            Instruction::new(Op::TypeInt, None, Some(id), operands)
+        };
+        let ty = |op, id, operands| Instruction::new(op, None, Some(id), operands);
+        let index = Operand::LiteralBit32(0x4000_0000);
+        module.types_global_values = vec![
+            int(1, 32),
+            ty(Op::TypeRuntimeArray, 2, vec![Operand::IdRef(1)]),
+            ty(Op::TypeVector, 3, vec![Operand::IdRef(1), Operand::LiteralBit32(4)]),
+            Instruction::new(Op::Constant, Some(1), Some(4), vec![index]),
+        ];
+        let types = defs_from_module(&module);
+        let ctx = Ctx::new(module);
+        for root in [2, 3] {
+            assert_eq!(
+                access_path_byte_offset_and_leaf_type(&ctx, &types, root, &[4]),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn runtime_array_word_index_respects_source_vector_alignment() {
         let mut module = Module::new();
         module.header = Some(ModuleHeader::new(20));
@@ -303,264 +328,6 @@ mod tests {
         assert_eq!(decay.class.opcode, Op::InBoundsAccessChain);
         assert_eq!(decay.operands[0], Operand::IdRef(8));
         assert_eq!(decay.operands.len(), 2);
-    }
-
-    #[test]
-    fn flattened_workgroup_struct_store_rewrites_to_leaf_indices() {
-        let mut module = Module::new();
-        module.header = Some(ModuleHeader::new(100));
-        module.types_global_values = vec![
-            Instruction::new(Op::TypeVoid, None, Some(1), vec![]),
-            Instruction::new(
-                Op::TypeInt,
-                None,
-                Some(2),
-                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(3),
-                vec![Operand::LiteralBit32(0)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(4),
-                vec![Operand::LiteralBit32(1)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(5),
-                vec![Operand::LiteralBit32(512)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(11),
-                vec![Operand::LiteralBit32(4)],
-            ),
-            Instruction::new(
-                Op::TypeStruct,
-                None,
-                Some(6),
-                vec![
-                    Operand::IdRef(2),
-                    Operand::IdRef(2),
-                    Operand::IdRef(2),
-                    Operand::IdRef(2),
-                ],
-            ),
-            Instruction::new(
-                Op::TypeArray,
-                None,
-                Some(7),
-                vec![Operand::IdRef(6), Operand::IdRef(5)],
-            ),
-            Instruction::new(
-                Op::TypePointer,
-                None,
-                Some(8),
-                vec![
-                    Operand::StorageClass(StorageClass::Workgroup),
-                    Operand::IdRef(7),
-                ],
-            ),
-            Instruction::new(
-                Op::Variable,
-                Some(8),
-                Some(9),
-                vec![Operand::StorageClass(StorageClass::Workgroup)],
-            ),
-            Instruction::new(
-                Op::TypePointer,
-                None,
-                Some(10),
-                vec![
-                    Operand::StorageClass(StorageClass::Workgroup),
-                    Operand::IdRef(6),
-                ],
-            ),
-        ];
-        module.functions.push(one_block_function(vec![
-            Instruction::new(
-                Op::IAdd,
-                Some(2),
-                Some(20),
-                vec![Operand::IdRef(3), Operand::IdRef(4)],
-            ),
-            Instruction::new(
-                Op::IMul,
-                Some(2),
-                Some(21),
-                vec![Operand::IdRef(20), Operand::IdRef(11)],
-            ),
-            Instruction::new(
-                Op::IAdd,
-                Some(2),
-                Some(22),
-                vec![Operand::IdRef(21), Operand::IdRef(4)],
-            ),
-            Instruction::new(
-                Op::InBoundsAccessChain,
-                Some(10),
-                Some(23),
-                vec![Operand::IdRef(9), Operand::IdRef(22)],
-            ),
-            Instruction::new(
-                Op::Store,
-                None,
-                None,
-                vec![Operand::IdRef(23), Operand::IdRef(20)],
-            ),
-        ]));
-
-        let defs = defs_from_module(&module);
-        let mut ctx = Ctx::new(module);
-        rewrite_flattened_workgroup_leaf_accesses(&mut ctx, 0, &[9], &defs);
-
-        let instructions = &ctx.module.functions[0].blocks[0].instructions;
-        let access = instructions
-            .iter()
-            .find(|inst| inst.result_id == Some(23))
-            .expect("access chain");
-        assert_eq!(access.operands.len(), 3);
-        assert_eq!(access.operands[0], Operand::IdRef(9));
-        assert_eq!(access.operands[1], Operand::IdRef(20));
-        let Operand::IdRef(member) = access.operands[2] else {
-            panic!("struct member should be constant id");
-        };
-        assert_eq!(const_u32(&defs, member), Some(1));
-        assert_eq!(
-            pointer_pointee_including_new(&ctx, &defs, access.result_type.unwrap()),
-            Some(2)
-        );
-        assert!(!instructions
-            .iter()
-            .any(|inst| inst.class.opcode == Op::UMod));
-    }
-
-    #[test]
-    fn flattened_workgroup_array_atomic_rewrites_to_leaf_indices() {
-        let mut module = Module::new();
-        module.header = Some(ModuleHeader::new(100));
-        module.types_global_values = vec![
-            Instruction::new(Op::TypeVoid, None, Some(1), vec![]),
-            Instruction::new(
-                Op::TypeInt,
-                None,
-                Some(2),
-                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(3),
-                vec![Operand::LiteralBit32(0)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(4),
-                vec![Operand::LiteralBit32(1)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(5),
-                vec![Operand::LiteralBit32(2048)],
-            ),
-            Instruction::new(
-                Op::Constant,
-                Some(2),
-                Some(6),
-                vec![Operand::LiteralBit32(512)],
-            ),
-            Instruction::new(
-                Op::TypeArray,
-                None,
-                Some(7),
-                vec![Operand::IdRef(2), Operand::IdRef(5)],
-            ),
-            Instruction::new(
-                Op::TypeArray,
-                None,
-                Some(8),
-                vec![Operand::IdRef(7), Operand::IdRef(6)],
-            ),
-            Instruction::new(
-                Op::TypePointer,
-                None,
-                Some(9),
-                vec![
-                    Operand::StorageClass(StorageClass::Workgroup),
-                    Operand::IdRef(8),
-                ],
-            ),
-            Instruction::new(
-                Op::Variable,
-                Some(9),
-                Some(10),
-                vec![Operand::StorageClass(StorageClass::Workgroup)],
-            ),
-            Instruction::new(
-                Op::TypePointer,
-                None,
-                Some(11),
-                vec![
-                    Operand::StorageClass(StorageClass::Workgroup),
-                    Operand::IdRef(7),
-                ],
-            ),
-        ];
-        module.functions.push(one_block_function(vec![
-            Instruction::new(
-                Op::IAdd,
-                Some(2),
-                Some(20),
-                vec![Operand::IdRef(3), Operand::IdRef(4)],
-            ),
-            Instruction::new(
-                Op::InBoundsAccessChain,
-                Some(11),
-                Some(21),
-                vec![Operand::IdRef(10), Operand::IdRef(20)],
-            ),
-            Instruction::new(
-                Op::AtomicAnd,
-                Some(2),
-                Some(22),
-                vec![
-                    Operand::IdRef(21),
-                    Operand::IdScope(4),
-                    Operand::IdMemorySemantics(3),
-                    Operand::IdRef(20),
-                ],
-            ),
-        ]));
-
-        let defs = defs_from_module(&module);
-        let mut ctx = Ctx::new(module);
-        rewrite_flattened_workgroup_leaf_accesses(&mut ctx, 0, &[10], &defs);
-
-        let instructions = &ctx.module.functions[0].blocks[0].instructions;
-        let access = instructions
-            .iter()
-            .find(|inst| inst.result_id == Some(21))
-            .expect("access chain");
-        assert_eq!(access.operands.len(), 3);
-        assert_eq!(access.operands[0], Operand::IdRef(10));
-        assert_eq!(
-            pointer_pointee_including_new(&ctx, &defs, access.result_type.unwrap()),
-            Some(2)
-        );
-        assert!(instructions
-            .iter()
-            .any(|inst| inst.class.opcode == Op::UDiv));
-        assert!(instructions
-            .iter()
-            .any(|inst| inst.class.opcode == Op::UMod));
     }
 
     #[test]
@@ -1820,6 +1587,16 @@ mod tests {
     }
 
     #[test]
+    fn a_scalar_chain_retyped_to_a_smaller_element_strides_by_its_own_size() {
+        // one lane stands for the scalar itself
+        assert_eq!(vector_chain_stride_factor(1, 16, 8), Some(2));
+        assert_eq!(vector_chain_stride_factor(1, 32, 8), Some(4));
+        assert_eq!(vector_chain_stride_factor(1, 64, 8), Some(8));
+        assert_eq!(vector_chain_stride_factor(1, 64, 32), Some(2));
+        assert_eq!(vector_chain_stride_factor(1, 8, 8), None);
+    }
+
+    #[test]
     fn an_unnarrowed_vector_chain_is_not_rescaled() {
         assert_eq!(vector_chain_stride_factor(4, 32, 128), None);
     }
@@ -1868,7 +1645,7 @@ mod tests {
                 Some(6),
                 vec![
                     Operand::StorageClass(StorageClass::UniformConstant),
-                    Operand::IdRef(4),
+                    Operand::IdRef(if lanes == 1 { 9 } else { 4 }),
                 ],
             ),
             Instruction::new(

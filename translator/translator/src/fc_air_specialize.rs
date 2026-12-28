@@ -130,9 +130,10 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
             "AIR function-constant specialization did not replace index(es) {missing:?}"
         ));
     }
-    Ok(Cow::Owned(
-        crate::meta::specialize_function_constant_metadata(&output),
-    ))
+    if output.contains("!\"air.function_constant\"") {
+        output = crate::meta::specialize_function_constant_metadata(&output);
+    }
+    Ok(Cow::Owned(output))
 }
 
 fn llvm_typed_literal(

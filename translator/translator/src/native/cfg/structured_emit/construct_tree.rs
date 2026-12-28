@@ -1,7 +1,7 @@
 use super::{
-    analyze, block_successors, collect_value_locals, conditional_branch_targets, passthrough,
-    route_passthrough, substitute_cross_slot_value, synthetic_block, BlockRole, BodyBlock,
-    StructuredPlan, ValueSlot, CROSS_ARM_EDGE_MAX_BLOCKS,
+    analyze, block_successors, collect_value_locals, conditional_branch_targets,
+    has_convergent_call, passthrough, route_passthrough, substitute_cross_slot_value,
+    synthetic_block, BlockRole, BodyBlock, StructuredPlan, ValueSlot, CROSS_ARM_EDGE_MAX_BLOCKS,
 };
 use crate::fxhash::{HashMap, HashSet};
 
@@ -65,6 +65,9 @@ pub(in crate::native) fn renest_whole_cfg_dispatch(
 ) -> Result<StructuredPlan, String> {
     if blocks.is_empty() {
         return Err("construct-tree:whole-cfg-empty".to_string());
+    }
+    if has_convergent_call(blocks) {
+        return Err("construct-tree:whole-cfg-divides-convergent-call".to_string());
     }
     if blocks.len() > CROSS_ARM_EDGE_MAX_BLOCKS {
         return Err(format!(
@@ -1045,6 +1048,45 @@ mod tests {
             })
         }));
         assert!(super::super::structured_plan_construct_tree(&out).is_some());
+    }
+
+    #[test]
+    fn r1_renester_computes_buffer_pointers_again_in_the_header() {
+        let nodes = deep_single_owner_nodes();
+        let blocks = vec![
+            bb("%entry", &["br label %def"]),
+            bb(
+                "%def",
+                &[
+                    "%index = add i64 %argument, 1",
+                    "%row = getelementptr [4 x i8], ptr addrspace(1) %buffer, i64 %index",
+                    "%same = bitcast ptr addrspace(1) %row to ptr addrspace(1)",
+                    "%byte = getelementptr i8, ptr addrspace(1) %same, i64 %index",
+                    "br label %use",
+                ],
+            ),
+            bb("%use", &["%v = load i8, ptr addrspace(1) %byte, align 1", "ret void"]),
+        ];
+        let edges = vec![
+            OriginalEdge { from: 0, to: 1 },
+            OriginalEdge { from: 1, to: 2 },
+        ];
+        let plan = plan_construct_tree(&nodes, &linear_claims(), &edges).unwrap();
+        let out = renest::materialize_construct_tree_roles(&blocks, &plan).unwrap();
+        let insts = |name: &str| {
+            let block = out.iter().find(|block| block.name == name).unwrap();
+            block.typed.as_ref().unwrap().insts.clone()
+        };
+        let header = insts("%metal2vulkan.ct.header");
+        assert!(!header.iter().any(|inst| inst.is_phi() && inst.result_ty == Some(LlType::Ptr(1))));
+        let made: Vec<_> = header.iter().filter(|inst| inst.result_ty == Some(LlType::Ptr(1))).collect();
+        assert_eq!(made.len(), 3, "the row, its alias and the byte, in this order");
+        let mut uses = Vec::new();
+        made[2].visit_uses(|name| uses.push(name.to_string()));
+        assert_eq!(uses, ["%metal2vulkan.ct.ptr.1", "%metal2vulkan.ct.vslot.0"]);
+        let mut uses = Vec::new();
+        insts("%use")[0].visit_uses(|name| uses.push(name.to_string()));
+        assert_eq!(uses, ["%metal2vulkan.ct.ptr.2"]);
     }
 
     #[test]

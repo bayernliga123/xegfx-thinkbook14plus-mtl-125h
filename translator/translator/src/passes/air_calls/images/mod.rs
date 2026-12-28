@@ -8,6 +8,8 @@ mod sample_depth;
 pub(in crate::passes) use sample_depth::*;
 mod write_read;
 pub(in crate::passes) use write_read::*;
+mod levels;
+pub(in crate::passes) use levels::*;
 mod atomic;
 pub(in crate::passes) use atomic::*;
 mod fetch_coord;
@@ -198,7 +200,7 @@ pub(in crate::passes) fn image_value_is_multisampled(ctx: &Ctx, image: Word) -> 
         || value_result_type(ctx, image).is_some_and(|ty| image_type_is_multisampled(ctx, ty))
 }
 
-fn image_type_is_multisampled(ctx: &Ctx, image_ty: Word) -> bool {
+pub(in crate::passes) fn image_type_is_multisampled(ctx: &Ctx, image_ty: Word) -> bool {
     type_def_of(ctx, image_ty).is_some_and(|def| {
         def.class.opcode == Op::TypeImage
             && matches!(def.operands.get(4), Some(Operand::LiteralBit32(1)))
@@ -267,25 +269,5 @@ mod coord_tests {
         assert_eq!(last.result_type, Some(vf3), "arrayed 2D coord is v3float");
         assert_eq!(last.result_id, Some(combined));
         assert_eq!(last.operands.len(), 3);
-    }
-
-    #[test]
-    fn build_gather_coord_2d_matches_sample_coord_shape() {
-        let (mut ctx_s, coord_s, layer_s, mut out_s) = ctx_with_coord(2);
-        let args = [0u32, 0, 0, layer_s];
-        let sample =
-            build_sample_coord(&mut ctx_s, Dim::Dim2D, true, coord_s, &args, &mut out_s).unwrap();
-        let sample_last = out_s.last().unwrap().clone();
-
-        let (mut ctx_g, coord_g, layer_g, mut out_g) = ctx_with_coord(2);
-        let gather =
-            build_gather_coord_2d(&mut ctx_g, true, coord_g, Some(layer_g), &mut out_g).unwrap();
-        let gather_last = out_g.last().unwrap();
-
-        assert_eq!(sample_last.class.opcode, gather_last.class.opcode);
-        assert_eq!(sample_last.result_type, gather_last.result_type);
-        assert_eq!(sample_last.operands.len(), gather_last.operands.len());
-        assert_eq!(out_s.len(), out_g.len());
-        let _ = (sample, gather);
     }
 }

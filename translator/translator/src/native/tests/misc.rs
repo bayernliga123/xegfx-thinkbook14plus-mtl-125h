@@ -1010,6 +1010,59 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 }
 
 #[test]
+fn byte_steps_in_a_record_with_pointers_name_its_members() {
+    let program = |step: &str, ty: &str, len: u32| {
+        format!(
+            "target triple = \"spirv-unknown-vulkan1.2\"\n%Pair = type {{ i8, [3 x i16] }}\n\
+             %Rec = type {{ ptr addrspace(1), ptr addrspace(1), i32, [2 x i32], %Pair, <4 x float>, half }}\n\
+             define void @main() {{\nentry:\n  %r = alloca %Rec, align 16\n  %tail = getelementptr inbounds %Rec, ptr %r, i64 0, i32 2\n\
+             %m = {step}\n  call void @llvm.memset.p0.i64(ptr %tail, i8 0, i64 64, i1 false)\n  %v = load {ty}, ptr %m\n\
+             store {ty} %v, ptr %m\n  call void @llvm.memset.p0.i64(ptr %m, i8 0, i64 {len}, i1 false)\n  ret void\n}}\n\
+             declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+        )
+    };
+    for (at, path, ty, len) in [
+        (16, "i32 2", "i32", 64),
+        (20, "i32 3, i32 0", "i32", 8),
+        (24, "i32 3, i32 1", "i32", 4),
+        (28, "i32 4, i32 0", "i8", 1),
+        (32, "i32 4, i32 1, i32 1", "i16", 4),
+        (48, "i32 5, i32 0", "float", 16),
+        (56, "i32 5, i32 2", "float", 4),
+        (64, "i32 6", "half", 2),
+    ] {
+        let bytes = emit_vulkan_spirv(&program(&format!("getelementptr inbounds i8, ptr %r, i64 {at}"), ty, len));
+        let named = emit_vulkan_spirv(&program(&format!("getelementptr inbounds %Rec, ptr %r, i64 0, {path}"), ty, len));
+        let (bytes, named) = (bytes.expect("byte step"), named.expect("member step"));
+        assert_eq!(memory_accesses(&bytes), memory_accesses(&named), "byte {at}");
+    }
+}
+
+/// Loads and stores in order, each with the constant path of its pointer: the numbers of types and constants may differ.
+fn memory_accesses(spirv: &[u8]) -> Vec<String> {
+    let asm = disassemble(spirv).unwrap();
+    let mut texts = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for line in asm.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let text = |id: &str| texts.get(id).cloned().unwrap_or_default();
+        match words.as_slice() {
+            [id, "=", "OpConstant", _, value] => drop(texts.insert(id.to_string(), value.to_string())),
+            [id, "=", "OpVariable", ..] => drop(texts.insert(id.to_string(), "variable".to_string())),
+            [id, "=", "OpInBoundsAccessChain", _, path @ ..] => {
+                let path = path.iter().map(|part| text(part)).collect::<Vec<_>>().join(" ");
+                texts.insert(id.to_string(), path);
+            }
+            [_, "=", "OpLoad", _, ptr] => out.push(format!("load {}", text(ptr))),
+            ["OpStore", ptr, _] => out.push(format!("store {}", text(ptr))),
+            _ => {}
+        }
+    }
+    assert!(out.iter().any(|access| access.starts_with("load variable ")), "{asm}");
+    out
+}
+
+#[test]
 fn native_partial_zero_memset_of_struct_clears_complete_prefix_fields() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -1050,30 +1103,23 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 }
 
 #[test]
-fn native_command_encoder_helpers_are_refused_rather_than_dropped() {
+fn unknown_command_encoder_helpers_are_refused_rather_than_dropped() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define void @main() {
 entry:
-  tail call void @air.set_object_buffer_render_command.p1i8(ptr addrspace(1) null, i32 0, ptr addrspace(1) null, i32 2)
-  tail call void @air.draw_primitives_render_command(ptr addrspace(1) null, i32 0, i32 1, i32 2, i32 3, i32 4, i32 5)
+  tail call void @air.set_something_new_render_command.p1i8(ptr addrspace(1) null, i32 0, ptr addrspace(1) null, i32 2)
   ret void
 }
 
-declare void @air.set_object_buffer_render_command.p1i8(ptr addrspace(1), i32, ptr addrspace(1), i32)
-declare void @air.draw_primitives_render_command(ptr addrspace(1), i32, i32, i32, i32, i32, i32)
+declare void @air.set_something_new_render_command.p1i8(ptr addrspace(1), i32, ptr addrspace(1), i32)
 "#;
     let module = load_bytes(emit_vulkan_spirv(ll).expect("native emit")).expect("load native spv");
     let error = passes::transform(module, Stage::Kernel, None, None, None, Some("main"))
-        .expect_err("an indirect-command-buffer encoder has no Vulkan lowering");
+        .expect_err("icb_encode.rs does not know this call");
     assert!(
-        error.contains("air.set_object_buffer_render_command")
-            || error.contains("air.draw_primitives_render_command"),
+        error.contains("air.set_something_new_render_command"),
         "the refusal must name the family it could not lower: {error}"
-    );
-    assert!(
-        error.contains("no Vulkan equivalent"),
-        "the refusal must say the family is recognised, not unknown: {error}"
     );
 }
 

@@ -3,32 +3,63 @@
 //! The cache lives only while a `ParseScope` is held on this thread (`crate::with_parse_cache`, entered once per translation
 //! by the C entry points); outside one it is off, and dropping the outermost scope empties it, so no module outlives the
 //! translation that parsed it. An entry keeps its whole key, the text included, so a lookup can never return a module parsed
-//! from other input. At most `MAX_ENTRIES` modules are kept, the oldest replaced first.
-use super::LlModule;
+//! from other input. Keep refusals and successful parses until the outer scope ends, including across splices.
+use super::{LlModule, Rc};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 
-/// The texts one translation parses more than once: the module as written, its lowered form and the raw tiers' form.
-const MAX_ENTRIES: usize = 4;
+pub(crate) enum Text<'a> {
+    Borrowed(&'a str),
+    Shared(Rc<String>),
+}
+
+impl std::ops::Deref for Text<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Borrowed(text) => text,
+            Self::Shared(text) => text,
+        }
+    }
+}
+
+impl AsRef<str> for Text<'_> {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
+    a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
+}
 
 struct Entry {
-    ll: String,
+    ll: Rc<String>,
     primitive_phi_metadata: bool,
     kern: Option<String>,
     entry_name: Option<String>,
-    module: LlModule,
+    module: Result<Rc<LlModule>, String>,
 }
 
 #[derive(Default)]
 struct Cache {
     depth: usize,
     entries: Vec<Entry>,
-    /// `text_pass` results: (pass, input, output or `None` for an unchanged input).
-    texts: Vec<(&'static str, String, Option<String>)>,
+    texts: Vec<(&'static str, Rc<String>, Rc<String>)>,
 }
 
-/// Text passes kept per translation: each pass sees one or two distinct inputs (the primary and the raw tiers' text).
-const MAX_TEXTS: usize = 6;
+impl Cache {
+    // Compare only against live owners. A caller can recycle a String allocation between attempts.
+    fn key(&self, ll: &str) -> Rc<String> {
+        self.texts.iter().rev().flat_map(|(_, input, output)| [output, input])
+            .chain(self.entries.iter().map(|e| &e.ll))
+            .find(|text| same_text(text, ll))
+            .cloned()
+            .unwrap_or_else(|| Rc::new(ll.to_owned()))
+    }
+}
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
@@ -54,15 +85,12 @@ impl Drop for ParseScope {
             let mut cache = cache.borrow_mut();
             cache.depth -= 1;
             if cache.depth == 0 {
-                cache.entries.clear();
-                cache.texts.clear();
+                *cache = Cache::default();
+                crate::STAGE_META.with(|cache| cache.borrow_mut().clear());
+                crate::REFUSED.with(|refused| refused.borrow_mut().clear());
             }
         });
     }
-}
-
-pub(super) fn active() -> bool {
-    is_active()
 }
 
 /// Whether a translation's caches are on (a `ParseScope` is held on this thread).
@@ -70,12 +98,17 @@ pub(crate) fn is_active() -> bool {
     CACHE.with(|cache| cache.borrow().depth > 0)
 }
 
+/// The text as the caches own it, or a copy.
+pub(crate) fn kept_text(ll: &str) -> Rc<String> {
+    CACHE.with(|cache| cache.borrow().key(ll))
+}
+
 pub(super) fn get(
     ll: &str,
     primitive_phi_metadata: bool,
     kern: Option<&str>,
     entry_name: Option<&str>,
-) -> Option<LlModule> {
+) -> Option<Result<Rc<LlModule>, String>> {
     CACHE.with(|cache| {
         cache
             .borrow()
@@ -85,7 +118,7 @@ pub(super) fn get(
                 e.primitive_phi_metadata == primitive_phi_metadata
                     && e.kern.as_deref() == kern
                     && e.entry_name.as_deref() == entry_name
-                    && e.ll == ll
+                    && same_text(&e.ll, ll)
             })
             .map(|e| e.module.clone())
     })
@@ -96,18 +129,16 @@ pub(super) fn put(
     primitive_phi_metadata: bool,
     kern: Option<String>,
     entry_name: Option<&str>,
-    module: &LlModule,
+    module: &Result<Rc<LlModule>, String>,
 ) {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.depth == 0 {
             return;
         }
-        if cache.entries.len() == MAX_ENTRIES {
-            cache.entries.remove(0);
-        }
+        let ll = cache.key(ll);
         cache.entries.push(Entry {
-            ll: ll.to_owned(),
+            ll,
             primitive_phi_metadata,
             kern,
             entry_name: entry_name.map(str::to_owned),
@@ -116,38 +147,48 @@ pub(super) fn put(
     });
 }
 
-/// The result of the pure text pass `pass` on `input` (`run`, whose `None` means the text is unchanged), computed once per
-/// translation while a `ParseScope` is held and recomputed otherwise. Keyed by the pass name and the whole input.
-pub(crate) fn text_pass(
+/// `text_pass` for a rewrite of the retry chains, which say None for a text they do not change. Several chains ask for
+/// the same rewrite of the same text.
+pub(crate) fn rewrite_pass(
     pass: &'static str,
     input: &str,
     run: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
+    let out = text_pass(pass, input, |ll| run(ll).filter(|out| out != ll).map_or(Cow::Borrowed(ll), Cow::Owned));
+    (!same_text(&out, input)).then(|| out.to_string())
+}
+
+/// A borrowed result denotes the unchanged input. Keep the output allocation for subsequent tiers.
+pub(crate) fn text_pass<'a>(
+    pass: &'static str,
+    input: &'a str,
+    run: impl FnOnce(&'a str) -> Cow<'a, str>,
+) -> Text<'a> {
     if !is_active() {
-        return run(input);
+        return match run(input) {
+            Cow::Borrowed(text) => Text::Borrowed(text),
+            Cow::Owned(out) => Text::Shared(Rc::new(out)),
+        };
     }
     let hit = CACHE.with(|cache| {
-        cache
-            .borrow()
-            .texts
-            .iter()
-            .find(|(p, i, _)| *p == pass && i == input)
-            .map(|(_, _, out)| out.clone())
+        cache.borrow().texts.iter()
+            .find(|(p, key, _)| *p == pass && same_text(key, input))
+            .map(|(_, _, out)| Rc::clone(out))
     });
     if let Some(out) = hit {
-        return out;
+        return Text::Shared(out);
     }
-    let out = run(input);
+    let result = run(input);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.depth > 0 {
-            if cache.texts.len() == MAX_TEXTS {
-                cache.texts.remove(0);
-            }
-            cache.texts.push((pass, input.to_owned(), out.clone()));
-        }
-    });
-    out
+        let key = cache.key(input);
+        let out = match result {
+            Cow::Borrowed(_) => Rc::clone(&key),
+            Cow::Owned(out) => Rc::new(out),
+        };
+        cache.texts.push((pass, key, Rc::clone(&out)));
+        Text::Shared(out)
+    })
 }
 
 #[cfg(test)]
@@ -162,7 +203,16 @@ mod tests {
         let _scope = ParseScope::enter();
         let a = LlModule::parse(A).unwrap();
         let again = LlModule::parse(A).unwrap();
-        assert_eq!(format!("{a:?}"), format!("{again:?}"));
+        assert!(Rc::ptr_eq(&a, &again));
+        let mut read_only = Rc::clone(&a);
+        read_only.inline_simple_static_initializers();
+        read_only.fold_static_initializer_constants();
+        read_only.prune_unreachable_function_bodies();
+        read_only.inline_ordinary_leaf_helpers();
+        assert!(Rc::ptr_eq(&a, &read_only));
+        let mut changed = again;
+        Rc::make_mut(&mut changed).functions.clear();
+        assert_eq!(LlModule::parse(A).unwrap().functions.len(), 1);
         let b = LlModule::parse(B).unwrap();
         assert_ne!(format!("{a:?}"), format!("{b:?}"), "a different text must not be served the cached module");
         assert_eq!(format!("{b:?}"), format!("{:?}", LlModule::parse_inner_uncached(
@@ -172,6 +222,31 @@ mod tests {
                 crate::meta::entry_name(B, "kernel").as_deref()
             )
             .unwrap()));
+    }
+
+    #[test]
+    fn retries_share_live_text_but_never_a_reused_address() {
+        let _scope = ParseScope::enter();
+        let text = text_pass("lower", "input", |_| Cow::Owned(A.to_owned()));
+        let a = LlModule::parse(&text).unwrap();
+        CACHE.with(|c| assert!(std::ptr::eq(c.borrow().entries[0].ll.as_str(), text.as_ref())));
+        let mut reused = A.to_owned();
+        {
+            let _nested = ParseScope::enter();
+            for i in 0..6 {
+                LlModule::parse(&format!("{A}; {i}")).unwrap();
+            }
+        }
+        assert!(Rc::ptr_eq(&a, &LlModule::parse(&reused).unwrap()));
+        reused.replace_range(13..14, "j");
+        assert_eq!(reused, B);
+        assert!(!Rc::ptr_eq(&a, &LlModule::parse(&reused).unwrap()));
+        let bad = "define void @k() {";
+        let error = LlModule::parse(bad).unwrap_err();
+        assert_eq!(get(bad, false, None, None).unwrap().unwrap_err(), error);
+        assert!(get(bad, true, None, None).is_none());
+        assert!(get(bad, false, Some("kernel"), None).is_none());
+        assert!(get(bad, false, None, Some("k")).is_none());
     }
 
     #[test]
@@ -186,8 +261,8 @@ mod tests {
         }
         assert!(CACHE.with(|c| c.borrow().entries.is_empty()), "the scope's end empties the cache");
         assert_eq!(
-            text_pass("t", "x", |_| Some("y".into())),
-            Some("y".into()),
+            text_pass("t", "x", |_| Cow::Owned("y".into())).as_ref(),
+            "y",
             "outside a scope a text pass runs"
         );
     }
@@ -197,13 +272,15 @@ mod tests {
         let _scope = ParseScope::enter();
         let mut runs = 0;
         for _ in 0..3 {
-            text_pass("t", "x", |_| {
+            text_pass("t", "x", |input| {
                 runs += 1;
-                None
+                Cow::Borrowed(input)
             });
         }
         assert_eq!(runs, 1, "the same input ran {runs} times");
-        let out = text_pass("t", "z", |input| Some(format!("{input}!")));
-        assert_eq!(out.as_deref(), Some("z!"), "another input is run, not served");
+        let out = text_pass("t", "z", |input| Cow::Owned(format!("{input}!")));
+        assert_eq!(out.as_ref(), "z!", "another input is run, not served");
+        let same = text_pass("t", "z", |_| panic!("repeated pass"));
+        assert!(std::ptr::eq(out.as_ref(), same.as_ref()));
     }
 }

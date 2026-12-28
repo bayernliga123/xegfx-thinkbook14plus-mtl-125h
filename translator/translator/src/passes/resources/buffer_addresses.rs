@@ -86,6 +86,40 @@ pub(in crate::passes) fn ensure_address_table(
     ctx.address_table = Some(t);
     Ok(t)
 }
+
+/// The upper half of a texture table entry is reserved for stage metadata.
+pub(in crate::passes) fn load_table_high(
+    ctx: &mut Ctx, cell: Word, marker: &str, out: &mut Vec<Instruction>,
+) -> Result<Word, String> {
+    if !address_table_usable(ctx) {
+        return Err(format!("{marker} requires the driver address table"));
+    }
+    let (table, ptr_ty, wide) = ensure_address_table(ctx)?;
+    if !ctx.module.debug_module_processed.iter().any(|i|
+        matches!(i.operands.first(), Some(Operand::LiteralString(s)) if s == marker))
+    {
+        ctx.module.debug_module_processed.push(Instruction::new(
+            Op::ModuleProcessed, None, None, vec![Operand::LiteralString(marker.into())],
+        ));
+    }
+    let uint = ctx.ty_uint();
+    let mut path = vec![Operand::IdRef(table), Operand::IdRef(ctx.const_uint(0)), Operand::IdRef(cell)];
+    if wide.is_none() {
+        path.push(Operand::IdRef(ctx.const_uint(1)));
+    }
+    let ptr = ctx.module.fresh_id();
+    let value = ctx.module.fresh_id();
+    out.push(Instruction::new(Op::AccessChain, Some(ptr_ty), Some(ptr), path));
+    out.push(Instruction::new(Op::Load, Some(wide.unwrap_or(uint)), Some(value), vec![Operand::IdRef(ptr)]));
+    let Some(wide_ty) = wide else { return Ok(value) };
+    let high = ctx.module.fresh_id();
+    let word = ctx.module.fresh_id();
+    out.push(Instruction::new(Op::ShiftRightLogical, Some(wide_ty), Some(high),
+        vec![Operand::IdRef(value), Operand::IdRef(ctx.const_uint(32))]));
+    out.push(Instruction::new(Op::UConvert, Some(uint), Some(word), vec![Operand::IdRef(high)]));
+    Ok(word)
+}
+
 fn declare_uvec2_address_table(ctx: &mut Ctx) -> Result<(Word, Word, Option<Word>), String> {
     let vec_ty = ctx.ty_vec_uint(2);
     let uint_ty = ctx.ty_uint();
@@ -173,12 +207,12 @@ impl BufferAddressRoles<'_> {
         }
         if let Some(vert) = self.vert {
             return match vert.role_of(param_index) {
-                Some(VertRole::Buffer(location)) => Some(*location),
+                Some(VertRole::Buffer(location) | VertRole::AccelerationStructureShadow(location)) => Some(*location),
                 _ => None,
             };
         }
         match self.frag?.role_of(param_index) {
-            Some(FragRole::Buffer(location)) => Some(*location),
+            Some(FragRole::Buffer(location) | FragRole::AccelerationStructureShadow(location)) => Some(*location),
             _ => None,
         }
     }

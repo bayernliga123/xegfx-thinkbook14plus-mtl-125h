@@ -306,6 +306,7 @@ pub(in crate::passes) fn is_image_size_query(name: &str) -> bool {
         || name.starts_with("air.get_height_texture")
         || name.starts_with("air.get_depth_texture")
         || name.starts_with("air.get_array_size_texture")
+        || name.starts_with("air.get_array_size_depth")
         || name.starts_with("air.get_width_depth")
         || name.starts_with("air.get_height_depth")
         || name.starts_with("air.get_depth_depth")
@@ -888,18 +889,43 @@ pub(in crate::passes) fn lower_fast_ldexp(
         }
         _ => return Err(format!("{name} exponent is not a 16/32-bit integer shaped like the mantissa")),
     };
+    // Mesa multiplies by a half power of two, which is 0 or infinity long before the result is:
+    // precise ldexp of a half is taken in float.
+    let wide = if name.starts_with("air.ldexp.") && !ctx.emit_sidecar.fast_callees.contains(name) {
+        float_equivalent(ctx, rty)
+    } else {
+        rty
+    };
+    let (mut mantissa, mut value) = (args[0], res);
+    if wide != rty {
+        (mantissa, value) = (ctx.module.fresh_id(), ctx.module.fresh_id());
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(wide),
+            Some(mantissa),
+            vec![Operand::IdRef(args[0])],
+        ));
+    }
     let ext = ctx.glsl();
     out.push(Instruction::new(
         Op::ExtInst,
-        Some(rty),
-        Some(res),
+        Some(wide),
+        Some(value),
         vec![
             Operand::IdRef(ext),
             Operand::LiteralExtInstInteger(GLSLstd450::Ldexp as u32),
-            Operand::IdRef(args[0]),
+            Operand::IdRef(mantissa),
             Operand::IdRef(exponent),
         ],
     ));
+    if wide != rty {
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(value)],
+        ));
+    }
     Ok(out)
 }
 

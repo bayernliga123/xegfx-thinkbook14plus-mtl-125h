@@ -14,9 +14,10 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 }
 unsafe fn write_err_text(err: *mut c_char, err_len: usize, msg: &str) {
     if !err.is_null() && err_len > 0 {
-        let b = msg.as_bytes();
-        let n = b.len().min(err_len - 1);
-        std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
+        // a whole character: the plugin gets no string at all from cut UTF-8
+        let mut n = msg.len().min(err_len - 1);
+        while !msg.is_char_boundary(n) { n -= 1; }
+        std::ptr::copy_nonoverlapping(msg.as_ptr(), err as *mut u8, n);
         *err.add(n) = 0;
     }
 }
@@ -98,7 +99,7 @@ fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pas
 thread_local! { static STAGE_IN: std::cell::Cell<metal2vulkan::passes::KernelStageIn> = std::cell::Cell::new(Default::default()); }
 #[no_mangle]
 pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: u32) -> u32 { guarded!(0, std::ptr::null_mut::<c_char>(), 0usize, {
-    use metal2vulkan::passes::{KernelStageIn, StageInAttribute, StageInFormat as F, StageInLayout, StageInStep};
+    use metal2vulkan::passes::{KernelStageIn, StageInAttribute, StageInFormat, StageInLayout, StageInStep};
     if words.is_null() || count == 0 {
         STAGE_IN.with(|c| c.set(KernelStageIn::default()));
         return 1;
@@ -111,13 +112,7 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     if na as usize > out.attributes.len() { return 0; }
     for i in 0..na as usize {
         let Some(&[attribute, buffer_index, offset, fmt]) = take(4) else { return 0 };
-        let format = match fmt {
-            9 => F::UChar4Normalized, 25 => F::Half2, 27 => F::Half4,
-            28 => F::Float, 29 => F::Float2, 30 => F::Float3, 31 => F::Float4,
-            32 => F::Int, 33 => F::Int2, 34 => F::Int3, 35 => F::Int4,
-            36 => F::UInt, 37 => F::UInt2, 38 => F::UInt3, 39 => F::UInt4,
-            _ => return 0,
-        };
+        let Some(format) = StageInFormat::from_metal(fmt) else { return 0 };
         out.attributes[i] = Some(StageInAttribute { attribute, buffer_index, offset, format });
     }
     let Some(&[nl]) = take(1) else { return 0 };
@@ -131,6 +126,26 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     1
 }) }
 
+/// A compute pipeline's stage-in layout, written by the plugin as the last line of the AIR so that every cache keyed on
+/// the text is keyed on the layout too: "; nvmtl.stage_in <the words of nvmtl_translate_set_kernel_stage_in>".
+struct StageInScope;
+impl StageInScope {
+    fn from_air(ll: &str) -> Result<Option<Self>, String> {
+        let Some((_, line)) = ll.rsplit_once("\n; nvmtl.stage_in ") else { return Ok(None) };
+        let words: Vec<u32> = line.split_ascii_whitespace().map_while(|w| w.parse().ok()).collect();
+        if nvmtl_translate_set_kernel_stage_in(words.as_ptr(), words.len() as u32) != 1 {
+            return Err("this compute stage_in layout is not supported: up to 31 attributes with constant or thread-position-x/y \
+                        step functions are".into());
+        }
+        Ok(Some(StageInScope))
+    }
+}
+impl Drop for StageInScope {
+    fn drop(&mut self) {
+        STAGE_IN.with(|c| c.set(Default::default()));
+    }
+}
+
 fn apply_tg(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::passes::TransformOptions {
     o = apply_rsc(o);
     o.kernel_stage_in = STAGE_IN.with(|c| c.get());
@@ -138,6 +153,8 @@ fn apply_tg(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pass
     o.no_rasterization_rate_maps = CAPS.load(Ordering::Relaxed) & 4 != 0;
     // Bit 3: the plugin reserved heap slots 1..5 for typed dummies, so a null resource id may be redirected to them.
     o.typed_dummy_slots = CAPS.load(Ordering::Relaxed) & 8 != 0;
+    // Bit 4: the device multiplies 16x8 tiles of half (NVIDIA; Meteor Lake has no systolic array and offers no size).
+    o.no_cooperative_matrices = CAPS.load(Ordering::Relaxed) & 16 == 0;
     for (index, length) in threadgroup_lengths() {
         match o.with_threadgroup_memory_length(index, length) {
             Ok(next) => o = next,
@@ -535,8 +552,41 @@ fn translate_one(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
 }
 
 fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
+    translate_one_retrying_dead_code(ll, st, true)
+}
+
+/// A module refused for a pointer no address was found for is translated once more with the blocks that cannot run
+/// removed: an optional argument is only touched behind a function constant or a null test. `constants_are_final` is
+/// false for the specialization-constant module, which keeps the refusal unless the block is dead for every value.
+fn translate_one_retrying_dead_code(ll: &str, st: Stage, constants_are_final: bool) -> Result<Vec<u8>, String> {
+    translate_with_last_resorts(ll, constants_are_final, |ll| translate_one_as_written(ll, st))
+}
+
+fn translate_with_last_resorts(
+    ll: &str, constants_are_final: bool, once: impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let ll = &*metal2vulkan::canonical_text(ll);
     // one parse per distinct text for the whole translation, its retries included
-    metal2vulkan::with_parse_cache(|| translate_with_pointer_retry(ll, |ll| translate_one_as_written(ll, st)))
+    metal2vulkan::with_parse_cache(|| {
+        let translate = |ll: &str| translate_with_pointer_retry(ll, &once);
+        let all = |ll: &str| metal2vulkan::chosen_pointer_bda_retry(ll, translate(ll), translate);
+        let chain = |ll: &str| {
+            let last = all(ll).or_else(|refusal| {
+                if !refused_for_an_untraced_pointer(&refusal) { return Err(refusal) }
+                let inlined = metal2vulkan::inline_and_forward_object_fields(ll);
+                metal2vulkan::with_dead_branches_removed(constants_are_final, || all(inlined.as_deref().unwrap_or(ll)))
+                    .map_err(|_| refusal)
+            });
+            metal2vulkan::numbered_pointer_retry(ll, last, |ll| { dump_retry_ll(ll); translate(ll) })
+        };
+        metal2vulkan::matrix_memory_retry(ll, chain(ll), |ll| { dump_retry_ll(ll); chain(ll) })
+    })
+}
+
+fn refused_for_an_untraced_pointer(refusal: &str) -> bool {
+    ["pointer placeholder", "from a pointer merge", "pointer nullness is not tracked", "no address was found for"]
+        .iter()
+        .any(|reason| refusal.contains(reason))
 }
 
 // Keep the same translation options on both attempts. In particular, the
@@ -552,7 +602,9 @@ fn translate_with_pointer_retry(
         // identity. Inline the helpers and forward only fields whose sole store
         // dominates the reads and whose complete address-use graph is known.
         Err(e) if e.contains("pointer merge storage mismatch")
-            || (e.contains("pointer phi") && e.contains("differing structural sources")) =>
+            || (e.contains("pointer phi") && e.contains("differing structural sources")
+                // samplers of an argument buffer chosen with others: no object to forward, but the sampler heap below
+                && !(e.contains("sampler operand is a pointer") && metal2vulkan::inline_and_forward_object_fields(ll).is_none())) =>
         {
             let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
             dump_retry_ll(&inlined);
@@ -632,16 +684,10 @@ pub extern "C" fn nvmtl_translate(
     ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let n = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
-            *err.add(n) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
+    let _stage_in = match StageInScope::from_air(ll) { Ok(scope) => scope, Err(e) => { set_err(&e); return -1; } };
     let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
         Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
         _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
@@ -690,14 +736,7 @@ pub extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) { guarded!((), st
 pub extern "C" fn nvmtl_visible_refs(
     ll: *const c_char, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let syms = match metal2vulkan::linked_functions::visible_function_reference_symbols(ll) {
@@ -716,14 +755,7 @@ pub extern "C" fn nvmtl_link_visible(
     syms: *const *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if n > 0 && (syms.is_null() || mods.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
@@ -754,14 +786,7 @@ pub extern "C" fn nvmtl_link_externs(
     ll: *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || out.is_null() || out_len.is_null() || (n > 0 && mods.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let mut modules = Vec::with_capacity(n);
@@ -786,14 +811,7 @@ pub extern "C" fn nvmtl_lower_mesh(
     out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
     layout: *mut u32, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || entry.is_null() || out_k.is_null() || out_k_len.is_null() || out_v.is_null() || out_v_len.is_null() || layout.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let entry = match unsafe { CStr::from_ptr(entry) }.to_str() { Ok(s) => s, Err(_) => { set_err("entry is not utf-8"); return -1; } };
@@ -805,7 +823,7 @@ pub extern "C" fn nvmtl_lower_mesh(
         std::mem::forget(b);
     };
     let l = &m.layout;
-    for (i, x) in [l.nv, l.np, l.k, l.vs, l.ps, l.idx_off, l.block].into_iter().enumerate() { unsafe { *layout.add(i) = x; } }
+    for (i, x) in [l.nv, l.np, l.k, l.vs, l.ps, l.idx_off, l.block, u32::from(l.writes_primitive_id)].into_iter().enumerate() { unsafe { *layout.add(i) = x; } }
     give(m.kernel_ll, out_k, out_k_len);
     give(m.vertex_ll, out_v, out_v_len);
     0
@@ -820,14 +838,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
     layout: *mut u32, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
     use metal2vulkan::mesh_lower::*;
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || entry.is_null() || out_k.is_null() || out_k_len.is_null() || out_v.is_null() || out_v_len.is_null() || layout.is_null() { return -1; }
     let text = |p: *const c_char, what: &str| -> Result<String, String> {
         if p.is_null() { return Err(format!("{what} is null")); }
@@ -867,7 +878,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
         std::mem::forget(b);
     };
     let l = &m.layout;
-    for (i, x) in [l.nv, l.np, l.k, l.vs, l.ps, l.idx_off, l.block, m.tr, rs].into_iter().enumerate() { unsafe { *layout.add(i) = x; } }
+    for (i, x) in [l.nv, l.np, l.k, l.vs, l.ps, l.idx_off, l.block, m.tr, rs, u32::from(l.writes_primitive_id)].into_iter().enumerate() { unsafe { *layout.add(i) = x; } }
     if let Some(t) = o_text { give(t, out_o, out_o_len); }
     give(m.kernel_ll, out_k, out_k_len);
     give(m.vertex_ll, out_v, out_v_len);
@@ -881,14 +892,7 @@ pub extern "C" fn nvmtl_link_runtime(
     cands: *const *const c_char, cand_mods: *const *const c_char, ncand: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if (nref > 0 && (refs.is_null() || ref_mods.is_null())) || (ncand > 0 && (cands.is_null() || cand_mods.is_null())) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
@@ -931,17 +935,11 @@ pub extern "C" fn nvmtl_translate_fc(
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
+    let _stage_in = match StageInScope::from_air(ll) { Ok(scope) => scope, Err(e) => { set_err(&e); return -1; } };
     let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
         Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
         _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
@@ -966,12 +964,12 @@ pub extern "C" fn nvmtl_translate_fc(
         // so a dead reference folds away here and a LIVE one is still refused at emission, by name. That is
         // the contract batch 51 already uses for a partly supplied pipeline; a pipeline that really links
         // functions arrives through nvmtl_translate_linked and does not reach this path.
-        let specialized = metal2vulkan::linked_functions::specialize_visible_function_references(
+        let specialized = metal2vulkan::linked_functions::specialize_visible_function_references_cow(
             specialized.as_ref(),
             &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
         )
         .map_err(|e| format!("visible function reference: {e}"))?;
-        translate_one_here(specialized.as_str(), st)
+        translate_one_here(specialized.as_ref(), st)
     });
     match res.and_then(|r| r) {
         Ok(spv) => {
@@ -993,14 +991,7 @@ pub extern "C" fn nvmtl_spec_apply(
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if spv.is_null() || table.is_null() || out.is_null() || out_len.is_null() || table_len % 20 != 0 { return -1; }
     if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
     let tb = unsafe { std::slice::from_raw_parts(table, table_len) };
@@ -1035,16 +1026,10 @@ pub extern "C" fn nvmtl_translate_spec(
     out: *mut *mut u8, out_len: *mut usize, table: *mut *mut u8, table_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() || table.is_null() || table_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
+    let _stage_in = match StageInScope::from_air(ll) { Ok(scope) => scope, Err(e) => { set_err(&e); return -1; } };
     let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
         Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
         _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
@@ -1052,10 +1037,10 @@ pub extern "C" fn nvmtl_translate_spec(
     // the same visible-function closure as nvmtl_translate_fc: an unsupplied stub must not stay a live reference
     let retire = ll.len() > WORKER_RETIRE_INPUT_BYTES;
     let res = on_large_stack_opt(TRANSLATE_STACK_BYTES, retire, || -> Result<(Vec<u8>, Vec<metal2vulkan::SpecConstantEntry>), String> {
-        let closed = metal2vulkan::linked_functions::specialize_visible_function_references(
+        let closed = metal2vulkan::linked_functions::specialize_visible_function_references_cow(
             ll, &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
         ).map_err(|e| format!("visible function reference: {e}"))?;
-        let spv = translate_one_here(closed.as_str(), st)?;
+        let spv = translate_one_retrying_dead_code(closed.as_ref(), st, false)?;
         metal2vulkan::specialize_function_constants_as_spec_ids(&spv)
     });
     let (spv, entries) = match res.and_then(|r| r) {
@@ -1080,14 +1065,7 @@ pub extern "C" fn nvmtl_reflect(
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
@@ -1115,14 +1093,7 @@ pub extern "C" fn nvmtl_reflect_fc(
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| unsafe { write_err_text(err, err_len, msg) };
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
@@ -1166,7 +1137,10 @@ pub(crate) fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
 mod buffer_addresses;
 mod storage_offset;
 mod wide_loads;
+#[cfg(test)]
+mod chosen_pointer_tests;
 mod align_guard;
+mod any_offset;
 mod table_ubo;
 mod g2_inline;
 mod linearize;
@@ -1189,10 +1163,7 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
             std::mem::forget(b); 0
         }
         Err(e) => {
-            if !err.is_null() && err_len > 0 {
-                let n = e.len().min(err_len - 1);
-                std::ptr::copy_nonoverlapping(e.as_ptr(), err.cast(), n); *err.add(n) = 0;
-            }
+            write_err_text(err, err_len, &e);
             -1
         }
     }
@@ -1269,7 +1240,7 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses(
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     match buffer_addresses::lower(std::slice::from_raw_parts(data,len)) {
         Ok(v) => { let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0 }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Err(e) => { write_err_text(err, err_len, &e); -1 }
     }
 }) }
 #[no_mangle]
@@ -1280,7 +1251,7 @@ pub unsafe extern "C" fn nvmtl_table_to_uniform(
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     match table_ubo::convert(std::slice::from_raw_parts(data,len)) {
         Ok(v) => { let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0 }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Err(e) => { write_err_text(err, err_len, &e); -1 }
     }
 }) }
 /// Backward-compatible `flags` bit 4 on `nvmtl_lower_buffer_addresses_ex` / `_g2`:
@@ -1289,15 +1260,23 @@ pub unsafe extern "C" fn nvmtl_table_to_uniform(
 /// (untraceable) on return so callers skip any legacy 2nd `flags=1` fallback pass while still
 /// exposing pre-clamp `info[1]` (max req) and `info[3]` (access count).
 pub const FLAG_AUTO_CLAMP_ALIGN: u32 = 0x10;
+/// `flags` bits 5 and 6: the module for buffers bound on any multiple of 2 bytes, or of 1 byte (see `any_offset`).
+pub const FLAG_ANY_2: u32 = 0x20;
+pub const FLAG_ANY_1: u32 = 0x40;
+/// `flags` bit 7: `info` has six entries; `info[4]` and `info[5]` receive `buffer_addresses::Starts` (`by2`, `by4`),
+/// also when the call fails.
+pub const FLAG_REPORT_STARTS: u32 = 0x80;
 
 fn lower_buffer_addresses_fused(
     bytes: &[u8],
     flags: u32,
     g2_mask: Option<u32>,
+    starts: &mut buffer_addresses::Starts,
 ) -> Result<(Vec<u8>, align_guard::Report, u32), String> {
     use rspirv::binary::Assemble;
     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
-    let mut dirty = buffer_addresses::lower_module(&mut m)?;
+    let unit = if flags & FLAG_ANY_1 != 0 { 1 } else if flags & FLAG_ANY_2 != 0 { 2 } else { 0 };
+    let mut dirty = buffer_addresses::lower_module(&mut m, unit, starts)?;
     if flags & 2 != 0 {
         dirty |= table_ubo::convert_module(&mut m)?;
     }
@@ -1325,7 +1304,13 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
-    match lower_buffer_addresses_fused(std::slice::from_raw_parts(data, len), flags, None) {
+    let mut starts = Default::default();
+    let lowered = lower_buffer_addresses_fused(std::slice::from_raw_parts(data, len), flags, None, &mut starts);
+    if !info.is_null() && flags & FLAG_REPORT_STARTS != 0 {   // for a refused module too: it runs with descriptors
+        *info.add(4) = starts.by2;
+        *info.add(5) = starts.by4;
+    }
+    match lowered {
         Ok((v, rep, _)) => {
             if !info.is_null() {
                 let fully_clamped = (flags & FLAG_AUTO_CLAMP_ALIGN) != 0 && rep.clamped == rep.accesses;
@@ -1336,7 +1321,7 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
             }
             let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0
         }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Err(e) => { write_err_text(err, err_len, &e); -1 }
     }
 }) }
 #[no_mangle]
@@ -1345,7 +1330,7 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
-    match lower_buffer_addresses_fused(std::slice::from_raw_parts(data, len), flags, Some(mask)) {
+    match lower_buffer_addresses_fused(std::slice::from_raw_parts(data, len), flags, Some(mask), &mut Default::default()) {
         Ok((v, rep, eligible)) => {
             if !info.is_null() {
                 let fully_clamped = (flags & FLAG_AUTO_CLAMP_ALIGN) != 0 && rep.clamped == rep.accesses;
@@ -1357,7 +1342,7 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
             }
             let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0
         }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Err(e) => { write_err_text(err, err_len, &e); -1 }
     }
 }) }
 #[no_mangle]
@@ -1370,6 +1355,7 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
             return Err("null sampler argument".into());
         }
         let ll = CStr::from_ptr(ll).to_str().map_err(|e| e.to_string())?;
+        let _stage_in = StageInScope::from_air(ll)?;
         let st = match CStr::from_ptr(stage).to_bytes() {
             b"vertex" => Stage::Vertex,
             b"fragment" => Stage::Fragment,
@@ -1380,21 +1366,26 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
         let retire = ll.len() > WORKER_RETIRE_INPUT_BYTES;
         on_large_stack_opt(TRANSLATE_STACK_BYTES, retire, || {
             metal2vulkan::with_parse_cache(|| {
-                let j: serde_json::Value = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
+                let mut j: serde_json::Value = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
                 let constants: std::collections::BTreeMap<u32, Vec<u8>> =
                     serde_json::from_value(j["constants"].clone()).map_err(|e| e.to_string())?;
                 let values: Vec<_> = constants.into_iter().collect();
                 let specialized = metal2vulkan::specialize_air_function_constants(ll, &values)?;
-                let specialized = metal2vulkan::linked_functions::specialize_visible_function_references(
+                let specialized = metal2vulkan::linked_functions::specialize_visible_function_references_cow(
                     specialized.as_ref(),
                     &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
                 )?;
-                let ll = specialized.as_str();
+                let ll = specialized.as_ref();
                 let reflection = metal2vulkan::reflect_sanitized(
                     ll,
                     st,
                     metal2vulkan::passes::TransformOptions::default(),
                 )?;
+                // Non-numeric variant keys also make older translators refuse an A8 request.
+                let a8_slots: Vec<u32> = match j["samplers"].as_object_mut().and_then(|m| m.remove("a8_storage")) {
+                    Some(slots) => serde_json::from_value(slots).map_err(|e| e.to_string())?,
+                    None => Vec::new(),
+                };
                 let states: std::collections::BTreeMap<u32, metal2vulkan::reflect::RuntimeSamplerState> =
                     serde_json::from_value(j["samplers"].clone()).map_err(|e| e.to_string())?;
                 let formatless_opt = formatless_options_from_reflection(&reflection, CAPS.load(Ordering::Relaxed));
@@ -1406,6 +1397,19 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
                 let amp = j["vertex_amplification"].as_u64().unwrap_or(0).min(32) as u32;
                 if amp > 1 { opts.vertex_amplification_count = amp; }
                 let mut used = 0;
+                for idx in a8_slots {
+                    use metal2vulkan::reflect::{ResourceKind, ResourceAccess, RuntimeStorageImageState, RuntimeStorageImageFormat, RuntimeStorageImageCapabilities};
+                    if reflection.bindings.iter().any(|b| b.kind == ResourceKind::TextureArray && b.access == Some(ResourceAccess::Storage)
+                        && idx >= b.metal_index && idx - b.metal_index < b.descriptor.map_or(128, |d| d.count)) {
+                        return Err(format!("A8 storage texture arrays are unsupported at slot {idx}"));
+                    }
+                    if !reflection.bindings.iter().any(|b| b.kind == ResourceKind::StorageImage && b.metal_index == idx) { continue; }
+                    opts = opts.with_runtime_storage_image(idx, RuntimeStorageImageState {
+                        format: RuntimeStorageImageFormat::A8Unorm,
+                        capabilities: RuntimeStorageImageCapabilities { storage_image: true, ..Default::default() },
+                    })?;
+                    used += 1;
+                }
                 for (idx, state) in states {
                     if reflection.bindings.iter().any(|b| b.kind == metal2vulkan::reflect::ResourceKind::Sampler && b.metal_index == idx) {
                         opts = opts.with_runtime_sampler(idx, state)?;
@@ -1415,7 +1419,7 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
                 if used == 0 && a8 == 0 && amp <= 1 {
                     let orig_ptr = ll.as_ptr();
                     let orig_len = ll.len();
-                    return translate_with_pointer_retry(ll, |cur_ll| {
+                    return translate_with_last_resorts(ll, true, |cur_ll| {
                         let pre = if cur_ll.as_ptr() == orig_ptr && cur_ll.len() == orig_len {
                             Some(formatless_opt)
                         } else {
@@ -1425,7 +1429,8 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
                     });
                 }
                 let opts = apply_tg(opts);
-                translate_with_pointer_retry(ll, |ll| {
+                // the shader without this state may need them, and the plugin asks for the variant when it draws
+                translate_with_last_resorts(ll, true, |ll| {
                     metal2vulkan::translate_native_no_retry_constructed_with_options(ll, st, opts)
                 })
             })
@@ -1440,11 +1445,7 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
             0
         }
         Err(e) => {
-            if !err.is_null() && err_len > 0 {
-                let n = e.len().min(err_len - 1);
-                std::ptr::copy_nonoverlapping(e.as_ptr(), err.cast(), n);
-                *err.add(n) = 0;
-            }
+            write_err_text(err, err_len, &e);
             -1
         }
     }
@@ -1614,6 +1615,12 @@ mod stage_in_tests {
         assert_eq!((attribute.buffer_index, attribute.offset), (1, 0));
         assert_eq!(layout.stride, 12);
         assert_eq!(nvmtl_translate_set_kernel_stage_in(std::ptr::null(), 0), 1);
+        {
+            let _scope = StageInScope::from_air("define\n; nvmtl.stage_in 1 0 1 0 36 1 1 4 5 1\n").expect("layout").expect("present");
+            assert_eq!(apply_tg(Default::default()).kernel_stage_in.attribute(0).expect("attribute 0").0.buffer_index, 1);
+        }
+        assert!(apply_tg(Default::default()).kernel_stage_in.is_empty(), "the layout ends with its call");
+        assert!(StageInScope::from_air("define\n; nvmtl.stage_in 0 1 1 4 7 1\n").is_err(), "an indexed step function");
         assert!(apply_tg(Default::default()).kernel_stage_in.is_empty(), "count 0 clears it");
     }
 
@@ -1621,7 +1628,10 @@ mod stage_in_tests {
     fn a_truncated_or_unsupported_stage_input_layout_is_refused_and_leaves_nothing_set() {
         let truncated = [1u32, 0, 1, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(truncated.as_ptr(), 4), 0);
-        let unsupported_format = [1u32, 0, 1, 0, 26, 0];
+        for format in (1..=55).filter(|f| !matches!(f, 43 | 44)) {
+            assert!(metal2vulkan::passes::StageInFormat::from_metal(format).is_some(), "MTLAttributeFormat {format}");
+        }
+        let unsupported_format = [1u32, 0, 1, 0, 43, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(unsupported_format.as_ptr(), 6), 0);
         let indexed_step = [1u32, 0, 1, 0, 30, 1, 1, 12, 7, 1];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(indexed_step.as_ptr(), 10), 0);
@@ -1712,7 +1722,7 @@ pub unsafe extern "C" fn nvmtl_tile_rewrite(
     })();
     match result {
         Ok(text) => { let mut b = text.into_bytes().into_boxed_slice(); *out = b.as_mut_ptr(); *out_len = b.len(); std::mem::forget(b); 0 }
-        Err(e) => { if !err.is_null() && err_len > 0 { let n = e.len().min(err_len - 1); std::ptr::copy_nonoverlapping(e.as_ptr(), err.cast(), n); *err.add(n) = 0; } -1 }
+        Err(e) => { write_err_text(err, err_len, &e); -1 }
     }
 }) }
 
@@ -1988,6 +1998,16 @@ mod ffi_guard_tests {
     }
 
     #[test]
+    fn a_long_error_is_cut_at_a_whole_character() {
+        for len in 1..8 {
+            let mut err = [1 as c_char; 8];
+            unsafe { write_err_text(err.as_mut_ptr(), len, "ab\u{2026}c\u{2026}") };
+            let cut = unsafe { CStr::from_ptr(err.as_ptr()) }.to_str().expect("UTF-8");
+            assert_eq!(cut, ["", "a", "ab", "ab", "ab", "ab\u{2026}", "ab\u{2026}c"][len - 1]);
+        }
+    }
+
+    #[test]
     fn a_panic_clears_the_settings_the_next_call_would_inherit() {
         nvmtl_translate_set_raster_sample_count(8);
         let lens = [5u32, 6];
@@ -2101,7 +2121,7 @@ mod r59_fused_lowering_tests {
             Err(_) => bytes.to_vec(),
         };
         let mut m = rspirv::dr::load_bytes(&lin).map_err(|e| e.to_string())?;
-        let lowered = if buffer_addresses::lower_addresses_module(&mut m)? {
+        let lowered = if buffer_addresses::lower_addresses_module(&mut m, 0, &mut Default::default())? {
             // Re-canonicalize via metal2vulkan to verify `canonicalize_rspirv_ids` is bit-identical.
             let raw = words_to_le_bytes(&m.assemble());
             metal2vulkan::canonicalize_spirv_bytes(&raw)?

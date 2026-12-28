@@ -59,6 +59,7 @@ pub(super) fn construct_opaque_image_selects(module: &mut Module) -> bool {
 }
 
 /// One arm of an image select that resolves to `OpLoad (OpAccessChain base indices...)`.
+#[derive(Clone)]
 struct ArrayImageLeaf {
     base: Word,
     pointer_ty: Word,
@@ -135,7 +136,7 @@ fn rewrite_runtime_array_image_selects(module: &mut Module) -> bool {
                     continue;
                 };
                 let mut out = Vec::new();
-                let mut visiting = HashSet::default();
+                let mut visiting = HashMap::default();
                 let Some(leaf) = fold_array_image_select(
                     result,
                     &type_defs,
@@ -214,7 +215,7 @@ fn fold_array_image_select(
     defs: &HashMap<Word, Instruction>,
     value_types: &HashMap<Word, Word>,
     nonuniform_ids: &HashSet<Word>,
-    visiting: &mut HashSet<Word>,
+    visiting: &mut HashMap<Word, Option<ArrayImageLeaf>>,
     next_id: &mut Word,
     out: &mut Vec<Instruction>,
     new_nonuniform: &mut Vec<Word>,
@@ -253,9 +254,10 @@ fn fold_array_image_select(
             })
         }
         Op::Select => {
-            if !visiting.insert(value) {
-                return None;
+            if let Some(leaf) = visiting.get(&value) {
+                return leaf.clone();
             }
+            visiting.insert(value, None);
             let [Operand::IdRef(condition), Operand::IdRef(true_value), Operand::IdRef(false_value)] =
                 def.operands[..]
             else {
@@ -290,7 +292,6 @@ fn fold_array_image_select(
                 out,
                 new_nonuniform,
             )?;
-            visiting.remove(&value);
             if true_leaf.base != false_leaf.base
                 || true_leaf.pointer_ty != false_leaf.pointer_ty
                 || true_leaf.indices.len() != false_leaf.indices.len()
@@ -324,12 +325,14 @@ fn fold_array_image_select(
                 }
                 indices.push(selected);
             }
-            Some(ArrayImageLeaf {
+            let leaf = ArrayImageLeaf {
                 base: true_leaf.base,
                 pointer_ty: true_leaf.pointer_ty,
                 indices,
                 nonuniform,
-            })
+            };
+            visiting.insert(value, Some(leaf.clone()));
+            Some(leaf)
         }
         _ => None,
     }
@@ -699,7 +702,7 @@ fn rewrite_opaque_image_direct_selects(module: &mut Module) -> bool {
                 break;
             };
             let mut replacement = Vec::new();
-            let mut replay_visiting = HashSet::default();
+            let mut replay_visiting = HashMap::default();
             if replay_selected_direct_image(
                 selected_image,
                 image_ty,
@@ -1977,7 +1980,7 @@ fn plan_tree(
                 return None;
             }
             let mut replacement = Vec::new();
-            let mut replay_visiting = HashSet::default();
+            let mut replay_visiting = HashMap::default();
             replay_selected_image(
                 selected_image,
                 image_ty,
@@ -2015,6 +2018,9 @@ fn collect_select_tree(
     select_ids: &mut BTreeSet<Word>,
     visiting: &mut HashSet<Word>,
 ) -> Option<()> {
+    if select_ids.contains(&value) {
+        return Some(());
+    }
     let def = value_defs.get(&value)?;
     if def.class.opcode != Op::Select {
         return (value_types.get(&value) == Some(&image_ty) && is_image_type(type_defs, image_ty))
@@ -2037,7 +2043,6 @@ fn collect_select_tree(
         Operand::IdRef(id) => *id,
         _ => return None,
     };
-    select_ids.insert(value);
     collect_select_tree(
         true_value,
         image_ty,
@@ -2057,6 +2062,7 @@ fn collect_select_tree(
         visiting,
     )?;
     visiting.remove(&value);
+    select_ids.insert(value);
     Some(())
 }
 
@@ -2103,15 +2109,8 @@ fn select_tree_image_type(
         Operand::IdRef(id) => *id,
         _ => return None,
     };
-    let false_value = match definition.operands.get(2)? {
-        Operand::IdRef(id) => *id,
-        _ => return None,
-    };
-    let true_ty = select_tree_image_type(true_value, type_defs, value_defs, value_types, visiting)?;
-    let false_ty =
-        select_tree_image_type(false_value, type_defs, value_defs, value_types, visiting)?;
-    visiting.remove(&value);
-    (true_ty == false_ty).then_some(true_ty)
+    // One leaf supplies the candidate type. collect_select_tree checks every arm against it.
+    select_tree_image_type(true_value, type_defs, value_defs, value_types, visiting)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2123,7 +2122,7 @@ fn replay_selected_direct_image(
     type_defs: &HashMap<Word, Instruction>,
     value_defs: &HashMap<Word, Instruction>,
     value_types: &HashMap<Word, Word>,
-    visiting: &mut HashSet<Word>,
+    visiting: &mut HashMap<Word, Option<Word>>,
     next_id: &mut Word,
     out: &mut Vec<Instruction>,
 ) -> Option<Word> {
@@ -2139,9 +2138,10 @@ fn replay_selected_direct_image(
         out.push(replay);
         return Some(result);
     }
-    if !visiting.insert(value) {
-        return None;
+    if let Some(result) = visiting.get(&value) {
+        return *result;
     }
+    visiting.insert(value, None);
     let condition = match definition.operands.first()? {
         Operand::IdRef(id) => *id,
         _ => return None,
@@ -2178,7 +2178,6 @@ fn replay_selected_direct_image(
         next_id,
         out,
     )?;
-    visiting.remove(&value);
     let result = final_result.unwrap_or_else(|| fresh(next_id));
     out.push(Instruction::new(
         Op::Select,
@@ -2190,6 +2189,7 @@ fn replay_selected_direct_image(
             Operand::IdRef(false_value),
         ],
     ));
+    visiting.insert(value, Some(result));
     Some(result)
 }
 
@@ -2204,7 +2204,7 @@ fn replay_selected_image(
     type_defs: &HashMap<Word, Instruction>,
     value_defs: &HashMap<Word, Instruction>,
     value_types: &HashMap<Word, Word>,
-    visiting: &mut HashSet<Word>,
+    visiting: &mut HashMap<Word, Option<Word>>,
     next_id: &mut Word,
     out: &mut Vec<Instruction>,
 ) -> Option<Word> {
@@ -2227,9 +2227,10 @@ fn replay_selected_image(
         out.push(cloned_sample);
         return Some(result);
     }
-    if !visiting.insert(value) {
-        return None;
+    if let Some(result) = visiting.get(&value) {
+        return *result;
     }
+    visiting.insert(value, None);
     let condition = match def.operands.first()? {
         Operand::IdRef(id) => *id,
         _ => return None,
@@ -2270,7 +2271,6 @@ fn replay_selected_image(
         next_id,
         out,
     )?;
-    visiting.remove(&value);
     let result = final_result.unwrap_or_else(|| fresh(next_id));
     out.push(Instruction::new(
         Op::Select,
@@ -2282,6 +2282,7 @@ fn replay_selected_image(
             Operand::IdRef(false_value),
         ],
     ));
+    visiting.insert(value, Some(result));
     Some(result)
 }
 

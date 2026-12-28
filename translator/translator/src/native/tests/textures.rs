@@ -399,8 +399,10 @@ attributes #1 = { convergent nounwind memory(argmem: write) }
     assert!(asm.contains("OpTypeArray"), "{asm}");
     assert!(asm.contains("R32f"), "{asm}");
     assert_eq!(asm.matches("OpImageWrite").count(), 2, "{asm}");
-    assert!(asm.contains("Binding 480"), "{asm}");
-    assert!(asm.contains("Binding 481"), "{asm}");
+    // both are declared at the first storage binding, the only one with room for an array; the second starts at element 1
+    assert_eq!(asm.matches("Binding 480").count(), 2, "{asm}");
+    assert!(!asm.contains("Binding 481"), "{asm}");
+    assert!(asm.contains("OpIAdd"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -1926,7 +1928,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 }
 
 #[test]
-fn runtime_sampler_specialization_refuses_integer_lod_query_pointer_state_loss() {
+fn runtime_sampler_specialization_keeps_state_through_a_chosen_lod_query() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 define <4 x float> @frag(<4 x float> %position, ptr addrspace(1) %tex, ptr addrspace(2) %sampler0, ptr addrspace(2) %sampler1) {
@@ -1968,9 +1970,119 @@ declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1) readonly 
         .unwrap()
         .with_runtime_sampler(1, state)
         .unwrap();
-    let error = crate::translate_sanitized_native_with_options(ll, Stage::Fragment, &tmp, options)
-        .expect_err("integer LOD query must not replace a lost runtime specialization");
-    assert!(error.contains("pointer selection"), "{error}");
+    let spv = crate::translate_sanitized_native_with_options(ll, Stage::Fragment, &tmp, options)
+        .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageQueryLod").count(), 2, "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+}
+
+#[test]
+fn a_cube_read_translates_next_to_a_specialized_pixel_sampler() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, ptr addrspace(1) %cube, ptr addrspace(1) %out) {
+entry:
+  %gather = tail call { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, <2 x float> <float 2.500000e+00, float -5.000000e-01>, i1 true, <2 x i32> <i32 1, i32 -1>, i32 0, i32 0)
+  %color = extractvalue { <4 x float>, i8 } %gather, 0
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %read = tail call { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(ptr addrspace(1) %cube, ptr addrspace(2) %s, <2 x i32> zeroinitializer, i32 1, i32 0, i32 0, i32 0)
+  %texel = extractvalue { <4 x float>, i8 } %read, 0
+  %sum = fadd <4 x float> %color, %texel
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i32, i32)
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1}
+!5 = !{i32 2, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube_array<float, sample>"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4*"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_cube_read_pixel_sampler_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let state = runtime_sampler_state(
+        crate::reflect::SamplerCoordinates::Pixel,
+        crate::reflect::SamplerFilter::Nearest,
+        crate::reflect::SamplerAddressMode::ClampToEdge,
+    );
+    // the read sampler is a pointer, like a selected app sampler, but is never specialized
+    crate::translate_sanitized_native_with_options(
+        ll,
+        Stage::Kernel,
+        &tmp,
+        passes::TransformOptions::default()
+            .with_runtime_sampler(0, state)
+            .unwrap(),
+    )
+    .expect("cube read beside a pixel sampler");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn a_gradient_sample_translates_with_pixel_coordinates_and_on_integer_textures() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, ptr addrspace(1) %itex, ptr addrspace(1) %out) {
+entry:
+  %a = tail call { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, <2 x float> <float 2.5, float 1.5>, <2 x float> <float 1.0, float 0.0>, <2 x float> <float 0.0, float 1.0>, float 0.0, i1 true, <2 x i32> zeroinitializer, i32 0)
+  %b = tail call { <4 x i32>, i8 } @air.sample_texture_2d_grad.u.v4i32(ptr addrspace(1) %itex, ptr addrspace(2) %sampler, <2 x float> <float 2.5, float 1.5>, <2 x float> <float 1.0, float 0.0>, <2 x float> <float 0.0, float 1.0>, float 0.0, i1 true, <2 x i32> zeroinitializer, i32 0)
+  %av = extractvalue { <4 x float>, i8 } %a, 0
+  %bv = extractvalue { <4 x i32>, i8 } %b, 0
+  %bf = uitofp <4 x i32> %bv to <4 x float>
+  %sum = fadd <4 x float> %av, %bf
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, <2 x float>, <2 x float>, float, i1, <2 x i32>, i32)
+declare { <4 x i32>, i8 } @air.sample_texture_2d_grad.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x float>, <2 x float>, <2 x float>, float, i1, <2 x i32>, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1}
+!5 = !{i32 2, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4*"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_gradient_pixel_and_integer_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for coordinates in [
+        crate::reflect::SamplerCoordinates::Pixel,
+        crate::reflect::SamplerCoordinates::Normalized,
+    ] {
+        let state = runtime_sampler_state(
+            coordinates,
+            crate::reflect::SamplerFilter::Nearest,
+            crate::reflect::SamplerAddressMode::ClampToEdge,
+        );
+        let spv = crate::translate_sanitized_native_with_options(
+            ll,
+            Stage::Kernel,
+            &tmp,
+            passes::TransformOptions::default()
+                .with_runtime_sampler(0, state)
+                .unwrap(),
+        )
+        .expect("gradient sample");
+        tools::spirv_val_bytes(&spv, &tmp).expect("gradient sample spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[test]
@@ -2552,7 +2664,7 @@ declare { float, i8 } @air.sample_depth_2d_array.f32(ptr addrspace(1), ptr addrs
 }
 
 #[test]
-fn native_fragment_sampler_select_over_distinct_static_states_is_refused() {
+fn native_fragment_sampler_select_over_distinct_static_states_samples_both() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -2588,12 +2700,71 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let error = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp)
-        .expect_err("a sampler selected between two distinct states must not be answered");
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp)
+        .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // one sample per candidate, then a select between the results
+    assert_eq!(asm.matches("= OpImageSample").count(), 2, "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn native_sampled_cube_reads_take_the_level_and_the_slice() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @k(ptr addrspace(1) %cubes, ptr addrspace(1) %depth, ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %read = tail call { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(ptr addrspace(1) %cubes, ptr addrspace(2) %s, <2 x i32> zeroinitializer, i32 %gid, i32 %gid, i32 %gid, i32 1)
+  %texel = extractvalue { <4 x float>, i8 } %read, 0
+  %dread = tail call { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1) %depth, ptr addrspace(2) %s, i32 1, <2 x i32> zeroinitializer, i32 %gid, i32 %gid, i32 %gid, i32 1)
+  %d = extractvalue { float, i8 } %dread, 0
+  %x = extractelement <4 x float> %texel, i32 0
+  %sum = fadd float %x, %d
+  store float %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_cube_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, i32, i32)
+declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x i32>, i32, i32, i32, i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube_array<float, sample>", !"air.arg_name", !"cubes"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"depthcube_array<float, sample>", !"air.arg_name", !"depth"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float*", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_cube_array_read_level_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // a cube image cannot be fetched from: both reads sample a texel centre at their level
+    assert_eq!(asm.matches("OpImageSampleExplicitLod").count(), 2, "{asm}");
+    assert_eq!(asm.matches("OpImageQuerySizeLod").count(), 2, "{asm}");
+    assert!(!asm.contains("OpImageFetch"), "{asm}");
+    // the level is the one the shader asked for, not the constant 0
     assert!(
-        error.contains("sampler operand is a pointer"),
-        "unexpected refusal: {error}"
+        asm.lines()
+            .filter(|line| line.contains("OpImageSampleExplicitLod"))
+            .all(|line| !line.ends_with("%float_0")),
+        "{asm}"
     );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
     let _ = std::fs::remove_dir_all(tmp);
 }
 
@@ -2642,7 +2813,8 @@ declare { <4 x float>, i8 } @air.sample_texture_cube.v4f32(ptr addrspace(1), ptr
         "both the cube read and the cube sample lower to explicit-LOD samples: {asm}"
     );
     assert!(asm.contains("Binding 160"), "{asm}");
-    assert!(asm.contains("Binding 161"), "{asm}");
+    // the last sampler slot, where the driver keeps a sampler that sees every level
+    assert!(asm.contains("Binding 191"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -2654,7 +2826,198 @@ declare { <4 x float>, i8 } @air.sample_texture_cube.v4f32(ptr addrspace(1), ptr
 }
 
 #[test]
-fn native_fragment_compare_depth_sampler_select_over_distinct_static_states_is_refused() {
+fn an_integer_texture_sampled_without_a_mip_filter_reads_level_zero() {
+    // coord normalized, nearest, mip_filter none; then the same with mip_filter nearest
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797600561737, i64 0], align 8
+
+define void @k(ptr addrspace(1) %tex, ptr addrspace(1) %out) {
+entry:
+  %sample = tail call { <4 x i32>, i8 } @air.sample_texture_2d.u.v4i32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 1.250000e+00, float 0.000000e+00, i32 0)
+  %v = extractvalue { <4 x i32>, i8 } %sample, 0
+  store <4 x i32> %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x i32>, i8 } @air.sample_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4*"}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_integer_sample_level_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (word, queries) in [(34901797600561737_u64, 0), (34901797600561737 | 1 << 13, 1)] {
+        let ll = ll.replace("34901797600561737", &word.to_string());
+        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect("translate");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(asm.matches("OpImageQueryLevels").count(), queries, "{asm}");
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn an_integer_texture_sampled_implicitly_takes_the_level_from_the_derivatives() {
+    // as above with mip_filter nearest, in a fragment shader, with bias 0.5 and min_lod_clamp 2
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797600569929, i64 0], align 8
+
+define void @k(ptr addrspace(1) %tex, ptr addrspace(1) %out) {
+entry:
+  %sample = tail call { <4 x i32>, i8 } @air.sample_texture_2d.u.v4i32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 5.000000e-01, float 2.000000e+00, i32 0)
+  %v = extractvalue { <4 x i32>, i8 } %sample, 0
+  store <4 x i32> %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x i32>, i8 } @air.sample_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4*"}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_integer_implicit_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    for op in ["OpImageQueryLod", "FMax", "OpImageFetch"] {
+        assert!(asm.contains(op), "{op}\n{asm}");
+    }
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn min_lod_clamp_does_not_move_off_level_zero_without_a_mip_filter() {
+    // a float texture in a fragment shader, min_lod_clamp 2: mip_filter none, then nearest
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797600569929, i64 0], align 8
+
+define void @k(ptr addrspace(1) %tex, ptr addrspace(1) %out) {
+entry:
+  %sample = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 5.000000e-01, float 2.000000e+00, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %sample, 0
+  store <4 x float> %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4*"}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_min_lod_no_mips_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (word, caps) in [(34901797600569929_u64 & !(1 << 13), 1), (34901797600569929, 0)] {
+        let ll = ll.replace("34901797600569929", &word.to_string());
+        let spv = crate::translate_sanitized_native(&ll, Stage::Fragment, &tmp).expect("translate");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(asm.matches(" FMin ").count(), caps, "{asm}");
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn an_integer_texture_with_an_unknown_sampler_samples_with_implicit_lod_and_the_clamp() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define void @k(ptr addrspace(1) %tex, ptr addrspace(2) %smp, ptr addrspace(1) %out, <2 x float> %uv) {
+entry:
+  %sample = tail call { <4 x i32>, i8 } @air.sample_texture_2d.u.v4i32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 7.500000e-01, i32 0)
+  %v = extractvalue { <4 x i32>, i8 } %sample, 0
+  store <4 x i32> %v, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x i32>, i8 } @air.sample_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !5, !4, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>"}
+!4 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4*"}
+!5 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
+!6 = !{i32 3, !"air.fragment_input", !"user(uv)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_integer_runtime_sampler_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpImageSampleImplicitLod") && asm.contains("MinLod"), "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn a_linear_constexpr_compare_sampler_compares_in_hardware() {
+    // coord normalized, linear, compare less
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797600561737, i64 0], align 8
+
+define void @k(ptr addrspace(1) %depth, ptr addrspace(1) %out) {
+entry:
+  %sample = tail call { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1) %depth, ptr addrspace(2) @__air_sampler_state, i32 1, <2 x float> <float 5.000000e-01, float 5.000000e-01>, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %shadow = extractvalue { float, i8 } %sample, 0
+  store float %shadow, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float*"}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_linear_static_compare_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageSampleDrefExplicitLod").count(), 1, "{asm}");
+    assert!(!asm.contains("OpFOrdLessThan"), "{asm}");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn native_fragment_compare_depth_sampler_select_over_distinct_static_states_samples_both() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -2691,12 +3054,12 @@ declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr add
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let error = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp)
-        .expect_err("a sampler selected between two distinct states must not be answered");
-    assert!(
-        error.contains("sampler operand is a pointer"),
-        "unexpected refusal: {error}"
-    );
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp)
+        .expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // one sample per candidate, then a select between the results
+    assert_eq!(asm.matches("= OpImageSample").count(), 2, "{asm}");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     let _ = std::fs::remove_dir_all(tmp);
 }
 
@@ -3190,6 +3553,62 @@ declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1) readonly 
     {
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
+}
+
+#[test]
+fn a_constexpr_sampler_does_not_share_the_binding_of_an_argument_buffer_sampler() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+@__air_sampler_state = internal addrspace(2) constant i64 -9188470239253757879, align 8
+
+%struct.AB = type { ptr addrspace(2) }
+
+define void @k(ptr addrspace(2) %ab, ptr addrspace(1) %tex, ptr addrspace(1) %out) {
+entry:
+  %field = getelementptr inbounds %struct.AB, ptr addrspace(2) %ab, i64 0, i32 0
+  %s = load ptr addrspace(2), ptr addrspace(2) %field, align 8
+  %a = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %b = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %av = extractvalue { <4 x float>, i8 } %a, 0
+  %bv = extractvalue { <4 x float>, i8 } %b, 0
+  %sum = fadd <4 x float> %av, %bv
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{!0}
+!air.sampler_states = !{!9}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !6, !7}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"AB", !"air.arg_name", !"ab"}
+!4 = !{i32 0, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !5}
+!5 = !{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!6 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"tex"}
+!7 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!9 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_embedded_and_static_sampler_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let samplers = asm
+        .lines()
+        .filter(|line| line.contains(" Binding 160") || line.contains(" Binding 161"))
+        .collect::<Vec<_>>();
+    assert_eq!(samplers.len(), 2, "{asm}");
+    assert!(
+        samplers.iter().any(|line| line.ends_with("160"))
+            && samplers.iter().any(|line| line.ends_with("161")),
+        "{asm}"
+    );
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[test]
@@ -4358,6 +4777,72 @@ fn native_gather_compare_depth_2d_known_normalized_sampler_compares_each_lane() 
 }
 
 #[test]
+fn native_gather_compare_depth_cube_known_sampler_compares_each_lane() {
+    let ll = gather_compare_ll(
+        "air.gather_compare_depth_cube.f32",
+        "depthcube",
+        "<3 x float> <float 1.000000e+00, float 2.500000e-01, float -5.000000e-01>, float 5.000000e-01, i32 0",
+        "<3 x float>, float, i32",
+    );
+    let mut state = runtime_sampler_state(
+        crate::reflect::SamplerCoordinates::Normalized,
+        crate::reflect::SamplerFilter::Linear,
+        crate::reflect::SamplerAddressMode::ClampToEdge,
+    );
+    state.compare_function = crate::reflect::SamplerCompareFunction::Greater;
+    let (_, asm) = gather_compare_spv(&ll, "known_cube", Some(state));
+    assert_eq!(asm.matches("OpImageGather").count(), 1, "{asm}");
+    assert!(!asm.contains("ConstOffset"), "{asm}");
+    assert!(asm.contains("OpFOrdGreaterThan"), "{asm}");
+}
+
+#[test]
+fn native_fragment_lod_query_takes_arrays_cubes_and_depth() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define <4 x float> @frag(<4 x float> %position, <2 x float> %coord, ptr addrspace(1) %tex, ptr addrspace(1) %depth, ptr addrspace(2) %s) {
+entry:
+  %a = tail call fast float @air.calculate_unclamped_lod_texture_2d_array(ptr addrspace(1) %tex, ptr addrspace(2) %s, <2 x float> %coord, i32 0)
+  %dir = shufflevector <4 x float> %position, <4 x float> undef, <3 x i32> <i32 0, i32 1, i32 2>
+  %b = tail call fast float @air.calculate_clamped_lod_depth_cube_array(ptr addrspace(1) %depth, ptr addrspace(2) %s, <3 x float> %dir, i32 0)
+  %out0 = insertelement <4 x float> zeroinitializer, float %a, i32 0
+  %out1 = insertelement <4 x float> %out0, float %b, i32 1
+  ret <4 x float> %out1
+}
+
+declare float @air.calculate_unclamped_lod_texture_2d_array(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32)
+declare float @air.calculate_clamped_lod_depth_cube_array(ptr addrspace(1), ptr addrspace(2), <3 x float>, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6, !7, !8}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!5 = !{i32 1, !"air.fragment_input", !"generated(coord)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"coord"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"tex"}
+!7 = !{i32 3, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"depthcube_array<float, sample>", !"air.arg_name", !"depth"}
+!8 = !{i32 4, !"air.sampler", !"air.location_index", i32 0, i32 1}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_lod_query_shapes_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("OpImageQueryLod").count(), 2, "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+}
+
+#[test]
 fn native_gather_compare_depth_2d_known_pixel_sampler_fetches_the_footprint_then_compares() {
     let ll = gather_compare_ll(
         "air.gather_compare_depth_2d.f32",
@@ -4512,6 +4997,40 @@ declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
     {
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
+}
+
+#[test]
+fn runtime_storage_image_a8_writes_only_alpha_and_leaves_r8_alone() {
+    use crate::reflect::RuntimeStorageImageFormat::{A8Unorm, R8Unorm};
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_a8_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let options = passes::TransformOptions::default()
+        .with_runtime_storage_image(0, runtime_storage_image_state(R8Unorm, false, false))
+        .unwrap()
+        .with_runtime_storage_image(1, runtime_storage_image_state(A8Unorm, false, false))
+        .unwrap();
+    let spv = crate::translate_sanitized_native_with_options(
+        RUNTIME_STORAGE_IMAGE_WRITE_PAIR_LL, Stage::Kernel, &tmp, options,
+    ).unwrap();
+    let asm = disassemble(&spv).unwrap();
+    assert!(asm.contains("OpCapability StorageImageExtendedFormats"), "{asm}");
+    assert!(!asm.contains("OpImageRead") && !asm.contains("OpVectorExtractDynamic"), "{asm}");
+    let writes: Vec<_> = asm.lines().filter(|l| l.contains("OpImageWrite")).collect();
+    assert_eq!(writes.len(), 2, "{asm}");
+    let shuffles: Vec<_> = asm.lines().filter(|l| l.contains("OpVectorShuffle")).collect();
+    assert_eq!(shuffles.len(), 1, "{asm}");
+    assert!(shuffles[0].ends_with(" 3 1 2 3"), "{asm}");
+    let alpha = shuffles[0].split_whitespace().next();
+    assert_eq!(alpha, writes[1].split_whitespace().last());
+    assert_ne!(alpha, writes[0].split_whitespace().last());
+    let read = passes::TransformOptions::default()
+        .with_runtime_storage_image(0, runtime_storage_image_state(A8Unorm, false, false))
+        .unwrap();
+    let error = crate::translate_sanitized_native_with_options(
+        RUNTIME_STORAGE_IMAGE_READ_LL, Stage::Kernel, &tmp, read,
+    ).unwrap_err();
+    assert!(error.contains("A8 storage images only support writes"), "{error}");
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[test]
@@ -8059,6 +8578,96 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
 }
 
 #[test]
+fn native_write_texel_buffer_array_rebases_nonuniform_index() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr readonly byval([3 x ptr addrspace(1)]) %dst, i32 %index) {
+entry:
+  %wide = zext i32 %index to i64
+  %slot = getelementptr inbounds [3 x ptr addrspace(1)], ptr %dst, i64 0, i64 %wide
+  %tex = load ptr addrspace(1), ptr %slot, align 8
+  call void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1) %tex, i32 7, <4 x float> zeroinitializer, i32 2)
+  ret void
+}
+declare void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 3, i32 3, !"air.write", !"air.arg_type_name", !"array<texture_buffer<float, write>, 3>", !"air.arg_name", !"dst"}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_texbuf_array_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).unwrap();
+    for expected in [
+        "Binding 480", "Buffer 0 0 0 2 R32f", "OpTypeArray", "OpIAdd", "OpAccessChain",
+        "OpImageWrite", " NonUniform", "StorageTexelBufferArrayDynamicIndexing",
+        "StorageTexelBufferArrayNonUniformIndexing",
+    ] {
+        assert!(asm.contains(expected), "missing {expected}: {asm}");
+    }
+    assert!(!asm.contains("Binding 483") && !asm.contains("StorageImageArray"), "{asm}");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn native_write_texel_buffer_array_refuses_binding_480_collision() {
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_b480_collision_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let image_and_array = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %img, ptr readonly byval([3 x ptr addrspace(1)]) %dst, i32 %index) {
+entry:
+  call void @air.write_texture_2d.i16.v4f32(ptr addrspace(1) %img, <2 x i16> zeroinitializer, <4 x float> zeroinitializer, i16 0, i32 2)
+  %wide = zext i32 %index to i64
+  %slot = getelementptr inbounds [3 x ptr addrspace(1)], ptr %dst, i64 0, i64 %wide
+  %tex = load ptr addrspace(1), ptr %slot, align 8
+  call void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1) %tex, i32 7, <4 x float> zeroinitializer, i32 2)
+  ret void
+}
+declare void @air.write_texture_2d.i16.v4f32(ptr addrspace(1), <2 x i16>, <4 x float>, i16, i32)
+declare void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"img"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 3, i32 3, !"air.write", !"air.arg_type_name", !"array<texture_buffer<float, write>, 3>", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
+"#;
+    let err = crate::translate_sanitized_native(image_and_array, Stage::Kernel, &tmp)
+        .expect_err("storage image at texture(0) and texel buffer array share binding 480");
+    assert!(err.contains("binding 480") && err.contains("is shared by"), "{err}");
+
+    let scalar_and_array = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %head, ptr readonly byval([3 x ptr addrspace(1)]) %dst, i32 %index) {
+entry:
+  call void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1) %head, i32 0, <4 x float> zeroinitializer, i32 2)
+  %wide = zext i32 %index to i64
+  %slot = getelementptr inbounds [3 x ptr addrspace(1)], ptr %dst, i64 0, i64 %wide
+  %tex = load ptr addrspace(1), ptr %slot, align 8
+  call void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1) %tex, i32 7, <4 x float> zeroinitializer, i32 2)
+  ret void
+}
+declare void @air.write_texture_buffer_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture_buffer<float, write>", !"air.arg_name", !"head"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 3, i32 3, !"air.write", !"air.arg_type_name", !"array<texture_buffer<float, write>, 3>", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
+"#;
+    let err = crate::translate_sanitized_native(scalar_and_array, Stage::Kernel, &tmp)
+        .expect_err("scalar texel buffer at texture(0) and texel buffer array share binding 480");
+    assert!(err.contains("binding 480") && err.contains("is shared by"), "{err}");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn native_kernel_texture_buffer_write_uses_storage_texel_buffer() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -8717,6 +9326,32 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 }
 
 #[test]
+fn a_one_dimensional_texture_has_zero_mip_levels() {
+    let ll = r#"
+define void @k(ptr addrspace(1) %src, ptr addrspace(1) %out) {
+entry:
+  %levels = tail call i32 @air.get_num_mip_levels_texture_1d(ptr addrspace(1) %src)
+  store i32 %levels, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+declare i32 @air.get_num_mip_levels_texture_1d(ptr addrspace(1))
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture1d<float, sample>", !"air.arg_name", !"src"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_1d_mips_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(!asm.contains("OpImageQueryLevels"), "{asm}");
+}
+
+#[test]
 fn native_texture_fence_lowers_to_image_memory_barrier() {
     let ll = r#"
 target triple = "air64-apple-macosx14.0.0"
@@ -8988,4 +9623,482 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
         tools::spirv_val_bytes(&typed, &tmp).expect("spirv-val");
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A kernel with one texture, a uint in buffer 0 and a float4 out, around call text copied from real AIR.
+fn texture_kernel(texture: &str, access: &str, body: &str, rest: &str) -> String {
+    format!(
+        r#"
+target triple = "spirv-unknown-vulkan1.2"
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601038921, i64 0], align 8
+
+define void @k(ptr addrspace(1) %tex, ptr addrspace(1) %c, ptr addrspace(1) %out) {{
+entry:
+  %x = load i32, ptr addrspace(1) %c, align 4
+{body}
+  ret void
+}}
+
+{rest}
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!6}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.{access}", !"air.arg_type_name", !"{texture}", !"air.arg_name", !"tex"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}}
+!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!6 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+"#
+    )
+}
+
+fn texture_module(ll: &str) -> crate::spirv_module::Module {
+    load_bytes(&translate_checked(ll)).expect("load spv")
+}
+
+fn translate_checked(ll: &str) -> Vec<u8> {
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_texture_kernel_{}_{}", std::process::id(), ll.len()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    spv
+}
+
+#[test]
+fn atomic_on_a_1d_array_takes_the_scalar_after_the_coordinate_as_the_layer() {
+    let m = texture_module(&texture_kernel(
+        "texture1d_array<uint, read_write>",
+        "read_write",
+        "  %r = call <4 x i32> @air.atomic_fetch_add_explicit_texture_1d_array.u.v4i32(ptr addrspace(1) %tex, i32 %x, i32 5, <4 x i32> <i32 7, i32 7, i32 7, i32 7>, i32 0, i32 3)\n  %f = uitofp <4 x i32> %r to <4 x float>\n  store <4 x float> %f, ptr addrspace(1) %out",
+        "declare <4 x i32> @air.atomic_fetch_add_explicit_texture_1d_array.u.v4i32(ptr addrspace(1), i32, i32, <4 x i32>, i32, i32)\n",
+    ));
+    let texel = m.all_inst_iter().find(|i| i.class.opcode == Op::ImageTexelPointer).expect("texel pointer");
+    let Operand::IdRef(coord) = texel.operands[1] else { panic!("coord") };
+    let coord = m.all_inst_iter().find(|i| i.result_id == Some(coord)).expect("coord");
+    assert_eq!(coord.class.opcode, Op::CompositeConstruct);
+    assert_eq!(coord.operands.len(), 2);
+}
+
+#[test]
+fn run_time_texel_offsets_convert_as_signed() {
+    let m = texture_module(&texture_kernel(
+        "texture2d<float, sample>",
+        "sample",
+        "  %o = insertelement <2 x i32> <i32 -2, i32 0>, i32 %x, i32 1\n  %s = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> zeroinitializer, i1 true, <2 x i32> %o, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)\n  %v = extractvalue { <4 x float>, i8 } %s, 0\n  store <4 x float> %v, ptr addrspace(1) %out",
+        "declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)\n",
+    ));
+    assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::ConvertSToF).count(), 2);
+}
+
+#[test]
+fn bicubic_on_a_1d_array_takes_the_width_out_of_the_size_vector() {
+    // spirv-val rejects a ConvertUToF of the two lane size
+    let ll = texture_kernel(
+        "texture1d_array<float, sample>",
+        "sample",
+        "  %s = call { <4 x float>, i8 } @air.sample_texture_1d_array.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, float 2.500000e-01, i32 %x, i1 false, i32 0, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)\n  %v = extractvalue { <4 x float>, i8 } %s, 0\n  store <4 x float> %v, ptr addrspace(1) %out",
+        "declare { <4 x float>, i8 } @air.sample_texture_1d_array.v4f32(ptr addrspace(1), ptr addrspace(2), float, i32, i1, i32, i1, float, float, i32)\n",
+    )
+    .replace("i64 34901797601038921", "i64 34901797601023049");
+    translate_checked(&ll);
+}
+
+/// `c ? tex : second` as LLVM copies it, through the integers of both: each texture is read and the result chosen. What is
+/// left of such a number has no value, also when only a texture's heap slot uses it.
+#[test]
+fn a_texture_chosen_through_integers_is_the_bound_one() {
+    let kernel = |choice: &str| {
+        texture_kernel(
+            "texture2d<float, read>",
+            "read",
+            &format!("  %b = icmp eq i32 %x, 0\n  %i = ptrtoint ptr addrspace(1) %tex to i64\n  %j = ptrtoint ptr addrspace(1) %second to i64\n{choice}  %t = inttoptr i64 %n to ptr addrspace(1)\n  %r = tail call {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1) %t, <2 x i32> zeroinitializer, i32 0)\n  %v = extractvalue {{ <4 x float>, i8 }} %r, 0\n  store <4 x float> %v, ptr addrspace(1) %out"),
+            "declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32)\n",
+        )
+        .replace("ptr addrspace(1) %out) {", "ptr addrspace(1) %out, ptr addrspace(1) %second) {")
+        .replace("!{!3, !4, !5}", "!{!3, !4, !5, !7}")
+            + "!7 = !{i32 3, !\"air.texture\", !\"air.location_index\", i32 1, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"texture2d<float, read>\", !\"air.arg_name\", !\"second\"}\n"
+    };
+    let chosen = kernel("  %n = select i1 %b, i64 %i, i64 %j\n");
+    let asm = disassemble(&translate_checked(&chosen)).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageFetch").count(), 2, "{asm}");
+    // quotes around a name change nothing
+    let quoted = chosen.replace("%i = ", "%\"i\" = ").replace("i64 %i,", "i64 %\"i\",");
+    assert_eq!(translate_checked(&quoted), translate_checked(&chosen));
+    let error = crate::translate_sanitized_native(
+        &kernel("  %n = add i64 %i, 8\n"), Stage::Kernel, &std::env::temp_dir(),
+    ).expect_err("a bound texture has no address");
+    assert!(error.contains("has no known address"), "{error}");
+}
+
+/// `on ? off_argument : constant`: the function constant is known, and the argument it switched off has no sampler.
+#[test]
+fn a_sampler_switched_off_by_a_function_constant_is_not_sampled() {
+    let choices = [
+        "  %g = load i8, ptr addrspace(2) @gate, align 1\n  %b = icmp eq i8 %g, 0\n  %x = select i1 %b, ptr addrspace(2) @__air_sampler_state, ptr addrspace(2) %s\n",
+        "  %g = load i8, ptr addrspace(2) @gate, align 1\n  %m = and i8 %g, 1\n  %b = icmp eq i8 %m, 0\n  %x = select i1 %b, ptr addrspace(2) @__air_sampler_state, ptr addrspace(2) %s\n",
+        "  %g = load i8, ptr addrspace(2) @gate, align 1\n  %b = icmp eq i8 %g, 0\n  br i1 %b, label %off, label %done\noff:\n  br label %done\ndone:\n  %x = phi ptr addrspace(2) [ @__air_sampler_state, %off ], [ %s, %entry ]\n",
+    ];
+    for choice in choices {
+        let ll = format!(r#"
+@gate = internal addrspace(2) global i8 undef, align 1
+@gate_fc.MTL_FC_INIT_1_b = internal addrspace(2) externally_initialized constant i8 0, section "air.fc_initializer", align 1
+define internal void @_GLOBAL__sub_I_gate() section "air.static_init" {{
+  %v = load i8, ptr addrspace(2) @gate_fc.MTL_FC_INIT_1_b, align 1
+  store i8 %v, ptr addrspace(2) @gate, align 1
+  ret void
+}}
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601050697, i64 0], align 8
+define void @k(ptr addrspace(1) %t, ptr addrspace(2) %s, ptr addrspace(1) %out) {{
+entry:
+{choice}  %r = tail call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %x, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %e = extractvalue {{ <4 x float>, i8 }} %r, 0
+  store <4 x float> %e, ptr addrspace(1) %out, align 16
+  ret void
+}}
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!7}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+!4 = !{{i32 1, !"air.function_constant_disabled", !8, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}}
+!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!7 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+!8 = !{{ptr addrspace(2) @gate, !"bool", !"gate"}}
+"#);
+        let asm = disassemble(&translate_checked(&ll)).expect("disassemble");
+        assert_eq!(asm.matches("= OpImageSample").count() + asm.matches("= OpImageFetch ").count(), 1, "{asm}");
+    }
+}
+
+/// A sampler chosen by `?:` and by a switch: each candidate is sampled and the result selected.
+#[test]
+fn native_chosen_sampler_samples_each_candidate() {
+    let ll = r#"
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601050697, i64 0], align 8
+@__air_sampler_state.1 = internal addrspace(2) constant [2 x i64] [i64 34901797601053257, i64 0], align 8
+
+define void @k(ptr addrspace(1) %t, ptr addrspace(2) %s, ptr addrspace(1) %out, ptr addrspace(2) %c) {
+entry:
+  %v = load i32, ptr addrspace(2) %c, align 4
+  %b = icmp eq i32 %v, 0
+  %x = select i1 %b, ptr addrspace(2) @__air_sampler_state, ptr addrspace(2) %s
+  switch i32 %v, label %done [ i32 1, label %one
+                               i32 2, label %two ]
+one:
+  br label %done
+two:
+  br label %done
+done:
+  %y = phi ptr addrspace(2) [ %x, %entry ], [ @__air_sampler_state.1, %one ], [ @__air_sampler_state, %two ]
+  %r = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %y, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %e = extractvalue { <4 x float>, i8 } %r, 0
+  store <4 x float> %e, ptr addrspace(1) %out, align 16
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{!0}
+!air.sampler_states = !{!7, !8}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!6 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}
+!7 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+!8 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.1}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_chosen_sampler_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    // one per candidate; a nearest sampler with pixel coordinates reads by fetch
+    let reads = asm.matches("= OpImageSampleExplicitLod ").count() + asm.matches("= OpImageFetch ").count();
+    assert_eq!(reads, 3, "{asm}");
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `body` uses `%i` (uint), `%n` (constant uint *), `%t`, the sampler argument `%s`, `%pair` (constant Pair &) and writes
+/// the last sample `%r`; `rest` holds helpers.
+fn sampler_table_kernel(body: &str, rest: &str) -> String {
+    let sample = |line: &str| match line.trim_start().split_once(" = sample ") {
+        Some((result, sampler)) => format!(
+            "  {result} = tail call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) {sampler}, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)\n"
+        ),
+        None => format!("{line}\n"),
+    };
+    let body: String = body.lines().map(sample).collect();
+    let rest: String = rest.lines().map(sample).collect();
+    format!(r#"
+%sampler = type {{ ptr addrspace(2) }}
+%cfg = type {{ %sampler, float }}
+%tex = type {{ ptr addrspace(1) }}
+%pair_t = type {{ %tex, %sampler }}
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601017929, i64 0], align 8
+@__air_sampler_state.1 = internal addrspace(2) constant [2 x i64] [i64 34901797601018002, i64 0], align 8
+@__air_sampler_state.2 = internal addrspace(2) constant [2 x i64] [i64 34901797601018075, i64 0], align 8
+@one = internal unnamed_addr constant %sampler {{ ptr addrspace(2) @__air_sampler_state }}, align 8
+@two = internal unnamed_addr constant %sampler {{ ptr addrspace(2) @__air_sampler_state.1 }}, align 8
+@cfgs = internal unnamed_addr addrspace(2) constant [3 x {{ %sampler, float }}] [{{ %sampler, float }} {{ %sampler {{ ptr addrspace(2) @__air_sampler_state }}, float 1.000000e+00 }}, {{ %sampler, float }} {{ %sampler {{ ptr addrspace(2) @__air_sampler_state.1 }}, float 2.000000e+00 }}, {{ %sampler, float }} {{ %sampler {{ ptr addrspace(2) @__air_sampler_state.2 }}, float 3.000000e+00 }}], align 8
+define void @k(ptr addrspace(1) %t, ptr addrspace(2) %s, ptr addrspace(1) %out, ptr addrspace(2) %n, i32 %i, ptr addrspace(2) %pair) {{
+entry:
+  %w = zext i32 %i to i64
+  %odd = trunc i32 %i to i1
+{body}  %e = extractvalue {{ <4 x float>, i8 }} %r, 0
+  store <4 x float> %e, ptr addrspace(1) %out, align 16
+  ret void
+}}
+{rest}
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!10, !11, !12}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !6, !7, !8}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+!4 = !{{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}}
+!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!6 = !{{i32 3, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}}
+!7 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}}
+!8 = !{{i32 5, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !20, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Pair", !"air.arg_name", !"pair"}}
+!10 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+!11 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.1}}
+!12 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.2}}
+!20 = !{{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !21, i32 8, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !22}}
+!21 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+!22 = !{{i32 1, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}}
+"#)
+}
+
+const SAMPLER_IN_CFG: &str = "getelementptr inbounds [3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64";
+
+#[test]
+fn samplers_in_constant_records_and_tables_sample_once_per_candidate() {
+    let at = SAMPLER_IN_CFG;
+    let shapes: [(&str, usize, String, &str); 8] = [
+        ("a choice between two constants", 2, "  %p = select i1 %odd, ptr @one, ptr @two\n  %q = getelementptr inbounds %sampler, ptr %p, i64 0, i32 0\n  %v = load ptr addrspace(2), ptr %q, align 8\n  %r = sample %v".into(), ""),
+        ("a record of the table by a constant index", 1, format!("  %p = {at} 1, i32 0, i32 0\n  %v = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %r = sample %v"), ""),
+        ("a record of the table by a run-time index", 3, format!("  %p = {at} %w, i32 0, i32 0\n  %v = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %r = sample %v"), ""),
+        ("a table entry or the argument", 4, format!("  br i1 %odd, label %x, label %y\nx:\n  %p = {at} %w, i32 0, i32 0\n  %l = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  br label %y\ny:\n  %v = phi ptr addrspace(2) [ %l, %x ], [ %s, %entry ]\n  %r = sample %v"), ""),
+        ("a local array", 2, "  %m = alloca [2 x %sampler], align 8\n  %m0 = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 0, i32 0\n  store ptr addrspace(2) @__air_sampler_state, ptr %m0, align 8\n  %m1 = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 1, i32 0\n  store ptr addrspace(2) %s, ptr %m1, align 8\n  %p = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 %w, i32 0\n  %v = load ptr addrspace(2), ptr %p, align 8\n  %r = sample %v".into(), ""),
+        ("a copy of a record that a helper reads", 3, format!("  %m = alloca %sampler, align 8\n  %p = {at} %w, i32 0\n  %l = load i64, ptr addrspace(2) %p, align 8\n  store i64 %l, ptr %m, align 8\n  %r = call {{ <4 x float>, i8 }} @h(ptr %m, ptr addrspace(1) %t)"),
+            "define internal { <4 x float>, i8 } @h(ptr %c, ptr addrspace(1) %t) {\nentry:\n  %q = getelementptr inbounds %sampler, ptr %c, i64 0, i32 0\n  %v = load ptr addrspace(2), ptr %q, align 8\n  %x = sample %v\n  ret { <4 x float>, i8 } %x\n}"),
+        ("a record filled in a branch and read behind it", 4, format!("  %m = alloca %sampler, align 8\n  %p = {at} %w, i32 0\n  br i1 %odd, label %x, label %y\nx:\n  %l = load i64, ptr addrspace(2) %p, align 8\n  store i64 %l, ptr %m, align 8\n  br label %z\nz:\n  %q = getelementptr inbounds %sampler, ptr %m, i64 0, i32 0\n  %g = load ptr addrspace(2), ptr %q, align 8\n  br label %y\ny:\n  %v = phi ptr addrspace(2) [ %g, %z ], [ %s, %entry ]\n  %r = sample %v"), ""),
+        ("a record that a helper returns", 3, "  %g = call %sampler @f(i64 %w)\n  %v = extractvalue %sampler %g, 0\n  %r = sample %v".into(),
+            "define internal %sampler @f(i64 %w) {\nentry:\n  %p = getelementptr inbounds [3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64 %w, i32 0, i32 0\n  %l = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %x = insertvalue %sampler poison, ptr addrspace(2) %l, 0\n  ret %sampler %x\n}"),
+    ];
+    for (name, samples, body, rest) in shapes {
+        let asm = disassemble(&translate_checked(&sampler_table_kernel(&(body + "\n"), rest))).expect("disassemble");
+        assert_eq!(asm.matches("= OpImageSample").count(), samples, "{name}: {asm}");
+    }
+}
+
+/// The other members of a record are still read from the table.
+#[test]
+fn a_table_of_samplers_and_numbers_keeps_the_numbers() {
+    let body = format!("  %p = {SAMPLER_IN_CFG} %w, i32 0, i32 0\n  %v = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %x = sample %v\n  %f = {SAMPLER_IN_CFG} %w, i32 1\n  %g = load float, ptr addrspace(2) %f, align 8\n  %h = extractvalue {{ <4 x float>, i8 }} %x, 0\n  %j = insertelement <4 x float> %h, float %g, i64 3\n  %r = insertvalue {{ <4 x float>, i8 }} %x, <4 x float> %j, 0\n");
+    let asm = disassemble(&translate_checked(&sampler_table_kernel(&body, ""))).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageSample").count(), 3, "{asm}");
+    let float = asm.lines().find_map(|line| line.strip_suffix(" = OpTypeFloat 32")).expect("float");
+    for number in 1..=3 {
+        assert!(asm.contains(&format!("= OpConstant  {float}  {number}\n")), "{asm}");
+    }
+}
+
+/// clang writes the table without its padding and reads it through a record that has it: member 3 there is member 2 of
+/// the table, and with one more number behind it nothing would refuse the wrong one.
+#[test]
+fn numbers_next_to_samplers_are_read_through_the_type_of_the_table() {
+    let flat = "{ i32, %sampler, i32, i32, i32 }";
+    let nested = "{ i32, { [2 x { %sampler, i32 }], i32 } }";
+    let entry = |sampler: &str, n: u32| format!("{flat} {{ i32 {n}, %sampler {{ ptr addrspace(2) {sampler} }}, i32 {}, i32 {}, i32 {} }}", n + 1, n + 2, n + 3);
+    let tables = format!(
+        "%view = type <{{ i32, [4 x i8], %sampler, i32, i32, i32, [4 x i8] }}>\n%tagged = type <{{ %sampler, i32, [4 x i8] }}>\n\
+         @flat = internal unnamed_addr addrspace(2) constant [2 x {flat}] [{}, {}], align 8\n\
+         @nested = internal unnamed_addr addrspace(2) constant {nested} {{ i32 1, {{ [2 x {{ %sampler, i32 }}], i32 }} {{ [2 x {{ %sampler, i32 }}] [{{ %sampler, i32 }} {{ %sampler {{ ptr addrspace(2) @__air_sampler_state }}, i32 5 }}, {{ %sampler, i32 }} {{ %sampler {{ ptr addrspace(2) @__air_sampler_state.1 }}, i32 6 }}], i32 7 }} }}, align 8\n",
+        entry("@__air_sampler_state", 10), entry("@__air_sampler_state.1", 20),
+    );
+    let view = "getelementptr inbounds [2 x %view], ptr addrspace(2) @flat, i64 0, i64 %w";
+    let inner = format!("getelementptr inbounds [2 x %tagged], ptr addrspace(2) getelementptr inbounds ({nested}, ptr addrspace(2) @nested, i64 0, i32 1, i32 0, i64 0, i32 0, i32 0), i64 0, i64 %w");
+    let kernel = |sampler: &str, number: &str| {
+        let body = format!("  %p = {sampler}\n  %v = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %x = sample %v\n{number}  %g = load i32, ptr addrspace(2) %f, align 8\n  %u = uitofp i32 %g to float\n  %h = extractvalue {{ <4 x float>, i8 }} %x, 0\n  %j = insertelement <4 x float> %h, float %u, i64 3\n  %r = insertvalue {{ <4 x float>, i8 }} %x, <4 x float> %j, 0\n");
+        sampler_table_kernel(&body, "").replacen("@one = ", &format!("{tables}@one = "), 1)
+    };
+    let cases = [
+        (format!("{view}, i32 2, i32 0"), format!("  %f = {view}, i32 3\n"), format!("[2 x {flat}], ptr addrspace(2) @flat, i64 0, i64 %w, i32 2\n")),
+        (format!("{view}, i32 2, i32 0"), format!("  %f = {view}, i32 0\n"), format!("[2 x {flat}], ptr addrspace(2) @flat, i64 0, i64 %w, i32 0\n")),
+        (format!("{inner}, i32 0, i32 0"), format!("  %f = {inner}, i32 1\n"), format!("{nested}, ptr addrspace(2) @nested, i64 0, i32 1, i32 0, i64 %w, i32 1\n")),
+    ];
+    for (sampler, number, wanted) in &cases {
+        let ll = kernel(sampler, number);
+        let out = crate::native::resolve_sampler_memory(&ll).expect("resolved");
+        assert!(out.contains(wanted.as_str()), "{wanted}: {out}");
+        assert!(!out.contains("x %view], ptr") && !out.contains("x %tagged], ptr"), "{out}");
+        translate_checked(&ll);
+    }
+    // Two of its members to choose from: read from the bytes of the table.
+    let chosen = format!("  %f0 = {view}, i32 3\n  %f1 = {view}, i32 4\n  %f = select i1 %odd, ptr addrspace(2) %f0, ptr addrspace(2) %f1\n");
+    let ll = kernel(&cases[0].0, &chosen);
+    let out = crate::native::resolve_sampler_memory(&ll).expect("resolved");
+    // 10 {sampler} 11 12 13, 20 {sampler} 21 22 23, with the sampler as zeros and the padding
+    assert!(out.contains("[16 x i32] [i32 10, i32 0, i32 0, i32 0, i32 11, i32 12, i32 13, i32 0, i32 20, i32 0, i32 0, i32 0, i32 21, i32 22, i32 23, i32 0]"), "{out}");
+    translate_checked(&ll);
+}
+
+/// Addresses with a step behind a run-time index, chosen, or moved by a loop, and local variables written more than once.
+#[test]
+fn samplers_behind_pointer_steps_and_several_stores_are_followed() {
+    let at = "getelementptr inbounds [3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64";
+    let load = |p: &str| format!("  %q = getelementptr inbounds %cfg, ptr addrspace(2) {p}, i32 0, i32 0\n  %v = load ptr addrspace(2), ptr addrspace(2) %q, align 8\n  %r = sample %v\n");
+    let shapes = [
+        // Three entries, not two: %w is signed, so %w = -1 reaches the first one.
+        ("one entry further", 3, format!("  %p = {at} %w\n  %p1 = getelementptr inbounds %cfg, ptr addrspace(2) %p, i64 1\n{}", load("%p1").replace("i32 0, i32 0", "i64 0, i32 0, i32 0"))),
+        ("one of two entries", 3, format!("  %p = {at} %w\n  %p1 = select i1 %odd, ptr addrspace(2) %p, ptr addrspace(2) getelementptr inbounds ([3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64 1)\n{}", load("%p1").replace("i32 0, i32 0", "i64 0, i32 0, i32 0"))),
+        ("a pointer moved by a loop", 3, format!("  br label %x\nx:\n  %p = phi ptr addrspace(2) [ getelementptr inbounds ([3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64 0), %entry ], [ %p1, %x ]\n  %k = phi i32 [ 0, %entry ], [ %k1, %x ]\n  %p1 = getelementptr inbounds %cfg, ptr addrspace(2) %p, i64 1\n  %k1 = add i32 %k, 1\n  %go = icmp ult i32 %k, %i\n  br i1 %go, label %x, label %y\ny:\n{}", load("%p").replace("i32 0, i32 0", "i64 0, i32 0, i32 0"))),
+        ("a variable stored in two branches", 2, "  %m = alloca %sampler, align 8\n  %n1 = ptrtoint ptr addrspace(2) %s to i64\n  br i1 %odd, label %x, label %y\nx:\n  store i64 %n1, ptr %m, align 8\n  br label %z\ny:\n  store ptr addrspace(2) @__air_sampler_state.1, ptr %m, align 8\n  br label %z\nz:\n  %v = load ptr addrspace(2), ptr %m, align 8\n  %r = sample %v\n".into()),
+        ("a variable stored at a run-time index", 3, "  %m = alloca [2 x %sampler], align 8\n  %m0 = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 0, i32 0\n  %m1 = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 1, i32 0\n  store ptr addrspace(2) @__air_sampler_state, ptr %m0, align 8\n  store ptr addrspace(2) @__air_sampler_state.1, ptr %m1, align 8\n  %mw = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 %w, i32 0\n  store ptr addrspace(2) @__air_sampler_state.2, ptr %mw, align 8\n  %u = xor i64 %w, 1\n  %mu = getelementptr inbounds [2 x %sampler], ptr %m, i64 0, i64 %u, i32 0\n  %v = load ptr addrspace(2), ptr %mu, align 8\n  %r = sample %v\n".into()),
+    ];
+    for (name, samples, body) in shapes {
+        let asm = disassemble(&translate_checked(&sampler_table_kernel(&body, ""))).expect("disassemble");
+        assert_eq!(asm.matches("= OpImageSample").count(), samples, "{name}: {asm}");
+    }
+    // Written by something that is not a sampler, or in a way that is not understood: no choice is made.
+    for store in ["store i32 %i, ptr %m, align 8", "store i64 %w, ptr %m, align 8", "call void @other(ptr %m)", "call void @llvm.memset.p0.i64(ptr %m, i8 0, i64 8, i1 false)"] {
+        let body = format!("  %m = alloca %sampler, align 8\n  store ptr addrspace(2) @__air_sampler_state, ptr %m, align 8\n  {store}\n  %v = load ptr addrspace(2), ptr %m, align 8\n  %r = sample %v\n");
+        assert!(crate::native::resolve_sampler_memory(&sampler_table_kernel(&body, "")).is_none(), "{store}");
+    }
+}
+
+/// Calls made for an earlier choice keep their names.
+#[test]
+fn a_second_choice_of_samplers_does_not_take_the_names_of_the_first() {
+    let body = "  %c = select i1 %odd, ptr addrspace(2) %s, ptr addrspace(2) @__air_sampler_state.2\n  %z = sample %c\n  %p = getelementptr inbounds [3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64 %w, i32 0, i32 0\n  %v = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %r = sample %v\n";
+    let ll = sampler_table_kernel(body, "");
+    let once = crate::native::chosen_sampler::lower_chosen_samplers(&ll);
+    assert!(once.contains("%xsmp."), "{once}");
+    let out = crate::native::resolve_sampler_memory(&once).expect("resolved");
+    let mut names: Vec<&str> = out.lines().filter_map(|line| Some(line.trim_start().split_once(" = ")?.0)).filter(|name| name.starts_with('%')).collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all, "{out}");
+}
+
+/// What is computed at one phi stays behind all phis of its block.
+#[test]
+fn numbers_of_samplers_leave_the_phis_of_a_block_together() {
+    let body = "  %p0 = getelementptr inbounds [3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64 %w\n  br i1 %odd, label %x, label %y\nx:\n  br label %y\ny:\n  %p = phi ptr addrspace(2) [ %p0, %entry ], [ getelementptr inbounds ([3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64 1), %x ]\n  %k = phi i64 [ 1, %entry ], [ 0, %x ]\n  %q = getelementptr inbounds %cfg, ptr addrspace(2) %p, i64 %k, i32 0, i32 0\n  %v = load ptr addrspace(2), ptr addrspace(2) %q, align 8\n  %r = sample %v\n";
+    let out = crate::native::resolve_sampler_memory(&sampler_table_kernel(body, "")).expect("resolved");
+    let mut other = false;
+    for line in out.lines().skip_while(|line| *line != "y:").skip(1) {
+        let phi = line.contains(" = phi ");
+        assert!(!(phi && other), "{out}");
+        other |= !phi;
+    }
+}
+
+/// A record copied out of a table through a record with its padding written out: its numbers go to the members of the variable.
+#[test]
+fn a_record_with_a_sampler_is_copied_number_by_number() {
+    let flat = "{ i32, %sampler, i32, i32, i32 }";
+    let entry = |sampler: &str, n: u32| format!("{flat} {{ i32 {n}, %sampler {{ ptr addrspace(2) {sampler} }}, i32 {}, i32 {}, i32 {} }}", n + 1, n + 2, n + 3);
+    let tables = format!(
+        "%view = type <{{ i32, [4 x i8], %sampler, i32, i32, i32, [4 x i8] }}>\n@flat = internal unnamed_addr addrspace(2) constant [2 x {flat}] [{}, {}], align 8\n",
+        entry("@__air_sampler_state", 10), entry("@__air_sampler_state.1", 20),
+    );
+    let body = "  %m = alloca [2 x %view], align 8\n  %f = getelementptr inbounds [2 x %view], ptr addrspace(2) @flat, i64 0, i64 %w\n  call void @llvm.memcpy.p0.p2.i64(ptr noundef align 8 dereferenceable(28) %m, ptr addrspace(2) noundef align 8 dereferenceable(28) %f, i64 28, i1 false)\n  %m1 = getelementptr inbounds [2 x %view], ptr %m, i64 0, i64 1\n  call void @llvm.memcpy.p0.p2.i64(ptr noundef align 8 dereferenceable(28) %m1, ptr addrspace(2) noundef align 8 dereferenceable(28) @flat, i64 28, i1 false)\n  %p = getelementptr inbounds [2 x %view], ptr %m, i64 0, i64 %w, i32 2, i32 0\n  %v = load ptr addrspace(2), ptr %p, align 8\n  %x = sample %v\n  %n1 = getelementptr inbounds [2 x %view], ptr %m, i64 0, i64 %w, i32 4\n  %g = load i32, ptr %n1, align 4\n  %h = uitofp i32 %g to float\n  %c = extractvalue { <4 x float>, i8 } %x, 0\n  %c1 = insertelement <4 x float> %c, float %h, i32 1\n  %r = insertvalue { <4 x float>, i8 } %x, <4 x float> %c1, 0\n";
+    let ll = sampler_table_kernel(body, "declare void @llvm.memcpy.p0.p2.i64(ptr, ptr addrspace(2), i64, i1)").replacen("@one = ", &format!("{tables}@one = "), 1);
+    let out = crate::native::resolve_sampler_memory(&ll).expect("resolved");
+    assert!(!out.contains("call void @llvm.memcpy"), "{out}");
+    assert_eq!(out.matches("  store i32 ").count(), 8, "{out}");
+    let asm = disassemble(&translate_checked(&ll)).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageSample").count(), 2, "{asm}");
+}
+
+/// A constexpr sampler or the one of an argument buffer, by a branch: the argument buffer is read through the heap.
+#[test]
+fn a_constexpr_sampler_or_one_of_an_argument_buffer_samples_both() {
+    let body = "  br i1 %odd, label %x, label %y\nx:\n  %p = getelementptr inbounds %pair_t, ptr addrspace(2) %pair, i64 0, i32 1, i32 0\n  %l = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  br label %y\ny:\n  %v = phi ptr addrspace(2) [ %l, %x ], [ @__air_sampler_state, %entry ]\n  %r = sample %v\n";
+    let ll = sampler_table_kernel(body, "");
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_heap_or_constexpr_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::with_argument_buffer_samplers(|| crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)).expect("translate");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageSample").count(), 2, "{asm}");
+    assert!(asm.contains("OpTypeRuntimeArray"), "{asm}");
+}
+
+/// The translation of a kernel whose body uses `%t` (a written texture2d<uint>), `%l` (a level) and `%g` (a coordinate).
+fn written_texture_kernel(body: &str) -> String {
+    let ll = format!(
+        r#"
+declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
+
+define void @k(ptr addrspace(1) %t, ptr addrspace(2) %c, <2 x i32> %g) {{
+entry:
+  %l = load i32, ptr addrspace(2) %c, align 4
+{body}
+  ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<uint, write>", !"air.arg_name", !"t"}}
+!4 = !{{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"l"}}
+!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"g"}}
+"#
+    );
+    let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &std::env::temp_dir()).expect("translate");
+    disassemble(&spv).expect("disassemble")
+}
+
+#[test]
+fn a_write_at_a_computed_level_indexes_the_views_of_the_levels() {
+    let write = |level: &str| {
+        written_texture_kernel(&format!(
+            "  tail call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %t, <2 x i32> %g, <4 x i32> <i32 7, i32 7, i32 7, i32 7>, i32 {level}, i32 2)"
+        ))
+    };
+    for level in ["%l", "1"] {
+        let asm = write(level);
+        assert!(asm.contains("nvmtl.levels 3 "), "{asm}");
+        assert!(asm.contains("Binding 480") && asm.contains("StorageImageArrayNonUniformIndexing"), "{asm}");
+        assert!(asm.contains("OpImageWrite"), "{asm}");
+    }
+    let plain = write("0");
+    assert!(!plain.contains("nvmtl.levels") && plain.contains("Binding 483"), "{plain}");
+}
+
+#[test]
+fn a_written_texture_answers_for_its_levels() {
+    let asm = written_texture_kernel(
+        "  %w = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) %t, i32 %l)
+  %n = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %t)
+  %s = add i32 %w, %n
+  %v = insertelement <4 x i32> zeroinitializer, i32 %s, i64 0
+  tail call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %t, <2 x i32> %g, <4 x i32> %v, i32 0, i32 2)",
+    );
+    // one query for the width, four in the search for the number of levels, all through one run of views
+    assert_eq!(asm.matches("OpImageQuerySize ").count(), 5, "{asm}");
+    assert_eq!(asm.matches("nvmtl.levels").count(), 1, "{asm}");
 }

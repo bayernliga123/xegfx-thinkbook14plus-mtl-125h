@@ -195,24 +195,7 @@ fn rsprobe_p9_store_float_hi_translates_and_validates() {
 }
 
 #[test]
-fn rsprobe_straddling_byte_gep_views_refuse_loud() {
-    for (name, ll) in [
-        (
-            "P10_load_float_bytegep",
-            include_str!("fixtures/rsprobe/P10_load_float_bytegep.ll"),
-        ),
-        (
-            "P11_store_float_bytegep",
-            include_str!("fixtures/rsprobe/P11_store_float_bytegep.ll"),
-        ),
-    ] {
-        let tmp = rsprobe_tmp(name);
-        let r =
-            std::panic::catch_unwind(|| crate::translate_sanitized_native(ll, Stage::Kernel, &tmp));
-        match r {
-            Ok(Err(_)) => {}
-            Ok(Ok(_)) => panic!("{name}: now translates - validate it with spirv-val and move it to the translating arms"),
-            Err(_) => panic!("{name}: the translator PANICKED instead of refusing"),
-        }
-    }
+fn rsprobe_straddling_byte_gep_views_translate_as_bytes() {
+    rsprobe_translates("P10_load_float_bytegep", include_str!("fixtures/rsprobe/P10_load_float_bytegep.ll"));
+    rsprobe_translates("P11_store_float_bytegep", include_str!("fixtures/rsprobe/P11_store_float_bytegep.ll"));
 }

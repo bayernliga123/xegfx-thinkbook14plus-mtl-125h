@@ -10,6 +10,8 @@ struct Leaf {
     var: Word,
     pointee: Word,
     element: Option<Word>,
+    /// A struct member: its distance from the element the chain reaches.
+    member_offset: u32,
 }
 
 struct PsbDiscovery {
@@ -24,6 +26,28 @@ struct PsbDiscovery {
     leaves: Vec<Leaf>,
     buffer_slot: HashMap<Word, u32>,
     const_ids: HashSet<Word>,
+}
+
+/// The `Offset` of the member a constant index names.
+fn struct_member_offset(
+    module: &Module,
+    type_defs: &HashMap<Word, Instruction>,
+    ty: Word,
+    index: Word,
+) -> Option<u32> {
+    let constant = type_defs.get(&index).filter(|i| i.class.opcode == Op::Constant)?;
+    let member = match constant.operands.first()? {
+        Operand::LiteralBit32(value) => u64::from(*value),
+        Operand::LiteralBit64(value) => *value,
+        _ => return None,
+    };
+    module.annotations.iter().find_map(|i| {
+        match (i.class.opcode, i.operands.as_slice()) {
+            (Op::MemberDecorate, [Operand::IdRef(target), Operand::LiteralBit32(at), Operand::Decoration(Decoration::Offset), Operand::LiteralBit32(offset)])
+                if *target == ty && u64::from(*at) == member => Some(*offset),
+            _ => None,
+        }
+    })
 }
 
 fn element_allocation_stride(
@@ -371,6 +395,7 @@ fn discover_cross_binding_psb(module: &Module) -> Option<PsbDiscovery> {
                 var: v,
                 pointee,
                 element: None,
+                member_offset: 0,
             });
             continue;
         }
@@ -398,7 +423,24 @@ fn discover_cross_binding_psb(module: &Module) -> Option<PsbDiscovery> {
                 let Operand::IdRef(last) = indices[indices.len() - 1] else {
                     return None;
                 };
-                let element = (!const_zero_ids.contains(&last)).then_some(last);
+                let mut element = (!const_zero_ids.contains(&last)).then_some(last);
+                // the last index of a struct names a member: a place inside the element, not an element step
+                let mut member_offset = 0;
+                let mut container = *var_pointee.get(base)?;
+                for _ in &indices[..indices.len() - 1] {
+                    let ty = type_defs.get(&container)?;
+                    if !matches!(ty.class.opcode, Op::TypeStruct | Op::TypeArray | Op::TypeRuntimeArray) {
+                        return None;
+                    }
+                    let Some(Operand::IdRef(first)) = ty.operands.first() else {
+                        return None;
+                    };
+                    container = *first;
+                }
+                if element.is_some() && type_defs.get(&container).is_some_and(|ty| ty.class.opcode == Op::TypeStruct) {
+                    member_offset = struct_member_offset(module, &type_defs, container, last)?;
+                    element = None;
+                }
                 let pointee = match value_type.get(&v).and_then(|t| ptr_info(*t)) {
                     Some((_, p)) => p,
                     None => return None,
@@ -413,6 +455,7 @@ fn discover_cross_binding_psb(module: &Module) -> Option<PsbDiscovery> {
                     var: *base,
                     pointee,
                     element,
+                    member_offset,
                 });
             }
             Op::AccessChain | Op::InBoundsAccessChain => {}
@@ -1040,6 +1083,20 @@ fn rewrite_cross_binding_pointer_merges_inner(
             .entry(slot)
             .or_insert_with(|| uint_const(module, &mut fresh, slot));
     }
+    let mut offset_consts: HashMap<u32, Word> = HashMap::default();
+    for leaf in &leaves {
+        if leaf.member_offset == 0 || offset_consts.contains_key(&leaf.member_offset) {
+            continue;
+        }
+        let id = fresh();
+        module.types_global_values.push(Instruction::new(
+            Op::Constant,
+            Some(ulong_ty),
+            Some(id),
+            vec![Operand::LiteralBit64(u64::from(leaf.member_offset))],
+        ));
+        offset_consts.insert(leaf.member_offset, id);
+    }
     let leaf_map: HashMap<Word, &Leaf> = leaves.iter().map(|l| (l.id, l)).collect();
 
     let mut var_base: HashMap<Word, Word> = HashMap::default();
@@ -1143,6 +1200,19 @@ fn rewrite_cross_binding_pointer_merges_inner(
                             vec![Operand::IdRef(ac)],
                         ));
                         let psb_pointee_ptr = *psb_ptr.get(&leaf.pointee).unwrap();
+                        let addr = match offset_consts.get(&leaf.member_offset) {
+                            None => addr,
+                            Some(&offset) => {
+                                let moved = fresh();
+                                new_insts.push(Instruction::new(
+                                    Op::IAdd,
+                                    Some(ulong_ty),
+                                    Some(moved),
+                                    vec![Operand::IdRef(addr), Operand::IdRef(offset)],
+                                ));
+                                moved
+                            }
+                        };
                         match leaf.element {
                             None => {
                                 new_insts.push(Instruction::new(
@@ -1191,7 +1261,7 @@ fn rewrite_cross_binding_pointer_merges_inner(
                             _ => None,
                         };
                         let merged_pointee_is_composite = base
-                            .and_then(|base| retype.get(&base).or_else(|| value_type.get(&base)))
+                            .and_then(|base| value_type.get(&base).or_else(|| retype.get(&base)))
                             .and_then(|ty| ptr_info(*ty))
                             .and_then(|(_, pointee)| type_defs.get(&pointee))
                             .is_some_and(|pointee| {

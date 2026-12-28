@@ -5,6 +5,8 @@ use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 pub const TABLE_ENTRIES: u32 = 64;
 /// Minimum Vulkan `maxUniformBufferRange` (16 KiB). Keep UBO table sizing within this guaranteed bound.
 pub const MAX_UBO_BYTES: u32 = 16384;
+/// Entries the driver binds for the table (2 * NVMTL_NBUF + NVMTL_NTEX in nvmtl_vk.c).
+pub const DRIVER_TABLE_ENTRIES: u32 = 192;
 
 fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
 fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(*v) } else { None } }
@@ -142,10 +144,7 @@ pub(crate) fn convert_module(m: &mut rspirv::dr::Module) -> Result<bool, String>
         _ => None,
     }).ok_or("table array has no ArrayStride")?;
     let access = scan_table_accesses(m, table, &defs);
-    if access.has_dynamic_index {
-        return Ok(false);
-    }
-    let table_entries = match access.max_const_index {
+    let mut table_entries = match access.max_const_index {
         Some(max_idx) if max_idx >= TABLE_ENTRIES => {
             let Some(needed) = max_idx.checked_add(1) else { return Ok(false) };
             if !needed.checked_mul(stride).is_some_and(|bytes| bytes <= MAX_UBO_BYTES) {
@@ -155,6 +154,8 @@ pub(crate) fn convert_module(m: &mut rspirv::dr::Module) -> Result<bool, String>
         }
         _ => TABLE_ENTRIES,
     };
+    // A run-time index (bindless texture slot) can reach any entry the driver binds.
+    if access.has_dynamic_index { table_entries = table_entries.max(DRIVER_TABLE_ENTRIES); }
     let mut next = m.header.as_ref().ok_or("no SPIR-V header")?.bound;
     let mut fresh = || { let n = next; next += 1; n };
     let uint = m.types_global_values.iter().find_map(|i| (i.class.opcode == Op::TypeInt && i.operands == [Operand::LiteralBit32(32), Operand::LiteralBit32(0)]).then(|| i.result_id).flatten());
@@ -353,11 +354,18 @@ OpFunctionEnd
         assert_eq!(consts[&len_id], 129, "OpTypeArray must fit index 128 (len 129), not truncate to 64");
     }
 
-    #[test] fn dynamic_or_oversized_table_index_declines_ubo_conversion() {
+    #[test] fn dynamic_index_declares_the_bound_table_and_oversized_declines() {
         let dyn_src = BINDLESS_TABLE_BASE.replace("%tp = OpAccessChain %pu %tab %zero %idx %zero", "%tp = OpAccessChain %pu %tab %zero %g %zero");
         let dyn_raw = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
             .assemble(&dyn_src, Default::default()).unwrap().as_bytes().to_vec();
-        assert_eq!(convert(&dyn_raw).unwrap(), dyn_raw, "dynamic index on binding 640 must decline table_ubo");
+        let out = convert(&dyn_raw).unwrap();
+        validate_scalar(&out);
+        let m = rspirv::dr::load_bytes(&out).unwrap();
+        let defs: HashMap<u32, Instruction> = m.types_global_values.iter().filter_map(|i| Some((i.result_id?, i.clone()))).collect();
+        let consts = const_u32_map(&defs);
+        assert!(m.types_global_values.iter().any(|i| i.class.opcode == Op::TypeArray
+            && i.operands.get(1).and_then(id).and_then(|c| consts.get(&c).copied()) == Some(DRIVER_TABLE_ENTRIES)),
+            "a dynamic index gets the whole bound table");
 
         let huge_src = BINDLESS_TABLE_BASE.replace("%idx = OpConstant %uint 128", "%idx = OpConstant %uint 3000");
         let huge_raw = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))

@@ -18,14 +18,19 @@ fn resolved_value(value: &TypedValue, substitutions: &HashMap<String, TypedValue
     value
 }
 
+/// The bits of an integer constant: -2 and 4294967294 are the same i32.
 fn constant_int(value: &TypedValue) -> Option<u64> {
-    match value.value {
-        LlValue::Bool(value) => Some(u64::from(value)),
-        LlValue::Int(value) => Some(value),
-        LlValue::SignedInt(value) => Some(value as u64),
-        LlValue::Zero => Some(0),
-        _ => None,
-    }
+    let number = match value.value {
+        LlValue::Bool(value) => u64::from(value),
+        LlValue::Int(value) => value,
+        LlValue::SignedInt(value) => value as u64,
+        LlValue::Zero => 0,
+        _ => return None,
+    };
+    Some(match value.ty {
+        LlType::Int(bits) if bits < 64 => number & ((1 << bits) - 1),
+        _ => number,
+    })
 }
 
 fn prune_constant_cfg_edges(blocks: &mut Vec<BodyBlock>) {
@@ -40,12 +45,20 @@ fn prune_constant_cfg_edges(blocks: &mut Vec<BodyBlock>) {
                 selector,
                 default,
                 cases,
-            } if selector.parse::<i128>().is_ok() => Some(
-                cases
-                    .iter()
-                    .find_map(|(value, label)| (value == selector).then(|| label.clone()))
-                    .unwrap_or_else(|| default.clone()),
-            ),
+            } => {
+                // a substituted selector is printed unsigned, the cases signed
+                let bits = match typed.switch.as_ref().map(|switch| &switch.selector.ty) {
+                    Some(LlType::Int(bits)) => *bits,
+                    _ => 64,
+                };
+                let number = |text: &str| Some(text.parse::<i128>().ok()? & ((1 << bits) - 1));
+                number(selector).map(|selector| {
+                    cases
+                        .iter()
+                        .find_map(|(value, label)| (number(value) == Some(selector)).then(|| label.clone()))
+                        .unwrap_or_else(|| default.clone())
+                })
+            }
             _ => None,
         };
         if let Some(target) = target {
@@ -74,6 +87,168 @@ fn prune_constant_cfg_edges(blocks: &mut Vec<BodyBlock>) {
         }
     }
     blocks.retain(|block| reachable.contains(&block.name));
+}
+
+/// The integer a cast or a bit operation of constants gives.
+fn folded_int(ty: &LlType, value: u64) -> Option<TypedValue> {
+    let value = match ty {
+        LlType::Bool | LlType::Int(1) => LlValue::Bool(value & 1 != 0),
+        LlType::Int(bits) if *bits < 64 => LlValue::Int(value & ((1u64 << bits) - 1)),
+        LlType::Int(64) => LlValue::Int(value),
+        _ => return None,
+    };
+    Some(TypedValue { ty: ty.clone(), value })
+}
+
+/// The value `inst` has whatever runs, or None. `known` holds what globals hold and `null` the locals that are null.
+fn constant_result(
+    inst: &crate::native::tir::TirInst,
+    substitutions: &HashMap<String, TypedValue>,
+    known: &HashMap<String, u64>,
+    null: &HashSet<String>,
+    constants_are_final: bool,
+) -> Option<TypedValue> {
+    let operand = |index: usize| {
+        let value = inst.operands.get(index)?.as_typed_value()?;
+        Some(resolved_value(&value, substitutions))
+    };
+    let ty = inst.result_ty.as_ref();
+    match inst.opcode.as_str() {
+        "call" | "tail" | "musttail" | "notail" => {
+            let call = inst.call().as_deref()?;
+            // specialization has rewritten the call for every constant that was given a value
+            (constants_are_final && call.callee == "air.is_function_constant_defined").then(|| TypedValue {
+                ty: LlType::Bool,
+                value: LlValue::Bool(false),
+            })
+        }
+        "load" => {
+            let LlValue::Global(global) = &inst.load().as_ref()?.ptr.value else {
+                return None;
+            };
+            folded_int(ty?, *known.get(global)?)
+        }
+        "trunc" | "zext" => folded_int(ty?, constant_int(&operand(0)?)?),
+        "and" => folded_int(ty?, constant_int(&operand(0)?)? & constant_int(&operand(1)?)?),
+        "or" => folded_int(ty?, constant_int(&operand(0)?)? | constant_int(&operand(1)?)?),
+        "xor" => folded_int(ty?, constant_int(&operand(0)?)? ^ constant_int(&operand(1)?)?),
+        "icmp" => {
+            let (lhs, rhs) = (operand(0)?, operand(1)?);
+            let is_null = |value: &TypedValue| match &value.value {
+                LlValue::Zero => true,
+                LlValue::Local(name) => null.contains(name),
+                _ => false,
+            };
+            let equal = if matches!(lhs.ty, LlType::Ptr(_)) {
+                (is_null(&lhs) && is_null(&rhs)).then_some(true)?
+            } else {
+                constant_int(&lhs)? == constant_int(&rhs)?
+            };
+            let value = match inst.cmp_predicate().as_deref()? {
+                "eq" => equal,
+                "ne" => !equal,
+                _ => return None,
+            };
+            Some(TypedValue { ty: LlType::Bool, value: LlValue::Bool(value) })
+        }
+        "select" => {
+            let take_true = constant_int(&operand(0)?)? != 0;
+            let (true_value, false_value) = inst.select_arms().as_deref()?;
+            Some(resolved_value(if take_true { true_value } else { false_value }, substitutions))
+        }
+        "phi" => {
+            let (ty, incoming) = inst.phi_incoming().as_ref()?;
+            let mut values = incoming.iter().map(|(value, _)| {
+                resolved_value(&TypedValue { ty: ty.clone(), value: value.clone() }, substitutions)
+            });
+            let first = values.next()?;
+            let same = constant_int(&first);
+            let one = incoming.len() == 1;
+            (one || (same.is_some() && values.all(|value| constant_int(&value) == same))).then_some(first)
+        }
+        _ => None,
+    }
+}
+
+/// The locals of `blocks` that are a null pointer wherever they are used.
+fn null_pointers(blocks: &[BodyBlock]) -> HashSet<String> {
+    blocks
+        .iter()
+        .filter_map(|block| block.typed.as_ref())
+        .flat_map(|block| block.insts.iter())
+        .filter(|inst| {
+            (inst.opcode == "inttoptr"
+                && inst.operands.first().and_then(|operand| operand.as_typed_value()).as_ref().and_then(constant_int) == Some(0))
+                || inst.call().as_deref().is_some_and(|call| call.callee.starts_with("air.get_null_"))
+        })
+        .filter_map(|inst| inst.result.clone())
+        .collect()
+}
+
+/// The globals among `globals` whose one store every run makes before anything can read them, with the constant it
+/// writes: what a static initializer left at the start of the entry.
+fn stored_at_start(module: &LlModule, globals: &HashSet<String>) -> Vec<(String, u64)> {
+    let global_of = |pointer: &TypedValue| match &pointer.value {
+        LlValue::Global(global) if globals.contains(global) => Some(global.clone()),
+        _ => None,
+    };
+    let mut stores = HashMap::<String, usize>::default();
+    for inst in module
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .filter_map(|block| block.typed.as_ref())
+        .flat_map(|block| &block.insts)
+    {
+        if let Some(global) = inst.store().as_deref().and_then(|(_, pointer)| global_of(pointer)) {
+            *stores.entry(global).or_default() += 1;
+        }
+    }
+    let entry = module
+        .functions
+        .iter()
+        .find(|function| Some(&function.name) == module.entry_name.as_ref())
+        .or_else(|| module.functions.first());
+    let (Some(entry), false) = (entry, stores.is_empty()) else {
+        return Vec::new();
+    };
+    let bodied = module.functions.iter().map(|function| function.name.as_str()).collect::<HashSet<_>>();
+    let mut read = HashSet::<String>::default();
+    let mut found = Vec::new();
+    let mut block = entry.blocks.first();
+    while let Some(typed) = block.and_then(|block| block.typed.as_ref()) {
+        for inst in &typed.insts {
+            if inst.call().as_deref().is_some_and(|call| bodied.contains(call.callee.as_str())) {
+                return found;
+            }
+            if let Some(global) = inst.load().as_ref().and_then(|load| global_of(&load.ptr)) {
+                read.insert(global);
+            }
+            if let Some((value, pointer)) = inst.store().as_deref() {
+                if let (Some(global), Some(value)) = (global_of(pointer), constant_int(value)) {
+                    if stores.get(&global) == Some(&1) && !read.contains(&global) {
+                        found.push((global, value));
+                    }
+                }
+            }
+        }
+        // on to the next block only while nothing else leads there
+        let TirTerminator::Br(label) = &typed.terminator else {
+            break;
+        };
+        let predecessors = entry
+            .blocks
+            .iter()
+            .filter_map(|block| block.typed.as_ref())
+            .filter(|block| terminator_targets(&block.terminator, label))
+            .count();
+        // Even an invalid backedge to the entry must not restart the initializer scan.
+        if entry.blocks.first().is_some_and(|first| &first.name == label) {
+            return Vec::new();
+        }
+        block = (predecessors == 1).then(|| entry.blocks.iter().find(|block| &block.name == label)).flatten();
+    }
+    found
 }
 
 struct StaticInitializer {
@@ -143,7 +318,17 @@ fn eligible_static_initializer(function: &LlFunction) -> Option<Vec<BodyBlock>> 
 }
 
 impl LlModule {
-    pub(in crate::native) fn prune_unreachable_function_bodies(&mut self) {
+    /// Leaves what can run: the emitter starts from this.
+    pub(in crate::native) fn fold_for_emission(self: &mut Rc<Self>) {
+        self.inline_simple_static_initializers();
+        self.fold_static_initializer_constants();
+        if let Some(constants_are_final) = crate::dead_branch_removal() {
+            self.remove_dead_branches(constants_are_final);
+        }
+        self.prune_unreachable_function_bodies();
+    }
+
+    pub(in crate::native) fn prune_unreachable_function_bodies(self: &mut Rc<Self>) {
         let before = self.functions.len();
         let bodied = self
             .functions
@@ -183,8 +368,9 @@ impl LlModule {
                 }
             }
         }
-        self.functions
-            .retain(|function| reachable.contains(&function.name));
+        if self.functions.iter().any(|f| !reachable.contains(&f.name)) {
+            Rc::make_mut(self).functions.retain(|f| reachable.contains(&f.name));
+        }
         if crate::env_vars::retry_debug() {
             eprintln!(
                 "[retry-debug] native IR: reachable function pruning {before}->{}",
@@ -193,11 +379,84 @@ impl LlModule {
         }
     }
 
-    pub(in crate::native) fn fold_static_initializer_constants(&mut self) {
+    /// Folds what decides a branch and removes the blocks that cannot run: tests of function constants (only when
+    /// `constants_are_final`, i.e. no value can arrive after this translation), of program-scope constants that
+    /// static initializers computed from them, and of pointers that are null. For the retry of a refused module only:
+    /// code that cannot run then no longer asks to be translated.
+    pub(in crate::native) fn remove_dead_branches(self: &mut Rc<Self>, constants_are_final: bool) {
+        // what a global holds for the whole run: a function constant's value, and below what initializers store
+        let mut known = HashMap::<String, u64>::default();
+        if constants_are_final {
+            for global in &self.globals {
+                if crate::fc_specialize::fc_init_index(&global.name).is_none() {
+                    continue;
+                }
+                let value = match &global.initializer {
+                    Some(value) if !matches!(value.value, LlValue::Undef) => constant_int(value),
+                    _ => Some(0),
+                };
+                if let Some(value) = value {
+                    known.insert(global.name.clone(), value);
+                }
+            }
+        }
+        // constant address space: only static initializers write it
+        let constant_globals = self
+            .globals
+            .iter()
+            .filter(|global| global.addrspace == 2 && crate::fc_specialize::fc_init_index(&global.name).is_none())
+            .map(|global| global.name.clone())
+            .collect::<HashSet<_>>();
+        let module = Rc::make_mut(self);
+        loop {
+            let mut changed = false;
+            for function in &mut module.functions {
+                let null = null_pointers(&function.blocks);
+                let mut substitutions = HashMap::<String, TypedValue>::default();
+                for typed in function.blocks.iter().filter_map(|block| block.typed.as_ref()) {
+                    for inst in &typed.insts {
+                        let Some(result) = inst.result.as_ref() else {
+                            continue;
+                        };
+                        if let Some(value) =
+                            constant_result(inst, &substitutions, &known, &null, constants_are_final)
+                        {
+                            substitutions.insert(result.clone(), value);
+                        }
+                    }
+                }
+                if !substitutions.is_empty() {
+                    changed = true;
+                    for block in &mut function.blocks {
+                        let Some(typed) = block.typed_mut() else {
+                            continue;
+                        };
+                        typed.insts.retain(|inst| {
+                            inst.result.as_ref().is_none_or(|result| !substitutions.contains_key(result))
+                        });
+                        typed.substitute_values(&substitutions);
+                    }
+                }
+                let blocks = function.blocks.len();
+                prune_constant_cfg_edges(&mut function.blocks);
+                changed |= blocks != function.blocks.len();
+            }
+            for (global, value) in stored_at_start(module, &constant_globals) {
+                changed |= known.insert(global, value) != Some(value);
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    pub(in crate::native) fn fold_static_initializer_constants(self: &mut Rc<Self>) {
         if self.static_init_globals.is_empty() {
             return;
         }
-        for function in &mut self.functions {
+        let mut index = 0;
+        while index < self.functions.len() {
+            let function = &self.functions[index];
             let mut substitutions = HashMap::<String, TypedValue>::default();
             for block in &function.blocks {
                 let Some(typed) = block.typed.as_ref() else {
@@ -293,6 +552,16 @@ impl LlModule {
                                 if take_true { true_value } else { false_value },
                                 &substitutions,
                             ))
+                        } else if let Some((ty, incoming)) = inst.phi_incoming() {
+                            // the other edges are gone: what the number decides folds in the next round
+                            match incoming.as_slice() {
+                                [(value @ (LlValue::Int(_) | LlValue::SignedInt(_) | LlValue::Bool(_)), _)] => {
+                                    Some(TypedValue { ty: ty.clone(), value: value.clone() })
+                                }
+                                _ => None,
+                            }
+                        } else if matches!(inst.opcode.as_str(), "trunc" | "zext" | "and" | "or" | "xor") {
+                            constant_result(inst, &substitutions, &HashMap::default(), &HashSet::default(), false)
                         } else {
                             None
                         }
@@ -303,8 +572,10 @@ impl LlModule {
                 }
             }
             if substitutions.is_empty() {
+                index += 1;
                 continue;
             }
+            let function = &mut Rc::make_mut(self).functions[index];
             for block in &mut function.blocks {
                 let Some(typed) = block.typed_mut() else {
                     continue;
@@ -320,7 +591,7 @@ impl LlModule {
         }
     }
 
-    pub(in crate::native) fn inline_simple_static_initializers(&mut self) {
+    pub(in crate::native) fn inline_simple_static_initializers(self: &mut Rc<Self>) {
         let Some(entry_name) = self
             .entry_name
             .clone()
@@ -381,7 +652,8 @@ impl LlModule {
         let source_pointees = self.ptr_pointees.clone();
         let mut pointees = Vec::new();
         let mut preinlined = Vec::new();
-        let entry = &mut self.functions[entry_index];
+        let module = Rc::make_mut(self);
+        let entry = &mut module.functions[entry_index];
         let mut cursor = 0;
         for StaticInitializer {
             ordinal,
@@ -443,8 +715,8 @@ impl LlModule {
             cursor += inserted;
         }
 
-        self.ptr_pointees.extend(pointees);
-        self.preinlined_static_initializers.extend(preinlined);
+        module.ptr_pointees.extend(pointees);
+        module.preinlined_static_initializers.extend(preinlined);
     }
 }
 
@@ -514,7 +786,7 @@ define internal void @_GLOBAL__sub_I_fc() section "air.static_init" {
   ret void
 }
 
-define i32 @main() {
+define i32 @main(i32 %x) {
 entry:
   %value = load i8, ptr addrspace(2) @enabled
   %disabled = icmp eq i8 %value, 0
@@ -524,7 +796,7 @@ live:
 dead:
   br label %merge
 merge:
-  %result = phi i32 [ 7, %live ], [ 9, %dead ]
+  %result = phi i32 [ %x, %live ], [ 9, %dead ]
   ret i32 %result
 }
 
@@ -555,8 +827,49 @@ declare i1 @air.is_function_constant_defined(ptr addrspace(2))
             .expect("merge phi");
         assert_eq!(phi.1.len(), 1);
         assert!(
-            matches!(phi.1.as_slice(), [(LlValue::Int(7), predecessor)] if predecessor == "%live")
+            matches!(phi.1.as_slice(), [(LlValue::Local(value), predecessor)] if value == "%x" && predecessor == "%live")
         );
+    }
+
+    #[test]
+    fn a_negative_function_constant_takes_its_own_case_and_equals_itself() {
+        for (ty, value) in [("i32", "-2"), ("i32", "4294967294"), ("i8", "254")] {
+            let ll = format!(
+                r#"
+@k.MTL_FC_INIT_3_i = internal addrspace(2) externally_initialized constant {ty} {value}, section "air.fc_initializer"
+@k = internal addrspace(2) global {ty} undef
+
+define internal void @_GLOBAL__sub_I_k() section "air.static_init" {{
+  %value = load {ty}, ptr addrspace(2) @k.MTL_FC_INIT_3_i
+  store {ty} %value, ptr addrspace(2) @k
+  ret void
+}}
+
+define i32 @main() {{
+entry:
+  %k = load {ty}, ptr addrspace(2) @k
+  switch {ty} %k, label %other [
+    {ty} -2, label %same
+    {ty} 0, label %other
+  ]
+same:
+  %equal = icmp eq {ty} %k, -2
+  %result = select i1 %equal, i32 7, i32 9
+  ret i32 %result
+other:
+  ret i32 5
+}}
+"#
+            );
+            let mut module = LlModule::parse_with_stage_meta(&ll, None, Some("main")).expect("typed module");
+            module.inline_simple_static_initializers();
+            module.fold_static_initializer_constants();
+            let main = module.functions.iter().find(|function| function.name == "main").expect("main");
+            let blocks = &main.blocks;
+            assert_eq!(blocks.iter().map(|block| block.name.as_str()).collect::<Vec<_>>(), ["%entry", "%same"], "{ty} {value}");
+            let term = &blocks[1].typed.as_ref().expect("typed").terminator;
+            assert!(matches!(term, TirTerminator::Ret(Some(value)) if value == "7"), "{ty} {value}: {term:?}");
+        }
     }
 
     #[test]
@@ -650,16 +963,11 @@ exit:
             .and_then(|block| block.typed.as_ref())
             .expect("loop block");
         assert_eq!(loop_block.terminator, TirTerminator::Br("%exit".into()));
-        let phi = loop_block
-            .insts
-            .iter()
-            .find(|inst| inst.opcode == "phi")
-            .and_then(|inst| inst.phi_incoming().as_ref())
-            .expect("loop phi");
-        assert!(matches!(
-            phi.1.as_slice(),
-            [(LlValue::Int(0), predecessor)] if predecessor == "%entry"
-        ));
+        // the only number left for %index is the one from %entry
+        assert!(loop_block.insts.iter().all(|inst| inst.opcode != "phi"));
+        let next = loop_block.insts.iter().find(|inst| inst.result.as_deref() == Some("%next")).expect("%next");
+        let index = next.operands[0].as_typed_value().expect("%index");
+        assert_eq!(constant_int(&index), Some(0));
     }
 
     #[test]
@@ -860,5 +1168,44 @@ define void @main() {
             .find(|function| function.name == "main")
             .expect("entry");
         assert_eq!(entry.carrier_insts().count(), 1);
+    }
+
+    #[test]
+    fn dead_branch_removal_forwards_only_a_store_every_run_makes_first() {
+        let ll = r#"
+@always = internal addrspace(2) global i8 0
+@sometimes = internal addrspace(2) global i8 0
+@late = internal addrspace(2) global i8 0
+
+define void @main(ptr addrspace(1) %out, i1 %c) {
+  store i8 1, ptr addrspace(2) @always
+  %before = load i8, ptr addrspace(2) @late
+  store i8 1, ptr addrspace(2) @late
+  br i1 %c, label %a, label %b
+
+a:
+  store i8 1, ptr addrspace(2) @sometimes
+  br label %b
+
+b:
+  %x = load i8, ptr addrspace(2) @always
+  %y = load i8, ptr addrspace(2) @sometimes
+  %z = load i8, ptr addrspace(2) @late
+  store i8 %x, ptr addrspace(1) %out
+  store i8 %y, ptr addrspace(1) %out
+  store i8 %z, ptr addrspace(1) %out
+  ret void
+}
+"#;
+        let mut module =
+            LlModule::parse_with_stage_meta(ll, None, Some("main")).expect("typed module");
+        module.remove_dead_branches(true);
+        let entry = module.functions.iter().find(|function| function.name == "main").expect("entry");
+        let loaded = entry
+            .carrier_insts()
+            .filter(|inst| inst.opcode == "load")
+            .filter_map(|inst| inst.result.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(loaded, ["%before", "%y", "%z"]);
     }
 }

@@ -18,9 +18,8 @@
 //! sampler variable. The placeholder keeps its result id, so every existing use stays valid and
 //! the sampling intrinsic sees a sampler value.
 //!
-//! Only a constant element index is lowered. Metal emits one for every sampler array it can
-//! express (WebGL2 forbids anything else: "array index for samplers must be constant integral
-//! expressions"), and a dynamic index would need a bounds-checked path this pass does not have.
+//! A dynamic selection instead reads a heap slot from the stage's address table.
+//! The regular count-one bindings cannot be indexed as a descriptor array.
 
 use crate::spirv_module::Instruction;
 use crate::spirv_module::Operand;
@@ -31,9 +30,9 @@ use crate::fxhash::HashMap;
 use super::retire_dead_pointer_projections;
 use super::super::Ctx;
 
-pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) {
+pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) -> Result<(), String> {
     if ctx.sampler_array_vars.is_empty() {
-        return;
+        return Ok(());
     }
 
     // element load -> the sampler variable of that element; an index past the declared length is
@@ -50,8 +49,50 @@ pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) {
             rewrites.insert(fact.id, *var);
         }
     }
+    let dynamic: Vec<_> = ctx.emit_sidecar.local_pointer_dynamic_field_loads.iter()
+        .filter(|f| f.prefix.is_empty() && (f.suffix.is_empty() || f.suffix.as_slice() == [0]))
+        .map(|f| (f.id, f.root, f.index))
+        .chain(ctx.emit_sidecar.buffer_pointer_dynamic_field_loads.iter()
+            .filter(|f| f.byte_offset == 0)
+            .map(|f| (f.id, f.root, f.index)))
+        .filter(|(_, root, _)| ctx.sampler_array_vars.contains_key(root))
+        .collect();
+    let mut preludes = HashMap::default();
+    if !dynamic.is_empty() {
+        let types = super::texture_array::result_types(ctx, entry_idx);
+        let uint = ctx.ty_uint();
+        let sty = ctx.ty_sampler();
+        let ptr_ty = ctx.ty_ptr(spirv::StorageClass::UniformConstant, sty);
+        let heap = crate::passes::stage_input::bindless_sampler_heap_var(ctx);
+        for (id, root, idx) in dynamic {
+            let base = crate::passes::air_calls::descriptor_binding(ctx, root)
+                .and_then(|b| b.checked_sub(ctx.descriptor_layout.samplers.start))
+                .ok_or("dynamic sampler array has no Metal binding")?;
+            let count = ctx.sampler_array_vars[&root].len() as u32;
+            let mut out = Vec::new();
+            let index = super::texture_array::array_index_as_uint(ctx, idx, &types, &mut out)
+                .ok_or("dynamic sampler array requires an integer index")?;
+            let clamped = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::ExtInst, Some(uint), Some(clamped), vec![
+                Operand::IdRef(ctx.glsl()),
+                Operand::LiteralExtInstInteger(spirv::GlslStd450Op::UMin as u32),
+                Operand::IdRef(index), Operand::IdRef(ctx.const_uint(count - 1)),
+            ]));
+            let cell = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::IAdd, Some(uint), Some(cell), vec![
+                Operand::IdRef(ctx.const_uint(super::TEXTURE_INDEX_BASE + base)),
+                Operand::IdRef(clamped),
+            ]));
+            let slot = super::load_table_high(ctx, cell, "nvmtl.sampler-array", &mut out)?;
+            let ptr = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::AccessChain, Some(ptr_ty), Some(ptr),
+                vec![Operand::IdRef(heap), Operand::IdRef(slot)]));
+            rewrites.insert(id, ptr);
+            preludes.insert(id, out);
+        }
+    }
     if rewrites.is_empty() {
-        return;
+        return Ok(());
     }
 
     let sty = ctx.ty_sampler();
@@ -64,6 +105,9 @@ pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         for inst in blk.instructions.drain(..) {
             if let Some(id) = inst.result_id {
                 if let Some(var) = rewrites.remove(&id) {
+                    if let Some(out) = preludes.remove(&id) {
+                        rebuilt.extend(out);
+                    }
                     let mut load = inst;
                     load.class.opcode = Op::Load;
                     load.result_type = Some(sty);
@@ -81,8 +125,11 @@ pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         .local_pointer_field_loads
         .retain(|fact| !consumed.contains(&fact.id));
 
+    ctx.emit_sidecar.local_pointer_dynamic_field_loads.retain(|f| !consumed.contains(&f.id));
+    ctx.emit_sidecar.buffer_pointer_dynamic_field_loads.retain(|f| !consumed.contains(&f.id));
     let roots = ctx.sampler_array_vars.keys().copied().collect::<Vec<_>>();
     retire_dead_pointer_projections(ctx, entry_idx, roots);
+    Ok(())
 }
 
 /// The element a byval `[N x ptr addrspace(2)]` projection selects, as the emitter reduces it.

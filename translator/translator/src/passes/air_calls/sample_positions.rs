@@ -218,8 +218,23 @@ pub(in crate::passes) fn lower_pull_interpolation(
     }
     let ext = ctx.glsl();
     let mut operands = vec![Operand::IdRef(ext), Operand::LiteralExtInstInteger(op as u32), Operand::IdRef(args[0])];
+    let mut insts = Vec::new();
     if let Some(&extra) = args.get(1) {
+        let extra = if matches!(op, GLSLstd450::InterpolateAtOffset) {
+            // Metal measures the offset from the top left corner of the pixel, Vulkan from its centre.
+            let vec2 = ctx.ty_vecf(2);
+            let half = ctx.const_float(0.5);
+            let centre = ctx.const_composite(vec2, vec![half, half]);
+            let from_centre = ctx.module.fresh_id();
+            insts.push(Instruction::new(
+                Op::FSub, Some(vec2), Some(from_centre), vec![Operand::IdRef(extra), Operand::IdRef(centre)],
+            ));
+            from_centre
+        } else {
+            extra
+        };
         operands.push(Operand::IdRef(extra));
     }
-    Ok(vec![Instruction::new(Op::ExtInst, Some(rty), Some(res), operands)])
+    insts.push(Instruction::new(Op::ExtInst, Some(rty), Some(res), operands));
+    Ok(insts)
 }

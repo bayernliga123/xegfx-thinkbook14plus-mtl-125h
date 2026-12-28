@@ -108,9 +108,10 @@ impl Emitter {
                     path.pop();
                 }
             }
-            LlType::Struct(fields) => {
+            ref record @ (LlType::Struct(ref fields) | LlType::PackedStruct(ref fields)) => {
+                let packed = matches!(record, LlType::PackedStruct(_));
                 for index in 0..fields.len() {
-                    let (offset, field) = self.raw_struct_member(&fields, index as u64)?;
+                    let (offset, field) = self.raw_struct_member_layout(fields, index as u64, packed)?;
                     let offset = base_offset + offset;
                     if offset >= byte_limit {
                         break;
@@ -193,9 +194,10 @@ impl Emitter {
                     path.pop();
                 }
             }
-            LlType::Struct(fields) => {
+            ref record @ (LlType::Struct(ref fields) | LlType::PackedStruct(ref fields)) => {
+                let packed = matches!(record, LlType::PackedStruct(_));
                 for index in 0..fields.len() {
-                    let (offset, field) = self.raw_struct_member(&fields, index as u64)?;
+                    let (offset, field) = self.raw_struct_member_layout(fields, index as u64, packed)?;
                     let offset = base_offset + offset;
                     if offset >= byte_limit {
                         break;

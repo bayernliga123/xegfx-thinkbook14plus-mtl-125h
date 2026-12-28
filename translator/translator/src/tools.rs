@@ -169,6 +169,49 @@ pub fn air_to_sanitized_ll_with_datalayout(
     Ok(sanitize_ll_text_with_datalayout(&ll_text))
 }
 
+/// Shader logging is not delivered (the driver has no MTLLogState), and Metal drops messages it cannot take. The
+/// logger is a variadic function around `air.os_log`, which has no lowering: its calls and its body go.
+pub(crate) fn drop_shader_logging(ll: &str) -> std::borrow::Cow<'_, str> {
+    if !ll.contains("@air.os_log(") {
+        return ll.into();
+    }
+    let callee = |line: &str| line.split_once('@').and_then(|(_, rest)| rest.split_once('(')).map(|(name, _)| format!("@{name}("));
+    let mut loggers = vec!["@air.os_log(".to_string()];
+    let mut current = None;
+    for line in ll.lines() {
+        if line.starts_with("define ") {
+            current = line.contains("...)").then(|| callee(line)).flatten();
+        } else if line == "}" {
+            current = None;
+        } else if line.contains("@air.os_log(") {
+            loggers.extend(current.take());
+        }
+    }
+    let mut out = String::with_capacity(ll.len());
+    let mut in_logger = false;
+    for line in ll.lines() {
+        let named = || loggers.iter().any(|name| line.contains(name.as_str()));
+        if line.starts_with("define ") && named() {
+            in_logger = true;
+        }
+        let call = line.contains("call void ") && named();
+        // Metal has no double: such a value is a float argument promoted for the variadic logger, and no emitter takes it
+        let promoted = line.contains(" double") && ["= fpext ", "= select ", "= phi "].iter().any(|op| line.contains(op));
+        if !in_logger && !call && !promoted {
+            // a logger object holds two string pointers, an initializer no pass takes; nothing reads it now
+            let line = match line.split_once(r#"global %"struct.metal::os_log" {"#) {
+                Some((head, _)) => format!(r#"{head}global %"struct.metal::os_log" zeroinitializer, align 8"#).into(),
+                None => std::borrow::Cow::Borrowed(line),
+            };
+            let line = &*line;
+            out.push_str(line);
+            out.push('\n');
+        }
+        in_logger &= line != "}";
+    }
+    out.into()
+}
+
 pub fn sanitize_ll_text_with_datalayout(ll_text: &str) -> (String, Option<String>) {
     let mut out = String::with_capacity(ll_text.len());
     let mut datalayout = None;
@@ -522,7 +565,20 @@ OpExecutionMode %main LocalSize 1 1 1\n%void = OpTypeVoid\n%fn = OpTypeFunction 
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("tool");
         std::fs::write(&f, b"x").unwrap();
-        // owned by the test user, not root
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o755);
+        // a test run as root (a container) owns the file as root: trusted until others may write it,
+        // then hand it to another user
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&f).unwrap()) == 0 {
+            assert!(trusted_tool_file(&f));
+            set_mode(0o757);
+            assert!(!trusted_tool_file(&f), "root-owned but writable by others");
+            set_mode(0o755);
+            std::os::unix::fs::chown(&f, Some(65534), None).unwrap();
+        }
         assert!(!trusted_tool_file(&f));
         assert!(!trusted_tool_file(&dir.join("missing")));
         let _ = std::fs::remove_dir_all(&dir);

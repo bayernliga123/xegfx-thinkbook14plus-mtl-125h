@@ -109,6 +109,61 @@ fn pointer_edges(blocks: &[BodyBlock]) -> Vec<(String, String)> {
     edges
 }
 
+pub(super) fn access_alignments(blocks: &[BodyBlock]) -> HashMap<String, u64> {
+    let mut alignments = HashMap::<String, u64>::default();
+    let insts = blocks.iter().filter_map(|b| b.typed.as_ref()).flat_map(|b| &b.insts);
+    if !insts.clone().any(|inst| {
+        matches!(inst.result_ty, Some(LlType::Ptr(1 | 2))) && inst.gep_source_ty().is_some()
+    }) {
+        return alignments;
+    }
+    let mut edges = pointer_edges(blocks);
+    for inst in insts {
+        let address = match inst.opcode.as_str() {
+            "load" => inst.operands.first(),
+            "store" => inst.operands.get(1),
+            "metal2vulkan.inline_parameter" => {
+                if let (Some(result), Some(TirOperand::Value { name, ty: LlType::Ptr(_) })) =
+                    (&inst.result, inst.operands.first())
+                {
+                    edges.push((result.clone(), name.clone()));
+                }
+                continue;
+            }
+            "phi" | "select" | "freeze" | "bitcast" => continue,
+            _ => {
+                // A separate offset or escaping use cannot borrow another access's alignment.
+                for operand in &inst.operands {
+                    if let TirOperand::Value { name, ty: LlType::Ptr(1 | 2) } = operand {
+                        alignments.insert(name.clone(), 1);
+                    }
+                }
+                continue;
+            }
+        };
+        if let Some(TirOperand::Value { name, ty: LlType::Ptr(1 | 2) }) = address {
+            let align = inst.mem_align().unwrap_or(1);
+            let entry = alignments.entry(name.clone()).or_insert(align);
+            *entry = (*entry).min(align);
+        }
+    }
+    // Only flow back to operands of address-preserving casts and merges, never across a GEP.
+    loop {
+        let mut changed = false;
+        for (result, input) in &edges {
+            if let Some(&align) = alignments.get(result) {
+                if alignments.get(input).is_none_or(|&old| align < old) {
+                    alignments.insert(input.clone(), align);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return alignments;
+        }
+    }
+}
+
 fn pointer_edges_from_carrier(
     carrier: &crate::native::tir::TirBlock,
     edges: &mut Vec<(String, String)>,
@@ -355,19 +410,17 @@ pub(in crate::native) fn reinterpret_mix_buffer_params(
         buffer_params: &BTreeMap<String, u32>,
         sources: &HashMap<String, Vec<LlValue>>,
         select_results: &HashSet<String>,
-        visiting: &mut HashSet<String>,
         members: &mut BTreeSet<String>,
         saw_select: &mut bool,
     ) -> Option<BTreeSet<String>> {
-        members.insert(name.to_string());
+        if !members.insert(name.to_string()) {
+            return Some(BTreeSet::new());
+        }
         *saw_select |= select_results.contains(name);
         if buffer_params.contains_key(name) {
             return Some(BTreeSet::from([name.to_string()]));
         }
-        if !visiting.insert(name.to_string()) {
-            return Some(BTreeSet::new());
-        }
-        let result = sources.get(name).and_then(|values| {
+        sources.get(name).and_then(|values| {
             let mut roots = BTreeSet::new();
             for value in values {
                 match value {
@@ -377,7 +430,6 @@ pub(in crate::native) fn reinterpret_mix_buffer_params(
                             buffer_params,
                             sources,
                             select_results,
-                            visiting,
                             members,
                             saw_select,
                         )?);
@@ -387,9 +439,7 @@ pub(in crate::native) fn reinterpret_mix_buffer_params(
                 }
             }
             Some(roots)
-        });
-        visiting.remove(name);
-        result
+        })
     }
 
     let mut selected = BTreeSet::new();
@@ -402,7 +452,6 @@ pub(in crate::native) fn reinterpret_mix_buffer_params(
             buffer_params,
             &sources,
             &select_results,
-            &mut HashSet::default(),
             &mut members,
             &mut saw_select,
         ) else {
@@ -535,11 +584,11 @@ pub(in crate::native) fn cross_member_widening_load_roots(
                 Box::new(resolve_type(elem, named_types, visiting)?),
                 *len,
             )),
-            LlType::Struct(fields) => fields
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => fields
                 .iter()
                 .map(|field| resolve_type(field, named_types, visiting))
                 .collect::<Option<Vec<_>>>()
-                .map(LlType::Struct),
+                .map(|fields| ty.with_struct_fields(fields)),
             LlType::Int(1) => Some(LlType::Bool),
             other => Some(other.clone()),
         }
@@ -566,7 +615,7 @@ pub(in crate::native) fn cross_member_widening_load_roots(
                     source_ty
                         .as_ref()
                         .and_then(|source_ty| { gep_parent_before_last(source_ty, &gep.indices) }),
-                    Some(LlType::Struct(_))
+                    Some(LlType::Struct(_) | LlType::PackedStruct(_))
                 ) {
                     if let Some(bits) = source_ty
                         .as_ref()
@@ -616,28 +665,6 @@ pub(in crate::native) fn cross_member_widening_load_roots(
         }
     }
 
-    fn collect_roots(
-        name: &str,
-        sources: &HashMap<String, Vec<String>>,
-        buffer_params: &HashSet<String>,
-        visiting: &mut HashSet<String>,
-        roots: &mut BTreeSet<String>,
-    ) {
-        if buffer_params.contains(name) {
-            roots.insert(name.to_string());
-            return;
-        }
-        if !visiting.insert(name.to_string()) {
-            return;
-        }
-        if let Some(parents) = sources.get(name) {
-            for parent in parents {
-                collect_roots(parent, sources, buffer_params, visiting, roots);
-            }
-        }
-        visiting.remove(name);
-    }
-
     let mut roots = BTreeSet::new();
     for (pointer, load_ty) in loads {
         let Some(load_bits) = bitcast_width(&load_ty) else {
@@ -655,20 +682,13 @@ pub(in crate::native) fn cross_member_widening_load_roots(
                 .is_some_and(|pointee_bits| load_bits > *pointee_bits)
             {
                 crosses = true;
-                break;
             }
             if let Some(parents) = sources.get(&name) {
                 stack.extend(parents.iter().cloned());
             }
         }
         if crosses {
-            collect_roots(
-                &pointer,
-                &sources,
-                buffer_params,
-                &mut HashSet::default(),
-                &mut roots,
-            );
+            roots.extend(seen.into_iter().filter(|name| buffer_params.contains(name)));
         }
     }
     roots

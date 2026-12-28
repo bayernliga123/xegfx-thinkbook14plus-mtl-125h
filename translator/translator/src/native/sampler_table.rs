@@ -25,7 +25,7 @@ struct Table {
 }
 
 pub(crate) fn lower_global_sampler_tables(san_ll: &str) -> Cow<'_, str> {
-    if !san_ll.contains(SAMPLER_TYPE) || !san_ll.contains("x %\"struct.metal::sampler\"]") {
+    if !san_ll.contains("x %\"struct.metal::sampler\"]") {
         return Cow::Borrowed(san_ll);
     }
     let tables: Vec<Table> = san_ll.lines().filter_map(parse_table).collect();

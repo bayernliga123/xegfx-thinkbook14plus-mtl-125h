@@ -13,6 +13,7 @@ struct PhiSpec {
 struct LoopPlan {
     header_idx: usize,
     header_id: Word,
+    continue_id: Word,
     preheader_idx: Option<usize>,
     merge_id: Word,
     trip_count: u32,
@@ -46,7 +47,9 @@ fn find_unroll_plan(ctx: &Ctx, entry_idx: usize) -> Option<LoopPlan> {
             (Some(merge_id), Some(continue_id)) => (merge_id, continue_id),
             _ => continue,
         };
-        if !continue_branches_to_header(func, continue_id, header_id) {
+        if !continue_branches_to_header(func, continue_id, header_id)
+            || !continue_is_empty(func, continue_id, header_id)
+        {
             continue;
         }
         let body_start = block
@@ -87,6 +90,7 @@ fn find_unroll_plan(ctx: &Ctx, entry_idx: usize) -> Option<LoopPlan> {
         return Some(LoopPlan {
             header_idx,
             header_id,
+            continue_id,
             preheader_idx: unique_unconditional_preheader(func, header_idx, header_id, continue_id),
             merge_id,
             trip_count,
@@ -105,6 +109,7 @@ fn apply_unroll_plan(ctx: &mut Ctx, entry_idx: usize, plan: LoopPlan) {
     let mut current: HashMap<Word, Word> =
         plan.phis.iter().map(|phi| (phi.result, phi.init)).collect();
     let mut unrolled = Vec::new();
+    let mut last = HashMap::default();
     for _ in 0..plan.trip_count {
         let mut iteration_map = current.clone();
         for inst in &body {
@@ -134,6 +139,7 @@ fn apply_unroll_plan(ctx: &mut Ctx, entry_idx: usize, plan: LoopPlan) {
             let next = iteration_map.get(&phi.recur).copied().unwrap_or(phi.recur);
             current.insert(phi.result, next);
         }
+        last = iteration_map;
     }
     unrolled.push(Instruction::new(
         Op::Branch,
@@ -141,15 +147,39 @@ fn apply_unroll_plan(ctx: &mut Ctx, entry_idx: usize, plan: LoopPlan) {
         None,
         vec![Operand::IdRef(plan.merge_id)],
     ));
+    let blocks = &mut ctx.module.functions[entry_idx].blocks;
     if let Some(preheader_idx) = plan.preheader_idx {
-        let preheader = &mut ctx.module.functions[entry_idx].blocks[preheader_idx];
+        let preheader = &mut blocks[preheader_idx];
         match splice_unrolled_preheader(preheader, plan.header_id, unrolled) {
-            Ok(()) => return,
+            Ok(()) => {
+                let holder = block_label_id(preheader).unwrap_or(plan.header_id);
+                rewire_loop_exit(blocks, &plan, &last, holder);
+                return;
+            }
             Err(retained) => unrolled = retained,
         }
     }
-    let block = &mut ctx.module.functions[entry_idx].blocks[plan.header_idx];
-    block.instructions = unrolled;
+    blocks[plan.header_idx].instructions = unrolled;
+    rewire_loop_exit(blocks, &plan, &last, plan.header_id);
+}
+
+/// Code after the loop reads what the last pass computed, and phis there see `holder`, the block that now holds the
+/// unrolled code, as their predecessor.
+fn rewire_loop_exit(blocks: &mut [Block], plan: &LoopPlan, last: &HashMap<Word, Word>, holder: Word) {
+    for (idx, block) in blocks.iter_mut().enumerate() {
+        if idx == plan.header_idx || block_label_id(block) == Some(plan.continue_id) {
+            continue;
+        }
+        for inst in &mut block.instructions {
+            let is_phi = inst.class.opcode == Op::Phi;
+            for operand in &mut inst.operands {
+                remap_operand(operand, last);
+                if is_phi && *operand == Operand::IdRef(plan.header_id) {
+                    *operand = Operand::IdRef(holder);
+                }
+            }
+        }
+    }
 }
 
 fn splice_unrolled_preheader(
@@ -295,6 +325,15 @@ fn continue_branches_to_header(func: &Function, continue_id: Word, header_id: Wo
         }
         _ => false,
     }
+}
+
+/// Only the header's instructions are unrolled, so a separate continue block may hold nothing but its branch.
+fn continue_is_empty(func: &Function, continue_id: Word, header_id: Word) -> bool {
+    continue_id == header_id
+        || func
+            .blocks
+            .iter()
+            .any(|block| block_label_id(block) == Some(continue_id) && block.instructions.len() == 1)
 }
 
 fn unique_unconditional_preheader(

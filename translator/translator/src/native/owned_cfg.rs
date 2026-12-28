@@ -259,7 +259,11 @@ impl OwnedCfg {
                     MergeKind::Loop { continue_target } => self.dominance[continue_target],
                 };
                 let start = blocks_by_tin.partition_point(|&(tin, _, _)| tin < h_in);
-                for &(b_in, b_out, block) in &blocks_by_tin[start..] {
+                // The blocks a merge or continue target dominates stand together, so they are stepped over at once.
+                let after = |tout: usize| blocks_by_tin.partition_point(|&(tin, _, _)| tin <= tout);
+                let mut next = start;
+                while let Some(&(b_in, b_out, block)) = blocks_by_tin.get(next) {
+                    next += 1;
                     if b_in > h_out {
                         break;
                     }
@@ -268,11 +272,13 @@ impl OwnedCfg {
                     }
                     if let Some((m_in, m_out)) = m_iv {
                         if m_in <= b_in && b_out <= m_out {
+                            next = after(m_out);
                             continue;
                         }
                     }
                     if let Some((c_in, c_out)) = c_iv {
                         if c_in <= b_in && b_out <= c_out {
+                            next = after(c_out);
                             continue;
                         }
                     }
@@ -280,6 +286,7 @@ impl OwnedCfg {
                     members_list.push(block);
                 }
             }
+            let enclosing = std::cell::OnceCell::new();
             for &block in &members_list {
                 if block != construct.header
                     && self.predecessors[block].iter().any(|&predecessor| {
@@ -293,7 +300,7 @@ impl OwnedCfg {
                 }
                 for &successor in &self.successors[block] {
                     if members_mark[successor] == stamp
-                        || self.is_structured_exit(*construct, successor)
+                        || self.is_structured_exit(*construct, &enclosing, successor)
                     {
                         continue;
                     }
@@ -851,7 +858,13 @@ impl OwnedCfg {
         Ok(())
     }
 
-    fn is_structured_exit(&self, construct: Construct, target: usize) -> bool {
+    /// `enclosing` keeps the constructs around this one, innermost first, for all its exits.
+    fn is_structured_exit(
+        &self,
+        construct: Construct,
+        enclosing: &std::cell::OnceCell<Vec<Construct>>,
+        target: usize,
+    ) -> bool {
         match construct.kind {
             MergeKind::Loop { continue_target } => {
                 target == construct.merge || target == continue_target
@@ -860,17 +873,20 @@ impl OwnedCfg {
                 if target == construct.merge {
                     return true;
                 }
-                let mut enclosing = self
-                    .constructs
-                    .iter()
-                    .copied()
-                    .filter(|outer| {
-                        outer.header != construct.header && self.contains(*outer, construct.header)
-                    })
-                    .collect::<Vec<_>>();
-                enclosing.sort_by_key(|outer| {
-                    let (start, end) = self.dominance[outer.header].unwrap_or((0, usize::MAX));
-                    end.saturating_sub(start)
+                let enclosing = enclosing.get_or_init(|| {
+                    let mut enclosing = self
+                        .constructs
+                        .iter()
+                        .copied()
+                        .filter(|outer| {
+                            outer.header != construct.header && self.contains(*outer, construct.header)
+                        })
+                        .collect::<Vec<_>>();
+                    enclosing.sort_by_key(|outer| {
+                        let (start, end) = self.dominance[outer.header].unwrap_or((0, usize::MAX));
+                        end.saturating_sub(start)
+                    });
+                    enclosing
                 });
                 for outer in enclosing {
                     match outer.kind {
@@ -1312,18 +1328,21 @@ fn case_owners(
     if reachable.is_empty() {
         return Vec::new();
     }
-    let case_headers = case_headers.iter().copied().collect::<HashSet<_>>();
+    let mut is_case_header = vec![false; reachable.len()];
+    for &case in case_headers {
+        is_case_header[case] = true;
+    }
     let mut owners = vec![None; reachable.len()];
     let mut resolved = vec![false; reachable.len()];
     resolved[0] = true;
-    if case_headers.contains(&0) && merge != 0 {
+    if is_case_header[0] && merge != 0 {
         owners[0] = Some(0);
     }
+    let mut path = Vec::new();
     for node in 1..reachable.len() {
         if !reachable[node] || resolved[node] {
             continue;
         }
-        let mut path = Vec::new();
         let mut cursor = node;
         while !resolved[cursor] {
             path.push(cursor);
@@ -1336,7 +1355,7 @@ fn case_owners(
         while let Some(block) = path.pop() {
             owner = if block == merge {
                 None
-            } else if case_headers.contains(&block) {
+            } else if is_case_header[block] {
                 Some(block)
             } else {
                 owner
@@ -2401,7 +2420,7 @@ fn glsl_ext_inst_contract(number: u32) -> Option<GlslExtInstContract> {
         Glsl::InterpolateAtCentroid => Some(Interpolate { extra: InterpolateExtra::None }),
         Glsl::InterpolateAtSample => Some(Interpolate { extra: InterpolateExtra::Sample }),
         Glsl::InterpolateAtOffset => Some(Interpolate { extra: InterpolateExtra::Offset }),
-        Glsl::FindILsb => Some(IntegerShapeSame {
+        Glsl::FindILsb | Glsl::FindUMsb => Some(IntegerShapeSame {
             arity: 1,
             width_32: true,
         }),
@@ -3716,6 +3735,21 @@ fn owned_sample_operation_error(
         ) if *mask == (spirv::ImageOperands::BIAS | spirv::ImageOperands::CONST_OFFSET) => {
             lod_valid(*bias) && offset_valid(*offset)
         }
+        (Op::ImageSampleImplicitLod, Some([Operand::ImageOperands(mask), args @ ..]))
+            if mask.contains(spirv::ImageOperands::MIN_LOD) =>
+        {
+            use spirv::ImageOperands as I;
+            match args {
+                [Operand::IdRef(min)] => *mask == I::MIN_LOD && lod_valid(*min),
+                [Operand::IdRef(arg), Operand::IdRef(min)] => lod_valid(*min)
+                    && ((*mask == (I::BIAS | I::MIN_LOD) && lod_valid(*arg))
+                        || (*mask == (I::CONST_OFFSET | I::MIN_LOD) && offset_valid(*arg))),
+                [Operand::IdRef(bias), Operand::IdRef(offset), Operand::IdRef(min)] =>
+                    *mask == (I::BIAS | I::CONST_OFFSET | I::MIN_LOD)
+                        && lod_valid(*bias) && offset_valid(*offset) && lod_valid(*min),
+                _ => false,
+            }
+        }
         (
             Op::ImageSampleExplicitLod,
             Some([Operand::ImageOperands(spirv::ImageOperands::LOD), Operand::IdRef(lod)]),
@@ -3806,6 +3840,8 @@ fn owned_group_non_uniform_error(
             | Op::GroupNonUniformQuadSwap
             | Op::GroupNonUniformIAdd
             | Op::GroupNonUniformFAdd
+            | Op::GroupNonUniformIMul
+            | Op::GroupNonUniformFMul
             | Op::GroupNonUniformFMin
             | Op::GroupNonUniformFMax
             | Op::GroupNonUniformSMin
@@ -3897,6 +3933,8 @@ fn owned_group_non_uniform_error(
             }
             Op::GroupNonUniformIAdd
             | Op::GroupNonUniformFAdd
+            | Op::GroupNonUniformIMul
+            | Op::GroupNonUniformFMul
             | Op::GroupNonUniformFMin
             | Op::GroupNonUniformFMax
             | Op::GroupNonUniformSMin
@@ -3911,6 +3949,7 @@ fn owned_group_non_uniform_error(
                 if result == value
                     && match opcode {
                         Op::GroupNonUniformFAdd
+                        | Op::GroupNonUniformFMul
                         | Op::GroupNonUniformFMin
                         | Op::GroupNonUniformFMax => {
                             matches!(scalar_type_shape(result, definitions), Some((Op::TypeFloat, _)))
@@ -7541,6 +7580,7 @@ mod tests {
             glsl_instruction(Glsl::Fma, 15, &[23, 23]),
             glsl_instruction(Glsl::SAbs, 15, &[23]),
             glsl_instruction(Glsl::FindILsb, 29, &[33]),
+            glsl_instruction(Glsl::FindUMsb, 29, &[33]),
             glsl_instruction(Glsl::PackUnorm4x8, 12, &[26]),
             glsl_instruction(Glsl::UnpackUnorm2x16, 15, &[13]),
             glsl_instruction(Glsl::Ldexp, 17, &[26, 13]),
@@ -7582,6 +7622,7 @@ mod tests {
             glsl_instruction(Glsl::PackUnorm4x8, 12, &[44]),
             glsl_instruction(Glsl::UnpackUnorm2x16, 17, &[13]),
             glsl_instruction(Glsl::FindILsb, 12, &[13]),
+            glsl_instruction(Glsl::FindUMsb, 12, &[13]),
             glsl_instruction(Glsl::NClamp, 15, &[23, 23, 23]),
         ];
         for instruction in valid {
@@ -8947,6 +8988,9 @@ mod tests {
             .find(|instruction| instruction.result_id == Some(14))
             .expect("pointer type")
             .operands[0] = Operand::StorageClass(spirv::StorageClass::StorageBuffer);
+        let refusal = "native emitter: cannot retain OpConstantNull pointer under Logical addressing";
+        assert_owned_type_construction(&variable_pointer_null, refusal);
+        let mut function_null = invalid.clone();
         variable_pointer_null.capabilities.push(Instruction::new(
             Op::Capability,
             None,
@@ -8954,6 +8998,9 @@ mod tests {
             vec![Operand::Capability(spirv::Capability::VariablePointers)],
         ));
         assert_eq!(owned_module_cfg_error(&variable_pointer_null), None);
+        // the capability admits StorageBuffer and Workgroup pointers, never a Function pointer
+        function_null.capabilities = variable_pointer_null.capabilities.clone();
+        assert_owned_type_construction(&function_null, refusal);
         let tmp = std::env::temp_dir().join(format!(
             "metal2vulkan_owned_pointer_contract_{}",
             std::process::id()
@@ -8969,12 +9016,9 @@ mod tests {
             .expect("spirv-val must accept the owned pointer-contract baseline");
         crate::tools::spirv_val_bytes(&bytes(&variable_pointer_null), &tmp)
             .expect("spirv-val must accept a null admitted by VariablePointers");
-        let validation = crate::tools::spirv_val_bytes(&bytes(&invalid), &tmp);
+        // The other direction is not asked of spirv-val: the SPIRV-Tools version in Cargo.lock lets a Function
+        // pointer null pass, so for that the owned check is the only refusal
         let _ = std::fs::remove_dir(&tmp);
-        assert!(
-            validation.is_err(),
-            "spirv-val must reject a Logical-addressing pointer null"
-        );
     }
 
     #[test]
@@ -9303,7 +9347,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_derivative_execution_model_check_is_not_backed_by_vulkan_validation() {
+    fn owned_derivative_execution_model_check_matches_vulkan_validation() {
         let module = module_with_composite_instruction(Instruction::new(
             Op::Fwidth,
             Some(15),
@@ -9325,12 +9369,9 @@ mod tests {
         ));
         let validation = crate::tools::spirv_val_bytes(&bytes, &tmp);
         let _ = std::fs::remove_dir(&tmp);
-        assert!(
-            validation.is_ok(),
-            "spirv-val now rejects a derivative reachable from GLCompute, so the owned check has a \
-             second line of defence behind it; say so here rather than leaving this note stale: \
-             {validation:?}"
-        );
+        // a second line of defence: GLCompute has derivatives only with a DerivativeGroup execution mode
+        let error = validation.expect_err("spirv-val must reject a derivative reachable from GLCompute");
+        assert!(error.contains("Derivative instructions require"), "{error}");
     }
 
     #[test]

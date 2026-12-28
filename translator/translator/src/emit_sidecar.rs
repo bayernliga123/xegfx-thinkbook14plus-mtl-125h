@@ -9,6 +9,10 @@ pub(crate) struct EmitSidecar {
     pub(crate) ownership_plan_rejected_functions: HashSet<String>,
     pub(crate) post_lowering_cfg_construction_functions: HashSet<String>,
     pub(crate) air_data_layout: Option<crate::layout::AirDataLayout>,
+    /// (variable, pointer name): private zeros standing in for pointers the emitter could not model.
+    pub(crate) placeholder_pointers: Vec<(Word, String)>,
+    /// (result, placeholder): loads through one that the emitter answered with a zero.
+    pub(crate) placeholder_loads: Vec<(Word, Word)>,
     pub(crate) air_struct_offsets: HashMap<Word, Vec<u32>>,
     pub(crate) air_struct_layout_mappings: Vec<AirStructLayoutMapping>,
     pub(crate) flat_raw_buffer_params: HashSet<u32>,
@@ -23,9 +27,19 @@ pub(crate) struct EmitSidecar {
     pub(crate) bda_pointer_addresses: Vec<BdaPointerAddress>,
     pub(crate) local_pointer_field_stores: Vec<LocalPointerFieldStore>,
     pub(crate) local_pointer_field_loads: Vec<LocalPointerFieldLoad>,
+    // (result, input) for copies and collapsed merges whose inputs can be recovered separately.
+    pub(crate) local_pointer_origins: Vec<(Word, Word)>,
+    /// Private zeros a pointer merge fell back to: a read through one is not what the program reads.
+    pub(crate) lost_pointer_roots: Vec<Word>,
+    /// (result, pointer): a placeholder made from another pointer with no instruction that says so.
+    pub(crate) lost_pointer_links: Vec<(Word, Word)>,
+    /// Pointers a load or atomic of was replaced by something else than the access.
+    pub(crate) lost_pointer_reads: Vec<Word>,
     pub(crate) local_pointer_dynamic_field_loads: Vec<LocalPointerDynamicFieldLoad>,
     pub(crate) aggregate_pointer_values: Vec<AggregatePointerValue>,
     pub(crate) aliased_imageblock_staging: Option<Word>,
+    /// Callees of a `call fast`. Metal has no fast_ spelling for half math, only this flag.
+    pub(crate) fast_callees: HashSet<String>,
     pub(crate) air_access_aligns: HashMap<Word, (u32, u32)>,
 }
 
@@ -204,6 +218,14 @@ impl EmitSidecar {
         for fact in &self.local_pointer_field_loads {
             ids.extend([fact.id, fact.root]);
         }
+        for &(result, input) in &self.local_pointer_origins {
+            ids.extend([result, input]);
+        }
+        for &(result, input) in &self.lost_pointer_links {
+            ids.extend([result, input]);
+        }
+        ids.extend(self.lost_pointer_roots.iter().copied());
+        ids.extend(self.lost_pointer_reads.iter().copied());
         for fact in &self.local_pointer_dynamic_field_loads {
             ids.extend([fact.id, fact.root, fact.index]);
         }
@@ -211,6 +233,10 @@ impl EmitSidecar {
             ids.extend([fact.aggregate, fact.source]);
         }
         ids.extend(self.aliased_imageblock_staging);
+        ids.extend(self.placeholder_pointers.iter().map(|&(id, _)| id));
+        for &(result, pointer) in &self.placeholder_loads {
+            ids.extend([result, pointer]);
+        }
         ids.extend(self.air_struct_offsets.keys().copied());
         ids.extend(
             self.air_struct_layout_mappings
@@ -274,6 +300,23 @@ impl EmitSidecar {
         for fact in &mut self.local_pointer_field_loads {
             replace(&mut fact.id);
             replace(&mut fact.root);
+        }
+        for (result, input) in &mut self.local_pointer_origins {
+            replace(result);
+            replace(input);
+        }
+        for (result, input) in &mut self.lost_pointer_links {
+            replace(result);
+            replace(input);
+        }
+        self.lost_pointer_roots.iter_mut().for_each(replace);
+        self.lost_pointer_reads.iter_mut().for_each(replace);
+        for (id, _) in &mut self.placeholder_pointers {
+            replace(id);
+        }
+        for (result, pointer) in &mut self.placeholder_loads {
+            replace(result);
+            replace(pointer);
         }
         for fact in &mut self.local_pointer_dynamic_field_loads {
             replace(&mut fact.id);
@@ -453,6 +496,32 @@ impl EmitSidecar {
             .collect::<Vec<_>>();
         self.local_pointer_field_loads.extend(clones);
         let clones = self
+            .local_pointer_origins
+            .iter()
+            .filter_map(|&(result, input)| {
+                Some((*remap.get(&result)?, remap.get(&input).copied().unwrap_or(input)))
+            })
+            .collect::<Vec<_>>();
+        self.local_pointer_origins.extend(clones);
+        let clones: Vec<_> = self.lost_pointer_links.iter()
+            .filter_map(|&(result, input)| Some((*remap.get(&result)?, remap.get(&input).copied().unwrap_or(input))))
+            .collect();
+        self.lost_pointer_links.extend(clones);
+        for ids in [&mut self.lost_pointer_roots, &mut self.lost_pointer_reads] {
+            let clones: Vec<_> = ids.iter().filter_map(|id| remap.get(id).copied()).collect();
+            ids.extend(clones);
+        }
+        let clones: Vec<_> = self.placeholder_pointers.iter()
+            .filter_map(|(id, name)| Some((*remap.get(id)?, name.clone())))
+            .collect();
+        self.placeholder_pointers.extend(clones);
+        let clones: Vec<_> = self.placeholder_loads.iter()
+            .filter_map(|&(result, pointer)| {
+                Some((*remap.get(&result)?, remap.get(&pointer).copied().unwrap_or(pointer)))
+            })
+            .collect();
+        self.placeholder_loads.extend(clones);
+        let clones = self
             .local_pointer_dynamic_field_loads
             .iter()
             .filter_map(|fact| {
@@ -602,6 +671,7 @@ mod tests {
                 root: 40,
                 indices: vec![1, 2],
             }],
+            local_pointer_origins: vec![(50, 30)],
             local_pointer_dynamic_field_loads: vec![LocalPointerDynamicFieldLoad {
                 id: 50,
                 root: 60,
@@ -627,6 +697,7 @@ mod tests {
 
         sidecar.clone_inlined_facts(&remap);
         sidecar.remap_local_pointer_field_store_sources(&remap);
+        assert_eq!(sidecar.local_pointer_origins, [(50, 30), (150, 130)]);
 
         assert_eq!(
             sidecar.buffer_access_offsets,
@@ -734,6 +805,7 @@ mod tests {
     fn whole_module_substitution_remaps_every_sidecar_id_field() {
         let mut sidecar = EmitSidecar {
             all_device_buffers_raw: false,
+            fast_callees: HashSet::default(),
             construct_cross_binding_addresses: false,
             ordinary_plan_rejected_functions: HashSet::default(),
             ownership_plan_rejected_functions: HashSet::default(),
@@ -800,6 +872,12 @@ mod tests {
                 root: 31,
                 indices: vec![4],
             }],
+            local_pointer_origins: vec![(40, 30)],
+            lost_pointer_roots: vec![40],
+            lost_pointer_links: vec![(41, 30)],
+            lost_pointer_reads: vec![42],
+            placeholder_pointers: vec![(30, "%p".into())],
+            placeholder_loads: vec![(31, 30)],
             local_pointer_dynamic_field_loads: vec![LocalPointerDynamicFieldLoad {
                 id: 40,
                 root: 41,
@@ -897,6 +975,12 @@ mod tests {
         assert_eq!(sidecar.local_pointer_field_stores[0].root, 122);
         assert_eq!(sidecar.local_pointer_field_loads[0].id, 130);
         assert_eq!(sidecar.local_pointer_field_loads[0].root, 131);
+        assert_eq!(sidecar.local_pointer_origins, [(140, 130)]);
+        assert_eq!(sidecar.lost_pointer_roots, [140]);
+        assert_eq!(sidecar.lost_pointer_links, [(141, 130)]);
+        assert_eq!(sidecar.lost_pointer_reads, [142]);
+        assert_eq!(sidecar.placeholder_pointers, [(130, "%p".into())]);
+        assert_eq!(sidecar.placeholder_loads, [(131, 130)]);
         assert_eq!(sidecar.local_pointer_dynamic_field_loads[0].id, 140);
         assert_eq!(sidecar.local_pointer_dynamic_field_loads[0].root, 141);
         assert_eq!(sidecar.local_pointer_dynamic_field_loads[0].index, 142);
