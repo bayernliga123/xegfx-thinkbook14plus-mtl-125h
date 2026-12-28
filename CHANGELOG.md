@@ -12,11 +12,12 @@ Packed on 2026-12-29, not installed yet. This entry covers everything since r106
 
 ### NVMTLDriver r107
 
+- A compute kernel could run with the wrong threadgroup size when its compiled module was missing from the shader store. That happens when the store is full, when the record is damaged, or when another process of the same app holds the lock. The results were wrong and no error was reported. The driver now makes the module again from its source, or skips the dispatch if it cannot. All earlier versions have this fault.
 - After an update of the driver, the translator or Mesa, every app had to compile its pipelines again when it wanted to draw. The driver now keeps how each pipeline was asked for and compiles it ahead in the background. It slows down when half of the cores are busy.
 - 4x depth targets are resolved in the order in which command buffers run, so a shader no longer reads old values from them. Targets in a heap still have this fault.
 - Memory of multisampled targets is reused. A test that asks for new 4x targets all the time needed 62 to 83 ms of CPU time per command buffer. It now needs 9 to 43 ms.
 - A kernel with visible functions that comes from the shader store is linked before a variant for another threadgroup size is built.
-- New test programs in `tools/metal/`: `ms_mixed.m`, `ms_turn.m` and `many_ids.m`.
+- New test programs in `tools/metal/`: `ms_mixed.m`, `ms_turn.m`, `many_ids.m` and `lost_module.m`.
 
 ### XeGfxIntelFB 0.9.62
 

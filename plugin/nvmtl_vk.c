@@ -5745,7 +5745,7 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
 static _Atomic unsigned long long g_g1_refused;
 // Lowering flags: the module for buffers bound at any multiple of 2 bytes, or of 1 byte; and the request for info[4] and
 // info[5], the buffers that need such a module when their offset is not a multiple of 2, of 4.
-enum { NVMTL_AG_ANY2 = 0x20, NVMTL_AG_ANY1 = 0x40, NVMTL_AG_STARTS = 0x80, NVMTL_AG_INFO = 6 };
+enum { NVMTL_AG_ANY2 = 0x20, NVMTL_AG_ANY1 = 0x40, NVMTL_AG_STARTS = 0x80, NVMTL_KEEP_MOD = 0x100, NVMTL_AG_INFO = 6 };
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
@@ -7380,6 +7380,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
                                                             nvk_pipeline *out, uint8_t **out_bin, size_t *out_bin_len)
 {
     const void *const ag_src = cs; const size_t ag_srcn = n; uint32_t ag[NVMTL_AG_INFO];
+    const int keep_mod = !stage_key || (flags & NVMTL_KEEP_MOD); flags &= ~(uint32_t)NVMTL_KEEP_MOD;
     const int any = (flags & (NVMTL_AG_ANY2 | NVMTL_AG_ANY1)) != 0;
     NSData *data = nvmtl_address_shader_g(cs, n, flags & 1 ? flags : flags | NVMTL_AG_STARTS, ag); if (!data) return -1;
     if (!(flags & 1) && ag[2]) {
@@ -7468,7 +7469,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     memcpy(out->stage_key, lowered_stage_key, 32); out->has_stage_key = 1;
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n, (const uint32_t *)cs };
     VkShaderModule mod = VK_NULL_HANDLE;
-    if (!g_maint5 || !csp1_persisted) {
+    if (!g_maint5 || !csp1_persisted || keep_mod) {   // the store may still drop the record: without a stage key nothing could make the module again
         VKCK(pvkCreateShaderModule(g_dev, &smi, NULL, &mod), "vkCreateShaderModule(compute)");
         out->mod = mod;
     }
@@ -7634,6 +7635,10 @@ static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
             nvmtl_fsc_release(&sl);
         }
     }
+    if (!sp && !p->ag_src) {
+        NSData *src = nvmtl_compute_source(p);
+        if (src.length && (p->ag_src = malloc(src.length))) { memcpy(p->ag_src, src.bytes, src.length); p->ag_srcn = src.length; }
+    }
     if (!sp && p->ag_src) {
         sp = calloc(1, sizeof *sp);
         if (sp && nvmtl_vk_compute_pipeline_create_g(p->ag_src, p->ag_srcn, 1, sp)) { free(sp); sp = NULL; }
@@ -7645,6 +7650,18 @@ static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
     const unsigned long long k = atomic_fetch_add(&g_ag_switched, 1) + 1;
     if (!(k & (k - 1))) nvlog("align guard: %llu dispatch(es) ran a SAFE module (%llu modules guarded)", k, (unsigned long long)atomic_load(&g_ag_guarded));
     return sp;
+}
+// The module of a pipeline whose CSP1 record is not there: a full store, a lock another process held, a damaged record.
+static VkShaderModule nvmtl_compute_remake_module(const nvk_pipeline *p)
+{
+    NSData *src = nvmtl_compute_source(p);
+    nvk_pipeline again = {0};
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (src.length && !nvmtl_vk_compute_pipeline_create_g_ex(src.bytes, src.length, NVMTL_KEEP_MOD, NULL, p->has_stage_key ? p->stage_key : NULL, &again, NULL, NULL)) {
+        mod = (VkShaderModule)again.mod; again.mod = NULL;
+        nvmtl_failed_pipeline(&again);
+    }
+    return mod;
 }
 static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
 {
@@ -7697,25 +7714,33 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
     if (!found) {
         NVMTL_COMPILE_OF_PROGRAM;
         VkPipelineCreateFlags2CreateInfoKHR flags2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR, NULL, VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR };
-        if (p->mod) {
-            VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, have_cvar_key ? (const void *)&flags2 : NULL, 0,
-                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, (VkShaderModule)p->mod, "main", &si },
-                (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
-            void *found_raw = NULL;
-            VkResult r = nvmtl_opaque_CreateComputePipelines(g_dev, nvmtl_device_pcache(), 1, &cpi, NULL, &found_raw, p->simd);
-            found = (VkPipeline)found_raw;
-            if (r != VK_SUCCESS) {
-                if (found) pvkDestroyPipeline(g_dev, found, NULL);
-                nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
-            }
-        } else if (p->has_stage_key && fsc) {
+        VkShaderModule own = VK_NULL_HANDLE;
+        nvmtl_fsc_slice_t sl = {0};
+        if (!p->mod) {
             uint8_t csk[32];
             CC_SHA256_CTX sctx; CC_SHA256_Init(&sctx);
             static const char stag[4] = {'C','S','P','1'};
             CC_SHA256_Update(&sctx, stag, 4); CC_SHA256_Update(&sctx, p->stage_key, 32);
             CC_SHA256_Final(csk, &sctx);
-            nvmtl_fsc_slice_t sl = {0};
-            if (nvmtl_fsc_get(fsc, NVMTL_FSC_REC_STAGE_COMPILED, csk, &sl)) {
+            if (!(p->has_stage_key && fsc && nvmtl_fsc_get(fsc, NVMTL_FSC_REC_STAGE_COMPILED, csk, &sl)) && !(own = nvmtl_compute_remake_module(p))) {
+                nvlog("vk: compute variant %ux%ux%u: no module in the store and none from the source — this dispatch is SKIPPED", l[0], l[1], l[2]);
+                return VK_NULL_HANDLE;   // the pipeline as it is has another threadgroup size
+            }
+        }
+        if (p->mod || own) {
+            VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, have_cvar_key ? (const void *)&flags2 : NULL, 0,
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, own ? own : (VkShaderModule)p->mod, "main", &si },
+                (VkPipelineLayout)p->layout, VK_NULL_HANDLE, -1 };
+            void *found_raw = NULL;
+            VkResult r = nvmtl_opaque_CreateComputePipelines(g_dev, nvmtl_device_pcache(), 1, &cpi, NULL, &found_raw, p->simd);
+            found = (VkPipeline)found_raw;
+            if (own) pvkDestroyShaderModule(g_dev, own, NULL);
+            if (r != VK_SUCCESS) {
+                if (found) pvkDestroyPipeline(g_dev, found, NULL);
+                nvlog("vk: compute variant %ux%ux%u -> %d — this dispatch is SKIPPED", l[0], l[1], l[2], r); found = VK_NULL_HANDLE;
+            }
+        } else {
+            {
                 VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sl.size, (const uint32_t *)sl.data };
                 VkShaderModule tmpMod = VK_NULL_HANDLE;
                 VkResult mr = g_maint5 ? VK_SUCCESS : pvkCreateShaderModule(g_dev, &smi, NULL, &tmpMod);
@@ -7733,12 +7758,7 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
                     }
                 }
                 nvmtl_fsc_release(&sl);
-            } else {
-                nvlog("vk: compute variant %ux%ux%u: CSP1 missing — falling back to default pipe", l[0], l[1], l[2]);
-                return (VkPipeline)p->pipe;
             }
-        } else {
-            return (VkPipeline)p->pipe;
         }
         if (found && have_cvar_key) {
             uint8_t *bin = NULL; size_t binLen = 0;
