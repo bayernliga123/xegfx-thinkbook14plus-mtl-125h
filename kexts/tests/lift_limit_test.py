@@ -1,6 +1,6 @@
 # nvXeLiftFrame of the given tree with a battery limit set by the user: python3 -I lift_limit_test.py <tree>
 import re,subprocess,sys,os,tempfile
-A=sys.argv[1]+'/XeGfxAccel/accel/'; s=open(A+'xeflip_glue.inc').read()
+A=os.path.abspath(sys.argv[1])+'/XeGfxAccel/accel/'; s=open(A+'xeflip_glue.inc').read()
 i=s.index('static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, bool missed, uint32_t frameUs)\n{'); fn=s[i:s.index('\n}\n',i)+3]
 c=r'''#include <stdio.h>
 #include <stdint.h>
