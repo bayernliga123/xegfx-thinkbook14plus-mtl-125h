@@ -57,7 +57,7 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
 - A shader can read old values from a 4x depth target in a heap. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
 - Scrolling in Edit Widgets (Notification Center) still stutters a little with r107.
-- When the laptop goes to sleep, the picture stands still for a while before the sleep. Sleep and wake work. The macOS power log shows a wait of 5.3 seconds for the Wi-Fi driver at every sleep since 2026-12-24. That is the likely cause, not a proven one.
+- When the laptop goes to sleep, the picture stands still for a while before the sleep. Sleep and wake work. The macOS power log shows a wait of 5.3 seconds for the wired network driver (`IntelMausi 1.0.8`, no cable connected) at the sleeps recorded since 2026-12-24. Its source waits up to 5 seconds for a "cable disconnected" signal. This is not a fault of the graphics driver. It is the likely cause, not a proven one.
 - A shader can read or write the wrong bytes in an array of structs. This happens when it uses a constant index of 1 or more and the member is itself an array or a vector. Every version so far has this fault. A repair is being tested.
 - When the HDMI link is set up again, a frame that arrives at that moment is lost. The TV keeps the old picture until something on the screen changes.
 - Members of a packed struct can be read wrongly when they are not aligned to their own size. Found on 2026-12-29: 5 of 9 test kernels were wrong.

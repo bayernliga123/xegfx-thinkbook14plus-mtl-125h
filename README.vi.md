@@ -59,7 +59,7 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
 - Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
 - Cuộn trong Sửa tiện ích (Trung tâm thông báo) vẫn hơi khựng với r107.
-- Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver Wi-Fi ở mọi lần ngủ từ 2026-12-24. Đó là nguyên nhân có khả năng nhất, chưa được chứng minh.
+- Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver mạng dây (`IntelMausi 1.0.8`, không cắm dây) ở các lần ngủ được ghi lại từ 2026-12-24. Mã nguồn của nó chờ tối đa 5 giây để nhận tín hiệu "đã rút dây". Đây không phải lỗi của driver đồ họa. Đó là nguyên nhân có khả năng nhất, chưa được chứng minh.
 - Shader có thể đọc hoặc ghi nhầm byte trong mảng struct. Lỗi xảy ra khi chỉ số là hằng số từ 1 trở lên và thành phần được dùng lại là mảng hoặc vector. Mọi phiên bản tới nay đều có lỗi này. Bản sửa đang được thử.
 - Khi đường truyền HDMI được thiết lập lại, khung hình đến đúng lúc đó bị mất. TV giữ hình cũ cho tới khi màn hình có thay đổi.
 - Thành phần của packed struct có thể bị đọc sai khi không được căn theo kích thước của chính nó. Phát hiện ngày 2026-12-29: 5 trên 9 kernel thử cho kết quả sai.
