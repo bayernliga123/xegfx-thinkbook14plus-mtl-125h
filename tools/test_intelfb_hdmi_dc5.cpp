@@ -13,12 +13,13 @@ static int socReadyCountdown = 0;
 static bool faultDbufS2 = false;
 static unsigned gmbusClearCount = 0;
 static bool gmbusDropHpdOnRead = false;
-static bool gmbusForceStuck = false;
+static bool gmbusForceStuck = false; static bool gmbusNeedsStop = false;
 static uint8_t fakeEdid[256];
 static unsigned gmbusWordIdx = 0;
 static unsigned gmbusReadSub = 0;
 static unsigned gmbusSlaveAddr = 0;
 static bool nackScrambling = false;
+static unsigned badAnswerAt = 0u, badAnswers = 0u;   // the PHY answers this and the following messages with an error
 static unsigned failReadReg = 0u, failReadNumber = 0u;
 static uint8_t scdcReg20 = 0;
 static std::vector<uint8_t> scdcWrites;
@@ -309,15 +310,20 @@ static void xw(unsigned r, unsigned v) {
         return;
     }
     if (r == 0xc5104u) {
-        if (v & (1u << 31)) {
+        if ((v & (1u << 31)) && gmbusNeedsStop) {
+            gmbusClearCount++; // a cycle that is still running survives the clear
+        } else if (v & (1u << 31)) {
             gmbusClearCount++;
             if (!gmbusForceStuck && fakeGpio.stuckClocks == 0)
                 mmio[0xc5108u] = 0x8800u;
         } else if ((v & (1u << 30)) && ((v >> 25) & 7u) == 4u) {
-            if (!gmbusForceStuck && fakeGpio.stuckClocks == 0)
+            if (gmbusNeedsStop && (mmio[0xc5100u] & 7u)) { gmbusNeedsStop = false; mmio[0xc5108u] &= ~(1u << 11); }
+            if (!gmbusNeedsStop && !gmbusForceStuck && fakeGpio.stuckClocks == 0)
                 mmio[0xc5108u] &= ~((1u << 9) | (1u << 14));
         } else if (v & (1u << 30)) {
-            if (gmbusForceStuck) {
+            if (gmbusNeedsStop) {
+                // busy: a new cycle is not accepted
+            } else if (gmbusForceStuck) {
                 mmio[0xc5108u] = (1u << 9) | (1u << 13);
             } else {
                 gmbusWordIdx = 0u;
@@ -397,6 +403,11 @@ static void xw(unsigned r, unsigned v) {
         unsigned addr = v & 0xfffu;
         uint8_t data = (uint8_t)((v >> 16) & 0xffu);
         mmio[r] = 0u;
+        if (badAnswerAt && op != 0x88000000u && !--badAnswerAt && badAnswers) {
+            --badAnswers; ++badAnswerAt;
+            mmio[0x64148u + lane * 4u] = 0x80008000u;
+            return;
+        }
         if (op == 0x98000000u) mmio[0x64148u + lane * 4u] = 0xa0000000u | ((uint32_t)c10Mem[lane][addr] << 16);
         else if (op == 0x90000000u) { c10Mem[lane][addr] = data; mmio[0x64148u + lane * 4u] = 0xa8000000u; }
         else if (op == 0x88000000u) c10Mem[lane][addr] = data;
@@ -463,6 +474,29 @@ int main() {
         assert(eng.tearDown(true));
         assert(mmio[0x45404u] == 0x0c03u);
         assert(mmio[0x641e0u] == 0u);
+    }
+
+    // 2b. PHY message bus: what an earlier owner left behind, and a message the PHY answers with an error, do not end the bring-up
+    {
+        int bad = 0;
+        for (unsigned stale = 0; stale < 5u; ++stale) {
+            initHardware(true, 0xf0000000u);
+            if (stale < 4u) mmio[(stale & 1u ? 0x6414cu : 0x64148u)] = stale & 2u ? 0x00008000u : 0xa0550000u;
+            else mmio[0x64144u] = 0x98000c70u | 0x80000000u;
+            LinkEngine eng;
+            const bool ok = eng.bringUp(m1440) && eng.hwHealthy() && eng.tearDown(true) && mmio[0x45404u] == 0x0c03u;
+            printf("%s message bus, old bits %u: step %u\n", ok ? "PASS" : "FAIL", stale, eng.failedStep); bad |= !ok;
+        }
+        for (unsigned n : {1u, 2u, 1000u}) for (unsigned at : {3u, 40u, 90u}) {
+            initHardware(true, 0xf0000000u);
+            badAnswerAt = at; badAnswers = n;
+            LinkEngine eng;
+            const bool up = eng.bringUp(m1440);
+            const bool ok = n < 3u ? up && eng.hwHealthy() && !eng.failedReg : !up && eng.failedStep && badAnswers > 0u;
+            printf("%s message %u answered %u times with an error: %s, step %u\n", ok ? "PASS" : "FAIL", at, n, up ? "up" : "not up", eng.failedStep); bad |= !ok;
+            badAnswerAt = badAnswers = 0u;
+        }
+        if (bad) return 1;
     }
 
     // 3. Step 3 fault injection verifies exact failedReg & failedGot
@@ -758,6 +792,27 @@ int main() {
         assert(readEdid(edid, sizeof(edid), outLen) == Ok && outLen == 256u);
         assert(fakeGpio.stuckClocks == 0u && fakeGpio.sclRiseCount >= 5u);
         assert(memcmp(edid, fakeEdid, 256u) == 0);
+
+#ifndef main   // test_intelfb_hdr.sh runs these cases with older kexts too, and those do not have this one
+        // A KVM switch changed the CTA block and left its checksum: taken, checksum put right. Any other bad block: left out.
+        fakeEdid[140] ^= 0x10u;
+        assert(readEdid(edid, sizeof(edid), outLen) == Ok && outLen == 256u && validEdid(edid, outLen) && !memcmp(edid, fakeEdid, 255u));
+        fakeEdid[128] = 0x70u;
+        assert(readEdid(edid, sizeof(edid), outLen) == Ok && outLen == 128u && !edid[126] && validEdid(edid, outLen));
+        fakeEdid[128] = 0x02u; fakeEdid[140] ^= 0x10u;
+#endif
+
+        // Case C: a read nobody finished (0x8a04: ACTIVE | HW_RDY, 4 bytes left). Only a STOP on valid pins ends it.
+        gmbusNeedsStop = true;
+        mmio[0xc5108u] = 0x8a04u;
+        gmbusClearCount = 0u;
+        {
+            const unsigned clocks = fakeGpio.sclRiseCount;
+            memset(edid, 0, sizeof(edid));
+            assert(readEdid(edid, sizeof(edid), outLen) == Ok && outLen == 256u && !memcmp(edid, fakeEdid, 256u));
+            assert(!gmbusNeedsStop && fakeGpio.sclRiseCount == clocks); // by the controller, not bit by bit
+            assert(mmio[0xc5100u] == 0u && !(mmio[0xc5108u] & (active | error | waitPhase)));
+        }
 
         // Case B: Persistent GMBUS wedge forces GPIO bit-bang fallback for 256B EDID + SCDC scrambling
         gmbusForceStuck = true;

@@ -5,6 +5,7 @@
 //   3. Pipe A PP_CONTROL / PWM_CTL / PWM_FREQ / Plane 1A surface wake recovery (+ kIOPowerStateAttribute hook).
 //   4. VblLogic Display Sleep -> S0ix (FRMCOUNT reset to 0, BAR0 0xFFFFFFFF, clock rebase, 0 80us spin).
 #include <assert.h>
+#include <initializer_list>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,58 +30,77 @@ static char *read_file_all(const char *path)
     return buf;
 }
 
-static void test_hdmi_3state_darkwake_fullwake(void)
+// What a listener (IOAcceleratorFamily2) receives, as "event(info)" text. handleEvent(4, 1) delivers 4(1) and 4(0).
+static void hdmiStep(XifbWake::HdmiPowerState &st, uint32_t to, char *out)
 {
+    const auto p = XifbWake::planHdmiPowerChange(st, to);
+    if (p.notifyWillPowerOff) strcat(out, "7 ");
+    if (p.notifyWillPowerOn) strcat(out, "6 ");
+    if (p.callPowerChange) strcat(out, "hw ");
+    if (p.notifyDidWake) strcat(out, "4(1) 4(0) ");
+    if (p.notifyDidPowerOff) strcat(out, "5 ");
+    if (p.notifyDidPowerOn) strcat(out, "8 ");
+}
+
+// Reference: the event part of Apple's IONDRVFramebuffer::ndrvSetPowerState (IOGraphics-600).
+static void appleStep(uint32_t &state, uint32_t to, char *out)
+{
+    if (to == state) return;
+    const uint32_t old = state;
+    const char *post = "";
+    if (old == 2u) { strcat(out, "7 "); post = "5 "; }
+    else if (to == 2u) { strcat(out, "6 "); post = "8 "; }
+    if (!(old == 0u && to == 1u)) strcat(out, "hw ");   // our HDMI link stays asleep in a DarkWake
+    state = to;
+    if (old == 0u) strcat(out, "4(1) 4(0) ");
+    strcat(out, post);
+}
+
+static void test_hdmi_events_match_apple(void)
+{
+    // Every sequence of 7 transitions: same events as Apple's driver, and each system sleep is answered exactly once.
+    for (uint32_t code = 0u; code < 2187u; ++code) {
+        XifbWake::HdmiPowerState st = {};
+        uint32_t apple = 2u, c = code, sleeps = 0u, wakes = 0u;
+        auto first = XifbWake::planHdmiPowerChange(st, 2u);   // boot: hardware on, no events
+        assert(first.callPowerChange && first.powerOn && first.systemSleep && !first.notifyDidWake && !first.notifyDidPowerOn && !first.notifyWillPowerOn);
+        for (int i = 0; i < 8; ++i, c /= 3u) {
+            const uint32_t to = i < 7 ? c % 3u : 2u, from = st.ordinal;
+            char ours[64] = "", ref[64] = "";
+            hdmiStep(st, to, ours); appleStep(apple, to, ref);
+            assert(!strcmp(ours, ref));
+            sleeps += (from != 0u && to == 0u);
+            wakes += strstr(ours, "4(1)") != nullptr;
+        }
+        assert(sleeps == wakes && !st.systemSleeping);
+    }
+
+    // The night of 2026-12-24: display off, sleep, two DarkWakes, full wake. The link wakes only at the end.
     XifbWake::HdmiPowerState st = {};
-
-    // 1. Boot initial power-on (0 -> 2): MUST emit DidWake((void *)1) (wakeupGate + bit 0x20) + DidPowerOn((void *)1).
+    (void)XifbWake::planHdmiPowerChange(st, 2u);
+    for (uint32_t to : {1u, 0u, 1u, 0u, 1u, 0u}) {
+        const auto p = XifbWake::planHdmiPowerChange(st, to);
+        assert(!p.powerOn && p.systemSleep == (to == 0u));
+        assert(to != 1u || !p.notifyDidWake || !p.callPowerChange);
+    }
     auto p = XifbWake::planHdmiPowerChange(st, 2u);
-    assert(p.notifyDidWake && p.didWakePowerOn && p.notifyDidPowerOn && !p.notifyWillPowerOff && !p.notifyWillSleep);
-    assert(p.callPowerChange && p.powerOn && p.systemSleep);
-    assert(st.ordinal == 2u && st.initialized && !st.systemSleeping);
-
-    // Idempotent repeat (2 -> 2): no-op.
+    assert(p.callPowerChange && p.powerOn && p.systemSleep && p.notifyDidWake && p.notifyDidPowerOn);
+    // DarkWake promoted to a full wake (0 -> 1 -> 2) must also end the link's sleep.
+    (void)XifbWake::planHdmiPowerChange(st, 0u);
+    (void)XifbWake::planHdmiPowerChange(st, 1u);
     p = XifbWake::planHdmiPowerChange(st, 2u);
-    assert(!p.notifyDidPowerOn && !p.notifyDidWake && !p.callPowerChange);
-
-    // 2. Display sleep / clamp (2 -> 1): display-only power off, systemSleeping remains false.
+    assert(p.powerOn && p.systemSleep && !p.notifyDidWake && !st.systemSleeping);
+    // Display-only off and on is not a system sleep.
     p = XifbWake::planHdmiPowerChange(st, 1u);
-    assert(p.notifyWillPowerOff && !p.notifyWillSleep && !p.notifyDidPowerOn && !p.notifyDidWake);
     assert(p.callPowerChange && !p.powerOn && !p.systemSleep);
-    assert(st.ordinal == 1u && !st.systemSleeping);
-
-    // 3. System S0ix sleep (1 -> 0): WillSleep + systemSleep=true, no duplicate WillPowerOff.
+    p = XifbWake::planHdmiPowerChange(st, 2u);
+    assert(p.powerOn && !p.systemSleep && !p.notifyDidWake);
+    // First call other than "on".
+    st = {};
     p = XifbWake::planHdmiPowerChange(st, 0u);
-    assert(p.notifyWillSleep && !p.notifyWillPowerOff && !p.notifyDidWake);
-    assert(p.callPowerChange && !p.powerOn && p.systemSleep);
-    assert(st.ordinal == 0u && st.systemSleeping);
+    assert(p.callPowerChange && !p.powerOn && p.systemSleep && p.notifyWillPowerOff);
 
-    // 4. DarkWake clamped (0 -> 1, exact 13:21:24.331 trace): DidWake(nullptr) only, zero MMIO, systemSleeping stays true!
-    p = XifbWake::planHdmiPowerChange(st, 1u);
-    assert(p.notifyDidWake && !p.didWakePowerOn && !p.notifyDidPowerOn && !p.callPowerChange);
-    assert(st.ordinal == 1u && st.systemSleeping);
-
-    // 5. FullWake clamp removed (1 -> 2, exact 13:21:24.556 trace):
-    //    MUST pass systemSleep=true to exit HdmiManager LinkState::Sleeping AND emit DidWake((void *)1) + DidPowerOn((void *)1)!
-    p = XifbWake::planHdmiPowerChange(st, 2u);
-    assert(p.callPowerChange && p.powerOn && p.systemSleep);
-    assert(p.notifyDidWake && p.didWakePowerOn && p.notifyDidPowerOn);
-    assert(st.ordinal == 2u && !st.systemSleeping);
-
-    // 6. Direct S0ix sleep & wake (2 -> 0 -> 2).
-    p = XifbWake::planHdmiPowerChange(st, 0u);
-    assert(p.notifyWillSleep && p.notifyWillPowerOff && p.callPowerChange && !p.powerOn && p.systemSleep);
-    p = XifbWake::planHdmiPowerChange(st, 2u);
-    assert(p.callPowerChange && p.powerOn && p.systemSleep && p.notifyDidWake && p.didWakePowerOn && p.notifyDidPowerOn);
-    assert(st.ordinal == 2u && !st.systemSleeping);
-
-    // 7. Display-only sleep & wake (2 -> 1 -> 2): MUST emit DidWake((void *)1) so wakeupGate(&this->0x188) fires!
-    p = XifbWake::planHdmiPowerChange(st, 1u);
-    assert(p.notifyWillPowerOff && p.callPowerChange && !p.powerOn && !p.systemSleep);
-    p = XifbWake::planHdmiPowerChange(st, 2u);
-    assert(p.notifyDidWake && p.didWakePowerOn && p.notifyDidPowerOn && p.callPowerChange && p.powerOn && !p.systemSleep);
-
-    printf("PASS: test_hdmi_3state_darkwake_fullwake\n");
+    printf("PASS: test_hdmi_events_match_apple\n");
 }
 
 static void test_backlight_lockout_and_pwm_recovery(void)
@@ -206,7 +226,7 @@ static void test_vbl_sleep_s0ix_frmcount_reset_and_rebase(void)
 static void test_r58_source_contracts(void)
 {
     char *fb = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
-    assert(strstr(fb, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.48\"") != nullptr);
+    assert(strstr(fb, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.61\"") != nullptr);
     assert(strstr(fb, "#include \"DisplayWakeLogic.hpp\"") != nullptr);
     assert(strstr(fb, "attribute == kIOPowerStateAttribute || attribute == kIOPowerAttribute") != nullptr);
     assert(strstr(fb, "const bool wasPowerOff = fPipeAPowerOff;") != nullptr);
@@ -220,9 +240,10 @@ static void test_r58_source_contracts(void)
     char *hdmi = read_file_all("kexts/XeGfxIntelFB/HdmiFramebuffer.hpp");
     assert(strstr(hdmi, "registerPowerDriver(this, states, 3)") != nullptr);
     assert(strstr(hdmi, "setPowerState(unsigned long") == nullptr);
-    assert(strstr(hdmi, "handleEvent(kIOFBNotifyDidWake, plan.didWakePowerOn ? (void *)1 : nullptr)") != nullptr);
-    assert(strstr(hdmi, "handleEvent(kIOFBNotifyDidPowerOn, (void *)1)") != nullptr);
-    assert(strstr(hdmi, "handleEvent(kIOFBNotifyWillPowerOff, (void *)1)") != nullptr);
+    assert(strstr(hdmi, "handleEvent(kIOFBNotifyDidWake, (void *)1)") != nullptr);
+    assert(strstr(hdmi, "handleEvent(kIOFBNotifyDidPowerOn)") != nullptr);
+    assert(strstr(hdmi, "handleEvent(kIOFBNotifyWillPowerOff)") != nullptr);
+    assert(strstr(hdmi, "handleEvent(kIOFBNotifyWillSleep") == nullptr);   // IOFramebuffer posts it
     assert(strstr(hdmi, "XifbWake::planHdmiPowerChange(") != nullptr);
     // P0 regression guard: inside if (attribute == kIOPowerAttribute) { ... }, MUST return kIOReturnSuccess
     // directly and NEVER call IOFramebuffer::setAttribute(attribute, value) (prevents setAttributeExt panic!).
@@ -235,7 +256,7 @@ static void test_r58_source_contracts(void)
     free(hdmi);
 
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.48</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.61</string>") != nullptr);
     free(plist);
 
     printf("PASS: test_r58_source_contracts\n");
@@ -243,10 +264,10 @@ static void test_r58_source_contracts(void)
 
 int main(void)
 {
-    test_hdmi_3state_darkwake_fullwake();
+    test_hdmi_events_match_apple();
     test_backlight_lockout_and_pwm_recovery();
     test_vbl_sleep_s0ix_frmcount_reset_and_rebase();
     test_r58_source_contracts();
-    printf("ALL XeGfxIntelFB 0.9.48 WAKE TESTS PASSED\n");
+    printf("ALL XeGfxIntelFB 0.9.53 WAKE TESTS PASSED\n");
     return 0;
 }

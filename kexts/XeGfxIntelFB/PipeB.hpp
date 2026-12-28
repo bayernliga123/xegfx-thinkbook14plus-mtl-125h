@@ -9,6 +9,7 @@ constexpr uint32_t pm0 = 0x45230u, pm1 = 0x45234u, holdClock = 0x80000000u;
 constexpr uint32_t clockB = 0x641e0u, refRequest = 1u << 29, refAck = 1u << 28;
 constexpr uint32_t freqB = 0x64130u, pclkB = 0x641e0u;
 constexpr uint32_t dipCtlB = 0x61200u, dipAviDataB = 0x61220u;
+constexpr uint32_t dipDrmDataB = 0x61440u, dipDrmEnable = 1u << 28;
 constexpr uint32_t dipAviEnable = 1u << 12;
 constexpr uint32_t dipEnableMask =
     (1u << 28) | (1u << 23) | (1u << 20) | (1u << 16) | (1u << 12) | (1u << 8) | (1u << 4) | (1u << 0);
@@ -115,7 +116,7 @@ static inline uint32_t transDdiFuncValue(const ModeTiming &m, bool hdmiMode = fa
     return v;
 }
 
-static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8]) {
+static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false) {
     const uint8_t vic = matchCtaVic(m);
     uint8_t picAspect = 0u;
     if ((uint32_t)m.hActive * 9u == (uint32_t)m.vActive * 16u) picAspect = 2u;
@@ -128,6 +129,10 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8]) {
     pb[4] = 0x12u; // RGB (0<<5) | ActiveFormatPresent (1<<4) | Underscan/NoOverscan (2)
     pb[5] = (uint8_t)((picAspect << 4) | 0x08u); // Colorimetry=Default | PictureAspect | ActiveAspect=Same
     pb[6] = 0x88u; // ITC=1 | EC=0 | QuantizationRange=Full(2<<2) | SC=0
+    if (hdr) {
+        pb[5] |= 3u << 6; // extended colorimetry
+        pb[6] |= 6u << 4; // BT.2020 RGB, preserve Q and ITC
+    }
     pb[7] = (uint8_t)(vic & 0x7fu);
     pb[8] = 0x00u; // YQ=0 | CN=0 (Graphics) | PR=0
     uint8_t sum = 0u;
@@ -140,6 +145,36 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8]) {
     out[3] = (uint32_t)pb[11] | ((uint32_t)pb[12] << 8) | ((uint32_t)pb[13] << 16) | ((uint32_t)pb[14] << 24);
     out[4] = (uint32_t)pb[15] | ((uint32_t)pb[16] << 8);
     out[5] = out[6] = out[7] = 0u;
+}
+
+// Type 0x87, version 1, length 26, ECC hole, checksum and an all-zero SDR payload.
+static constexpr uint32_t sdrExit[8] = {0x001a0187u, 0x5eu};
+
+static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
+    // Intel reserves byte 3 for ECC. DB1 = ST 2084, DB2 = metadata type 1 (code 0).
+    uint8_t bytes[32] = {0x87, 1, 26, 0, 0, 2};
+    auto put = [&](unsigned pos, uint32_t value) {
+        bytes[pos] = (uint8_t)value;
+        bytes[pos + 1] = (uint8_t)(value >> 8);
+    };
+    for (unsigned i = 0; i < 8; ++i) put(7 + 2 * i, caps.chromaticity[i]);
+    put(23, caps.maxNits());
+    uint32_t minimum = caps.minNitsE4();
+    put(25, minimum > 65535 ? 65535 : minimum);
+    // No mastering-average field. Sink average is not content MaxFALL. Both CLLs stay unknown.
+    uint8_t sum = 0;
+    for (uint8_t b : bytes) sum += b;
+    bytes[4] = (uint8_t)(0u - sum);
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint8_t *b = bytes + 4 * i;
+        out[i] = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    }
+}
+
+static inline void writeDip(uint32_t reg, const uint32_t words[8]) {
+    // The header transfers the whole packet to the transcoder clock domain.
+    for (unsigned i = 1; i < 8; ++i) xw(reg + 4 * i, words[i]);
+    xw(reg, words[0]);
 }
 
 static bool poll(uint32_t reg, uint32_t mask, uint32_t expected) {

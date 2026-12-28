@@ -69,12 +69,12 @@ struct LinkEngine {
     bool transfer(unsigned lane, unsigned addr, Op op, uint8_t &v, bool restoring, bool tx = false) {
         uint32_t raw = 0u;
         const uint32_t expPortB = portBBase | 0x30000080u;
-        LaneResult st = message(lane, raw, addr, op, op == Read ? 0u : v, restoring, tx, expPortB);
+        LaneResult st = ReadFailed;
+        for (unsigned i = 0; i < 3u && st == ReadFailed; ++i)   // three tries, as i915 __intel_cx0_read and __intel_cx0_write
+            st = message(lane, raw, addr, op, op == Read ? 0u : v, restoring, tx, expPortB);
         if (st != ReadOK) {
             if (!failedReg) { failedReg = (lane << 16) | addr; failedGot = raw; }
-            if (!restoring || st != ReadFailed || !busIdle() ||
-                message(lane, raw, addr, op, op == Read ? 0u : v, true, tx, expPortB) != ReadOK)
-                return false;
+            return false;
         }
         if (op == Read) v = (uint8_t)(raw >> 16);
         return true;
@@ -107,7 +107,7 @@ struct LinkEngine {
 
     static bool changeState(unsigned state) {
         const uint32_t v = xr(buf2);
-        if ((v & (resetBits | laneState | update)) || !busIdle()) return false;
+        if ((v & (resetBits | laneState | update)) || !busReady()) return false;
         const uint32_t select = (v & ~0x00ff0000u) | (state << 16);
         xw(buf2, select);
         if ((xr(buf2) & 0xf3ff0000u) != (state << 16)) return false;
@@ -161,7 +161,7 @@ struct LinkEngine {
         xw(buf2, v | resetBits);
         if (!poll(buf2, resetBits | laneState, resetBits | laneState)) return false;
         xw(pclkB, 0x20008400u);
-        if (!poll(pclkB, 0xffffffffu, 0x30008400u) || !busIdle()) return false;
+        if (!poll(pclkB, 0xffffffffu, 0x30008400u) || !busReady()) return false;
         v = xr(buf2);
         if ((v & 0xf30000f0u) != 0xf0000020u) return false;
         xw(buf2, (v & ~0xff0000u) | 0x220000u);
@@ -321,13 +321,111 @@ struct LinkEngine {
         }
     }
 
+    static constexpr unsigned exitPolls = 20;
+    unsigned hdrExitLeft = 0;
+
+    // Only the active HDMI link owns this snapshot. A modeset can reset MISC
+    // to zero without adding it to savedTrans, so restore it even on teardown.
+    bool hdrActive = false, hdrDirty = false;
+    uint32_t sdrMisc = 0, sdrDip = 0, sdrDrm[8] = {};
+    static constexpr uint32_t pipeMiscB = 0x71030u;
+    static constexpr uint32_t ditherMask = 0x1fcu; // truncate, BPC, dither enable/type
+
+    bool inBlank() const {
+        uint32_t line = xr(0x71000u) & 0xfffff;
+        return line >= activeMode.vActive && line < activeMode.vTotal;
+    }
+
+    bool waitBlank() const {
+        // Sleep through active video, then poll near the edge, including short CVT blanks.
+        for (unsigned us = 0; us < plane.curFrameMs * 3000u; ) {
+            uint32_t line = xr(0x71000u) & 0xfffff;
+            if (line >= activeMode.vTotal) return false;
+            if (line >= activeMode.vActive) {
+                if (line - activeMode.vActive <= (activeMode.vTotal - activeMode.vActive) / 2u)
+                    return audioPipeActive() && connected();
+            } else if ((activeMode.vActive - line) * (uint64_t)activeMode.hTotal >
+                       activeMode.pclkKhz * 2ull) {
+                IOSleep(1);
+                us += 1000;
+                continue;
+            }
+            IODelay(10);
+            us += 10;
+        }
+        return false;
+    }
+
+    bool saveSdr(uint32_t dip) {
+        sdrMisc = xr(pipeMiscB);
+        sdrDip = dip;
+        if (sdrMisc == ~0u || (dip & (dipAviEnable | dipDrmEnable)) != dipAviEnable) return false;
+        for (unsigned i = 0; i < 8; ++i) {
+            sdrDrm[i] = xr(dipDrmDataB + i * 4);
+            if (sdrDrm[i] == ~0u) return false;
+        }
+        return true;
+    }
+
+    void pollHdrExit() {
+        if (!hdrExitLeft || --hdrExitLeft) return;
+        xw(dipCtlB, sdrDip);
+        writeDip(dipDrmDataB, sdrDrm);
+    }
+
+    bool programHdr(bool on, const SinkCaps &caps) {
+        uint32_t avi[8], drm[8];
+        buildAviInfoFrame(activeMode, avi, on);
+        if (on) buildDrmInfoFrame(caps, drm);
+        const unsigned left = on ? 0 : hdrActive ? exitPolls : hdrExitLeft;
+        const uint32_t *packet = on ? drm : left ? sdrExit : sdrDrm;
+        const uint32_t planeCtl = on ? Plane::xrgb2101010 : Plane::xrgb8888;
+        const uint32_t misc = on ? (sdrMisc & ~ditherMask) | (1u << 4) : sdrMisc;
+        const uint32_t dip = on || left ? sdrDip | dipDrmEnable : sdrDip;
+        const uint32_t surf = xr(0x7119cu);
+        if (((surf & ~4095u) != kExternalSlot0 && (surf & ~4095u) != kExternalSlot1) ||
+            !waitBlank()) return false;
+        hdrDirty = true;
+        xw(dipCtlB, dip & ~(dipAviEnable | dipDrmEnable));
+        writeDip(dipAviDataB, avi);
+        writeDip(dipDrmDataB, packet);
+        xw(pipeMiscB, misc);
+        xw(0x71180u, planeCtl);
+        xw(0x7119cu, surf); // latch the new format on the same buffer
+        xw(dipCtlB, dip);
+        if (!inBlank() || !waitVblanks(1, plane.curFrameMs) ||
+            xr(dipCtlB) != dip || xr(pipeMiscB) != misc || xr(0x71180u) != planeCtl ||
+            xr(0x7119cu) != surf || (xr(0x711acu) & ~4095u) != (surf & ~4095u)) return false;
+        for (unsigned i = 0; i < 8; ++i)
+            if (xr(dipAviDataB + i * 4) != avi[i] || xr(dipDrmDataB + i * 4) != packet[i]) return false;
+        hdrExitLeft = left;
+        hdrActive = on;
+        hdrDirty = false;
+        return true;
+    }
+
+    bool setHdr(bool on, const SinkCaps &caps) {
+        if (!isUp() || !activeHdmiMode || !stDip || hdrDirty || (on && !caps.hdr10())) return false;
+        if (on == hdrActive) return true;
+        // Re-entering HDR during the exit must keep the original SDR snapshot.
+        if (on && (xr(0x71180u) != Plane::xrgb8888 || (!hdrExitLeft && !saveSdr(xr(dipCtlB))))) return false;
+        if (programHdr(on, caps)) return true;
+        if (hdrActive || hdrDirty) {
+            hdrDirty = true; // failed recovery must trigger normal unhealthy-link handling
+            (void)programHdr(false, caps);
+        }
+        return false;
+    }
+
     // Checks live hardware health while running (Pipe A intact, Pipe B + DDI B + Plane 1B active on Slot 0 or 1).
     bool hwHealthy() const {
         if (!isUp()) return false;
         if (!panelOK()) return false;
         if (xr(pipeB) != 0xc0000000u) return false;
         if (xr(portB) != (portBBase | 0x30000006u)) return false;
-        if (xr(0x71180u) != 0x84000008u) return false;
+        if (hdrDirty || xr(0x71180u) != (hdrActive ? Plane::xrgb2101010 : Plane::xrgb8888)) return false;
+        // Without these the display reports "no signal" although pipe and plane go on: port PLL on and locked, DDI on and not idle.
+        if ((xr(pclkB) & 0xc0000000u) != 0xc0000000u || (xr(ddiB) & 0x80000080u) != 0x80000000u) return false;
         const unsigned live = xr(0x711acu) & ~0xfffu;
         return live == kExternalSlot0 || live == kExternalSlot1;
     }
@@ -413,7 +511,7 @@ struct LinkEngine {
         const uint32_t psr = xr(0x60800u), psr2 = xr(0x60900u);
         savedBuf3 = xr(0x6410cu);
         savedTimers[0] = xr(timer); savedTimers[1] = xr(timer + 4u);
-        if (((psr | psr2) & 0x80000000u) || !busIdle() ||
+        if (((psr | psr2) & 0x80000000u) || !busReady() ||
             savedBuf3 == 0xffffffffu || savedTimers[0] == 0xffffffffu || savedTimers[1] == 0xffffffffu) {
             failedStep = 6u;
             failedReg = ((psr | psr2) & 0x80000000u) ? 0x60800u : (!busIdle() ? m2p : 0x6410cu);
@@ -425,7 +523,7 @@ struct LinkEngine {
         stLane = true;
         uint32_t v = xr(buf2);
         if (xr(timer) != 0xa000u || xr(timer + 4u) != 0xa000u ||
-            (v & (resetBits | laneState | update)) != (resetBits | laneState) || !busIdle()) {
+            (v & (resetBits | laneState | update)) != (resetBits | laneState) || !busReady()) {
             failedStep = 7u; failedReg = buf2; failedGot = v; tearDown(true); return false;
         }
         v = (v & ~0x00ff0000u) | 0x00220000u; // LANE0/1_POWERDOWN_NEW_STATE = CX0_P2_STATE_RESET (0x2)
@@ -594,6 +692,7 @@ struct LinkEngine {
             }
         }
 
+        if (!hdmiMode || !audioCaps || !audioCaps->hdr10()) hdrExitLeft = 0;
         if (hdmiMode) {
             savedDipCtl = xr(dipCtlB);
             if (savedDipCtl == 0xffffffffu) {
@@ -602,11 +701,15 @@ struct LinkEngine {
                 return false;
             }
             const uint32_t dipBase = savedDipCtl & ~dipEnableMask;
+            if (hdrExitLeft && !saveSdr(dipBase | dipAviEnable)) {
+                failedStep = 29u; tearDown(true); return false;
+            }
             xw(dipCtlB, dipBase);
             uint32_t avi[8];
             buildAviInfoFrame(m, avi);
             for (unsigned i = 0; i < 8u; ++i) xw(dipAviDataB + i * 4u, avi[i]);
-            xw(dipCtlB, dipBase | dipAviEnable);
+            if (hdrExitLeft) writeDip(dipDrmDataB, sdrExit);
+            xw(dipCtlB, dipBase | dipAviEnable | (hdrExitLeft ? dipDrmEnable : 0u));
             (void)xr(dipCtlB);
             stDip = true;
         }
@@ -678,6 +781,13 @@ struct LinkEngine {
                 return false;
             }
             stFunc = false;
+        }
+        if (hdrActive || hdrDirty || (stDip && hdrExitLeft)) {
+            xw(dipCtlB, sdrDip & ~dipAviEnable);
+            writeDip(dipDrmDataB, sdrDrm);
+            xw(pipeMiscB, sdrMisc);
+            if (xr(pipeMiscB) != sdrMisc) cleanupFlags |= 8192u;
+            hdrActive = hdrDirty = false;
         }
         if (stDip) {
             xw(dipCtlB, savedDipCtl);

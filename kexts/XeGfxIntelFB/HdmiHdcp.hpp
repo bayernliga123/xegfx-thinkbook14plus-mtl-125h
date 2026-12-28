@@ -59,6 +59,10 @@ struct Machine {
     State state = Disabled;
     uint8_t type = 0, attempts = 0, failCount = 0;
     uint32_t fwStatus = 0;
+    // XIFBHDCPFail, diagnostic only: failures since boot, site (1 read 0x50, 2 INITIATE_SESSION,
+    // 3 AKE_Init write, 4 abortLink, else 5 + State), req.status/rc, GMBUS status of the last DDC transfer.
+    uint32_t failInfo[4]{}, gmbus = 0;
+    int32_t ioStatus = 0;
     uint64_t startGen = 0, due = 0, deadline = 0;
     bool session = false, stored = false, chicken = false, signalling = false, encryption = false;
     static constexpr uint32_t ctl = 0x665b0, status = 0x665b4, func = 0x61400, workaround = 0x614e0;
@@ -67,6 +71,12 @@ struct Machine {
 
     uint64_t now() const { return host.nowMs(host.ctx); }
     bool current() const { return host.currentGen(host.ctx) == startGen; }
+    void note(uint32_t site) {
+        ++failInfo[0];
+        failInfo[1] = site;
+        failInfo[2] = uint32_t(ioStatus);
+        failInfo[3] = gmbus;
+    }
     void schedule(State next, unsigned ms) {
         state = next;
         due = now() + ms;
@@ -83,7 +93,10 @@ struct Machine {
         int rc = host.gscCall(host.ctx, &req);
         Header h{};
         __builtin_memcpy(&h, &out, sizeof(h));
-        if (id != XG_HDCP_CMD_CLOSE_SESSION) fwStatus = req.fw_status ? req.fw_status : h.status;
+        if (id != XG_HDCP_CMD_CLOSE_SESSION) {
+            fwStatus = req.fw_status ? req.fw_status : h.status;
+            ioStatus = req.status ? req.status : rc;
+        }
         if (!current() || rc || req.status || req.fw_status || h.status ||
             h.api_version != XG_HDCP_API_VERSION || h.command_id != id ||
             req.out_len > sizeof(out) || req.out_len < sizeof(Message) ||
@@ -118,6 +131,7 @@ struct Machine {
     // A stale generation means the owner is waiting for hdcpLock to call stop(): keep every flag so it can undo the hardware.
     void abortLink() {
         if (!current()) return;
+        note(4);
         (void)close();
         if (!current()) return;
         signalling = false;
@@ -153,11 +167,16 @@ struct Machine {
         due = 0;
         return encCleared && closeOk;
     }
-    void fail() {
+    void fail(uint32_t site = 0) {
+        if (current()) note(site ? site : 5u + state);
         (void)stop();
         if (state == Disabled) {
-            const uint32_t backoff = 1000u << (failCount < 3u ? failCount : 3u);
-            if (failCount < 4u) ++failCount;
+            // Site 1: the first read failed. With GMBUS status 0x8a04 our own controller was still busy with an older read and the
+            // display was never asked; that is not repaired. SCDC shares the bus. Try ever more rarely
+            // (512 s at most); a replug, a mode switch or another content type starts again at once.
+            const uint8_t most = site == 1u ? 9u : 3u;
+            const uint32_t backoff = 1000u << (failCount < most ? failCount : most);
+            if (failCount <= most) ++failCount;
             schedule(Failed, backoff);
         }
     }
@@ -214,7 +233,8 @@ struct Machine {
             startGen = host.currentGen(host.ctx);
             type = selected;
             fwStatus = attempts = 0;
-            if (!host.ddcRead(host.ctx, 0x50, msg, 1)) return fail();
+            ioStatus = 0;
+            if (!host.ddcRead(host.ctx, 0x50, msg, 1)) return fail(1);
             if (!(msg[0] & 4)) {
                 state = Unsupported;
                 return;
@@ -223,8 +243,8 @@ struct Machine {
             const uint8_t protocol = XG_HDCP_PROTOCOL_HDMI;
             const bool opened = command(XG_HDCP_CMD_INITIATE_SESSION, init, &protocol, 1);
             session = opened || !current(); // the firmware may have opened it before the generation changed
-            if (!opened) return fail();
-            if (!send(2, init.bytes, 11)) return fail();
+            if (!opened) return fail(2);
+            if (!send(2, init.bytes, 11)) return fail(3);
             return expect(Certificate, 100);
         }
         case Certificate: {

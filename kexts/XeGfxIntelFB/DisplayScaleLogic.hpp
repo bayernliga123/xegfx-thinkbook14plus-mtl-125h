@@ -231,7 +231,7 @@ static inline int32_t encodeScaledModeId(uint32_t idx, uint32_t seedBits = 0x100
     return (int32_t)(kModeIdSignBit | (seedBits & kModeIdSeedMask) | (idx & kModeIndexMask));
 }
 
-// Strict domain check (Codex P2-01 + Tahoe 26.7.3 CoreDisplay IOFBBuildModeList 0x7ff805360b5f):
+// Strict domain check (Tahoe 26.7.3 CoreDisplay IOFBBuildModeList 0x7ff805360b5f):
 // accepts ONLY `0x80000000 | (seed & 0x7000) | idx` with `idx < kMaxScaledModes` (bits 30..15 == 0,
 // bits 11..8 == 0); rejects >= 0, 0x80008000+, 0x90001000, 0x800003e8, 0xc0000000, and 0xfffffff0+.
 static inline bool isProgrammableModeId(int32_t modeId)
@@ -307,7 +307,7 @@ static inline bool isConsoleScanoutReady(bool stopping, bool hasMap, bool hasKva
 }
 
 // Non-native scaled modes may ONLY be entered when both XeGfxAccel IOP is armed AND the native
-// console scanout descriptor (`nvScanoutInfo`) is mapped and live (Codex P1-02).
+// console scanout descriptor (`nvScanoutInfo`) is mapped and live.
 static inline bool canEnterNonNativeScaledMode(bool accelArmed, bool consoleScanoutReady)
 {
     return accelArmed && consoleScanoutReady;
@@ -325,7 +325,7 @@ static inline bool shouldHideSystemAperture(bool isSystemAperture,
 }
 
 // Once a non-native scaled mode is committed (`activeModeIsScaled == true`), keep kIOFBSystemAperture
-// hidden (`nullptr`) unconditionally until a native mode is restored (Codex P2-03), so transient
+// hidden (`nullptr`) unconditionally until a native mode is restored, so transient
 // XIFBAccelArmed changes can never expose the 16,384,000-byte stolen-memory aperture to >2560x1600 modes.
 static inline bool shouldHideCommittedAperture(bool isSystemAperture,
                                                bool activeModeIsScaled,
@@ -336,7 +336,7 @@ static inline bool shouldHideCommittedAperture(bool isSystemAperture,
            isNonNativeScaled(activeW, activeH, nativeW, nativeH);
 }
 
-// Atomic enumeration table + committed active-mode state (Codex P1-01 & P2-03):
+// Atomic enumeration table + committed active-mode state:
 //   - Enumeration table (`scaledW`, `scaledH`, `scaledCount`) is updated ONLY after superclass
 //     `IONDRVFramebuffer::setDetailedTimings` succeeds (zero partial/failed mutation).
 //   - Committed active mode dimensions (`activeIsScaled`, `activeW`, `activeH`) are latched in
@@ -345,6 +345,7 @@ static inline bool shouldHideCommittedAperture(bool isSystemAperture,
 struct ModeTableState {
     uint16_t scaledW[kMaxScaledModes] = {};
     uint16_t scaledH[kMaxScaledModes] = {};
+    uint8_t  scaledRate[kMaxScaledModes] = {};           // place in the list of refresh rates
     uint32_t scaledCount = 0u;
 
     int32_t  curMode = 0;
@@ -352,13 +353,15 @@ struct ModeTableState {
     bool     activeIsScaled = false;
     uint16_t activeW = 0u;
     uint16_t activeH = 0u;
+    uint8_t  activeRate = 0u;
 
-    void installTable(const uint16_t *newW, const uint16_t *newH, uint32_t newCount)
+    void installTable(const uint16_t *newW, const uint16_t *newH, uint32_t newCount, const uint8_t *newRate = nullptr)
     {
         const uint32_t cap = (newCount > kMaxScaledModes) ? kMaxScaledModes : newCount;
         for (uint32_t i = 0u; i < kMaxScaledModes; ++i) {
             scaledW[i] = (newW && i < cap) ? newW[i] : 0u;
             scaledH[i] = (newH && i < cap) ? newH[i] : 0u;
+            scaledRate[i] = (newRate && i < cap) ? newRate[i] : 0u;
         }
         scaledCount = cap;
     }
@@ -368,7 +371,7 @@ struct ModeTableState {
         return lookupScaledMode(modeId, scaledW, scaledH, scaledCount, outW, outH);
     }
 
-    // Geometry/info query resolver (Codex Round-2 P1-01):
+    // Geometry/info query resolver:
     // When `modeId` matches the currently committed scaled mode (`activeIsScaled && modeId == curMode`),
     // return the latched `(activeW, activeH)` first so `getPixelInformation`,
     // `getInformationForDisplayMode`, `getTimingInfoForDisplayMode`, `getPixelFormatsForDisplayMode`,
@@ -386,6 +389,17 @@ struct ModeTableState {
         return lookupEnumerated(modeId, outW, outH);
     }
 
+    // The refresh rate of a mode queryScaledDims() knows, by the same order: the committed mode first, then the table.
+    // tableOnly: as lookupEnumerated(), for the target of a mode switch.
+    bool queryRate(int32_t modeId, uint8_t *outRate, bool tableOnly = false) const
+    {
+        uint32_t idx = 0u;
+        if (!tableOnly && activeIsScaled && modeId == curMode) { *outRate = activeRate; return true; }
+        if (!lookupEnumerated(modeId, nullptr, nullptr) || !decodeScaledModeIndex(modeId, scaledCount, &idx)) return false;
+        *outRate = scaledRate[idx];
+        return true;
+    }
+
     bool getActiveScaledDims(uint32_t *outW, uint32_t *outH) const
     {
         if (!activeIsScaled || activeW == 0u || activeH == 0u)
@@ -395,8 +409,9 @@ struct ModeTableState {
         return true;
     }
 
-    void commitMode(int32_t modeId, int32_t depth, bool isScaled, uint32_t sw, uint32_t sh)
+    void commitMode(int32_t modeId, int32_t depth, bool isScaled, uint32_t sw, uint32_t sh, uint8_t rate = 0u)
     {
+        activeRate = rate;
         curMode  = modeId;
         curDepth = depth;
         if (isScaled && sw != 0u && sh != 0u) {

@@ -28,13 +28,16 @@ struct StateAction {
 struct HotplugStateMachine {
     static constexpr uint8_t kConnectDebounce = 3u;     // 3 consecutive HPD-high ticks (~300 ms)
     static constexpr uint8_t kDisconnectDebounce = 2u;  // 2 consecutive HPD-low ticks (~200 ms)
+    static constexpr uint8_t kUnhealthyDebounce = 3u;   // 3 bad readings in a row (~300 ms): most of those registers belong to the panel
     static constexpr uint8_t kStallThreshold = 4u;      // 4 consecutive stalled FRMCOUNT_B ticks (~400 ms)
 
     LinkState state = LinkState::Disconnected;
     uint8_t hpdHighStreak = 0u;
     uint8_t hpdLowStreak = 0u;
     uint8_t stallStreak = 0u;
+    uint8_t unhealthyStreak = 0u;
     uint8_t retryCooldown = 0u;
+    uint8_t failedAttempts = 0u;
     uint32_t lastFrameCount = 0u;
     bool hasLastFrame = false;
     bool displayPowerOff = false;
@@ -44,7 +47,17 @@ struct HotplugStateMachine {
         hpdHighStreak = 0u;
         hpdLowStreak = 0u;
         stallStreak = 0u;
+        unhealthyStreak = 0u;
         hasLastFrame = false;
+    }
+
+    // Connected, and the display is gone or another one is there.
+    StateAction onDisconnect() {
+        StateAction act;
+        act.doTearDown = act.releaseBootWells = act.notifyDisconnect = true;
+        state = LinkState::Disconnected;
+        resetCounters();
+        return act;
     }
 
     // Periodic poll tick (~100 ms). Caller executes returned actions (bringUp/tearDown/notify).
@@ -72,10 +85,9 @@ struct HotplugStateMachine {
         }
 
         if (state == LinkState::Disconnected) {
-            if (retryCooldown > 0u) {
-                --retryCooldown;
-                return act;
-            }
+            // The tick that ends the pause looks at the pin: the monitor polls once a second when nothing is pending.
+            if (!hpdHigh && failedAttempts) failedAttempts = retryCooldown = 0u;   // unplugged: the next display starts fresh
+            if (retryCooldown > 0u && --retryCooldown) return act;
             if (hpdHigh) {
                 hpdHighStreak = 1u;
                 state = LinkState::DebouncingConnect;
@@ -97,18 +109,12 @@ struct HotplugStateMachine {
 
         // state == LinkState::Connected
         if (!hpdHigh) {
-            if (++hpdLowStreak >= kDisconnectDebounce) {
-                act.doTearDown = true;
-                act.releaseBootWells = true;
-                act.notifyDisconnect = true;
-                state = LinkState::Disconnected;
-                resetCounters();
-            }
-            return act;
+            return ++hpdLowStreak >= kDisconnectDebounce ? onDisconnect() : act;
         }
         hpdLowStreak = 0u;
 
         if (!hwHealthy) {
+            if (++unhealthyStreak < kUnhealthyDebounce) return act;
             act.doTearDown = true;
             act.releaseBootWells = true;
             act.notifyDisconnect = true;
@@ -118,6 +124,7 @@ struct HotplugStateMachine {
             return act;
         }
 
+        unhealthyStreak = 0u;
         if (hasLastFrame && frameCount == lastFrameCount) {
             if (++stallStreak >= kStallThreshold) {
                 act.doTearDown = true;
@@ -152,10 +159,13 @@ struct HotplugStateMachine {
             state = LinkState::Connected;
             lastFrameCount = initialFrameCount;
             hasLastFrame = true;
-            retryCooldown = 0u;
+            failedAttempts = retryCooldown = 0u;
         } else {
             state = LinkState::Disconnected;
-            retryCooldown = 15u; // ~1.5 s backoff before retrying
+            // A display that is starting refuses once or twice: try again at once, five times. After that it is asleep or the
+            // cable is bad: a pause of 0.4 s, then of 1 s. Three polls with the plug pin high are needed each time.
+            if (failedAttempts < 8u) ++failedAttempts;
+            retryCooldown = failedAttempts < 6u ? 1u : failedAttempts < 8u ? 4u : 10u;
         }
     }
 
@@ -171,7 +181,7 @@ struct HotplugStateMachine {
         }
         state = LinkState::Sleeping;
         resetCounters();
-        retryCooldown = 0u;
+        failedAttempts = retryCooldown = 0u;
         return act;
     }
 
@@ -201,12 +211,12 @@ struct HotplugStateMachine {
         }
         state = LinkState::Disconnected;
         resetCounters();
-        retryCooldown = 0u;
+        failedAttempts = retryCooldown = 0u;
         return act;
     }
 
     // Never exit LinkState::Sleeping from a display-power callback; only system wake (onPowerOn) may leave Sleeping.
-    // Only clear retryCooldown when actually leaving DPMS-off so post-wake settle (3) and backoff (15) stay intact.
+    // Only clear retryCooldown when actually leaving DPMS-off so post-wake settle (3) and retry backoff stay intact.
     StateAction onDisplayPowerOn() {
         StateAction act;
         if (state == LinkState::Sleeping) return act;

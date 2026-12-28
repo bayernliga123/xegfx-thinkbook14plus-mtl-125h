@@ -1,13 +1,13 @@
-// test_intelfb_scale.cpp -- Host C++17 ASan+UBSan unit tests for XeGfxIntelFB 0.9.48 DisplayScaleLogic.hpp:
+// test_intelfb_scale.cpp -- Host C++17 ASan+UBSan unit tests for XeGfxIntelFB 0.9.42 DisplayScaleLogic.hpp:
 //   1. Exact 12-bit EDID DTD physical mm extraction (312 x 195 mm on live ThinkBook 14+ 51a1:07e7) + fallback.
 //   2. Unified detailed-timing & scaler validator (evaluateDetailedTimingRequest: wire timing locked at 2560x1600,
 //      even 640..4096 x 480..4096 bounds, rejecting malformed scaled/wire requests before superclass).
 //   3. Overflow-safe 64B-aligned pitch & surface byte math up to 8192x8192 and UINT32_MAX.
 //   4. Strict CoreDisplay programmable mode ID domain (0x80000000 | (seed & 0x7000) | idx, idx < 256;
 //      rejecting >=0, 0x80008000+, 0x90001000, 0x800003e8, 0xc0000000, 0xfffffff0+).
-//   5. ModeTableState isolation across failed/updated setDetailedTimings (Codex P1-01), console scanout
-//      readiness gate before non-native scaled modes (Codex P1-02), and committed aperture hiding across
-//      IOP disarm until native mode restore (Codex P2-03).
+//   5. ModeTableState isolation across failed/updated setDetailedTimings, console scanout
+//      readiness gate before non-native scaled modes, and committed aperture hiding across
+//      IOP disarm until native mode restore.
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -132,7 +132,7 @@ static void test_mode_id_domain_and_seed_generations(void)
         assert(w == 3072u && h == 1920u);
     }
 
-    // Out-of-domain IDs MUST be rejected (Codex P2-01)
+    // Out-of-domain IDs MUST be rejected
     uint32_t w = 0u, h = 0u;
     assert(!XifbScale::lookupScaledMode(100, sw, sh, 8u, &w, &h));
     assert(!XifbScale::lookupScaledMode((int32_t)0x80008000u, sw, sh, 8u, &w, &h)); // bit 15 set
@@ -146,7 +146,7 @@ static void test_mode_id_domain_and_seed_generations(void)
     printf("PASS: test_mode_id_domain_and_seed_generations\n");
 }
 
-static void test_codex_p1_01_p1_02_p2_03_state_machine(void)
+static void test_scaled_mode_state_machine(void)
 {
     XifbScale::ModeTableState st = {};
     uint16_t gen1W[4] = {3840u, 3360u, 3072u, 2560u};
@@ -228,7 +228,7 @@ static void test_codex_p1_01_p1_02_p2_03_state_machine(void)
     assert(strstr(src, "fModeState.commitMode") != nullptr);
     free(src);
 
-    printf("PASS: test_codex_p1_01_p1_02_p2_03_state_machine\n");
+    printf("PASS: test_scaled_mode_state_machine\n");
 }
 
 int main(void)
@@ -236,7 +236,7 @@ int main(void)
     test_edid_dtd_physical_mm();
     test_timing_and_pitch_validation();
     test_mode_id_domain_and_seed_generations();
-    test_codex_p1_01_p1_02_p2_03_state_machine();
-    printf("ALL XeGfxIntelFB 0.9.48 DISPLAY SCALE TESTS PASSED\n");
+    test_scaled_mode_state_machine();
+    printf("ALL XeGfxIntelFB 0.9.42 DISPLAY SCALE TESTS PASSED\n");
     return 0;
 }

@@ -17,7 +17,9 @@
 #include "CacheFlush.hpp"
 #include "Edid.hpp"
 #include "HdmiStateMachine.hpp"
+#include "HdmiEvents.hpp"
 #include "Plane.hpp"
+#include "HdmiHdr.hpp"
 
 #ifndef NVRM_VRAM_FN_HDMI_FLIP
 #define NVRM_VRAM_FN_HDMI_FLIP "nvHdmiFlip"
@@ -28,6 +30,56 @@
 #ifndef NVRM_HDMI_FLIP_ABORT
 #define NVRM_HDMI_FLIP_ABORT 1u
 #endif
+
+// Bound the range by the EDID modes surviving PLL, TMDS and aperture filtering.
+static bool fillHdrRange(IODisplayTimingRangeV2 &r, const HdmiB::SinkCaps &caps,
+                         const HdmiB::ModeTiming *modes, unsigned count) {
+    r = {};
+    if (!caps.hdr10() || !modes || !count || count > HdmiB::kMaxModes) return false;
+    r.version = kIOTimingRangeV2;
+    r.supportedSyncFlags = kIORangeSupportsSeparateSyncs;
+    r.charSizeHorizontalActive = r.charSizeHorizontalBlanking = 1;
+    r.charSizeVerticalActive = r.charSizeVerticalBlanking = 1;
+    r.charSizeHorizontalSyncOffset = r.charSizeHorizontalSyncPulse = 1;
+    r.charSizeVerticalSyncOffset = r.charSizeVerticalSyncPulse = 1;
+    r.charSizeHorizontalBorderLeft = r.charSizeHorizontalBorderRight = 1;
+    r.charSizeVerticalBorderTop = r.charSizeVerticalBorderBottom = 1;
+    r.charSizeHorizontalTotal = r.charSizeVerticalTotal = 1;
+    r.maxNumLinks = 1;
+    r.maxLink0PixelClock = caps.linkLimitKhz();
+    r.maxBandwidth = r.maxLink0PixelClock * 24000ull; // RGB8 payload, no TMDS coding overhead
+    r.supportedPixelEncoding = kIORangePixelEncodingRGB444;
+    r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | kIORangeBitsPerColorComponent10;
+    r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB |
+                                  kIORangeColorimetryBT709 | kIORangeColorimetryBT2020;
+    r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR | kIORangeDynamicRangeHDR10;
+    auto span = [](UInt32 &lo, UInt32 &hi, UInt32 v, UInt32 divisor = 1) {
+        if (!lo || v / divisor < lo) lo = v / divisor;
+        UInt32 ceilValue = (v + divisor - 1) / divisor;
+        if (ceilValue > hi) hi = ceilValue;
+    };
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &m = modes[i];
+        if (!HdmiB::modeValid(m, false) || m.pclkKhz > r.maxLink0PixelClock) return false;
+        const UInt32 hz = m.pclkKhz * 1000u;
+        if (!i || hz < r.minPixelClock) r.minPixelClock = hz;
+        if (hz > r.maxPixelClock) r.maxPixelClock = hz;
+        span(r.minLineRate, r.maxLineRate, hz, m.hTotal);
+        span(r.minFrameRate, r.maxFrameRate, hz, (UInt32)m.hTotal * m.vTotal);
+        if (m.hTotal > r.maxHorizontalTotal) r.maxHorizontalTotal = m.hTotal;
+        if (m.vTotal > r.maxVerticalTotal) r.maxVerticalTotal = m.vTotal;
+        span(r.minHorizontalActiveClocks, r.maxHorizontalActiveClocks, m.hActive);
+        span(r.minVerticalActiveClocks, r.maxVerticalActiveClocks, m.vActive);
+        span(r.minHorizontalBlankingClocks, r.maxHorizontalBlankingClocks, m.hTotal - m.hActive);
+        span(r.minVerticalBlankingClocks, r.maxVerticalBlankingClocks, m.vTotal - m.vActive);
+        span(r.minHorizontalSyncOffsetClocks, r.maxHorizontalSyncOffsetClocks, m.hSyncStart - m.hActive);
+        span(r.minVerticalSyncOffsetClocks, r.maxVerticalSyncOffsetClocks, m.vSyncStart - m.vActive);
+        span(r.minHorizontalPulseWidthClocks, r.maxHorizontalPulseWidthClocks, m.hSyncEnd - m.hSyncStart);
+        span(r.minVerticalPulseWidthClocks, r.maxVerticalPulseWidthClocks, m.vSyncEnd - m.vSyncStart);
+    }
+    r.minLink0PixelClock = (UInt32)(r.minPixelClock / 1000u);
+    return true;
+}
 
 struct XeGfxHDMIHooks {
     void *ctx = nullptr;
@@ -66,6 +118,19 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     unsigned fModeCount = 1u;
     unsigned fCurModeIdx = 0u;
     uint64_t fPublishedSeq = 0u;
+    const bool fHdrEnabled = xifbHdrEnabled();
+    bool fTwins = false, fHdrShown = false, fResumeHdr = false;
+    unsigned fHdrRequest = ~0u; // public zero-based index during a synchronous timing change
+    bool switchHdr(void *ctx, unsigned idx, const HdmiB::ModeTiming &target);
+    void restoreHdrLocked(const HdmiB::ModeTiming &mode);
+
+    bool showHdrLocked(bool on) {
+        if (on == fHdrShown) return true;
+        if (on && !setProperty(HdmiB::kHdrProperty, kOSBooleanTrue)) return false;
+        if (!on) removeProperty(HdmiB::kHdrProperty);
+        fHdrShown = on;
+        return true;
+    }
 
     // Locks & interrupt slots (with multi-owner in-flight tracking for unregisterInterrupt)
     struct Irq {
@@ -85,6 +150,10 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     IOLock *fPresentLock = nullptr;   // protects fGate (PresentGate), fVblMmio, drain
     IOLock *fVblSleepLock = nullptr;  // protects fVblScheduled + two-stage sleep + stop handshake
     IOLock *fHooksLock = nullptr;     // protects fHooks & fHooksInFlight against shutdown UAF
+    IOLock *fEventLock = nullptr;     // protects fEvents; innermost: nothing is locked or allocated while it is held
+    HdmiB::HdmiEventLog fEvents;
+    HdmiB::NoticeWatch fNotice;
+    volatile uint8_t fEventState = 0u;  // LinkState for events that do not come from the manager
     int fDrainEvent = 0;
     int fVblEvent = 0;
     int fIrqDrainEvent = 0;
@@ -99,6 +168,7 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     // Hardware phase-locked VBL state (Pipe B FRMCOUNT_B 0x71040 / PIPEDSL_B 0x71000)
     thread_call_t fVblTimer = nullptr;
     bool fVblScheduled = false;       // protected by fVblSleepLock; true while timer queued OR running
+    bool fVblWanted = false;          // atomic, written under fGateLock: IOGraphics has the VBL interrupt switched on
     HdmiB::VblPhaseLock fVblLock;
     uint64_t fVblPollAbs = 0, fVblEarlyAbs = 0, fVblEdgeAbs = 0;
     uint32_t fVblVVis = 1080u, fVblVTot = 1125u;
@@ -117,7 +187,9 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
         }
         if (!irq.proc || !irq.enabled) {
             if (trackPending && irq.proc && !expectedGen) irq.pending = true;
+            const bool kept = irq.pending;
             IOLockUnlock(fGateLock);
+            if (&irq == &fConnect) note(kept ? HdmiB::HdmiEvent::NotifyPending : HdmiB::HdmiEvent::NotifyDropped);
             return;
         }
         irq.pending = false;
@@ -130,6 +202,7 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
         }
         ++irq.inFlight;
         IOLockUnlock(fGateLock);
+        if (&irq == &fConnect) note(HdmiB::HdmiEvent::NotifySent);
 
         call.proc(call.target, call.ref);
 
@@ -181,10 +254,10 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         auto *me = static_cast<XeGfxHDMIFramebuffer *>(p0);
         uint64_t nextDl = 0;
-        if (!me->fStopping && me->active()) nextDl = me->vblTick();
+        if (!me->fStopping && me->active() && me->vblWanted()) nextDl = me->vblTick();
 
         IOLockLock(me->fVblSleepLock);
-        if (!me->fStopping && me->fVblTimer && me->active()) {
+        if (!me->fStopping && me->fVblTimer && me->active() && me->vblWanted()) {
             // The tick saw a mode switch or an offline head that is online now: ensureVblArmed may already have
             // run and left the re-arm to this callback, so poll instead of parking.
             if (!nextDl) clock_interval_to_deadline(2, kMillisecondScale, &nextDl);
@@ -217,6 +290,10 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
         uint64_t now = mach_absolute_time();
         uint32_t c = xr(0x71040u);
         uint32_t line = xr(0x71000u) & 0xfffffu;
+        if (const uint32_t again = xr(0x71040u); again != c) {   // an edge between the two reads would cost one refresh
+            c = again;
+            line = xr(0x71000u) & 0xfffffu;
+        }
         const bool busBad = (c == 0xffffffffu && xr(0x71008u) == 0xffffffffu);
         leaveVblMmio();
 
@@ -228,9 +305,8 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
             return dl;
         }
 
-        if (fVblNeedResync || fVblLock.periodAbs != periodAbs) {
+        if (__atomic_exchange_n(&fVblNeedResync, false, __ATOMIC_ACQ_REL) || fVblLock.periodAbs != periodAbs) {
             fVblLock.configure(periodAbs, c, line, fVblVVis, fVblVTot, now);
-            fVblNeedResync = false;
         }
 
         const uint64_t targetVbl = fVblLock.lastVblAbs + fVblLock.periodAbs;
@@ -290,10 +366,19 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
         IOLockUnlock(fVblSleepLock);
     }
 
+    // IOGraphics throttles the VBL interrupt: it switches it on for one refresh every 5 s (kVBLThrottleTimeMS).
+    // handleVBL() takes the time of the call as the phase for the next 5 s, so after switching on the lock starts again
+    // from the hardware and the first call is the next real edge, as on pipe A. Order: wanted before ensureVblArmed().
+    bool vblWanted() const { return __atomic_load_n(&fVblWanted, __ATOMIC_ACQUIRE); }
+    void setVblWantedLocked(bool on) {
+        if (on && !fVblWanted) __atomic_store_n(&fVblNeedResync, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&fVblWanted, on, __ATOMIC_RELEASE);
+    }
+
     void ensureVblArmed() {
         if (!fVblSleepLock || !fVblTimer) return;
         IOLockLock(fVblSleepLock);
-        if (!fStopping && active()) {
+        if (!fStopping && active() && vblWanted()) {
             if (!fVblScheduled) {
                 uint64_t d = 0;
                 clock_interval_to_deadline(2, kMillisecondScale, &d);
@@ -353,12 +438,21 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
                 me->fActiveMode = me->fModes[me->fCurModeIdx];
             }
         }
+        if (me->fHdrEnabled) {
+            IODisplayTimingRangeV2 range;
+            auto caps = HdmiB::parseSinkCaps(me->fEdid, me->fEdidLen);
+            bool twins = fillHdrRange(range, caps, me->fModes, me->fModeCount) &&
+                         me->setProperty(kIOFBTimingRangeKey, &range, sizeof(range));
+            if (!twins && me->fTwins) me->removeProperty(kIOFBTimingRangeKey);
+            me->fTwins = twins;
+        }
         me->publishTimingPropsLocked(me->fActiveMode);
         IOLockUnlock(me->fStateLock);
         return kIOReturnSuccess;
     }
 
     bool invokeModeSwitch(unsigned idx, const HdmiB::ModeTiming &target) {
+        if (!fHdrEnabled && idx == currentModeIdx()) return true;
         if (!fHooksLock) return false;
         IOLockLock(fHooksLock);
         auto fn = fHooks.onModeSwitch;
@@ -367,7 +461,8 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
         ++fHooksInFlight;
         IOLockUnlock(fHooksLock);
 
-        bool ok = fn(ctx, idx, target);
+        bool ok = fHdrEnabled ? switchHdr(ctx, idx, target) : fn(ctx, idx, target);
+        note(HdmiB::HdmiEvent::ModeSwitch, idx, ok);
 
         IOLockLock(fHooksLock);
         if (fHooksInFlight > 0u) --fHooksInFlight;
@@ -394,6 +489,35 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     }
 
 public:
+    // Any thread, with any lock of this driver held. Returns false for a retry that was only counted.
+    bool noteEvent(HdmiB::HdmiEvent ev, uint8_t state, uint32_t a, uint32_t b, uint32_t c) {
+        if (!fEventLock) return false;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        IOLockLock(fEventLock);
+        fEventState = state;
+        const bool added = fEvents.add((uint32_t)(ns / 1000000u), ev, state, a, b, c);
+        IOLockUnlock(fEventLock);
+        return added;
+    }
+
+    bool note(HdmiB::HdmiEvent ev, uint32_t a = 0u, uint32_t b = 0u, uint32_t c = 0u) {
+        return noteEvent(ev, fEventState, a, b, c);
+    }
+
+    // setProperty() allocates, so only the monitor thread calls this, with no lock held.
+    void publishEvents() {
+        if (!fEventLock) return;
+        uint32_t buf[HdmiB::HdmiEventLog::kBytes / 4u];
+        uint64_t ns = 0;
+        IOLockLock(fEventLock);
+        if (!fEvents.dirty) { IOLockUnlock(fEventLock); return; }
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        const unsigned bytes = fEvents.write(buf, (uint32_t)(ns / 1000000u));
+        IOLockUnlock(fEventLock);
+        setProperty("XIFBHDMIEvents", buf, bytes);
+    }
+
     void setHooks(const XeGfxHDMIHooks &h) {
         if (fHooksLock) {
             IOLockLock(fHooksLock);
@@ -427,7 +551,26 @@ public:
     }
 
     void notifyConnect() {
-        if (!fStopping) fire(fConnect, true);
+        if (fStopping) return;
+        fNotice.sent(eventMs());
+        fire(fConnect, true);
+    }
+
+    // Monitor thread, awake, no lock held.
+    void repeatNotice() {
+        if (fStopping || !fGateLock) return;
+        IOLockLock(fGateLock);
+        const bool listening = fConnect.proc && fConnect.enabled;
+        IOLockUnlock(fGateLock);
+        if (!fNotice.again(eventMs(), listening)) return;
+        note(HdmiB::HdmiEvent::NotifyAgain, fNotice.tries);
+        fire(fConnect, true);
+    }
+
+    static uint64_t eventMs() {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns / 1000000u;
     }
 
     // Publish mode list / EDID strictly serialized on IOFramebuffer's workloop (call OUTSIDE hwLock!).
@@ -446,7 +589,7 @@ public:
     }
 
     // Drain both in-flight presents and VBL MMIO readers before touching hardware or unmapping slots.
-    // Returns true ONLY when inFlight == 0 && fVblMmio == 0. Caller MUST quarantine surfaces on false!
+    // Returns true ONLY when inFlight == 0 && fVblMmio == 0. On false the caller keeps the surfaces until presentsDone().
     bool beginOfflineDrain() {
         if (!fPresentLock) return true;
         IOLockLock(fPresentLock);
@@ -463,6 +606,14 @@ public:
         IOLockUnlock(fPresentLock);
         stopVblNow();
         return drained;
+    }
+
+    bool presentsDone() {
+        if (!fPresentLock) return true;
+        IOLockLock(fPresentLock);
+        const bool d = fGate.inFlight == 0u && fVblMmio == 0u;
+        IOLockUnlock(fPresentLock);
+        return d;
     }
 
     // Releases active slot refs and marks XIFBOnline=false (safe to call under hwLock; caller publishes mode list on workloop outside hwLock).
@@ -485,6 +636,7 @@ public:
             OSSafeReleaseNULL(fSlotMem[i]);
         }
         fSlotBytes = 0u;
+        if (fHdrShown) showHdrLocked(false);
         IOLockUnlock(fStateLock);
     }
 
@@ -506,6 +658,17 @@ public:
         return drained;
     }
 
+    // A relink or a mode switch gives up when a frame is still in flight: the output goes on as it was.
+    void cancelModeSwitch(bool audioReady) {
+        IOLockLock(fPresentLock);
+        fAbortFlip = false;
+        fGate.modeSwitching = false;
+        IOLockUnlock(fPresentLock);
+        fVblNeedResync = true;
+        setAudioReady(audioReady);
+        ensureVblArmed();
+    }
+
     // Bind new active double-buffer slots & active geometry under hwLock; call publishModeListSerialized + setOnlineAfterPublish outside hwLock.
     void bindActiveSlots(const HdmiB::ModeTiming &activeMode,
                          IOBufferMemoryDescriptor *s0Mem, IOMemoryMap *s0Map,
@@ -524,6 +687,7 @@ public:
         fSlotMem[1] = s1Mem; fSlotMap[1] = s1Map;
         fSlotBytes = slotBytes;
         fActiveMode = activeMode;
+        if (fHdrEnabled) restoreHdrLocked(activeMode);
         publishTimingPropsLocked(activeMode);
         IOLockUnlock(fStateLock);
     }
@@ -534,15 +698,20 @@ public:
 
     void markOnlineGate(unsigned curModeIdx, bool audioReady = false) {
         IOLockLock(fStateLock);
-        if (curModeIdx < fModeCount) fCurModeIdx = curModeIdx;
-        IOLockUnlock(fStateLock);
-
+        if (curModeIdx < fModeCount) {
+            // setDisplayMode() may have picked another mode while the output was still offline
+            fCurModeIdx = curModeIdx;
+            fActiveMode = fModes[curModeIdx];
+            publishTimingPropsLocked(fActiveMode);
+        }
+        // still under fStateLock: setDisplayMode() must not find the output offline after the mode was set above
         IOLockLock(fPresentLock);
         fAbortFlip = false;
         fGate.modeSwitching = false;
         fGate.markOnline();
         __atomic_store_n(&fOnlineAtomic, 1u, __ATOMIC_RELEASE);
         IOLockUnlock(fPresentLock);
+        IOLockUnlock(fStateLock);
 
         fVblNeedResync = true;
         setProperty("XIFBOnline", kOSBooleanTrue);
@@ -552,8 +721,13 @@ public:
 
     bool copyModeAt(unsigned idx, HdmiB::ModeTiming &out) {
         IOLockLock(fStateLock);
-        bool ok = idx < fModeCount;
-        if (ok) out = fModes[idx];
+        const bool twin = idx >= HdmiB::kHdrOffset;
+        if (twin) idx -= HdmiB::kHdrOffset;
+        bool ok = idx < fModeCount && (!twin || fTwins);
+        if (ok) {
+            out = fModes[idx];
+            if (twin) out.preferred = 0;
+        }
         IOLockUnlock(fStateLock);
         return ok;
     }
@@ -569,7 +743,21 @@ public:
     void stop(IOService *provider) override;
     void free() override;
 
-    IOReturn enableController() override { return kIOReturnSuccess; }
+    // Called by IOFramebuffer::open(), as IONDRVFramebuffer does it. IOGraphics carries out a power change only for a
+    // head that open() has filed with its controller. Registered in start(), the first change waited for WindowServer to
+    // finish starting; one that died at every start left it waiting, and IOKit panicked after 45 s (2026-12-27).
+    IOReturn enableController() override {
+        // Standard 3-state table matching IONDRVFramebuffer::initForPM (0=OFF, 1=DOZE/CLAMPED, 2=ON).
+        // Never include kIOPMPreventSystemSleep (0x10).
+        static IOPMPowerState states[3] = {
+            {kIOPMPowerStateVersion1, 0,                 0,            0,            0, 0, 0, 0, 0, 0, 0, 0},
+            {kIOPMPowerStateVersion1, 0,                 0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
+        };
+        const IOReturn r = registerPowerDriver(this, states, 3);
+        note(HdmiB::HdmiEvent::Open, (uint32_t)r);
+        return r;
+    }
 
     bool hasDDCConnect(IOIndex ci) override {
         if (ci != 0) return false;
@@ -595,11 +783,17 @@ public:
 
     bool isConsoleDevice() override { return false; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
-    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    const char *getPixelFormats() override {
+        IOLockLock(fStateLock);
+        const bool twins = fTwins;
+        IOLockUnlock(fStateLock);
+        return twins ? IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0" : IO32BitDirectPixels "\0";
+    }
 
     IOItemCount getDisplayModeCount() override {
         IOLockLock(fStateLock);
         IOItemCount n = fModeCount ? fModeCount : 1u;
+        if (fTwins) n *= 2;
         IOLockUnlock(fStateLock);
         return n;
     }
@@ -608,7 +802,10 @@ public:
         if (!modes) return kIOReturnBadArgument;
         IOLockLock(fStateLock);
         unsigned n = fModeCount ? fModeCount : 1u;
-        for (unsigned i = 0; i < n; ++i) modes[i] = (IODisplayModeID)(i + 1u);
+        for (unsigned i = 0; i < n; ++i) {
+            modes[i] = (IODisplayModeID)(i + 1u);
+            if (fTwins) modes[n + i] = (IODisplayModeID)(i + 1u + HdmiB::kHdrOffset);
+        }
         IOLockUnlock(fStateLock);
         return kIOReturnSuccess;
     }
@@ -619,7 +816,7 @@ public:
 
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
         IOLockLock(fStateLock);
-        if (mode) *mode = (IODisplayModeID)(fCurModeIdx + 1u);
+        if (mode) *mode = (IODisplayModeID)(fCurModeIdx + 1u + (fHdrShown && fTwins ? HdmiB::kHdrOffset : 0u));
         if (depth) *depth = 0;
         IOLockUnlock(fStateLock);
         return kIOReturnSuccess;
@@ -648,6 +845,12 @@ public:
         d.horizontalSyncConfig = m.hSyncPos ? 1u : 0u;
         d.verticalSyncConfig = m.vSyncPos ? 1u : 0u;
         d.numLinks = 1u;
+        if ((unsigned)mode > HdmiB::kHdrOffset) {
+            d.pixelEncoding = kIOPixelEncodingRGB444;
+            d.bitsPerColorComponent = kIOBitsPerColorComponent10;
+            d.colorimetry = kIOColorimetryBT2020;
+            d.dynamicRange = kIODynamicRangeHDR10;
+        }
         info->flags = kIODetailedTimingValid;
         return kIOReturnSuccess;
     }
@@ -657,17 +860,19 @@ public:
         const unsigned idx = (unsigned)(mode - 1);
         HdmiB::ModeTiming target;
         if (!copyModeAt(idx, target)) return kIOReturnUnsupported;
-        if (!active()) {
-            IOLockLock(fStateLock);
-            if (idx < fModeCount) {
-                fCurModeIdx = idx;
-                fActiveMode = fModes[fCurModeIdx];
-                publishTimingPropsLocked(fActiveMode);
-            }
+        IOLockLock(fStateLock);
+        const bool offline = !active();
+        if (offline && idx >= fModeCount) {
             IOLockUnlock(fStateLock);
-            return kIOReturnSuccess;
+            return kIOReturnUnsupported;
         }
-        if (idx == currentModeIdx()) return kIOReturnSuccess;
+        if (offline) {
+            fCurModeIdx = idx;
+            fActiveMode = fModes[fCurModeIdx];
+            publishTimingPropsLocked(fActiveMode);
+        }
+        IOLockUnlock(fStateLock);
+        if (offline) return kIOReturnSuccess;
         return invokeModeSwitch(idx, target) ? kIOReturnSuccess : kIOReturnError;
     }
 
@@ -684,12 +889,19 @@ public:
             irq->target = target;
             irq->ref = ref;
             irq->enabled = true;
+            if (irq == &fVbl) setVblWantedLocked(true);
             irq->pending = false;
             ++irq->gen;
             *iref = irq;
         }
         IOLockUnlock(fGateLock);
-        return busy ? kIOReturnBusy : kIOReturnSuccess;
+        if (!busy && irq == &fVbl) ensureVblArmed();
+        const IOReturn r = busy ? kIOReturnBusy : kIOReturnSuccess;
+        if (irq == &fConnect) {
+            fNotice.seen();   // IOFramebuffer::open() registers first and reads the connection state after that
+            note(HdmiB::HdmiEvent::IrqRegister, (uint32_t)r);
+        }
+        return r;
     }
 
     IOReturn unregisterInterrupt(void *p) override {
@@ -700,6 +912,7 @@ public:
         irq->target = nullptr;
         irq->ref = nullptr;
         irq->enabled = false;
+        if (irq == &fVbl) setVblWantedLocked(false);
         irq->pending = false;
         ++irq->gen;
         const IOThread self = IOThreadSelf();
@@ -710,6 +923,7 @@ public:
             IOLockSleepDeadline(fGateLock, (event_t)&fIrqDrainEvent, dl, THREAD_UNINT);
         }
         IOLockUnlock(fGateLock);
+        if (p == &fConnect) note(HdmiB::HdmiEvent::IrqUnregister);
         return kIOReturnSuccess;
     }
 
@@ -719,10 +933,14 @@ public:
         IOLockLock(fGateLock);
         Irq *irq = static_cast<Irq *>(p);
         irq->enabled = state != 0;
+        const bool vblOn = irq == &fVbl && irq->enabled && irq->proc;
+        if (irq == &fVbl) setVblWantedLocked(vblOn);
         if (p == &fConnect && irq->enabled && irq->pending && !fStopping) {
             replayGen = irq->gen;
         }
         IOLockUnlock(fGateLock);
+        if (vblOn) ensureVblArmed();
+        if (p == &fConnect) note(HdmiB::HdmiEvent::IrqEnable, state, replayGen != 0u);
         if (replayGen) fire(fConnect, false, replayGen);
         return kIOReturnSuccess;
     }
@@ -737,8 +955,7 @@ public:
     // which invokes setAttribute('pwrs') -> IOFramebuffer::setAttribute('pwrs') -> setAttribute('powr', ordinal).
     // NEVER call IOFramebuffer::setAttribute(kIOPowerAttribute, value) here: it tail-calls setAttributeExt(),
     // which panics ("framebuffer gated?") when controller->fWorkLoop is held without gIOFBGlobalWorkLoop!
-    // Always call handleEvent(kIOFBNotifyDidWake, (void *)1) on state 2 so IOGraphics sets +0x199 bit 0x20
-    // AND calls wakeupGate(&this->0x188) (fixes r56 _extEntry -> sleepGate 40s watchdog deadlock AND r57 boot panic).
+    // The events mirror Apple's IONDRVFramebuffer; see planHdmiPowerChange().
     XifbWake::HdmiPowerState fPowerState = {};
 
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
@@ -755,16 +972,13 @@ public:
         }
         if (attribute == kIOPowerAttribute) {
             const XifbWake::HdmiPowerPlan plan = XifbWake::planHdmiPowerChange(fPowerState, (uint32_t)value);
-            if (plan.notifyWillSleep)
-                handleEvent(kIOFBNotifyWillSleep, nullptr);
-            if (plan.notifyWillPowerOff)
-                handleEvent(kIOFBNotifyWillPowerOff, (void *)1);
-            if (plan.callPowerChange)
-                invokePowerChange(plan.powerOn, plan.systemSleep);
-            if (plan.notifyDidWake)
-                handleEvent(kIOFBNotifyDidWake, plan.didWakePowerOn ? (void *)1 : nullptr);
-            if (plan.notifyDidPowerOn)
-                handleEvent(kIOFBNotifyDidPowerOn, (void *)1);
+            note(HdmiB::HdmiEvent::Power, (uint32_t)value);
+            if (plan.notifyWillPowerOff) handleEvent(kIOFBNotifyWillPowerOff);
+            if (plan.notifyWillPowerOn) handleEvent(kIOFBNotifyWillPowerOn);
+            if (plan.callPowerChange) invokePowerChange(plan.powerOn, plan.systemSleep);
+            if (plan.notifyDidWake) handleEvent(kIOFBNotifyDidWake, (void *)1);
+            if (plan.notifyDidPowerOff) handleEvent(kIOFBNotifyDidPowerOff);
+            if (plan.notifyDidPowerOn) handleEvent(kIOFBNotifyDidPowerOn);
             return kIOReturnSuccess;
         }
         return IOFramebuffer::setAttribute(attribute, value);
@@ -819,6 +1033,7 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
     fPresentLock = IOLockAlloc();
     fVblSleepLock = IOLockAlloc();
     fHooksLock = IOLockAlloc();
+    fEventLock = IOLockAlloc();   // may fail: then nothing is recorded
     if (!fGateLock || !fStateLock || !fPresentLock || !fVblSleepLock || !fHooksLock) return false;
 
     // Allocate immutable contiguous aperture at boot: prefer 32 MiB (covers 4K30), fallback 16 MiB (1440p) or 8.29 MiB (1080p).
@@ -854,6 +1069,11 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
     fModeCount = 1u;
     fCurModeIdx = 0u;
 
+    // Everything that can fail comes before IOFramebuffer::start: undoing that call (IOFramebuffer::stop) takes the
+    // controller shared with the panel off IOGraphics' list, and the panel's next power change panics after 45 s.
+    armVbl();
+    if (!fVblTimer) return false;
+
     // 25G342: IOFramebuffer::start calls copyController(1) using IOFBDependentID/Index during init.
     if (!setProperty("IOFBDependentID", provider->getRegistryEntryID(), 64) ||
         !setProperty("IOFBDependentIndex", 1ull, 32) ||
@@ -863,32 +1083,11 @@ bool XeGfxHDMIFramebuffer::start(IOService *provider) {
         !IOFramebuffer::start(provider))
         return false;
 
-    if (!getWorkLoop()) {
-        IOFramebuffer::stop(provider);
-        return false;
-    }
-
+    // No way back from here: IOFramebuffer::stop would also read a missing controller; open() creates it if it is missing.
     IOLockLock(fStateLock);
     publishTimingPropsLocked(fActiveMode);
     IOLockUnlock(fStateLock);
 
-    // Standard 3-state IOFramebuffer power table matching IONDRVFramebuffer::initForPM (0=OFF, 1=DOZE/CLAMPED, 2=ON).
-    // Never include kIOPMPreventSystemSleep (0x10).
-    static IOPMPowerState states[3] = {
-        {kIOPMPowerStateVersion1, 0,                 0,            0,            0, 0, 0, 0, 0, 0, 0, 0},
-        {kIOPMPowerStateVersion1, 0,                 0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
-        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
-    };
-    if (registerPowerDriver(this, states, 3) != kIOReturnSuccess) {
-        IOFramebuffer::stop(provider);
-        return false;
-    }
-
-    armVbl();
-    if (!fVblTimer) {
-        IOFramebuffer::stop(provider);
-        return false;
-    }
     registerService();
     return true;
 }
@@ -914,14 +1113,19 @@ void XeGfxHDMIFramebuffer::stop(IOService *provider) {
             clock_interval_to_deadline(5, kMillisecondScale, &dl);
             IOLockSleepDeadline(fVblSleepLock, (event_t)&fVblEvent, dl, THREAD_UNINT);
         }
+        thread_call_t timer = fVblTimer;
+        fVblTimer = nullptr;   // under the lock: stopVblNow() can still come from the monitor thread
         IOLockUnlock(fVblSleepLock);
-        while (!thread_call_free(fVblTimer)) IOSleep(5);
-        fVblTimer = nullptr;
+        while (!thread_call_free(timer)) IOSleep(5);
     }
     IOFramebuffer::stop(provider);
 }
 
 void XeGfxHDMIFramebuffer::free() {
+    if (fVblTimer) {  // start() failed, so stop() never ran and the timer was never armed
+        thread_call_free(fVblTimer);
+        fVblTimer = nullptr;
+    }
     for (unsigned i = 0; i < 2u; ++i) {
         OSSafeReleaseNULL(fSlotMap[i]);
         OSSafeReleaseNULL(fSlotMem[i]);
@@ -929,6 +1133,7 @@ void XeGfxHDMIFramebuffer::free() {
     OSSafeReleaseNULL(fBaseMap);
     if (fBaseMem) fBaseMem->complete();
     OSSafeReleaseNULL(fBaseMem);
+    if (fEventLock)    { IOLockFree(fEventLock);    fEventLock = nullptr; }
     if (fHooksLock)    { IOLockFree(fHooksLock);    fHooksLock = nullptr; }
     if (fVblSleepLock) { IOLockFree(fVblSleepLock); fVblSleepLock = nullptr; }
     if (fPresentLock)  { IOLockFree(fPresentLock);  fPresentLock = nullptr; }
@@ -976,6 +1181,13 @@ IOReturn XeGfxHDMIFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex
     pi->componentMasks[1] = 0x0000FF00;
     pi->componentMasks[2] = 0x000000FF;
     strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+    if ((unsigned)mode > HdmiB::kHdrOffset) {
+        pi->bitsPerComponent = 10;
+        pi->componentMasks[0] = 0x3ff00000;
+        pi->componentMasks[1] = 0x000ffc00;
+        pi->componentMasks[2] = 0x000003ff;
+        strlcpy(pi->pixelFormat, kIO30BitDirectPixels, sizeof(pi->pixelFormat));
+    }
     pi->activeWidth = m.hActive;
     pi->activeHeight = m.vActive;
     return kIOReturnSuccess;
@@ -985,6 +1197,10 @@ IOReturn XeGfxHDMIFramebuffer::getAttributeForConnection(IOIndex idx, IOSelect a
     if (idx != 0) return kIOReturnBadArgument;
     // 25G342: IODisplay::readFramebufferEDID queries hddc with a null result pointer;
     // IOFramebuffer::postWake queries kConnectionChanged with a null result pointer.
+    if (attr == kConnectionChanged) {
+        fNotice.seen();
+        note(HdmiB::HdmiEvent::Processed, active());
+    }
     if (attr == kConnectionSupportsHLDDCSense || attr == kConnectionChanged) return kIOReturnSuccess;
     if (!value) return kIOReturnBadArgument;
     switch (attr) {

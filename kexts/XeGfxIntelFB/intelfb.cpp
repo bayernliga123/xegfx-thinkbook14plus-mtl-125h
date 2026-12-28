@@ -21,6 +21,9 @@
 #include "BacklightLogic.hpp"
 #include "VblLogic.hpp"
 #include "DisplayWakeLogic.hpp"
+#include "EdpLinkCheck.hpp"
+#include "PanelRate.hpp"
+#include "PanelRestart.hpp"
 #include "CursorLogic.hpp"
 #include "DisplayScaleLogic.hpp"
 #include "nvrm_vram_abi.h"
@@ -32,7 +35,7 @@ static_assert(XifbScale::kScalerFeatures ==
 #define XIFBLOG(fmt, ...) IOLog("XeGfxIntelFB: " fmt "\n", ##__VA_ARGS__)
 
 // Boot guard as in NMIntelFB: each start counts in NVRAM, 120 s of uptime after start clears it, and two counted starts
-// in a row make probe decline so IONDRVFramebuffer drives the panel again. Boot-arg -xeintelfboff declines always.
+// in a row make probe decline for one boot so IONDRVFramebuffer drives the panel. Boot-arg -xeintelfboff declines always.
 #define XIFB_GUARD_VAR "xeintelfb-starts"
 // About This Mac shows "model" followed by the VRAM size; name the chip generation and graphics architecture
 static const char *xifbModelName(uint16_t dev)
@@ -51,10 +54,17 @@ static unsigned xifbGuardStarts(IORegistryEntry *o)
     if (v) v->release();
     return n;
 }
+// A tripped guard costs one boot: a declining boot never runs start(), so nothing else would lower the count and every
+// later boot declined too (2026-12-25). Left at 1, the next boot tries again and one more failure trips it. The answer
+// is kept, since a second probe in the same boot would read the lowered count.
 static bool xifbGuardTripped()
 {
+    static int tripped = -1; if (tripped >= 0) return tripped;
     IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane); if (!o) return false;
-    bool t = xifbGuardStarts(o) >= 2; o->release(); return t;
+    tripped = xifbGuardStarts(o) >= 2;
+    unsigned char one = 1;
+    if (tripped) if (OSData *d = OSData::withBytes(&one, 1)) { o->setProperty(XIFB_GUARD_VAR, d); d->release(); }
+    o->release(); return tripped;
 }
 static void xifbGuardCount()
 {
@@ -89,7 +99,7 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.48", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.61", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -105,8 +115,83 @@ static void xw(uint32_t o, uint32_t v) { gRegs[o / 4] = v; }
 #include "HdmiHdcp.hpp"
 #include "HdmiB.hpp"
 #include "PipeB.hpp"
+static bool xifbHdrEnabled() {
+#ifndef XIFB_HDR
+    return false;   // XeGfxAccel 0.9.27 cannot draw HDR frames, so no boot argument may offer HDR; the host tests define XIFB_HDR
+#else
+    int value = 0;
+    return PE_parse_boot_argn("xeintelfb_hdr", &value, sizeof(value)) && value == 1;
+#endif
+}
 #include "HdmiFramebuffer.hpp"
 #include "Reserved.hpp"
+
+// The manager calls bindActiveSlots under hwLock before opening the present
+// gate, including on relink, wake, replug and rollback to the old timing.
+void XeGfxHDMIFramebuffer::restoreHdrLocked(const HdmiB::ModeTiming &mode) {
+    IOLockLock(fHooksLock);
+    auto *mgr = static_cast<HdmiB::HdmiManager *>(fHooks.ctx);
+    IOLockUnlock(fHooksLock);
+    if (!mgr) return;
+    if (!mgr->sinkCaps.hdr10()) { showHdrLocked(false); return; }      // the wish stays for the next display that can
+    const unsigned base = fHdrRequest & ~HdmiB::kHdrOffset;
+    bool requested = base < fModeCount && !bcmp(&mode, &fModes[base], sizeof(mode));
+    bool want = requested ? fHdrRequest >= HdmiB::kHdrOffset : fResumeHdr;
+    fResumeHdr = want && mgr->engine.setHdr(true, mgr->sinkCaps);
+    if (!showHdrLocked(fResumeHdr)) {
+        // The accelerator cannot submit 10-bit pixels without the property.
+        (void)mgr->engine.setHdr(false, mgr->sinkCaps);
+        fResumeHdr = false;
+    }
+    if (fResumeHdr) mgr->keepSourceLocked();
+}
+
+// Called with a live manager reference from invokeModeSwitch, never with fStateLock held.
+bool XeGfxHDMIFramebuffer::switchHdr(void *ctx, unsigned idx, const HdmiB::ModeTiming &target) {
+    auto *mgr = static_cast<HdmiB::HdmiManager *>(ctx);
+    const bool want = idx >= HdmiB::kHdrOffset;
+    const unsigned base = idx & ~HdmiB::kHdrOffset;
+    IOLockLock(mgr->hwLock);
+    IOLockLock(fStateLock);
+    bool valid = active() && !mgr->stopping && !mgr->quarantined && mgr->engine.isUp() &&
+                 mgr->sm.state == HdmiB::LinkState::Connected && fHdrRequest == ~0u &&
+                 base < fModeCount && (!want || fTwins) && gRegs;
+    if (valid) {
+        auto expected = fModes[base];
+        if (want) expected.preferred = 0;
+        valid = !bcmp(&target, &expected, sizeof(target));
+    }
+    const bool same = base == fCurModeIdx;
+    const bool change = want != fHdrShown;
+    if (valid && !same) fHdrRequest = idx;
+    if (valid && same && !change) fResumeHdr = want;
+    IOLockUnlock(fStateLock);
+    if (valid && same && change) {
+        valid = beginModeSwitchDrain();
+        if (valid) {
+            valid = mgr->engine.setHdr(want, mgr->sinkCaps);
+            IOLockLock(fStateLock);
+            fResumeHdr = mgr->engine.hdrActive && !mgr->engine.hdrDirty;
+            if (!showHdrLocked(fResumeHdr)) {
+                (void)mgr->engine.setHdr(false, mgr->sinkCaps);
+                fResumeHdr = valid = false;
+            }
+            IOLockUnlock(fStateLock);
+            mgr->keepSourceLocked();
+        }
+        cancelModeSwitch(mgr->engine.isAudioReady());
+    }
+    IOLockUnlock(mgr->hwLock);
+    if (!valid || same) return valid;
+
+    bool ok = mgr->handleModeSwitch(idx, target);
+    IOLockLock(fStateLock);
+    fHdrRequest = ~0u;
+    ok = ok && active() && fCurModeIdx == base && fHdrShown == want;
+    IOLockUnlock(fStateLock);
+    return ok;
+}
+
 static int xifbAux(const uint8_t *tx, int ntx, uint8_t *rx, int nrx)
 {
     for (int i = 0; i < 100 && (xr(XIFB_AUX_CTL) & (1u << 31)); i++) IODelay(100);
@@ -128,10 +213,10 @@ static int xifbAux(const uint8_t *tx, int ntx, uint8_t *rx, int nrx)
     for (int i = 0; i < n; i++) rx[i] = (uint8_t)(xr(XIFB_AUX_DATA + (i & ~3)) >> (24 - 8 * (i & 3)));
     return n;
 }
-// one I2C-over-AUX transfer to the EDID address 0x50, retried while the sink defers
-static int xifbI2c(uint8_t req, const uint8_t *data, int nd, uint8_t *rx, int nrx)
+// one I2C-over-AUX transfer, to the EDID address 0x50 unless told otherwise, retried while the sink defers
+static int xifbI2c(uint8_t req, const uint8_t *data, int nd, uint8_t *rx, int nrx, uint8_t addr = 0x50)
 {
-    uint8_t tx[20] = { (uint8_t)(req << 4), 0, 0x50, (uint8_t)(nd ? nd - 1 : (nrx > 1 ? nrx - 2 : 0)) };
+    uint8_t tx[20] = { (uint8_t)(req << 4), 0, addr, (uint8_t)(nd ? nd - 1 : (nrx > 1 ? nrx - 2 : 0)) };
     int ntx = (nd || nrx > 1) ? 4 : 3;
     for (int i = 0; i < nd; i++) tx[ntx++] = data[i];
     for (int t = 0; t < 7; t++) {
@@ -141,22 +226,26 @@ static int xifbI2c(uint8_t req, const uint8_t *data, int nd, uint8_t *rx, int nr
     }
     return -1;
 }
-static bool xifbReadEdid(uint8_t *edid, int *len)
+// Up to four blocks. A block that cannot be read or has a bad checksum ends the EDID there; the blocks before it stay.
+static bool xifbReadEdid(uint8_t *edid, unsigned cap, int *len)
 {
-    uint8_t off = 0, rx[17];
-    if (xifbI2c(0x4, &off, 1, rx, 1) < 1) return false;    // write, middle of transaction: offset 0
-    int want = 128;
-    for (int pos = 0; pos < want; pos += 16) {
-        if (xifbI2c(0x5, nullptr, 0, rx, 17) != 17) return false;
-        bcopy(rx + 1, edid + pos, 16);
-        if (pos == 112) want = edid[126] ? 256 : 128;       // base block plus at most one extension (no segment pointer)
+    uint8_t rx[17];
+    unsigned got = 0, want = 128;
+    for (bool ok = true; ok && got < want; ) {
+        const uint8_t seg = (uint8_t)(got / 256), off = (uint8_t)got;
+        if (seg && xifbI2c(0x4, &seg, 1, rx, 1, 0x30) < 1) break;          // E-DDC segment pointer
+        if (xifbI2c(0x4, &off, 1, rx, 1) < 1) break;                       // write, middle of transaction: the block's offset
+        for (unsigned pos = 0; ok && pos < 128; pos += 16) {
+            ok = xifbI2c(0x5, nullptr, 0, rx, 17) == 17;
+            if (ok) bcopy(rx + 1, edid + got + pos, 16);
+        }
+        if (!ok) break;
+        got += 128;
+        if (got == 128) want = min(cap, 128u * (1u + edid[126]));
     }
-    xifbI2c(0x1, nullptr, 0, rx, 1);                        // stop
-    static const uint8_t hdr[8] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0 };
-    if (memcmp(edid, hdr, 8)) return false;
-    for (int b = 0; b < want; b += 128) { uint8_t c = 0; for (int i = 0; i < 128; i++) c += edid[b + i]; if (c) return false; }
-    *len = want;
-    return true;
+    xifbI2c(0x1, nullptr, 0, rx, 1);                                       // stop
+    *len = (int)XifbPanel::edidGoodLen(edid, got);
+    return *len != 0;
 }
 // pipe A's frame counter over about half a second: the refresh rate the firmware's mode runs at, in 16.16
 static uint32_t xifbMeasureHz()
@@ -166,62 +255,60 @@ static uint32_t xifbMeasureHz()
     for (int i = 0; i < 100 && (b = xr(fc)) == a; i++) IODelay(500);
     if (b == a) return 0;
     uint64_t t0 = mach_absolute_time(); IOSleep(500);
-    uint32_t c = xr(fc); for (int i = 0; i < 100 && xr(fc) == c; i++) IODelay(100);
+    // to the next step: half a second is a whole number of frames at 60 and 90 Hz, so that can be a full frame away
+    uint32_t c = xr(fc), d = c; for (int i = 0; i < 1000 && (d = xr(fc)) == c; i++) IODelay(100);
     uint64_t t1 = mach_absolute_time(), ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
-    uint32_t frames = xr(fc) - b;
-    return ns ? (uint32_t)(((uint64_t)frames << 16) * 1000000000ull / ns) : 0;
+    const uint32_t frames = d - b;                                         // d, not another reading: that can be a frame later than t1
+    return d != c && ns && frames < 0x10000u ? (uint32_t)(((uint64_t)frames << 16) * 1000000000ull / ns) : 0;   // more: the counter was reset
 }
-// the EDID detailed timing nearest the measured rate, so the reported refresh is the panel's exact one
-// <bootvram> The EDID detailed timing matching meas16 (or DTD #1 if none matches) in XeGfxAGDC's NVRMTiming layout:
-// tag, pixel clock in Hz, h visible/sync start/sync end/total, v the same, refresh in mHz, h and v sync polarity.
-// Selecting the DTD matching meas16 ensures 90Hz boot (DTD #2: 409.31 MHz) publishes 409.31 MHz / 90.001 Hz instead of 60Hz!
-#define XIFB_TIMING_TAG 0x4b350001u
-static bool xifbDtdToTiming(const uint8_t *d, uint32_t t[13])
+// The firmware's VBT, ACPI OpRegion, i915's intel_opregion_setup(). Both maps are the caller's to release, also after false.
+static bool xifbVbtMap(IOPCIDevice *pci, IOMemoryMap *&op, IOMemoryMap *&raw, const uint8_t *&v, size_t &n)
 {
-    uint32_t clk = (d[0] | d[1] << 8) * 10000u; if (!clk) return false;
-    uint32_t ha = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8, va = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
-    uint32_t hso = d[8] | (d[11] & 0xc0) << 2, hsw = d[9] | (d[11] & 0x30) << 4;
-    uint32_t vso = (d[10] >> 4) | (d[11] & 0x0c) << 2, vsw = (d[10] & 15) | (d[11] & 3) << 4;
-    if (!ha || !va || !hb || !vb || !hsw || !vsw) return false;
-    uint64_t tot = (uint64_t)(ha + hb) * (va + vb);
-    t[0] = XIFB_TIMING_TAG; t[1] = clk;
-    t[2] = ha; t[3] = ha + hso; t[4] = ha + hso + hsw; t[5] = ha + hb;
-    t[6] = va; t[7] = va + vso; t[8] = va + vso + vsw; t[9] = va + vb;
-    t[10] = (uint32_t)((uint64_t)clk * 1000 / tot); t[11] = (d[17] >> 1) & 1; t[12] = (d[17] >> 2) & 1;
-    return true;
-}
-static bool xifbEdidTiming(const uint8_t *e, int len, uint32_t targetHz16, uint32_t t[13])
-{
-    if (len < 128) return false;
-    const uint8_t *best = nullptr;
-    uint32_t bd = ~0u;
-    auto check = [&](const uint8_t *d) {
-        uint32_t cand[13];
-        if (!xifbDtdToTiming(d, cand)) return;
-        uint64_t tot = (uint64_t)cand[5] * cand[9];
-        uint32_t hz16 = (uint32_t)(((uint64_t)cand[1] << 16) / tot);
-        uint32_t diff = targetHz16 ? (hz16 > targetHz16 ? hz16 - targetHz16 : targetHz16 - hz16) : 0;
-        if (!best || (targetHz16 && diff < bd)) { bd = diff; best = d; }
+    auto map = [](uint64_t at, uint64_t n) -> IOMemoryMap * {
+        IOMemoryDescriptor *d = IOMemoryDescriptor::withAddressRange(at, n, kIODirectionIn, nullptr); if (!d) return nullptr;
+        IOMemoryMap *m = d->map(kIOMapReadOnly); d->release(); return m;
     };
-    for (int i = 0; i < 4; i++) check(e + 54 + 18 * i);
-    if (len >= 256 && e[128] == 0x02)
-        for (int o = e[130]; o >= 4 && o + 18 <= 127; o += 18) check(e + 128 + o);
-    return best ? xifbDtdToTiming(best, t) : false;
+    const uint32_t asls = pci->configRead32(0xfc);
+    raw = nullptr; op = asls && asls != ~0u ? map(asls, 0x2000) : nullptr;
+    if (!op) return false;
+    const uint8_t *b = (const uint8_t *)op->getVirtualAddress();
+    v = b + 0x400; n = 0x1c00 - 0x400;                                     // up to mailbox 5
+    if (memcmp(b, "IntelGraphicsMem", 16)) return false;
+    uint64_t rvda; uint32_t rvds, mbox;
+    memcpy(&mbox, b + 88, 4); memcpy(&rvda, b + 0x300 + 0xba, 8); memcpy(&rvds, b + 0x300 + 0xc2, 4);
+    const unsigned minor = b[22], major = b[23];
+    if (major >= 2 && (mbox & 4) && rvda && rvds && rvds <= 0x100000) {
+        if (major > 2 || minor >= 1) rvda += asls;
+        raw = map(rvda, rvds);
+        v = raw ? (const uint8_t *)raw->getVirtualAddress() : nullptr; n = raw ? rvds : 0;
+    }
+    return v != nullptr;
 }
-static uint32_t xifbSnapHz(const uint8_t *e, int len, uint32_t meas)
+// What it says about this panel: the DRRS type and whether a variable rate is allowed.
+static XifbPanel::Drrs xifbVbt(IOPCIDevice *pci, const uint8_t *edid, unsigned *type, bool *vrr)
 {
-    uint32_t best = meas, bd = ~0u;
-    auto dtd = [&](const uint8_t *d) {
-        uint32_t clk = (d[0] | d[1] << 8) * 10000u; if (!clk) return;
-        uint32_t ht = d[2] | (d[4] & 0xf0) << 4, hb = d[3] | (d[4] & 0x0f) << 8;
-        uint32_t vt = d[5] | (d[7] & 0xf0) << 4, vb = d[6] | (d[7] & 0x0f) << 8;
-        uint64_t tot = (uint64_t)(ht + hb) * (vt + vb); if (!tot) return;
-        uint32_t hz = (uint32_t)(((uint64_t)clk << 16) / tot), d0 = hz > meas ? hz - meas : meas - hz;
-        if (d0 < bd) { bd = d0; best = hz; }
-    };
-    for (int i = 0; i < 4; i++) dtd(e + 54 + 18 * i);
-    if (len >= 256 && e[128] == 0x02) for (int o = e[130]; o >= 4 && o + 18 <= 127; o += 18) dtd(e + 128 + o);
-    return (meas && bd > meas / 50) ? meas : best;    // more than 2 % off: keep the measurement
+    IOMemoryMap *op, *raw; const uint8_t *v; size_t n;
+    const XifbPanel::Drrs r = xifbVbtMap(pci, op, raw, v, n) ? XifbPanel::vbtDrrs(v, n, edid, type, vrr) : XifbPanel::Drrs::Unknown;
+    OSSafeReleaseNULL(raw); OSSafeReleaseNULL(op);
+    return r;
+}
+// Two small values that must outlive a restart, written the way the boot guard's count is.
+#define XIFB_PANEL_OK_VAR  "xeintelfb-panel"       // the panel whose trial the user has confirmed, and the way it was done
+#define XIFB_PANEL_TRY_VAR "xeintelfb-panel-try"   // 1 during a change shortly after start, 2: such a change ended the last start
+static unsigned xifbNvGet(const char *name, uint8_t *out, unsigned n)
+{
+    IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane); if (!o) return 0;
+    OSObject *v = o->copyProperty(name); OSData *d = OSDynamicCast(OSData, v);
+    const unsigned len = d ? min(n, d->getLength()) : 0;
+    if (len) bcopy(d->getBytesNoCopy(), out, len);
+    if (v) v->release();
+    o->release(); return len;
+}
+static void xifbNvPut(const char *name, const uint8_t *in, unsigned n)
+{
+    IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane); if (!o) return;
+    if (OSData *d = OSData::withBytes(in, n)) { o->setProperty(name, d); d->release(); }
+    o->release();
 }
 
 // <bootvram> The GOP framebuffer on the ThinkBook lies in stolen memory (phys 0x7a800000), outside both GFX0 BARs, so
@@ -297,6 +384,8 @@ static bool     gBlPresent = false;  // latched at boot so transient sleep PWM-o
 static uint32_t gBlSavedCtl = 0, gBlSavedFreq = 0;
 static uint32_t gBlLastNonZeroPwm = XIFB_BL_MAX;
 static uint32_t gBlPendingWakePwm = 0;
+static bool     gBlHold = false;     // PanelLink.inc has the light: a new brightness is only remembered
+static uint32_t gBlHeld = 0;
 static IOLock *xifbBlGetLock() {
     IOLock *l = __atomic_load_n(&gBlLock, __ATOMIC_ACQUIRE);
     if (l) return l;
@@ -330,6 +419,7 @@ static int xifbBlGet()
     IOLock *l = xifbBlGetLock();
     if (!l) return -1;
     IOLockLock(l);
+    if (gBlHold) { const int v = (int)gBlHeld; IOLockUnlock(l); return v; }
     const uint32_t f = xifbBlFreqLocked();
     if (!f) { IOLockUnlock(l); return -1; }
     const uint32_t duty = gBlRegs[XIFB_BL_DUTY / 4];
@@ -342,6 +432,7 @@ static int xifbBlGet()
 static bool xifbBlSetZeroLocked()
 {
     if (!gBlRegs) return false;
+    if (gBlHold) { gBlHeld = 0; return true; }
     const uint32_t ctl = gBlRegs[XIFB_BL_CTL / 4];
     if (ctl == 0xFFFFFFFFu) return false;
     if (ctl & 0x80000000u) {
@@ -372,6 +463,7 @@ static bool xifbBlSet(uint32_t v)
         return ok;
     }
     if (v > XIFB_BL_MAX) v = XIFB_BL_MAX;
+    if (gBlHold) { gBlHeld = v; IOLockUnlock(l); return true; }
     const uint32_t curCtl  = gBlRegs[XIFB_BL_CTL / 4];
     const uint32_t curFreq = gBlRegs[XIFB_BL_FREQ / 4];
     bool needFreq = false, needCtl = false;
@@ -409,13 +501,43 @@ static bool xifbBlSet(uint32_t v)
     IOLockUnlock(l);
     return true;
 }
+static uint32_t xifbBlWish() { return gBlPendingWakePwm ? gBlPendingWakePwm : gBlLastNonZeroPwm ? gBlLastNonZeroPwm : (uint32_t)XIFB_BL_MAX; }   // after a wake
+static void xifbBlHold()
+{
+    const int v = xifbBlGet();
+    IOLock *l = xifbBlGetLock(); if (!l) return;
+    IOLockLock(l);
+    if (!gBlHold) { gBlHeld = v > 0 ? (uint32_t)v : 0; gBlHold = true; }
+    IOLockUnlock(l);
+}
+static void xifbBlFree()
+{
+    IOLock *l = xifbBlGetLock(); if (!l) return;
+    IOLockLock(l);
+    const bool was = gBlHold; const uint32_t v = gBlHeld;
+    gBlHold = false;
+    IOLockUnlock(l);
+    if (was) (void)xifbBlSet(v);
+}
+static void xifbBlDuty(bool on)      // while held: the PWM's level alone, its clock runs on
+{
+    IOLock *l = xifbBlGetLock(); if (!l) return;
+    IOLockLock(l);
+    if (const uint32_t f = xifbBlFreqLocked()) {
+        gBlRegs[XIFB_BL_DUTY / 4] = on && gBlHeld ? (uint32_t)((uint64_t)f * (10 + (uint64_t)gBlHeld * 990 / XIFB_BL_MAX) / 1000) : 0u;
+        (void)gBlRegs[XIFB_BL_DUTY / 4];
+    }
+    IOLockUnlock(l);
+}
 // </backlight>
+struct LinkPlace { void *at; };
+inline void *operator new(size_t, LinkPlace p) { return p.at; }
 
 class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     OSDeclareDefaultStructors(XeGfxIntelFramebuffer)
-    uint8_t fEdid[256]; int fEdidLen = 0; uint32_t fHz16 = 0;
+    uint8_t fEdid[512]; int fEdidLen = 0; uint32_t fHz16 = 0;
     uint16_t fEdidMmW = 0, fEdidMmH = 0;
-    uint64_t fExactPeriodNs = 0; uint32_t fVVis = 0, fVTot = 0;
+    uint64_t fExactPeriodNs = 0; uint32_t fVVis = 0, fVTot = 0;   // fVVis: the line where the vertical blank starts
     uint32_t fTiming[13] = {}; bool fHasTiming = false;
     IOMemoryMap *fConsoleMap = nullptr;
     void *fConsoleKva = nullptr;
@@ -505,13 +627,14 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     bool fCurReady = false, fCurStopping = false, fCurQuiescing = false;
     bool fCurDdb = false, fCurOn = false, fCur256Active = false, fCurNeedRestore = false;
     bool fCurPteSaved = false, fCurDmaPinned = false;
+    volatile bool fCurHold = false;      // PanelLink.inc: the plane stays off and nobody writes it
     uint32_t fCurModeCtl = 0, fCurAppliedCtl = 0, fCurDim = 0, fCurBaseGgtt = 0;
     int fCurArmedSlot = -1, fCurPrevArmedSlot = -1;
     uint8_t fCurFlushMode = 0; // 2 = clwb, 1 = clflushopt, 0 = clflush
     uint32_t rd(uint32_t o) const { return fR[o / 4]; }
     void wr(uint32_t o, uint32_t v) { fR[o / 4] = v; }
     bool mmioRawAlive() const { return fR != nullptr && rd(0x70008u) != 0xffffffffu; }
-    bool mmioAlive() const { return fR != nullptr && !fPipeAPowerOff && rd(0x70008u) != 0xffffffffu; }
+    bool mmioAlive() const { return fR != nullptr && !fPipeAPowerOff && !fCurHold && rd(0x70008u) != 0xffffffffu; }
     void markCurNeedRestore() {
         if (!fCurLock) return;
         IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
@@ -717,7 +840,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     // Nothing here touches PLANE_SURF_1_A except curDdb() once at setup (which leaves CUR_BASE off until after waitFrame).
     // Caller MUST hold fCurLock (interrupts disabled).
     bool curRegsLocked(SInt32 x, SInt32 y, bool on, bool forceCtl = false, bool allowPowerOff = false) {
-        if (!fR || (!allowPowerOff && fPipeAPowerOff) || rd(0x70008u) == 0xffffffffu) {
+        if (!fR || (!allowPowerOff && (fPipeAPowerOff || fCurHold)) || rd(0x70008u) == 0xffffffffu) {
             fCurNeedRestore = true;
             return false;
         }
@@ -895,17 +1018,17 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     // Always synchronize fModeState.commitMode under fCurLock even when HWC is off (fCurImgLock == nullptr);
     // fCurImgLock wraps only hardware-cursor staging/upload (strict fModeLock -> fCurImgLock -> fCurLock order).
     void commitModeAndSyncCursor(IODisplayModeID mode, IOIndex depth,
-                                 bool isScaled, uint32_t sw, uint32_t sh) {
+                                 bool isScaled, uint32_t sw, uint32_t sh, uint8_t rate = 0) {
         if (fCurImgLock)
             IOLockLock(fCurImgLock);
         bool hasImg = false;
         if (fCurLock) {
             IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-            fModeState.commitMode((int32_t)mode, (int32_t)depth, isScaled, sw, sh);
+            fModeState.commitMode((int32_t)mode, (int32_t)depth, isScaled, sw, sh, rate);
             hasImg = (fCurImgLock != nullptr) && fCurReady && !fCurStopping && fCurImg;
             IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
         } else {
-            fModeState.commitMode((int32_t)mode, (int32_t)depth, isScaled, sw, sh);
+            fModeState.commitMode((int32_t)mode, (int32_t)depth, isScaled, sw, sh, rate);
         }
         if (fCurImgLock) {
             if (hasImg && fCurRawW && fCurRawH && curDdb())
@@ -928,21 +1051,22 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
     void xifbFillNativeDt(VDDetailedTimingRec *dt, IODisplayModeID modeID) {
         if (!dt) return;
         const IODisplayModeID nat = nativeMode();
+        uint32_t ft[13]; timingFor(modeID, ft);
         dt->csTimingSize = sizeof(VDDetailedTimingRec);
         dt->csDisplayModeID = modeID;
         dt->csDisplayModeState = kDMSModeReady;
         dt->csDisplayModeAlias = nat ? nat : modeID;
-        dt->csPixelClock = dt->csMinPixelClock = dt->csMaxPixelClock = fTiming[1];
-        dt->csHorizontalActive = fTiming[2];
-        dt->csHorizontalBlanking = fTiming[5] - fTiming[2];
-        dt->csHorizontalSyncOffset = fTiming[3] - fTiming[2];
-        dt->csHorizontalSyncPulseWidth = fTiming[4] - fTiming[3];
-        dt->csVerticalActive = fTiming[6];
-        dt->csVerticalBlanking = fTiming[9] - fTiming[6];
-        dt->csVerticalSyncOffset = fTiming[7] - fTiming[6];
-        dt->csVerticalSyncPulseWidth = fTiming[8] - fTiming[7];
-        dt->csHorizontalSyncConfig = fTiming[11] ? 1 : 0;
-        dt->csVerticalSyncConfig = fTiming[12] ? 1 : 0;
+        dt->csPixelClock = dt->csMinPixelClock = dt->csMaxPixelClock = ft[1];
+        dt->csHorizontalActive = ft[2];
+        dt->csHorizontalBlanking = ft[5] - ft[2];
+        dt->csHorizontalSyncOffset = ft[3] - ft[2];
+        dt->csHorizontalSyncPulseWidth = ft[4] - ft[3];
+        dt->csVerticalActive = ft[6];
+        dt->csVerticalBlanking = ft[9] - ft[6];
+        dt->csVerticalSyncOffset = ft[7] - ft[6];
+        dt->csVerticalSyncPulseWidth = ft[8] - ft[7];
+        dt->csHorizontalSyncConfig = ft[11] ? 1 : 0;
+        dt->csVerticalSyncConfig = ft[12] ? 1 : 0;
         dt->csNumLinks = 1;
     }
     IOReturn doDriverIO(UInt32 commandID, void *contents, UInt32 commandCode, UInt32 commandKind) override {
@@ -962,7 +1086,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                     }
                 } else if (csCode == cscGetModeTiming) {
                     VDTimingInfoRec *ti = (VDTimingInfoRec *)csParam;
-                    if (XifbScale::isProgrammableModeId((int32_t)ti->csTimingMode)) {
+                    if (XifbScale::isProgrammableModeId((int32_t)ti->csTimingMode) || isExtraRate((int32_t)ti->csTimingMode)) {
                         IODisplayModeID orig = ti->csTimingMode;
                         ti->csTimingMode = nativeMode();
                         IOReturn r = IONDRVFramebuffer::doDriverIO(commandID, contents, commandCode, commandKind);
@@ -971,7 +1095,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
                     }
                 } else if (csCode == cscGetVideoParameters) {
                     VDVideoParametersInfoRec *vp = (VDVideoParametersInfoRec *)csParam;
-                    if (XifbScale::isProgrammableModeId((int32_t)vp->csDisplayModeID)) {
+                    if (XifbScale::isProgrammableModeId((int32_t)vp->csDisplayModeID) || isExtraRate((int32_t)vp->csDisplayModeID)) {
                         IODisplayModeID orig = vp->csDisplayModeID;
                         vp->csDisplayModeID = nativeMode();
                         IOReturn r = IONDRVFramebuffer::doDriverIO(commandID, contents, commandCode, commandKind);
@@ -982,7 +1106,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
             } else if (commandCode == kIONDRVControlCommand && csParam) {
                 if (csCode == cscSwitchMode) {
                     VDSwitchInfoRec *sw = (VDSwitchInfoRec *)csParam;
-                    if (XifbScale::isProgrammableModeId((int32_t)sw->csData)) {
+                    if (XifbScale::isProgrammableModeId((int32_t)sw->csData) || isExtraRate((int32_t)sw->csData)) {
                         IODisplayModeID orig = sw->csData;
                         sw->csData = nativeMode();
                         IOReturn r = IONDRVFramebuffer::doDriverIO(commandID, contents, commandCode, commandKind);
@@ -1069,6 +1193,7 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
 public:
     void stop(IOService *provider) override {
         __atomic_store_n(&fConsoleStopping, true, __ATOMIC_RELEASE);
+        panelStop();
         stopPipeAVbl();
         if (fCurImgLock && fCurLock) {
             IOLockLock(fCurImgLock);
@@ -1131,6 +1256,7 @@ public:
         if (fVblCall) {
             if (thread_call_free(fVblCall)) fVblCall = nullptr;
         }
+        linkFree();
         if (fCurLock)      { IOSimpleLockFree(fCurLock); fCurLock = nullptr; }
         if (fModeLock)     { IOLockFree(fModeLock);      fModeLock = nullptr; }
         if (fVblLock)      { IOLockFree(fVblLock);      fVblLock = nullptr; }
@@ -1183,6 +1309,10 @@ public:
         const uint64_t gSize = gNum ? gNum->unsigned64BitValue() : 0ull;
         OSSafeReleaseNULL(gProp);
         if (gSize < HdmiB::kExternalTotalBytes)
+            return kIOReturnNotReady;
+        // The HDMI head takes slot 1 of the controller. Without the panel in slot 0 IOGraphics stops at the empty slot and
+        // never carries out the head's power changes: a panic after 45 s.
+        if (!getProperty("IOFBDependentIndex"))
             return kIOReturnNotReady;
         if (!OSCompareAndSwap(0, 1, &fTrialStarted))
             return kIOReturnNotReady;
@@ -1318,8 +1448,13 @@ public:
     }
     IOService *probe(IOService *provider, SInt32 *score) override {
         int off = 0;
-        if (PE_parse_boot_argn("-xeintelfboff", &off, sizeof off)) { XIFBLOG("off by boot-arg"); return nullptr; }
-        if (xifbGuardTripped()) { XIFBLOG("boot guard tripped (two starts without WindowServer): declining"); return nullptr; }
+        const bool argOff = PE_parse_boot_argn("-xeintelfboff", &off, sizeof off); // first: it leaves the guard count alone
+        if (argOff || xifbGuardTripped()) {
+            // IONDRVFramebuffer matches next and needs the console range too: without it WindowServer aborts in a loop
+            bool vram = OSDynamicCast(IOPCIDevice, provider) && xifbAddConsoleRange(provider);
+            XIFBLOG("%s: declining this boot, boot vram %s", argOff ? "off by boot-arg" : "boot guard tripped (two starts without WindowServer)", vram ? "ok" : "MISSING");
+            return nullptr;
+        }
         return IONDRVFramebuffer::probe(provider, score);
     }
     bool start(IOService *provider) override {
@@ -1355,7 +1490,7 @@ public:
                         m->release();
                     } else {
                         gRegs = (volatile uint32_t *)m->getVirtualAddress();
-                    if (xifbReadEdid(fEdid, &fEdidLen))
+                    if (xifbReadEdid(fEdid, sizeof fEdid, &fEdidLen))
                         XIFBLOG("EDID %d B, maker %02x%02x product %02x%02x, %ux%u mm", fEdidLen, fEdid[8], fEdid[9], fEdid[11],
                                 fEdid[10], fEdid[21] * 10, fEdid[22] * 10);
                     else { fEdidLen = 0; XIFBLOG("EDID: AUX A read failed, the display stays unnamed"); }
@@ -1382,8 +1517,23 @@ public:
                         if (result == HdmiB::Ok && edidLen >= 128u)
                             setProperty("XIFBHDMIBEDID", sink, edidLen);
                     }
+                    // What the firmware lit, logged on every boot: HDMI plugged in early leaves the panel black.
+                    if (gRegs && m->getLength() >= 0xc7208) {
+                        XIFBLOG("firmware display: pipes %08x %08x, ddi func %08x %08x, port A %08x B %08x, "
+                                "pipe A htotal %08x vtotal %08x src %08x surf %08x, panel power %08x %08x",
+                                xr(0x70008), xr(0x71008), xr(0x60400), xr(0x61400), xr(0x64000), xr(0x64100), xr(0x60000), xr(0x6000c), xr(0x6001c), xr(0x7019c),
+                                xr(XIFB_PP_STATUS), xr(XIFB_PP_CTL));
+                    }
+                    if (gRegs && m->getLength() >= 0xc7208 && pci->configRead16(kIOPCIConfigDeviceID) == 0x7d55) {
+                        EdpIo io{gRegs};
+                        uint8_t st[3] = {};
+                        if (!PE_parse_boot_argn("-xeintelfbnolinkcheck", &off, sizeof off)) fEdpLanes = XifbEdp::bootLanes(io, st);
+                        XIFBLOG("eDP link: %u lanes, status %02x %02x %02x, wake check %s", fEdpLanes, st[0], st[1], st[2],
+                                fEdpLanes ? "on" : "off");
+                        setProperty("XIFBEdpWake", fEdpLanes ? "no wake yet" : "not checked");
+                    }
                     uint32_t meas = xifbMeasureHz();
-                    fHz16 = fEdidLen ? xifbSnapHz(fEdid, fEdidLen, meas) : meas;
+                    panelRead(pci, meas);
                     if (fEdidLen) {
                         (void)XifbScale::extractEdidImageMm(fEdid, (size_t)fEdidLen, fHz16, &fEdidMmW, &fEdidMmH);
                         if (fEdidMmW && fEdidMmH)
@@ -1441,34 +1591,9 @@ public:
             xifbPublishScalerInfo();
             XIFBLOG("IOFBScalerInfo published: Up/DownSample max %ux%u", XIFB_MAX_SCALED_W, XIFB_MAX_SCALED_H);
         }
-        uint32_t t[13];
-        if (ok && vram && fEdidLen && !getProperty("NVRMTiming") && xifbEdidTiming(fEdid, fEdidLen, fHz16, t)) {
-            if (OSData *d = OSData::withBytes(t, sizeof t)) {
-                setProperty("NVRMTiming", d); d->release();
-                XIFBLOG("NVRMTiming %ux%u, pixel clock %u Hz, totals %ux%u, %u.%03u Hz", t[2], t[6], t[1], t[5], t[9], t[10] / 1000, t[10] % 1000);
-            }
-            const uint64_t pxCount = (uint64_t)t[5] * (uint64_t)t[9];
-            if (pxCount && t[1]) {
-                bcopy(t, fTiming, sizeof fTiming);
-                fHasTiming = true;
-                fVVis = t[6]; fVTot = t[9];
-                fExactPeriodNs = (pxCount * 1000000000ull) / t[1];
-                setProperty("IOFBCurrentPixelCount", pxCount, 64);
-                setProperty("IOFBCurrentPixelClock", (uint64_t)t[1], 64);
-                XIFBLOG("IOFBCurrentPixelCount %llu, IOFBCurrentPixelClock %u (period %llu ns)", pxCount, t[1], fExactPeriodNs);
-            }
-        }
-        // Publish 1.25x refresh period (in us) for XeGfxAccel async flip deadline (exact 13889 us at 90.001 Hz)
-        if (ok && vram && (fExactPeriodNs || fHz16)) {
-            const uint64_t baseUs = fExactPeriodNs
-                ? ((fExactPeriodNs + 500ull) / 1000ull)
-                : ((65536ull * 1000000ull + (fHz16 >> 1)) / fHz16);
-            uint64_t waitUs = (baseUs * 5ull + 2ull) / 4ull;
-            if (waitUs >= 5000 && waitUs <= 50000) {
-                setProperty("NVRMFlipWaitUs", waitUs, 64);
-                XIFBLOG("NVRMFlipWaitUs %llu us", waitUs);
-            }
-        }
+        if (ok && vram && fEdidLen && fPanelTiming.clk && !getProperty("NVRMTiming")) publishTiming(fPanelTiming, fPanelBlank);
+        else if (ok && vram && fHz16) publishFlipWait(((65536ull * 1000000000ull) + (fHz16 >> 1)) / fHz16);
+        if (ok && vram && fHasTiming) panelStart();
         return ok;
     }
     IODeviceMemory *findVRAM() override {
@@ -1530,6 +1655,66 @@ public:
             if (srf != 0xFFFFFFFFu && (srf & ~0xFFFu) != 0u) fSavedPlaneSurfA = srf;
         }
     }
+    struct EdpIo {                       // EdpLinkCheck.hpp's register access
+        volatile uint32_t *r;
+        uint32_t rd(uint32_t o) { return r[o / 4]; }
+        void wr(uint32_t o, uint32_t v) { r[o / 4] = v; }
+        void us(uint32_t n) { IODelay(n); }
+        void ms(uint32_t n) { IOSleep(n); }
+    };
+    unsigned fEdpLanes = 0;              // 0: never ask
+    // Last step of a wake: one DPCD read, at most about 12 ms when the panel does not answer. Reports, changes nothing.
+    void xifbReportEdpLink() {
+        if (!fEdpLanes) return;
+        EdpIo io{fR};
+        uint8_t st[3] = {};
+        const XifbEdp::Link l = XifbEdp::check(io, fEdpLanes, st);
+        XIFBLOG("wake: eDP link %s (status %02x %02x %02x)", XifbEdp::name(l), st[0], st[1], st[2]);
+        setProperty("XIFBEdpWake", XifbEdp::name(l));
+    }
+    // Step 5 of a wake.
+    void xifbRestoreCursor() {
+        // Hardware Cursor A: re-verify DDB & GGTT PTEs & cursor plane enable (only if cursor is active).
+        const uint32_t tcCur = rd(0x70008u);
+        if (fCurImgLock && fCurLock && tcCur != 0xFFFFFFFFu && (tcCur & XifbWake::kTransEnableBit)) {
+            IOLockLock(fCurImgLock);
+            bool ready = false, hasImg = false, ddbWasTrue = false, needRestore = false;
+            {
+                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                ready = fCurReady && !fCurStopping;
+                hasImg = fCurImg;
+                ddbWasTrue = fCurDdb;
+                needRestore = fCurNeedRestore;
+                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+            }
+            if (ready && (hasImg || ddbWasTrue || needRestore)) {
+                if (rd(XIFB_P1_BUF) != 0x07df0000u || rd(XIFB_CUR_BUF) != 0x07ff07e0u) {
+                    IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                    fCurDdb = false;
+                    IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+                }
+                if (curDdb()) {
+                    if (hasImg && fCurRawW && fCurRawH) {
+                        if (curPtes(0u, XifbCursor::kTotalPages))
+                            xifbUploadAndArm(false, 0, 0);
+                        else
+                            markCurNeedRestore();
+                    } else if (needRestore) {
+                        IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
+                        fCurNeedRestore = false;
+                        IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
+                    }
+                } else {
+                    markCurNeedRestore();
+                }
+            }
+            IOLockUnlock(fCurImgLock);
+        } else if (fCurLock) {
+            markCurNeedRestore();
+        }
+    }
+#include "PanelKext.inc"
+#include "PanelLink.inc"
     void xifbVerifyAndRestorePipeAOnWake() {
         if (!fR) return;
         // 1. Wait briefly (<= 50 ms) for BAR0 MMIO to respond after PCI D3 -> D0.
@@ -1578,52 +1763,13 @@ public:
             wr(0x7019Cu, surf);
             (void)rd(0x7019Cu);
         }
-        // 5. Hardware Cursor A: re-verify DDB & GGTT PTEs & cursor plane enable (only if cursor is active).
-        const uint32_t tcCur = rd(0x70008u);
-        if (fCurImgLock && fCurLock && tcCur != 0xFFFFFFFFu && (tcCur & XifbWake::kTransEnableBit)) {
-            IOLockLock(fCurImgLock);
-            bool ready = false, hasImg = false, ddbWasTrue = false, needRestore = false;
-            {
-                IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-                ready = fCurReady && !fCurStopping;
-                hasImg = fCurImg;
-                ddbWasTrue = fCurDdb;
-                needRestore = fCurNeedRestore;
-                IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
-            }
-            if (ready && (hasImg || ddbWasTrue || needRestore)) {
-                if (rd(XIFB_P1_BUF) != 0x07df0000u || rd(XIFB_CUR_BUF) != 0x07ff07e0u) {
-                    IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-                    fCurDdb = false;
-                    IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
-                }
-                if (curDdb()) {
-                    if (hasImg && fCurRawW && fCurRawH) {
-                        if (curPtes(0u, XifbCursor::kTotalPages))
-                            xifbUploadAndArm(false, 0, 0);
-                        else
-                            markCurNeedRestore();
-                    } else if (needRestore) {
-                        IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-                        fCurNeedRestore = false;
-                        IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
-                    }
-                } else {
-                    markCurNeedRestore();
-                }
-            }
-            IOLockUnlock(fCurImgLock);
-        } else if (fCurLock) {
-            markCurNeedRestore();
-        }
+        xifbRestoreCursor();
         // 6. Backlight PWM: ensure PWM_CTL bit 31 + FREQ + non-zero DUTY if dark or deferred.
         if (gBlPresent && !xifbBlOff()) {
             const uint32_t curDuty = rd(XIFB_BL_DUTY);
             const uint32_t curCtl  = rd(XIFB_BL_CTL);
             if (gBlPendingWakePwm > 0 || curDuty == 0u || !(curCtl & XifbWake::kBlPwmEnableBit)) {
-                const uint32_t target = gBlPendingWakePwm ? gBlPendingWakePwm
-                                                          : (gBlLastNonZeroPwm ? gBlLastNonZeroPwm : (uint32_t)XIFB_BL_MAX);
-                (void)xifbBlSet(target);
+                (void)xifbBlSet(xifbBlWish());
             }
         }
         XIFBLOG("wake: Pipe A TCONF=0x%08x P1CTL=0x%08x P1SURF=0x%08x PP=0x%08x/0x%08x BL=0x%08x/%u/%u FRM=%u",
@@ -2033,9 +2179,14 @@ public:
         // handles directly without translating to kIOPowerAttribute ('powr'); match both safely.
         if (attribute == kIOPowerStateAttribute || attribute == kIOPowerAttribute) {
             if (value < 2u) {
+                linkBeforeOff();
                 if (!fPipeAPowerOff)
                     xifbSnapshotPipeA();
+                // A change of the refresh rate takes about 0.2 s and must not lose its registers half way.
+                bool held = false;
+                for (unsigned i = 0; fModeLock && i < 100 && !(held = IOLockTryLock(fModeLock)); i++) IOSleep(10);
                 fPipeAPowerOff = true;
+                if (held) IOLockUnlock(fModeLock);
                 if (fVblSleepLock) {
                     IOLockLock(fVblSleepLock);
                     IOLockWakeup(fVblSleepLock, (event_t)&fVblToken, true);
@@ -2044,12 +2195,22 @@ public:
                 return IONDRVFramebuffer::setAttribute(attribute, value);
             }
             const bool wasPowerOff = fPipeAPowerOff;
+            fWaking = true;
             fPipeAPowerOff = false;
-            if (wasPowerOff || gBlPendingWakePwm > 0)
+            const int link = fLinkState;
+            if ((wasPowerOff || gBlPendingWakePwm > 0) && link != LinkDark && link != LinkBusy)
                 xifbVerifyAndRestorePipeAOnWake();
+            else if (wasPowerOff && xifbBlGet() <= 0 && gBlPresent && !xifbBlOff())   // step 6 for the light that PanelLink.inc holds
+                (void)xifbBlSet(xifbBlWish());
             IOReturn r = IONDRVFramebuffer::setAttribute(attribute, value);
-            if (wasPowerOff)
+            if (wasPowerOff) {
                 xifbResumePipeAVbl();
+                xifbReportEdpLink();
+                panelWake();
+                PanelIo io(fR, nullptr); fWokeNs = io.ns();
+            }
+            if (fLinkHurry) linkAfterOn();
+            fWaking = false;
             return r;
         }
         return IONDRVFramebuffer::setAttribute(attribute, value);
@@ -2077,6 +2238,7 @@ public:
     IOItemCount getDisplayModeCount() override {
         IOItemCount n = IONDRVFramebuffer::getDisplayModeCount();
         if (n && xifbProbeOn() && probeMode()) return n + 1;
+        if (n && fFirstExtra) for (unsigned i = 0; i < fRateN; i++) n += (fRateMask >> i & 1) && i != fRateBest;
         return n;
     }
     IOReturn getDisplayModes(IODisplayModeID *modes) override {
@@ -2087,6 +2249,10 @@ public:
                 modes[IONDRVFramebuffer::getDisplayModeCount()] = sid;
                 XIFBLOG("probe: appended synthetic mode %d", (int)sid);
             }
+        } else if (r == kIOReturnSuccess && modes && fFirstExtra) {
+            IOItemCount at = IONDRVFramebuffer::getDisplayModeCount();
+            for (unsigned i = 0; i < fRateN; i++)
+                if ((fRateMask >> i & 1) && i != fRateBest) modes[at++] = XifbPanel::idOf(i, fRateBest, nativeMode(), fFirstExtra);
         }
         return r;
     }
@@ -2095,12 +2261,20 @@ public:
             *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag;
             return kIOReturnSuccess;
         }
-        return IONDRVFramebuffer::connectFlags(ci, mode, flags);
+        if (flags && isExtraRate(mode)) {
+            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag;
+            return kIOReturnSuccess;
+        }
+        IOReturn r = IONDRVFramebuffer::connectFlags(ci, mode, flags);
+        // The EDID may name a slower rate as the preferred one; macOS then has two defaults and takes the faster.
+        if (r == kIOReturnSuccess && flags && fFirstExtra && mode == nativeMode()) *flags |= kDisplayModeDefaultFlag;
+        return r;
     }
     IOReturn setDetailedTimings(OSArray *array) override {
         if (fModeLock) IOLockLock(fModeLock);
         uint16_t tmpW[XIFB_MAX_SCALED_MODES] = {};
         uint16_t tmpH[XIFB_MAX_SCALED_MODES] = {};
+        uint8_t tmpR[XIFB_MAX_SCALED_MODES] = {};
         unsigned tmpCount = 0;
         if (array && fHasTiming) {
             unsigned n = array->getCount();
@@ -2121,20 +2295,21 @@ public:
                             tmpW[i] = (uint16_t)v2->horizontalActive;
                             tmpH[i] = (uint16_t)v2->verticalActive;
                         }
+                        tmpR[i] = (uint8_t)rateOfRequest(*v2);
                     }
                 }
             }
             tmpCount = n;
         }
-        // Call superclass FIRST outside fCurLock and commit the enumeration table ONLY on success (Codex P1-01).
+        // Call superclass FIRST outside fCurLock and commit the enumeration table ONLY on success.
         IOReturn r = IONDRVFramebuffer::setDetailedTimings(array);
         if (r == kIOReturnSuccess) {
             if (fCurLock) {
                 IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCurLock);
-                fModeState.installTable(tmpW, tmpH, tmpCount);
+                fModeState.installTable(tmpW, tmpH, tmpCount, tmpR);
                 IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
             } else {
-                fModeState.installTable(tmpW, tmpH, tmpCount);
+                fModeState.installTable(tmpW, tmpH, tmpCount, tmpR);
             }
             if (array)
                 XIFBLOG("setDetailedTimings: cached %u programmable scaled mode(s)", tmpCount);
@@ -2143,7 +2318,7 @@ public:
         return r;
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID mode, IOIndex depth) override {
-        if (queryScaledDimsLocked(mode, nullptr, nullptr))
+        if (queryScaledDimsLocked(mode, nullptr, nullptr) || isExtraRate(mode))
             return depth == 0 ? IONDRVFramebuffer::getPixelFormatsForDisplayMode(nativeMode(), 0) : 0ULL;
         return IONDRVFramebuffer::getPixelFormatsForDisplayMode(mode, depth);
     }
@@ -2153,22 +2328,23 @@ public:
         IODisplayModeID qMode = mode;
         if ((isScaled || (xifbProbeOn() && mode && mode == probeMode())) && nativeMode())
             qMode = nativeMode();
-        IOReturn r = isScaled ? kIOReturnUnsupported : IONDRVFramebuffer::getTimingInfoForDisplayMode(qMode, info);
+        IOReturn r = isScaled || isExtraRate(mode) ? kIOReturnUnsupported : IONDRVFramebuffer::getTimingInfoForDisplayMode(qMode, info);
         if (info && (r != kIOReturnSuccess || !(info->flags & kIODetailedTimingValid)) && fHasTiming) {
             bzero(info, sizeof(*info));
             info->appleTimingID = kIOTimingIDInvalid;
             IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
-            d.pixelClock = d.minPixelClock = d.maxPixelClock = fTiming[1];
-            d.horizontalActive = fTiming[2];
-            d.horizontalBlanking = fTiming[5] - fTiming[2];
-            d.horizontalSyncOffset = fTiming[3] - fTiming[2];
-            d.horizontalSyncPulseWidth = fTiming[4] - fTiming[3];
-            d.verticalActive = fTiming[6];
-            d.verticalBlanking = fTiming[9] - fTiming[6];
-            d.verticalSyncOffset = fTiming[7] - fTiming[6];
-            d.verticalSyncPulseWidth = fTiming[8] - fTiming[7];
-            d.horizontalSyncConfig = fTiming[11] ? 1 : 0;
-            d.verticalSyncConfig = fTiming[12] ? 1 : 0;
+            uint32_t ft[13]; timingFor(mode, ft);
+            d.pixelClock = d.minPixelClock = d.maxPixelClock = ft[1];
+            d.horizontalActive = ft[2];
+            d.horizontalBlanking = ft[5] - ft[2];
+            d.horizontalSyncOffset = ft[3] - ft[2];
+            d.horizontalSyncPulseWidth = ft[4] - ft[3];
+            d.verticalActive = ft[6];
+            d.verticalBlanking = ft[9] - ft[6];
+            d.verticalSyncOffset = ft[7] - ft[6];
+            d.verticalSyncPulseWidth = ft[8] - ft[7];
+            d.horizontalSyncConfig = ft[11] ? 1 : 0;
+            d.verticalSyncConfig = ft[12] ? 1 : 0;
             d.numLinks = 1;
             if (isScaled) {
                 d.horizontalScaled = sw;
@@ -2179,7 +2355,7 @@ public:
             }
             static unsigned logged; if (++logged <= 2)
                 XIFBLOG("getTimingInfoForDisplayMode(%d): %ux%u totals %ux%u pclk %u Hz",
-                        (int)mode, d.horizontalActive, d.verticalActive, fTiming[5], fTiming[9], fTiming[1]);
+                        (int)mode, d.horizontalActive, d.verticalActive, ft[5], ft[9], ft[1]);
             return kIOReturnSuccess;
         }
         return r;
@@ -2206,7 +2382,7 @@ public:
             }
             return r;
         }
-        return IONDRVFramebuffer::getPixelInformation(mode, depth, aperture, pi);
+        return IONDRVFramebuffer::getPixelInformation(isExtraRate(mode) ? nativeMode() : mode, depth, aperture, pi);
     }
     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
         IODisplayModeID curMode = 0;
@@ -2223,7 +2399,7 @@ public:
             curDepth = (IOIndex)fModeState.curDepth;
             isScaled = fModeState.activeIsScaled;
         }
-        if (isScaled) {
+        if (isScaled || isExtraRate(curMode)) {
             if (mode) *mode = curMode;
             if (depth) *depth = curDepth;
             return kIOReturnSuccess;
@@ -2238,9 +2414,9 @@ public:
         if (fModeLock) IOLockLock(fModeLock);
         uint32_t sw = 0, sh = 0;
         // Scaled modes and nativeMode() (depth == 0, even when curMode == 0 at boot) never switch the NDRV
-        // away from native 2560x1600 @ 90.001 Hz, avoiding redundant NDRV cscSwitchMode calls.
+        // away from the panel's native mode, avoiding redundant NDRV cscSwitchMode calls.
         const IODisplayModeID nat = nativeMode();
-        const bool isNativeReq = (depth == 0 && mode == nat);
+        const bool isNativeReq = (depth == 0 && (mode == nat || isExtraRate(mode)));
         const bool isScaledReq = !isNativeReq && lookupEnumeratedScaledDimsLocked(mode, &sw, &sh);
         if (isNativeReq || isScaledReq) {
             if (depth != 0) {
@@ -2258,12 +2434,20 @@ public:
                         (unsigned)mode, sw, sh, (unsigned)accelArmed, (unsigned)scanoutOk);
                 return kIOReturnUnsupported;
             }
-            commitModeAndSyncCursor(mode, 0, isScaledReq, sw, sh);
+            const unsigned rate = rateIndex(mode, true);
+            if (fFirstExtra && !panelChoose(rate)) {
+                if (fModeLock) IOLockUnlock(fModeLock);
+                linkFlips();
+                return kIOReturnIOError;                    // the old rate runs on and the old mode stays
+            }
+            commitModeAndSyncCursor(mode, 0, isScaledReq, sw, sh, (uint8_t)rate);
             const uint64_t packed = isScaledReq ? XifbScale::packScaledModeProperty(sw, sh, natW, natH) : 0ULL;
             setProperty("XIFBScaledMode", packed, 64);
             if (fModeLock) IOLockUnlock(fModeLock);
-            if (isNativeReq) { XIFBLOG("setDisplayMode: native mode %#x", (unsigned)mode); }
-            else XIFBLOG("setDisplayMode: scaled mode %#x (%ux%u @ 90Hz via GPU companion scanout)", (unsigned)mode, sw, sh);
+            linkFlips();
+            const uint32_t hz = hzFor(mode);
+            if (isNativeReq) { XIFBLOG("setDisplayMode: native mode %#x @ %u.%02u Hz", (unsigned)mode, hz >> 16, ((hz & 0xffff) * 100) >> 16); }
+            else XIFBLOG("setDisplayMode: scaled mode %#x (%ux%u @ %u.%02u Hz via GPU companion scanout)", (unsigned)mode, sw, sh, hz >> 16, ((hz & 0xffff) * 100) >> 16);
             return kIOReturnSuccess;
         }
         IOReturn r = IONDRVFramebuffer::setDisplayMode(mode, depth);
@@ -2281,7 +2465,7 @@ public:
             bzero(info, sizeof(*info));
             info->maxDepthIndex = 0;
             info->nominalWidth = sw; info->nominalHeight = sh;
-            info->refreshRate = fHz16 ? fHz16 : (90u << 16);
+            info->refreshRate = hzFor(mode);
             info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag;
             if (fEdidMmW && fEdidMmH) {
                 info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH;
@@ -2292,7 +2476,7 @@ public:
             bzero(info, sizeof(*info));
             info->maxDepthIndex = 0;
             info->nominalWidth = XIFB_PROBE_W; info->nominalHeight = XIFB_PROBE_H;
-            info->refreshRate = fHz16 ? fHz16 : (60 << 16);
+            info->refreshRate = fHz16;
             info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag;
             if (fEdidMmW && fEdidMmH) {
                 info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH;
@@ -2300,9 +2484,10 @@ public:
             XIFBLOG("probe: info for synthetic mode %d: %ux%u", (int)mode, XIFB_PROBE_W, XIFB_PROBE_H);
             return kIOReturnSuccess;
         }
-        IOReturn r = IONDRVFramebuffer::getInformationForDisplayMode(mode, info);
+        IOReturn r = IONDRVFramebuffer::getInformationForDisplayMode(isExtraRate(mode) ? nativeMode() : mode, info);
         if (r != kIOReturnSuccess || !info) return r;
-        if (fHz16) info->refreshRate = fHz16;
+        if (const uint32_t hz = hzFor(mode)) info->refreshRate = hz;
+        if (isExtraRate(mode)) info->flags &= ~(IOOptionBits)kDisplayModeDefaultFlag;
         if (fEdidMmW && fEdidMmH) { info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH; }
         info->flags |= kDisplayModeValidForHiResFlag;
         return r;
@@ -2328,7 +2513,7 @@ public:
                 desc->info.maxDepthIndex = 0;
                 desc->info.nominalWidth = d.horizontalScaled;
                 desc->info.nominalHeight = d.verticalScaled;
-                desc->info.refreshRate = fHz16 ? fHz16 : (90u << 16);
+                desc->info.refreshRate = hzOfRequest(d);
                 desc->info.flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeValidForHiResFlag;
                 if (fEdidMmW && fEdidMmH) {
                     desc->info.imageWidth = fEdidMmW;
@@ -2338,7 +2523,7 @@ public:
             }
             IOReturn r = IONDRVFramebuffer::validateDetailedTiming(description, descripSize);
             if (r == kIOReturnSuccess) {
-                if (fHz16) desc->info.refreshRate = fHz16;
+                if (const uint32_t hz = hzOfRequest(d)) desc->info.refreshRate = hz;
                 if (fEdidMmW && fEdidMmH) {
                     desc->info.imageWidth = fEdidMmW;
                     desc->info.imageHeight = fEdidMmH;
@@ -2386,6 +2571,8 @@ public:
 };
 
 OSDefineMetaClassAndStructors(XeGfxIntelFramebuffer, IONDRVFramebuffer)
+XeGfxIntelFramebuffer *XeGfxIntelFramebuffer::sPanel;
+#include "PanelSysctl.inc"
 
 // <backlight> The brightness parameter of the built-in panel's IODisplay. Matches the PNLF device (APP0002), so IODisplay
 // finds it under the "backlight" service; it serves only displays on XeGfxIntelFramebuffer.

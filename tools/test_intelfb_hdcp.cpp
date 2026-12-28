@@ -49,7 +49,7 @@ struct Sink {
     unsigned limit=0, ctl=0, func=0, chicken=0, traffic=0, polls=0, closes=0;
     unsigned faultCmd=0, error=0, lcFailures=0, nonce=0, bar=0, unplug=0;
     unsigned encryptionMs=1, malformed=0, badRx=0, staleWrite=0;
-    bool capable=true, stored=false, repeater=false, auth=true, lost=false, reauth=false;
+    bool capable=true, stored=false, repeater=false, auth=true, lost=false, reauth=false, noDdc=false;
     State timeout=Disabled;
     std::vector<unsigned> trace;
     uint8_t msg[534]{};
@@ -75,6 +75,7 @@ struct Sink {
     }
     bool read(unsigned off,uint8_t *b,unsigned n) {
         ++traffic;
+        if (noDdc) return false;
         if (off==0x50) {
             assert(n==1);
             uint8_t version=capable ? 4 : 2;
@@ -282,6 +283,12 @@ static void faults()
     no.capable=false;
     no.run();
     assert(no.m.state==Unsupported && no.traffic==1 && no.trace.empty());
+    Sink dead;
+    dead.noDdc=true;
+    dead.tick();
+    assert(dead.m.state==Failed && dead.m.failInfo[0]==1 && dead.m.failInfo[1]==1);
+    dead.tick();
+    assert(dead.m.failInfo[0]==2);
     Sink repeater;
     repeater.repeater=true;
     repeater.failed();

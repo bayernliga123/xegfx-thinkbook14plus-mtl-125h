@@ -50,6 +50,7 @@ static inline unsigned planeWmTransReg(unsigned stride) {
 }
 
 struct Plane {
+    static constexpr unsigned xrgb8888 = 0x84000008u, xrgb2101010 = 0x82000008u;
     static constexpr unsigned colorCtl = 0x711cc, gammaDisable = 1u << 13; // i915 PLANE_COLOR_PLANE_GAMMA_DISABLE
     static constexpr unsigned mbusDboxCtlB = 0x7103cu;                     // i915 _PIPEB_MBUS_DBOX_CTL
     // i915 skl_watermark.c pipe_mbus_dbox_ctl() for MTL Display 14.00 (unjoined MBUS, Pipe B sole pipe in Bank 1):
@@ -85,7 +86,7 @@ struct Plane {
         out[8]  = {0x71190, sizeReg};               // PLANE_SIZE_1_B
         out[9]  = {0x711a4, 0u};                    // PLANE_OFFSET_1_B
         out[10] = {colorCtl, gammaDisable};         // PLANE_COLOR_CTL_1_B bit 13 set (fb32 fix)
-        out[11] = {0x71180, 0x84000008u};           // PLANE_CTL_1_B: linear XRGB8888 enable
+        out[11] = {0x71180, xrgb8888};           // PLANE_CTL_1_B: linear XRGB8888 enable
         out[12] = {0x7119c, initialSurf};           // PLANE_SURF_1_B
     }
 

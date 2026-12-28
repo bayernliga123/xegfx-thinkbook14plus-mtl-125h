@@ -26,9 +26,23 @@ static inline bool busIdle() {
     return !((xr(m2p) | xr(m2p + 4u) | xr(p2m) | xr(p2m + 4u)) & readyError);
 }
 
+// A message nobody collected or an error bit left behind: i915 resets the bus and goes on (intel_cx0_bus_reset, and f86bed1bc931
+// for the bits before a request). Refusing it instead would fail every later bring-up in the same way. Port B's registers only.
+static inline bool busReady() {
+    if (busIdle()) return true;
+    for (unsigned lane = 0; lane < 2u; ++lane) {
+        const uint32_t request = m2p + 4u * lane, reply = p2m + 4u * lane;
+        if (xr(request) == 0xffffffffu) return false;
+        xw(request, 0x8000u);
+        if (!poll(request, readyError, 0u)) return false;
+        xw(reply, readyError);
+    }
+    return busIdle();
+}
+
 static inline bool applyP2(uint32_t state, uint32_t &polls) {
     uint32_t v = xr(buf2);
-    if (!laneMatches(v, state) || !busIdle()) return false;
+    if (!laneMatches(v, state) || !busReady()) return false;
     xw(buf2, v | update);
     for (unsigned i = 0; i <= 200u; ++i) {
         polls = i + 1u;
@@ -43,7 +57,7 @@ enum Op : uint32_t { Read = 0x98000000u, Write = 0x90000000u, Stage = 0x88000000
 static inline LaneResult message(unsigned lane, uint32_t &response, unsigned addr = 0xc70u,
                                  Op op = Read, uint8_t byte = 0u, bool restore = false, bool tx = false,
                                  uint32_t expectedPortB = 0x31f09080u) {
-    if (lane > 1u || !busIdle() || (!restore && !connected()) || !laneMatches(xr(buf2), 0u) ||
+    if (lane > 1u || !busReady() || (!restore && !connected()) || !laneMatches(xr(buf2), 0u) ||
         !idleB() || xr(0x45504u) || xr(clockB) != (tx ? 0xf0008400u : 0x30008400u) ||
         (tx && (xr(power) != expectedPower || xr(portB) != expectedPortB)))
         return BusyLane;

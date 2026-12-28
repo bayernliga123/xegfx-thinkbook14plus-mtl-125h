@@ -220,11 +220,12 @@ static bool resetBus() {
     auto waitIdle = []() {
         for (unsigned i = 0; i < 1000u && (xr(status) & active); ++i) IODelay(10);
     };
-    const uint32_t st0 = xr(status);
-    if ((st0 & waitPhase) && !(st0 & satoer) && (st0 & active)) {
-        xw(cmd, (1u << 30) | (4u << 25)); // STOP
-    }
+    // Busy without a NAK (after a NAK the controller stops by itself): end the cycle, in the wait phase and also in the middle
+    // of a read that nobody finished (status 0x8a04, seen for hours on 2026-12-27; the clear below does not end that one).
+    // Pins first, then STOP, then the clear: libgfxinit change 32730, "Rework GMBUS reset procedure".
+    if ((xr(status) & (active | satoer)) == active) xw(cmd, (1u << 30) | (4u << 25)); // STOP
     waitIdle();
+    if (xr(status) & active) { xw(cmd, (1u << 30) | (4u << 25)); waitIdle(); }
     auto pulseClear = []() {
         xw(cmd, 1u << 31); // GMBUS_SW_CLR_INT
         (void)xr(cmd);
@@ -266,7 +267,15 @@ static Result finishTransfer(Result r) {
     return r;
 }
 
+// GMBUS status of the last HDCP transfer, taken before any reset or STOP (diagnostic only).
+static uint32_t hdcpGmbus;
+static Result endHdcp(Result r) {
+    hdcpGmbus = xr(status);
+    return finishTransfer(r);
+}
+
 static bool beginHdcp(bool burst) {
+    hdcpGmbus = xr(status);
     if (!connected()) return false;
     if (xr(ctl) || xr(ctl + 16u) || xr(ctl + 32u) || (xr(status) & dirtyStatus)) {
         if (!resetBus()) return false;
@@ -343,27 +352,27 @@ static bool hdcpRead(uint8_t regOffset, uint8_t *dst, uint32_t len) {
             (uint32_t(regOffset) << 8) | (0x3au << 1) | 1u);
     unsigned ticks = 9000u;
     while (rem) {
-        if (!connected()) { finishTransfer(Absent); return false; }
+        if (!connected()) { endHdcp(Absent); return false; }
         Result r = wait(active | ready, ticks);
-        if (r != Ok) { finishTransfer(r); return false; }
+        if (r != Ok) { endHdcp(r); return false; }
         uint32_t word = xr(data);
         for (unsigned j = 0; j < 4u && rem; ++j, --rem) {
             if (len) { *dst++ = uint8_t(word >> (8u * j)); --len; }
         }
         if (burst && rem == progSize - 4u) xw(ctl, 2u);
     }
-    if (!connected()) { finishTransfer(Absent); return false; }
-    return finishTransfer(wait(waitPhase, ticks)) == Ok && connected();
+    if (!connected()) { endHdcp(Absent); return false; }
+    return endHdcp(wait(waitPhase, ticks)) == Ok && connected();
 }
 
 static bool hdcpWrite(uint8_t regOffset, const uint8_t *src, uint32_t len) {
     if (!src || !len || len > 510u || !beginHdcp(false)) return false;
     unsigned ticks = 6000u;
     for (unsigned i = 0; i <= len; i += 4u) {
-        if (!connected()) { finishTransfer(Absent); return false; }
+        if (!connected()) { endHdcp(Absent); return false; }
         if (i) {
             Result r = wait(active | ready, ticks);
-            if (r != Ok) { finishTransfer(r); return false; }
+            if (r != Ok) { endHdcp(r); return false; }
         }
         uint32_t word = 0;
         for (unsigned j = 0; j < 4u && i + j <= len; ++j)
@@ -371,8 +380,8 @@ static bool hdcpWrite(uint8_t regOffset, const uint8_t *src, uint32_t len) {
         xw(data, word);
         if (!i) xw(cmd, (1u << 30) | (1u << 25) | ((len + 1u) << 16) | (0x3au << 1));
     }
-    if (!connected()) { finishTransfer(Absent); return false; }
-    return finishTransfer(wait(waitPhase, ticks)) == Ok && connected();
+    if (!connected()) { endHdcp(Absent); return false; }
+    return endHdcp(wait(waitPhase, ticks)) == Ok && connected();
 }
 
 static Result block(uint8_t *dst, unsigned index) {
@@ -443,15 +452,30 @@ static Result readEdid(uint8_t *dst, unsigned maxBytes, unsigned &outLen) {
         dst[127] = (uint8_t)(0u - sum);
         return Ok;
     }
+    unsigned loadedBlocks = 2u;
     r = block(dst + 128u, 1u);
+    if (r == Invalid) {
+        // Read twice the same: not the cable. KVM switches change a CTA block and leave its checksum as it was, Linux takes it
+        // (drm_edid.c, edid_block_status_valid); the checksum is put right for macOS. Any other bad block is left out.
+        uint8_t first[128];
+        for (unsigned i = 0; i < 128u; ++i) first[i] = dst[128u + i];
+        r = block(dst + 128u, 1u);
+        uint8_t sum = 0u;
+        bool same = r == Invalid;
+        for (unsigned i = 0; i < 128u; ++i) { sum = (uint8_t)(sum + first[i]); same = same && first[i] == dst[128u + i]; }
+        if (same) {
+            r = Ok;
+            if (first[0] == 2u) dst[255] = (uint8_t)(dst[255] - sum);
+            else loadedBlocks = 1u;
+        }
+    }
     if (r != Ok) { outLen = 0u; return r; }
-    outLen = 256u;
-    if (extCount == 1u) return Ok;
+    outLen = loadedBlocks * 128u;
+    if (extCount == 1u && loadedBlocks == 2u) return Ok;
     unsigned targetBlocks = extCount + 1u;
     if (targetBlocks > 4u) targetBlocks = 4u;
     if (targetBlocks * 128u > maxBytes) targetBlocks = maxBytes / 128u;
-    unsigned loadedBlocks = 2u;
-    for (unsigned b = 2u; b < targetBlocks; ++b) {
+    for (unsigned b = 2u; b < targetBlocks && loadedBlocks == b; ++b) {
         Result eb = block(dst + b * 128u, b);
         if (eb != Ok) break;
         loadedBlocks = b + 1u;

@@ -1,8 +1,6 @@
 // DisplayWakeLogic.hpp -- Pure freestanding sleep/wake state-machine helpers for XeGfxIntelFB 0.9.38.
 // Covers:
-//   1. XeGfxHDMIFramebuffer 3-state IOFramebuffer power transitions (fixes r56 WindowServer
-//      _extEntry -> sleepGate 40s watchdog deadlock after DarkWake -> FullWake AND r57
-//      IOFramebuffer::setAttributeExt "framebuffer gated?" panic).
+//   1. XeGfxHDMIFramebuffer 3-state IOFramebuffer power transitions.
 //   2. Pipe A eDP panel power sequencer (PP_CONTROL), backlight PWM enable/freq recovery,
 //      and Plane 1A scanout surface selection across Display Sleep and System S0ix.
 // Zero floating-point / SSE; shared by XeGfxIntelFB.kext and host ASan+UBSan unit tests.
@@ -28,76 +26,50 @@ static constexpr uint32_t kRelocatedFallbackSurf = 0x80000000u;
 static constexpr uint32_t kGucGgttTopBase        = 0xFEE00000u;
 
 struct HdmiPowerState {
-    uint32_t ordinal = 0u;
+    uint32_t ordinal = 2u;          // Apple's drivers start fully on, so the first call with 2 posts nothing
     bool initialized = false;
     bool systemSleeping = false;
 };
 
-struct HdmiPowerPlan {
-    bool notifyWillSleep    = false; // handleEvent(kIOFBNotifyWillSleep, nullptr)
-    bool notifyWillPowerOff = false; // handleEvent(kIOFBNotifyWillPowerOff, (void *)1)
-    bool notifyDidPowerOn   = false; // handleEvent(kIOFBNotifyDidPowerOn, (void *)1)
-    bool notifyDidWake      = false; // handleEvent(kIOFBNotifyDidWake, didWakePowerOn ? (void *)1 : nullptr)
-    bool didWakePowerOn     = false; // true when entering state 2 -> calls wakeupGate(&this->0x188) + sets +0x199 bit 0x20
+struct HdmiPowerPlan {              // events in the order they are posted; the power change sits before DidPowerOff / DidWake
+    bool notifyWillPowerOff = false;
+    bool notifyWillPowerOn  = false;
     bool callPowerChange    = false;
+    bool notifyDidPowerOff  = false;
+    bool notifyDidWake      = false; // handleEvent(kIOFBNotifyDidWake, (void *)1): opens the server gate, delivers 4(1) then 4(0)
+    bool notifyDidPowerOn   = false;
     bool powerOn            = false;
     bool systemSleep        = false;
 };
 
-// Plan Apple IOFramebuffer 3-state transitions (0=OFF, 1=DOZE/CLAMPED, 2=ON) invoked from
-// IOFramebuffer::systemWork() via setAttribute('pwrs' -> 'powr', ordinal) on controller->fWorkLoop.
-// Crucially (verified against Tahoe 25G342 IOGraphicsFamily disasm):
-//   - Entering state 2 ALWAYS emits handleEvent(kIOFBNotifyDidWake /* 4 */, (void *)1), which sets
-//     bit 0x20 at +0x199, calls wakeupGate(&this->0x188), restores FB, and updates VBL so _extEntry()
-//     never deadlocks, followed by handleEvent(kIOFBNotifyDidPowerOn /* 8 */, (void *)1).
-//   - DarkWake clamp (0 -> 1) emits handleEvent(kIOFBNotifyDidWake, nullptr) without touching HDMI MMIO
-//     or releasing the power-off gate prematurely, and keeps systemSleeping=true so the subsequent
-//     FullWake (1 -> 2) passes systemSleep=true to exit HdmiManager LinkState::Sleeping AND releases sleepGate.
-//   - Subclass setAttribute(kIOPowerAttribute, value) MUST return kIOReturnSuccess directly and NEVER
-//     call IOFramebuffer::setAttribute(kIOPowerAttribute, value), which tail-calls setAttributeExt() and
-//     panics ("framebuffer gated?") when controller->fWorkLoop is held without gIOFBGlobalWorkLoop.
+// Plan the 3-state power transitions (0=OFF, 1=DOZE/CLAMPED, 2=ON) that IOFramebuffer::systemWork() hands to
+// setAttribute(kIOPowerAttribute). The events are exactly those of Apple's IONDRVFramebuffer::ndrvSetPowerState
+// (IOGraphics-600), because IOAcceleratorFamily2 keeps one nesting count over all framebuffers:
+//   - IOFramebuffer itself posts WillSleep(0) and WillSleep(1) to every framebuffer before each system sleep, also before
+//     the sleep that ends a DarkWake. The driver answers each with one DidWake(1) when it leaves state 0, DarkWake included.
+//   - Up to 0.9.50 a DarkWake got only DidWake(0). The count never returned to 0, displayModeDidChange never came and every
+//     later frame was refused: a black desktop with a live cursor (2026-12-24). The gate stayed shut too (the r56 hang).
+// The HDMI link itself stays asleep in a DarkWake: systemSleeping holds until state 2, which passes systemSleep=true.
+// setAttribute(kIOPowerAttribute) MUST NOT call IOFramebuffer::setAttribute: setAttributeExt() panics ("framebuffer gated?").
 static inline HdmiPowerPlan planHdmiPowerChange(HdmiPowerState &st, uint32_t rawOrdinal)
 {
     HdmiPowerPlan p = {};
     const uint32_t target = (rawOrdinal >= 2u) ? 2u : rawOrdinal;
     const uint32_t prev = st.ordinal;
-    const bool wasInit = st.initialized;
+    const bool first = !st.initialized;
 
-    if (wasInit && target == prev)
+    if (!first && target == prev)
         return p;
 
-    if (target == 0u) {
-        p.notifyWillSleep = true;
-        p.notifyWillPowerOff = (!wasInit || prev >= 2u);
-        p.callPowerChange = true;
-        p.powerOn = false;
-        p.systemSleep = true;
-        st.systemSleeping = true;
-    } else if (target == 1u) {
-        if (wasInit && prev == 0u) {
-            // Sleep -> DarkWake clamped: deliver DidWake(nullptr), keep HDMI asleep until FullWake (state 2).
-            p.notifyDidWake = true;
-            p.didWakePowerOn = false;
-        } else if (!wasInit || prev >= 2u) {
-            // Active -> Display Off / Power Clamped.
-            p.notifyWillPowerOff = true;
-            p.callPowerChange = true;
-            p.powerOn = false;
-            p.systemSleep = false;
-        }
-    } else {
-        // target == 2u (Full Power On): ALWAYS emit DidWake((void *)1) to call wakeupGate(&this->0x188)
-        // and set +0x199 bit 0x20, then DidPowerOn((void *)1).
-        const bool exitingSleep = st.systemSleeping || (!wasInit);
-        p.callPowerChange = true;
-        p.powerOn = true;
-        p.systemSleep = exitingSleep;
-        p.notifyDidWake = true;
-        p.didWakePowerOn = true;
-        p.notifyDidPowerOn = true;
-        st.systemSleeping = false;
-    }
+    p.notifyWillPowerOff = p.notifyDidPowerOff = (prev == 2u && target != 2u);
+    p.notifyWillPowerOn  = p.notifyDidPowerOn  = (prev != 2u && target == 2u);
+    p.notifyDidWake      = (prev == 0u);
+    p.callPowerChange    = !(prev == 0u && target == 1u);
+    p.powerOn            = (target == 2u);
+    p.systemSleep        = p.callPowerChange && (target == 0u || (target == 2u && (st.systemSleeping || first)));
 
+    if (target != 1u)
+        st.systemSleeping = (target == 0u);
     st.ordinal = target;
     st.initialized = true;
     return p;
