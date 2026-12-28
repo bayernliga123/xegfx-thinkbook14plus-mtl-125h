@@ -594,6 +594,12 @@ static inline int nvmtl_should_skip_self_foreign_sample(
     return ((uint32_t)(self_write_tag & 0xffffffffull) == cur_seed) ? 1 : 0;
 }
 
+/* Explicit MTLTextureUsageShaderWrite or MTLTextureUsageShaderAtomic. */
+static inline int nvmtl_usage_shader_writes(uint64_t raw_usage)
+{
+    return (raw_usage & (2ull | 0x20ull)) != 0;
+}
+
 /* Decide whether newTextureWithDescriptor: should emit the "shader writes will be LOST" warning (r54):
  * - Excludes MSAA textures (MTLTextureType2DMultisample=4, 2DMultisampleArray=8), already diagnosed
  *   separately (Intel ANV has shaderStorageImageMultisample=false, matching Apple's non-storage MSAA).
@@ -601,7 +607,7 @@ static inline int nvmtl_should_skip_self_foreign_sample(
 static inline int nvmtl_should_warn_shader_write_lost(
     uint64_t raw_usage, int has_stex, uint32_t mtl_tex_type, int is_srgb_fmt)
 {
-    if ((raw_usage & 2ull) == 0ull || has_stex) return 0;
+    if (!nvmtl_usage_shader_writes(raw_usage) || has_stex) return 0;
     if (mtl_tex_type == 4u || mtl_tex_type == 8u) return 0;
     if (is_srgb_fmt) return 0;
     return 1;
@@ -752,7 +758,7 @@ static inline uint64_t nvmtl_resolved_texture_usage(uint64_t raw_usage, int has_
 
 static inline int nvmtl_usage_wants_storage(uint64_t raw_usage)
 {
-    return raw_usage == 0ull || (raw_usage & 2ull) != 0ull;
+    return raw_usage == 0ull || nvmtl_usage_shader_writes(raw_usage);
 }
 
 static inline int nvmtl_usage_wants_rt(uint64_t raw_usage)
@@ -761,11 +767,11 @@ static inline int nvmtl_usage_wants_rt(uint64_t raw_usage)
 }
 
 /* Storage-binding permission on a texture or cached IOSurface wrapper:
- * - Unknown (0) and explicit ShaderWrite (2) permit compute writes.
+ * - Unknown (0) and explicit ShaderWrite (2) or ShaderAtomic (32) permit compute writes.
  * - Explicit format/mip/slice views (has_own_view) require direct storage backing (has_stex). */
 static inline int nvmtl_storage_wrapper_allows_write(uint64_t wrapper_raw_usage, int has_own_view, int has_stex)
 {
-    if (wrapper_raw_usage != 0ull && (wrapper_raw_usage & 2ull) == 0ull) return 0;
+    if (!nvmtl_usage_wants_storage(wrapper_raw_usage)) return 0;
     if (has_own_view && !has_stex) return 0;
     return 1;
 }
@@ -940,7 +946,7 @@ static inline int nvmtl_resolve_xdg_runtime_dir(
 }
 
 /* Determine whether a compute-bound IOSurface texture slot should be marked dirty
- * upon dispatch. Never poisons read-only textures (usage without ShaderWrite, or
+ * upon dispatch. Never poisons read-only textures (usage disallows storage, or
  * reflection proving the slot is not a storage/write binding); fails safe to dirty
  * when shader reflection is absent and the texture carries storage capability. */
 static inline int nvmtl_compute_slot_should_dirty(
@@ -1967,80 +1973,6 @@ static inline int nvmtl_ws_is_capture_surface(
     if (!is_scanout) return 1;
     if (is_fbo || is_drawable) return 0;
     return (use_count > 2) ? 1 : 0;
-}
-
-/* Bounding-box union of multi-scissor rects for dirty-rect tracking (r55):
- * avoids falling back to dr_state=2 (full screen CLWB) when SkyLight sets n>1 scissors.
- * Returns 1 if a valid non-empty union rect was computed, 0 if empty/overflow (caller treats unknown). */
-static inline int nvmtl_union_scissor_rects(
-    const uint32_t *xs, const uint32_t *ys, const uint32_t *ws, const uint32_t *hs,
-    uint32_t count, int32_t *outX, int32_t *outY, uint32_t *outW, uint32_t *outH)
-{
-    if (!xs || !ys || !ws || !hs || count == 0u) return 0;
-    int valid = 0;
-    uint64_t ux0 = UINT64_MAX, uy0 = UINT64_MAX, ux1 = 0u, uy1 = 0u;
-    for (uint32_t i = 0u; i < count; i++) {
-        if (ws[i] == 0u || hs[i] == 0u) continue;
-        const uint64_t rx0 = xs[i];
-        const uint64_t ry0 = ys[i];
-        const uint64_t rx1 = rx0 + (uint64_t)ws[i];
-        const uint64_t ry1 = ry0 + (uint64_t)hs[i];
-        if (!valid) {
-            ux0 = rx0; uy0 = ry0; ux1 = rx1; uy1 = ry1;
-            valid = 1;
-        } else {
-            if (rx0 < ux0) ux0 = rx0;
-            if (ry0 < uy0) uy0 = ry0;
-            if (rx1 > ux1) ux1 = rx1;
-            if (ry1 > uy1) uy1 = ry1;
-        }
-    }
-    if (!valid || ux1 <= ux0 || uy1 <= uy0) return 0;
-    if (ux0 > (uint64_t)INT32_MAX || uy0 > (uint64_t)INT32_MAX) return 0;
-    if ((ux1 - ux0) > (uint64_t)UINT32_MAX || (uy1 - uy0) > (uint64_t)UINT32_MAX) return 0;
-    if (outX) *outX = (int32_t)ux0;
-    if (outY) *outY = (int32_t)uy0;
-    if (outW) *outW = (uint32_t)(ux1 - ux0);
-    if (outH) *outH = (uint32_t)(uy1 - uy0);
-    return 1;
-}
-
-/* Bounding-box union of multi-viewports for dirty-rect tracking (r55).
- * Returns 1 if all viewports are finite and non-empty union exists, 0 otherwise. */
-static inline int nvmtl_union_viewports(
-    const float *xs, const float *ys, const float *ws, const float *hs,
-    uint32_t count, float *outX, float *outY, float *outW, float *outH)
-{
-    if (!xs || !ys || !ws || !hs || count == 0u) return 0;
-    int valid = 0;
-    double ux0 = 0.0, uy0 = 0.0, ux1 = 0.0, uy1 = 0.0;
-    for (uint32_t i = 0u; i < count; i++) {
-        const double x = (double)xs[i], y = (double)ys[i];
-        const double w = (double)ws[i], h = (double)hs[i];
-        /* Reject NaN/Inf via self-comparison + finite range check without pulling math.h */
-        if (!(x == x && y == y && w == w && h == h)) return 0;
-        if (x < -1e9 || x > 1e9 || y < -1e9 || y > 1e9 || w < -1e9 || w > 1e9 || h < -1e9 || h > 1e9) return 0;
-        const double rx0 = w >= 0.0 ? x : (x + w);
-        const double rx1 = w >= 0.0 ? (x + w) : x;
-        const double ry0 = h >= 0.0 ? y : (y + h);
-        const double ry1 = h >= 0.0 ? (y + h) : y;
-        if (rx1 <= rx0 || ry1 <= ry0) continue;
-        if (!valid) {
-            ux0 = rx0; uy0 = ry0; ux1 = rx1; uy1 = ry1;
-            valid = 1;
-        } else {
-            if (rx0 < ux0) ux0 = rx0;
-            if (ry0 < uy0) uy0 = ry0;
-            if (rx1 > ux1) ux1 = rx1;
-            if (ry1 > uy1) uy1 = ry1;
-        }
-    }
-    if (!valid || ux1 <= ux0 || uy1 <= uy0) return 0;
-    if (outX) *outX = (float)ux0;
-    if (outY) *outY = (float)uy0;
-    if (outW) *outW = (float)(ux1 - ux0);
-    if (outH) *outH = (float)(uy1 - uy0);
-    return 1;
 }
 
 /* Exact Vulkan loadOp invariant for render-pass color attachment full-dirty marking (r55):

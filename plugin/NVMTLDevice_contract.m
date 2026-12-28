@@ -10,16 +10,17 @@
 @implementation NVMTLDevice (Contract)
 - (NSUInteger)doubleFPConfig { return 0; }
 - (NSUInteger)featureProfile { return 10002; }
-- (NSUInteger)getTimestampFrequency { return 1000000000ULL; }
+- (NSUInteger)getTimestampFrequency { return 12000000; }   // the unit of nvmtl_metal_timestamp
 - (NSUInteger)halfFPConfig { return nvmtl_vk_has_float16() ? 0x3fu : 0u; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)metalAssertionsEnabled { return NO; }
-- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)a0 { return 256; }
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)a0 { return [self minimumLinearTextureAlignmentForPixelFormat:a0]; }
 static void nvbt(const char *tag, int *count, int max);
 - (id)newBufferWithBytesNoCopy:(void *)a0 length:(NSUInteger)a1 options:(NSUInteger)a2 deallocator:(id)a3
 {
     const MTLStorageMode sm = (MTLStorageMode)((a2 >> MTLResourceStorageModeShift) & 0xF);
     if (!a1) { nvlog("newBufferWithBytesNoCopy: zero length -> nil (the deallocator is not called)"); return nil; }
+    if (a1 > nvmtl_vk_max_buffer_size()) return nil;
     if (sm == MTLStorageModePrivate || sm == MTLStorageModeMemoryless) {
         nvlog("newBufferWithBytesNoCopy: storage mode %d -> nil (a real driver ABORTS: storageModePrivate incompatible with ...WithBytes variant of newBuffer)", (int)sm);
         return nil; }
@@ -81,6 +82,7 @@ static void nvbt(const char *tag, int *count, int max);
         }
     }
     if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
+        b->_hostDealloc = nil; // Ownership stays with the caller on failure.
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
@@ -92,7 +94,16 @@ static void nvbt(const char *tag, int *count, int max);
     return b;
 }
 - (id)newBufferWithDescriptor:(id)a0 { nvlog("newBufferWithDescriptor: -> nil (not built yet)"); return nil; }
-- (id)newBufferWithIOSurface:(IOSurfaceRef)a0 { nvlog("newBufferWithIOSurface: -> nil (not built yet)"); return nil; }
+- (id)newBufferWithIOSurface:(IOSurfaceRef)a0 {
+    if (!a0) return nil;
+    size_t length = IOSurfaceGetAllocSize(a0);
+    void *base = IOSurfaceGetBaseAddress(a0);
+    if (!base || !length || length > self.maxBufferLength) return nil;
+    // Import the surface pages or use the no-copy path's synchronized staging buffer.
+    NVMTLBuffer *b = [self newBufferWithBytesNoCopy:base length:length options:MTLResourceStorageModeShared deallocator:nil];
+    if (b) b->_bufferSurface = (__bridge id)a0;
+    return b;
+}
 - (id)newIndirectCommandBufferWithDescriptor:(id)a0 maxCount:(NSUInteger)a1 options:(NSUInteger)a2 { nvlog("newIndirectCommandBufferWithDescriptor:maxCount:options: -> nil (not built yet)"); return nil; }
 - (id)newIndirectComputeCommandEncoderWithBuffer:(id)a0 { nvlog("newIndirectComputeCommandEncoderWithBuffer: -> nil (not built yet)"); return nil; }
 - (id)newIndirectRenderCommandEncoderWithBuffer:(id)a0 { nvlog("newIndirectRenderCommandEncoderWithBuffer: -> nil (not built yet)"); return nil; }
@@ -103,7 +114,9 @@ static void nvbt(const char *tag, int *count, int max);
 - (NSUInteger)resourcePatchingTypeForResourceType:(NSUInteger)a0 { return 0; }
 - (void)setMetalAssertionsEnabled:(BOOL)a0 { nvlog("setMetalAssertionsEnabled: (ignored)"); }
 - (NSUInteger)singleFPConfig { return 0x3fu; }
-- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return MTLSizeMake(32, 32, 1); }
-- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 sparsePageSize:(NSInteger)a3 { return MTLSizeMake(32, 32, 1); }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return MTLSizeMake(0, 0, 0); }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 sparsePageSize:(NSInteger)a3 { return MTLSizeMake(0, 0, 0); }
+- (NSUInteger)sparseTileSizeInBytes { return 0; }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)size { return 0; }
 - (MTLSize)tileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return MTLSizeMake(32, 32, 1); }
 @end

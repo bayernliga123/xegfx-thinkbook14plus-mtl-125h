@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "nvmtl_fscache.h"
 
 /* The one writer of the plugin log (NVMTLDevice.m). nvmtl_logf appends one formatted record; nvmtl_log_begin/end bracket a
@@ -22,7 +23,7 @@ void nvmtl_log_end(FILE *f);
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int mtype1; /* memory type + 1 when known (imported) */ uint64_t gpu_addr; } nvk_buffer;
 #include "nvmtl_sample_positions.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; void *ipool; size_t ipoff; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint32_t a8;  uint64_t up_token; } nvk_image;
+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; void *ipool; size_t ipoff; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint32_t a8;  uint64_t up_token;  uint32_t stale; } nvk_image;   // stale: 1 the memory was another image's before and still holds its bytes, 2 zeros are owed before the next submission
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -32,7 +33,12 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
 #define NVMTL_LOAD_DEPTH 2u
 #define NVMTL_LOAD_STENCIL 4u
 #define NVMTL_LOAD_ALL 0x3ffu
-typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
+/* Textures a shader writes at a level it computes: `count` textures from slot `tex` on, their views (one per level) at
+ * binding 480 from element `first` on. The first entry with count 0 ends the list. */
+#define NVK_LEVEL_VIEWS 16
+#define NVK_LEVEL_RUNS 8
+typedef struct { uint8_t tex, first, count; } nvk_level_run;
+typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2], stex_array[2]; nvk_level_run levels[2][NVK_LEVEL_RUNS];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
     uint32_t vin_mask;
@@ -46,15 +52,19 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t render_readonly[2];
     uint32_t compute_readonly_slots; /* direct compute slots marked NonWritable before address lowering */
     uint32_t storage16_bias;
-    uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
+    uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn;
+    uint32_t ag_by2[2], ag_by4[2];   /* per set: buffers that need another module when bound off a 2-byte, a 4-byte boundary */
+    const void *ag_owner;      /* the NVMTLComputePipelineState this is part of, not retained */
+    void *ag_safe[3];          /* compute pipelines made on demand: [0] type alignment, [1] any address, [2] any multiple of 2 */
     uint64_t shape_identity;
     uint32_t lin;
-    uint64_t tbm[2][4]; uint32_t tbany;
+    uint64_t tbm[2][7]; uint32_t tbany;
     uint32_t fetch_mask;   /* colour attachments the fragment shader reads ([[color(n)]], set 3 binding 192+n) */
     uint32_t fetch_zero;   /* framebuffer fetch is off but the fragment shader reads [[color(n)]]: set 3 holds the dummy image */
-    uint32_t stencil_emu;  /* the fragment shader's stencil export was lowered to a per-bit discard (push constant 160) */
     uint32_t skip_draws;   /* NVMTL_SKIP_FS names this fragment shader: its draws are not recorded (hang bisection) */
     uint8_t  has_heap;     /* 1 iff this pipeline layout includes set 2 (g_heapLayout) */
+    uint8_t  table_mode[2]; /* stage address-table contents, also part of descriptor reuse */
+    uint8_t  simd;         /* compute: the module uses SIMD-group operations, so it must run 32 wide */
     uint8_t  shared_layout;/* 1 iff layout is owned by global deduplicated layout cache */
     uint8_t  shared_rp;    /* 1 iff rp / rpv / rpx are owned by global deduplicated render pass cache */
     uint8_t  has_pso_key;  /* 1 iff pso_key[32] is populated for compute TG variant binary cache */
@@ -80,6 +90,7 @@ nvmtl_fsc_t *nvmtl_fsc_global(void);
 nvmtl_fsc_t *nvmtl_fsc_global_if_init(void);
 int nvmtl_vk_bindless_available(void);
 int nvmtl_vk_has_barycentric(void);
+int nvmtl_vk_has_raster_order(void);
 void nvmtl_fsc_version_key(uint8_t out[32]);
 int nvmtl_fsc_runtime_flush(void);
 int nvmtl_fsc_runtime_stats(nvmtl_fsc_stats_t *out);
@@ -120,21 +131,24 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  unsigned surface_flush;
                  nvk_setref *sets; unsigned nsets, capsets;
                  void *address_pages; unsigned address_count;
+                 nvk_buffer *fill_page; size_t fill_offset;
                  unsigned nobind, skipped;
-                 void *dcache[32]; void *dcachepool; unsigned ndcache;
+                 unsigned offset_refused;   /* a dispatch was dropped: no module could be made for its buffer offsets */
                  unsigned in_rp, occlusion_reset; uint32_t wseq;
                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
                  unsigned fetch_draw, topo;   /* the bound pipeline reads [[color(n)]] in this pass; last MTLPrimitiveType set */
                  unsigned self_tex;   /* a texture bound in the open pass is also its colour attachment */
                  uint64_t self_tex_slots[2]; /* fragment texture slots (0..127) directly sampling a live colour attachment */
+                 struct nvmtl_parked_textures *parked_tex[2];
+                 uint8_t parked_tex_active[2];
                  // <wtl>
                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */
                  void *fetch_last_set; uint32_t fetch_last_mask; void *fetch_last_view[NVMTL_NCOL];
                  // </wtl>
-                 /* stencil export emulation (nvmtl_semu_draw): the bound pipeline's layout when it exports stencil, and the
-                    stencil reference / write masks / depth write last set, which each per-bit pass changes and restores */
-                 void *semu_layout; uint32_t st_ref[2], st_wmask[2]; int depth_write;
+                 uint32_t st_ref[2];   /* the stencil references last set */
+                 /* the compute encoder's stage-in region (origin, size), pushed with every dispatch */
+                 uint32_t si_region[6]; int si_set;
                  int skip_group;   /* inside a debug group NVMTL_SKIP_GROUP names: draws are not recorded (hang bisection) */
                  unsigned direct_sass;   /* recorded a dispatch of compiled machine code: never reuse this pool */
                  void *occlusion_pages; uint32_t occlusion_count;
@@ -148,6 +162,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint32_t dyn_out[2];   /* address-table dynamic offset of the set the last snapshot returned, per stage */
                  void *tab_out[2];      /* the table page buffer that set's descriptor names */
                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
+                 void *pushed_layout; nvmtl_sample_position pushed_positions[NVMTL_MAX_SAMPLE_POSITIONS];   // what the fragment stage holds
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[2];
                  /* <barrierregion> what the open pass drew since its colour target was last copied into the self-read snapshot:
@@ -163,10 +178,9 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint8_t prio_tier;
                  uint16_t compute_encoders;
                  void *pooled_table;
-                 void *local_dpool;
+                 void *local_dpool;   /* nvmtl_dpool, as the elements of extra_dpools */
                  uint32_t local_dpool_nsets;
                  uint32_t nsets_global;
-                 uint8_t local_dpool_used;
                  void **extra_dpools;
                  uint32_t nextra_dpools, capextra_dpools, cur_extra_nsets;
                  void *compute_pipeline;
@@ -184,6 +198,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint8_t blend_color_set, line_width_set, poly_set, poly_line, provoking_set, provoking_last, depth_clip_set, depth_clip_val, depth_bias_set;
                  float blend_rgba[4], line_width_px, db_const, db_slope, db_clamp;
                  uint8_t track_dirty, pass_fetch, pass_input_att;
+                 uint32_t pass_resolved;   /* colour attachments the render pass begun last resolves at its end */
                } nvk_cmdbuf;
 int  nvmtl_vk_ring_chunk_pop(size_t size, nvk_buffer *out);
 int  nvmtl_vk_ring_chunk_push(nvk_buffer *b);
@@ -199,6 +214,7 @@ int nvmtl_vk_cmd_copy_image_rects(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst,
 int nvmtl_region_on(void);
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);
+int nvmtl_vk_sample_payload_available(void);
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);
 int  nvmtl_vk_cmd_abandon(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
@@ -262,7 +278,7 @@ static inline int nvmtl_ssbo_offset_ok(size_t off, size_t ssbo_align, uint32_t b
 {
     if (ssbo_align == 0) return 0;
     if ((off & (ssbo_align - 1u)) == 0) return 1;
-    return binding < 32u && (storage16_bias & (1u << binding)) != 0 && (off & 1u) == 0;
+    return binding < 32u && (storage16_bias & (1u << binding)) != 0;
 }
 static inline size_t nvmtl_ssbo_bind_offset(size_t off, size_t ssbo_align)
 {
@@ -486,9 +502,9 @@ static inline void nvmtl_host_copy_bindings_seal(const nvmtl_host_copy_bindings 
     if (!out || !encoders || encoders != compute_encoders || untracked || direct_sass) return;
     if (src && src->count) *out = *src;
 }
-int  nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4]);
-int  nvmtl_vk_cmd_begin_render_ex(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load);
-int  nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const float clear[4], uint32_t load, nvk_image *resolve);
+int  nvmtl_vk_cmd_begin_render(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const double clear[4]);
+int  nvmtl_vk_cmd_begin_render_ex(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const double clear[4], uint32_t load);
+int  nvmtl_vk_cmd_begin_render_ms(nvk_cmdbuf *c, nvk_image *img, nvk_pipeline *p, const double clear[4], uint32_t load, nvk_image *resolve);
 uint64_t nvmtl_vk_working_set(void);
 uint64_t nvmtl_vk_host_ram_bytes(void);
 uint64_t nvmtl_vk_uma_working_set_for(uint64_t host_ram, uint64_t card_bytes);
@@ -505,7 +521,7 @@ int  nvmtl_vk_depth_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t a
 int  nvmtl_vk_pipeline_create_vin_ms(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend, const void *vin, uint32_t samples, void *out);
 void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h, float zn, float zf);
 void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t instances, uint32_t baseInstance);
-int  nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4]);
+int  nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const double clear[4]);
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h);
 void nvmtl_vk_cmd_set_cull(nvk_cmdbuf *c, int mode);
 int  nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType);
@@ -515,9 +531,12 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
 #define NVMTL_NQUERY_WORDS ((NVMTL_NQUERY + 63) / 64)
 #define NVMTL_NQUERY_NOANS 32
 int nvmtl_vk_cmd_sum_occlusion(nvk_cmdbuf *c, nvk_buffer *src, size_t first, uint32_t count, nvk_buffer *dst, size_t offset);
+int nvmtl_vk_cmd_copy_rows(nvk_cmdbuf *c, nvk_buffer *src, size_t so, size_t sr,
+                           nvk_buffer *dst, size_t off, size_t dr, size_t span, size_t rows);
 int nvmtl_vk_cmd_y422_convert(nvk_cmdbuf *c, nvk_buffer *src, size_t src_off, size_t pitch, nvk_buffer *dst, uint32_t w, uint32_t h, uint32_t mtl_format);
 int nvmtl_vk_cmd_alloc_occlusion(nvk_cmdbuf *c, uint32_t *query);
 void nvmtl_vk_cmd_retire_occlusion(nvk_cmdbuf *c);
+int  nvmtl_vk_ts_available(void);
 void *nvmtl_vk_ts_pool_create(uint32_t count);
 void nvmtl_vk_ts_pool_destroy(void *pool);
 int  nvmtl_vk_cmd_ts_write(nvk_cmdbuf *c, void *pool, uint32_t idx, int barrier);
@@ -531,6 +550,7 @@ int  nvmtl_vk_have_polygon_mode(void);
 int  nvmtl_vk_cmd_set_depth_clip(nvk_cmdbuf *c, int clip);
 int  nvmtl_vk_cmd_set_polygon_mode(nvk_cmdbuf *c, int line);
 int  nvmtl_vk_have_provoking_last(void);
+uint32_t nvmtl_vk_storage_formatless_caps(void);
 void nvmtl_vk_cmd_set_provoking_last(nvk_cmdbuf *c, int last);
 void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4]);
 void nvmtl_vk_cmd_set_stencil_ref(nvk_cmdbuf *c, uint32_t front, uint32_t back);
@@ -547,12 +567,24 @@ void nvmtl_vk_sampler_destroy(nvk_sampler *s);
 int  nvmtl_vk_bind_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
 int  nvmtl_vk_bind_parked_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
 void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep);
+int nvmtl_vk_cmd_carry(nvk_cmdbuf *d, const nvk_cmdbuf *s);
+int  nvmtl_vk_bind_parked_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *sample, void *faces, void *storage, void *levels, int texel);   /* levels: nvmtl_level_token() */
+void nvmtl_vk_parked_textures_keep(nvk_cmdbuf *c, uint32_t set, const uint64_t keep[2]);
+/* Mesh and object stages run on the vertex set: take what the app bound there, clear it for a stage, put it back. */
+void *nvmtl_vk_vertex_take(nvk_cmdbuf *c);
+void nvmtl_vk_vertex_clear(nvk_cmdbuf *c);
+void nvmtl_vk_vertex_put(nvk_cmdbuf *c, void *keep);
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p);
+void nvmtl_vk_encoder_begin(nvk_cmdbuf *c);
 int  nvmtl_vk_compute_pipeline_create(const void *cs, size_t n, nvk_pipeline *out);
+/* 0, or 1 or 2: a buffer is bound where this pipeline cannot read it, and one made for offsets of any multiple of so many bytes is needed. */
+uint32_t nvmtl_vk_any_offset_unit(const nvk_cmdbuf *c, const nvk_pipeline *p);
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz);
 void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_t threads[3], const uint32_t tg[3]);
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tg[3]);
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c);
+int  nvmtl_vk_can_drop_resolves(void);              /* a render pass may name its resolves although it may not be the encoder's last one */
+void nvmtl_vk_cmd_leave_render(nvk_cmdbuf *c);      /* ends the render pass without its colour resolves: the encoder goes on */
 void nvmtl_vk_cmd_surface_flush(nvk_cmdbuf *c);
 int  nvmtl_vk_submit_wait_at(nvk_cmdbuf *c, const char *who);
 typedef struct nvmtl_inflight nvmtl_inflight;
@@ -575,6 +607,7 @@ int  nvmtl_vk_submit_begin_batch(nvk_cmdbuf **cs, nvmtl_inflight **fs, uint32_t 
 #define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
 int  nvmtl_vk_submit_poll_signaled(const nvmtl_inflight *f);
+int  nvmtl_vk_submit_seen(const nvmtl_inflight *f);   // 1: a wait has already seen it signalled (no kernel call)
 int  nvmtl_vk_submit_wait_any(const nvmtl_inflight *const *fs, uint32_t count, uint64_t timeout_ns);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
@@ -586,6 +619,7 @@ extern void (*nvmtl_pre_submit_hook)(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
 int  nvmtl_vk_surface_host_on(void);
 int  nvmtl_vk_surface_host_import(void *base, size_t alloc, nvk_buffer *out);
+void nvmtl_vk_surface_release_late(CFTypeRef surf);   /* instead of CFRelease, after its import was destroyed */
 int  nvmtl_vk_image_xfer_host(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t off, size_t row_bytes, int to_image);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
 int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes);
@@ -594,7 +628,7 @@ int  nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips,
 int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, nvk_image *out);
 int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
 int  nvmtl_vk_format_is_storage(uint32_t vkfmt);
-int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
+int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, void *levels);
 uint32_t nvmtl_vk_bindless_put(void *view);
 uint32_t nvmtl_vk_bindless_sampler_slot(void *vksampler);
 void     nvmtl_vk_bindless_drop(uint32_t slot);
@@ -609,26 +643,37 @@ _Static_assert(NVMTL_NVIN <= 32, "nvk_pipeline.vin_stride and every vin mask hol
 typedef struct { uint32_t nattr; struct { uint32_t location, buffer, mtlfmt, offset; } attr[NVMTL_NVIN];
                  struct { uint32_t stride, step, rate; } layout[NVMTL_NVIN]; } nvk_vertex_input;
 #define NVMTL_TESS_DESC_DEFINED
-typedef struct { uint32_t patch_type, n, partition, winding, stepfn, scale_en, cpidx; float maxf; int32_t inst_loc; } nvk_tess_desc;
+typedef struct { uint32_t patch_type, n, partition, winding, stepfn, scale_en, cpidx; float maxf; int32_t inst_loc, base_loc; } nvk_tess_desc;
 int nvmtl_vk_pipeline_create_tess(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend,
                                   const void *vin, uint32_t samples, const nvk_tess_desc *td, void *out);
+const char *nvmtl_vk_tess_why(void);   // why this thread's last tessellation pipeline was refused, "" when it was not
 int nvmtl_spirv_tess_info(const void *spv, size_t bytes, uint32_t *patchType, uint32_t *cps);
-typedef struct { uint32_t ncol, cfmt[NVMTL_NCOL]; nvk_blend_state blend[NVMTL_NCOL]; uint32_t dfmt, discard, a2c, a2one; } nvk_rt;
+typedef struct { uint32_t ncol, cfmt[NVMTL_NCOL]; nvk_blend_state blend[NVMTL_NCOL]; uint32_t dfmt, discard, a2c, a2one, multi_viewport, any_unit; } nvk_rt;   /* any_unit: see nvmtl_vk_any_offset_unit */
+#define NVMTL_MAX_VIEWPORTS 16u
+typedef struct { float x, y, w, h, zn, zf; } nvk_viewport;
+int  nvmtl_vk_multi_viewport(void);
+uint32_t nvmtl_vk_max_viewports(void);
+void nvmtl_vk_cmd_set_viewports_and_scissors(nvk_cmdbuf *c, const nvk_viewport *vps, uint32_t vp_count,
+                                             const nvk_rect *scs, uint32_t sc_count);
 typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t colw[NVMTL_NCOL], colh[NVMTL_NCOL];
     nvk_image *res[NVMTL_NCOL]; void *resview[NVMTL_NCOL]; uint32_t resw[NVMTL_NCOL], resh[NVMTL_NCOL];
-    float clear[NVMTL_NCOL][4]; nvk_image *ds; void *dsview; float clear_depth; uint32_t clear_stencil, load, w, h;
+    double clear[NVMTL_NCOL][4]; nvk_image *ds; void *dsview; float clear_depth; uint32_t clear_stencil, load, w, h;
     uint32_t layers; nvk_image *dres; void *dresview; uint32_t dresmode, sresmode;
     nvmtl_sample_pattern sample_pattern; uint32_t depth_store_options, stencil_store_options;
     uint32_t ds_level, ds_layer;
+    uint32_t stencil_depth_filter, dres_level, dres_layer;
     uint32_t colfmt[NVMTL_NCOL], resfmt[NVMTL_NCOL];
     uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];
     uint32_t load_dontcare, store_discard, force_general;
-    uint8_t track_dirty; } nvk_pass;
+    uint8_t track_dirty, keep_dirty, ds_read; /* keep_dirty: this begin continues a pass, its dirty rects stay; ds_read: multisampled depth/stencil that shaders may read without another call naming it */ } nvk_pass;
 typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples; } nvk_rtsig;
 int  nvmtl_vk_pipeline_create_rt(const void *vs, size_t vn, const void *fs, size_t fn, const nvk_rt *rt, const void *vin, uint32_t samples,
                                  const nvk_tess_desc *td, void *out);
 int  nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
+uint32_t nvmtl_vk_pass_samples(const nvk_pass *ps);
+int  nvmtl_vk_pass_misfit(const nvk_pass *ps, const nvk_pipeline *p, uint8_t fix[NVMTL_NCOL + 1], uint32_t *samples);
 int  nvmtl_vk_cmd_empty_pass(nvk_cmdbuf *c, const nvk_pass *ps);
+int  nvmtl_vk_cmd_resolve_stencil(nvk_cmdbuf *c, const nvk_pass *ps);
 int  nvmtl_vk_pass_kind(const nvk_pass *ps);
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *front6, const uint32_t *back6);
 int  nvmtl_vk_cmd_retire_view(nvk_cmdbuf *c, void *view);
@@ -657,7 +702,7 @@ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p);
 int  nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *img);
 int  nvmtl_vk_image_view_create(nvk_image *img, int bgra, uint32_t baseLevel, uint32_t levelCount, void **out_view);
 void nvmtl_vk_image_view_destroy(void *view);
-int  nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
+int  nvmtl_vk_bind_texture_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, void *faces);
 int  nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level);
 int  nvmtl_vk_image_read_region_level(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes,
@@ -677,12 +722,17 @@ void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t i
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off);
 void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_barrier_c2c_indirect(nvk_cmdbuf *c);
-void nvmtl_vk_cmd_dirty_unknown(nvk_cmdbuf *c);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
 void nvmtl_vk_image_destroy(nvk_image *i);
-int  nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t usage_want, int storage, int is_depth, uint32_t aspect, nvk_image *out);
+int  nvmtl_vk_rt_pool_take(uint32_t w, uint32_t h, uint32_t mips, uint32_t vkfmt, uint32_t usage_want, int storage, int is_depth, uint32_t aspect, nvk_image *out);
 int  nvmtl_vk_rt_pool_put(nvk_image *i, int is_depth, uint32_t aspect);
 void nvmtl_vk_rt_pool_drain(void);
+void nvmtl_vk_rt_pool_live(int64_t bytes);
+int  nvmtl_vk_rt_pool_renew(nvk_image *i, int is_depth, uint32_t aspect);
+int  nvmtl_vk_image_range(nvk_image *i, nvk_buffer *b, size_t *off);
+int  nvmtl_vk_zero_image(nvk_cmdbuf *c, nvk_image *i);
+uint32_t nvmtl_vk_image_zero_layout(const nvk_image *i);
+void nvmtl_vk_cmd_zero_levels(nvk_cmdbuf *c, nvk_image *img, uint32_t mask);
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
 // is read back, migrated or freed. A no-op when none is pending, which is always the case with the flag off.
 void nvmtl_vk_image_upload_barrier(nvk_image *img);
@@ -716,10 +766,10 @@ int  nvmtl_vk_buffer_create_placed(size_t size, nvk_heap *heap, size_t offset, n
 int  nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
                                         const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out);
 int  nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len);
-int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_heap *heap, size_t offset, nvk_image *out);
-int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, nvk_heap *heap, size_t offset, nvk_image *out);
+int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out);
+int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out);
 int  nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align);
-int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
+int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
 int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);
 int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -743,6 +793,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
                                   nvk_buffer *b, size_t off, uint32_t row_bytes, uint32_t layer);
 
 int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img);
+int nvmtl_vk_cmd_image_gen_mipmaps_range(nvk_cmdbuf *c, nvk_image *img, uint32_t base, uint32_t count, uint32_t layer, uint32_t layers);
 
 int nvmtl_vk_surface_share_on(void);
 int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out);
@@ -765,8 +816,6 @@ int nvmtl_vk_has_float16(void);
 int nvmtl_vk_has_simd_shuffle(void);
 int nvmtl_vk_fbfetch_enabled(void);
 int nvmtl_vk_format_sampled_supported(uint32_t vkfmt);
-void nvmtl_vk_cmd_set_scissor_dirty_bounds(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h);
-void nvmtl_vk_cmd_set_viewport_dirty_bounds(nvk_cmdbuf *c, float x, float y, float w, float h);
 void nvmtl_vk_fb_cache_stats(uint64_t *hits, uint64_t *misses, uint32_t *live_fbs, uint32_t *live_av);
 void nvmtl_vk_async_stage_pool_drain(void);
 void nvmtl_vk_on_display_wake(void);

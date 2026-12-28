@@ -209,6 +209,8 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
         os_unfair_lock_unlock(&gFwdLock);
         CFRelease(k);
     }
+    if (count == 1 && !strncmp(cn, "NVMTLIndirect", 13))   // a command recorded without this draws something else: say so in a release too
+        nvlog("indirect command buffer: -[%s %s] is unsupported and was ignored", cn, sn);
     if (count <= 3 || (count % 1000) == 0) {
         const char *rt_ = [[inv methodSignature] methodReturnType];
         static const char *const kApple_[] = { "_MTLFunctionInternal", "_MTLFunction", "_MTLLibrary",
@@ -231,6 +233,115 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
         if (z) { [inv setReturnValue:z]; free(z); }
     }
 }
+
+// Methods of the Metal protocols that nothing above answers. What this GPU family (Mac2, no Metal 4) cannot do is refused: a
+// call that would change the picture ends the command buffer with an error, a constructor answers nil with an error.
+static void nvmtl_encoder_refuse(NVMTLCommandBuffer *cb, const char *what) {
+    nvlog("encoder: %s is unsupported on this GPU family - REFUSED", what);
+    [cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+        userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%s is not supported on this GPU family", what] }]];
+}
+static void nvmtl_tile_binding(void) { nvlog("encoder: a tile stage argument was set; tile functions are unsupported here, the argument is ignored"); }
+static id nvmtl_no_tensor(NSError **err) {
+    nvlog("newTensorWithDescriptor:offset: tensors are unsupported on this GPU family - REFUSED");
+    if (err) *err = [NSError errorWithDomain:MTLTensorDomain code:MTLTensorErrorInternalError userInfo:@{ NSLocalizedDescriptionKey: @"Tensors are not supported on this device" }];
+    return nil;
+}
+@implementation NVMTLRenderCommandEncoder (NVMTLProtocolRest)
+- (void)setTileBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileAccelerationStructure:(id)a atBufferIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileVisibleFunctionTable:(id)t atBufferIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileIntersectionFunctionTable:(id)t atBufferIndex:(NSUInteger)i { nvmtl_tile_binding(); }
+- (void)setTileBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTileBuffer:b ? b[k] : nil offset:o ? o[k] : 0 atIndex:r.location + k]; }
+- (void)setTileTextures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTileTexture:t ? t[k] : nil atIndex:r.location + k]; }
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTileSamplerState:s ? s[k] : nil atIndex:r.location + k]; }
+- (void)setTileSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTileSamplerState:s ? s[k] : nil lodMinClamp:lo ? lo[k] : 0 lodMaxClamp:hi ? hi[k] : FLT_MAX atIndex:r.location + k]; }
+- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTileVisibleFunctionTable:t ? t[k] : nil atBufferIndex:r.location + k]; }
+- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])t withBufferRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [self setTileIntersectionFunctionTable:t ? t[k] : nil atBufferIndex:r.location + k]; }
+- (void)dispatchThreadsPerTile:(MTLSize)s { nvmtl_encoder_refuse(_cb, "dispatchThreadsPerTile"); }
+- (void)setDepthTestMinBound:(float)lo maxBound:(float)hi { if (lo != 0 || hi != 1) nvmtl_encoder_refuse(_cb, "a depth bounds test"); }
+- (void)setVertexAmplificationCount:(NSUInteger)n viewMappings:(const MTLVertexAmplificationViewMapping *)m { if (!nvmtl_amplification_off(n, m)) [self nvmtlRefuseAmplification:n]; }
+- (void)nvmtlRefuseAmplification:(NSUInteger)n { nvmtl_encoder_refuse(_cb, n == 1 ? "a view mapping of vertex amplification" : "a vertex amplification count other than 1"); }
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)m { if (!nvmtl_color_map_identity(m)) [self nvmtlRefuseColorMap]; }
+- (void)nvmtlRefuseColorMap { nvmtl_encoder_refuse(_cb, "a color attachment map that moves an output"); }
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b { [self waitForFence:nil beforeStages:MTLRenderStageVertex | MTLRenderStageFragment]; }
+@end
+// Vulkan's barrier covers everything submitted to the queue before it, not only this command buffer.
+@implementation NVMTLParallelRenderCommandEncoder (NVMTLProtocolRest)
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }   // the pass itself begins at endEncoding
+@end
+@implementation NVMTLComputeCommandEncoder (NVMTLProtocolRest)
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
+@end
+@implementation NVMTLBlitCommandEncoder (NVMTLProtocolRest)
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b { [self waitForFence:nil]; }
+- (void)copyFromTensor:(id<MTLTensor>)s sourceOrigin:(MTLTensorExtents *)so sourceDimensions:(MTLTensorExtents *)sd
+              toTensor:(id<MTLTensor>)d destinationOrigin:(MTLTensorExtents *)dof destinationDimensions:(MTLTensorExtents *)dd { nvmtl_encoder_refuse(_cb, "a tensor copy"); }
+@end
+@implementation NVMTLAccelerationStructureCommandEncoder (NVMTLProtocolRest)
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b { nvmtl_vk_cmd_barrier(&_cb->_c); }
+@end
+@implementation NVMTLBuffer (NVMTLProtocolRest)
+- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)d offset:(NSUInteger)o error:(NSError **)err { return nvmtl_no_tensor(err); }
+@end
+@interface NVMTLFunctionReflection : NSObject { @public NSArray *_bindings; NSString *_note; } @end
+@implementation NVMTLFunctionReflection
+- (NSArray *)bindings { return _bindings; }
+- (NSString *)userAnnotation { return _note; }
+@end
+// The text of [[user_annotation("...")]]: a node of its own, named in the entry's node
+static NSString *nvmtl_user_annotation(NVMTLFunction *f) {
+    NSString *ll = nvmtl_fn_air(f), *entry = [NSString stringWithFormat:@"ptr @%@,", f->_fname], *mark = @", !\"";
+    if ([ll rangeOfString:@"!\"air.user_annotation\""].location == NSNotFound) return nil;
+    NSMutableDictionary *notes = [NSMutableDictionary new]; NSMutableArray *entries = [NSMutableArray new];
+    [ll enumerateLinesUsingBlock:^(NSString *l, BOOL *stop) {
+        if (![l hasPrefix:@"!"]) return;
+        if ([l containsString:entry]) { [entries addObject:l]; return; }
+        NSRange a = [l rangeOfString:@"!{!\"air.user_annotation\""]; if (a.location == NSNotFound) return;
+        NSString *rest = [l substringFromIndex:NSMaxRange(a)];
+        if ([rest hasPrefix:mark] && [rest hasSuffix:@"\"}"] && rest.length >= mark.length + 2)
+            notes[[l componentsSeparatedByString:@" "][0]] = [rest substringWithRange:NSMakeRange(mark.length, rest.length - mark.length - 2)];
+    }];
+    for (NSString *l in entries) for (NSString *w in [l componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" ,{}"]]) {
+        const char *s = [notes[w] UTF8String]; if (!s) continue;
+        NSMutableData *out = [NSMutableData new];   // LLVM writes quotes, backslashes and bytes outside ASCII as \XX
+        for (; *s; s++) { unsigned x; char c = *s; if (c == '\\' && sscanf(s + 1, "%2x", &x) == 1) { c = (char)x; s += 2; } [out appendBytes:&c length:1]; }
+        return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+    }
+    return nil;
+}
+@implementation NVMTLLibrary (NVMTLProtocolRest)
+- (MTLFunctionReflection *)reflectionForFunctionWithName:(NSString *)name {
+    if (![self.functionNames containsObject:name]) return nil;
+    NVMTLFunction *f = (NVMTLFunction *)[self newFunctionWithName:name]; if (![(id)f isKindOfClass:[NVMTLFunction class]]) return nil;
+    NVMTLFunctionReflection *r = [NVMTLFunctionReflection new]; r->_bindings = nvmtl_arguments_for_function(f); r->_note = nvmtl_user_annotation(f);
+    return (MTLFunctionReflection *)r;
+}
+@end
+// Apple's base class has these, but its version ends the process, raises, or never calls the handler
+@implementation NVMTLDevice (NVMTLProtocolRest)
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)b {
+    NVMTLFunction *f = [(id)b isKindOfClass:[NVMTLArgument class]] ? ((NVMTLArgument *)b)->_src : nil;
+    if (!f) { nvlog("newArgumentEncoderWithBufferBinding: %s is not a buffer binding of this driver - REFUSED", object_getClassName(b)); return nil; }
+    return [f newArgumentEncoderWithBufferIndex:b.index];
+}
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)f { nvlog("device functionHandleWithFunction: pipeline-independent functions are unsupported - REFUSED"); return nil; }
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)f { return [self functionHandleWithFunction:nil]; }
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d error:(NSError **)err {
+    return [self newRenderPipelineStateWithTileDescriptor:d options:MTLPipelineOptionNone reflection:nil error:err]; }
+- (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
+    [self newRenderPipelineStateWithTileDescriptor:d options:MTLPipelineOptionNone completionHandler:^(id<MTLRenderPipelineState> p, MTLRenderPipelineReflection *r, NSError *e) { if (h) h(p, e); }]; }
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p slice:(NSUInteger)n {
+    if (!n) return [self newTextureWithDescriptor:d iosurface:s plane:p];
+    nvlog("newTextureWithDescriptor:iosurface:plane:slice: slice %lu is unsupported - REFUSED", (unsigned long)n); return nil;
+}
+@end
 
 static const char *const kNVFwdClasses[] = {
     "NVMTLDevice", "NVMTLCommandQueue", "NVMTLCommandBuffer", "NVMTLBuffer", "NVMTLTexture",

@@ -11,6 +11,8 @@ typedef struct {
     uint32_t min_filter, mag_filter, mip_filter;
     uint32_t address_s, address_t, address_r;
     uint32_t compare_function, max_anisotropy, border_color;
-    float lod_min, lod_max;
+    float lod_min, lod_max, lod_bias;
+    uint32_t reduction;   // MTLSamplerReductionMode
+    uint32_t pixel;   // pixel coordinates, for samplers reached through argument buffers
 } nvmtl_sampler_desc;
 #endif

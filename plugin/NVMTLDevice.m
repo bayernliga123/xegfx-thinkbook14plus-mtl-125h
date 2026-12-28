@@ -292,6 +292,7 @@ static bool nvmtl_port_is_headless(mach_port_t port)
     return headless;
 }
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <libgen.h>
 // The video libraries tile and untile frames in the Blackwell (GB20x) layout. Earlier GPUs' NVDEC/NVENC use the classic
 // one: on an RTX 3070 Laptop (issue #65, measured against Apple's software codecs) H.264 decode showed shifted macroblock
@@ -2768,7 +2769,7 @@ static int nvmtl_uma_unified_managed(void) {
 static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
 static __thread int gZeroSkip;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
-    if (nvmtl_vk_init()) return nil;
+    if (nvmtl_vk_init() || len > nvmtl_vk_max_buffer_size()) return nil;
     if (nvmtl_alloc_blocked()) return nil;
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
@@ -2812,6 +2813,16 @@ static int nvmtl_depthfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect)
     case MTLPixelFormatX24_Stencil8: *vk = VK_FORMAT_D24_UNORM_S8_UINT; *aspect = VK_IMAGE_ASPECT_STENCIL_BIT; return 0;
     default: return -1;
     }
+}
+// A Vulkan subpass has one depth/stencil slot: a stencil texture of its own is drawn through a pair (nvmtlBuildPass).
+static uint32_t nvmtl_pass_depth_format(uint32_t depth, MTLPixelFormat stencil)
+{
+    if (stencil != MTLPixelFormatInvalid) {
+        if (depth == VK_FORMAT_D32_SFLOAT) return VK_FORMAT_D32_SFLOAT_S8_UINT;
+        if (depth == VK_FORMAT_D16_UNORM && nvmtl_vk_format_sampled_supported(VK_FORMAT_D16_UNORM_S8_UINT))
+            return VK_FORMAT_D16_UNORM_S8_UINT;
+    }
+    return depth;
 }
 static int nvmtl_pixfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8)
 {
@@ -2960,6 +2971,36 @@ static NSData *nvmtl_varying_link(NVMTLFunction *vf, NVMTLFunction *ff) {
               vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?", moved, unmatched, told);
     return md;
 }
+// The Location at which the vertex stage made from a mesh function hands on the [[primitive_id]] that the mesh wrote, or -1.
+// The name is PRIMITIVE_ID_SEMANTIC in the translator's mesh_lower.rs.
+int nvmtl_mesh_primitive_id_location(NVMTLFunction *vf) {
+    NSDictionary *r = nvmtl_function_reflection(vf);
+    NSArray *vv = [r isKindOfClass:[NSDictionary class]] ? r[@"varyings"] : nil;
+    if (![vv isKindOfClass:[NSArray class]]) return -1;
+    for (id v in vv) {
+        if (![nvmtl_varying_key(v) isEqualToString:@"user(m2v.primitive_id)"]) continue;
+        NSNumber *l = ((NSDictionary *)v)[@"location"];
+        return [l isKindOfClass:[NSNumber class]] ? l.intValue : -1;
+    }
+    return -1;
+}
+// The fragment module with its PrimitiveId input moved to that Location (the input is a flat uint already). The same fragment
+// function keeps the built-in in a pipeline with a vertex function. nil: the module cannot be linked.
+static NSData *nvmtl_mesh_primitive_id_link(NSData *spirv, uint32_t loc) {
+    NSMutableData *md = [spirv mutableCopy]; uint32_t *m = (uint32_t *)md.mutableBytes; size_t n = md.length / 4;
+    if (n < 5 || m[0] != 0x07230203u) return nil;
+    NSMutableIndexSet *inputs = [NSMutableIndexSet indexSet];
+    for (size_t i = 5; i < n; ) { uint32_t op = m[i] & 0xffffu, wc = m[i] >> 16; if (!wc || i + wc > n) return nil;
+        if (op == 59 && wc >= 4 && m[i + 3] == 1) [inputs addIndex:m[i + 2]];
+        i += wc; }
+    BOOL reads = NO, taken = NO;
+    for (size_t i = 5; i < n; ) { uint32_t op = m[i] & 0xffffu, wc = m[i] >> 16;
+        if (op == 71 && wc == 4 && [inputs containsIndex:m[i + 1]]) {
+            if (m[i + 2] == 30 && m[i + 3] == loc) taken = YES;
+            else if (m[i + 2] == 11 && m[i + 3] == 7) { m[i + 2] = 30; m[i + 3] = loc; reads = YES; } }
+        i += wc; }
+    return !reads ? spirv : taken ? nil : md;
+}
 static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     SEL s = sel_registerName("framebufferOnly");
     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
@@ -2973,17 +3014,18 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     if (on && on[0] == '0') { static int said; if (!said++) nvlog("newTextureWithDescriptor: 4:2:2 pixel format %lu is switched off (NVMTL_YUV422=0) -> nil", (unsigned long)d.pixelFormat); return nil; }
     if (d.textureType != MTLTextureType2D || d.mipmapLevelCount != 1 || d.arrayLength > 1 || d.depth != 1 || d.sampleCount > 1 ||
         !d.width || !d.height || (d.width & 1u) || d.width > 16384 || d.height > 16384 ||
-        (d.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) {
+        nvmtl_usage_shader_writes(d.usage) || (d.usage & MTLTextureUsageRenderTarget)) {
         nvlog("newTextureWithDescriptor: 4:2:2 texture refused (needs a 2D one-level texture of even width, sampled only): %lux%lu type %lu usage 0x%lx",
               (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, (unsigned long)d.usage);
         return nil; }
     if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, 37u, 4u, 0, 1, 0, 2u, 1u, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); return nil; }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue(); t->_usage = d.usage; t->_fmt = d.pixelFormat; t->_y422 = (uint32_t)d.pixelFormat;
-    t->_y422Raw = [NSMutableData dataWithLength:nvmtl_y422_row_bytes((uint32_t)d.width) * (size_t)d.height];
-    if (!t->_y422Raw) { nvmtl_vk_image_destroy(&t->_i); return nil; }
+    size_t bytes = nvmtl_y422_row_bytes((uint32_t)d.width) * d.height;
+    if (nvmtl_vk_buffer_create(bytes, 1, &t->_y422Raw) || !t->_y422Raw.map) return nil;
+    memset(t->_y422Raw.map, 0, bytes);
     nvmtl_texture_desc_swizzle(t, d);
-    [t nvmtlY422Upload:0 rows:(uint32_t)d.height];
+    if (![t nvmtlY422Upload:0 rows:(uint32_t)d.height]) return nil;
     nvlog("newTextureWithDescriptor: %lux%lu 4:2:2 format %lu as full-width RGBA8 -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (__bridge void *)t);
     return t;
 }
@@ -3004,7 +3046,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     NVMTLTexture *t = [NVMTLTexture new];
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
-    t->_fbo = nvmtl_desc_fbo(d);
+    t->_fbo = nvmtl_desc_fbo(d); t->_noGpuOpt = !d.allowGPUOptimizedContents;
     t->_isDrawable = nvmtl_desc_is_drawable(d);
     t->_fmt = d.pixelFormat;
     uint32_t dvk = 0, dasp = 0;
@@ -3015,14 +3057,17 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         const uint32_t dlays = nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u);
         const BOOL canPoolD = (d.storageMode == MTLStorageModePrivate && dtt == 2 && dmips == 1 && dlays == 1 && dms == 1
                                && d.width >= 64 && d.height >= 64 && d.width <= 4096 && d.height <= 4096);
-        if (canPoolD && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, dvk, 0, 0, 1, dasp, &t->_i) == 0) {
+        if (canPoolD && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, 1, dvk, 0, 0, 1, dasp, &t->_i) == 0) {
             t->_rtPoolable = YES; t->_rtFresh = YES; t->_isDepthPool = YES; t->_depthAspect = dasp;
+            nvmtl_rt_taken(t, YES);
             t->_usage = d.usage;
             return t;
         }
         if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt, dlays, dmips, &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
-        if (canPoolD) { t->_rtPoolable = YES; t->_isDepthPool = YES; t->_depthAspect = dasp; }
+        t->_depthAspect = dasp;
+        if (canPoolD) { t->_rtPoolable = YES; t->_isDepthPool = YES; nvmtl_rt_taken(t, NO); }
         t->_usage = d.usage;
+        nvmtl_tex_made(t);
         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
         return t;
     }
@@ -3031,28 +3076,29 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = nvmtl_usage_wants_storage((uint64_t)d.usage);
     const BOOL canPoolC = (d.storageMode == MTLStorageModePrivate && d.textureType == MTLTextureType2D
-                           && (d.mipmapLevelCount <= 1) && (d.arrayLength <= 1) && (d.depth <= 1)
+                           && (d.arrayLength <= 1) && (d.depth <= 1)
                            && !a8 && (d.usage & MTLTextureUsageRenderTarget)
                            && d.width >= 64 && d.height >= 64 && d.width <= 4096 && d.height <= 4096);
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
-        if (d.usage & MTLTextureUsageShaderWrite) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
-            if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
+        if (nvmtl_usage_shader_writes(d.usage)) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
+            if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for shader writes - created like Apple (M1/D300 create them); no storage view", k); }
         if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
-    } else if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, vkf, 0, wantStex, 0, 0, &t->_i) == 0) {
-        t->_rtPoolable = YES; t->_rtFresh = YES;
+    } else if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, (uint32_t)MAX(d.mipmapLevelCount, 1), vkf, 0, wantStex, 0, 0, &t->_i) == 0) {
+        t->_rtPoolable = YES; t->_rtFresh = YES; nvmtl_rt_taken(t, YES);
     } else {
         if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
-        if (canPoolC) t->_rtPoolable = YES;
+        if (canPoolC) { t->_rtPoolable = YES; nvmtl_rt_taken(t, NO); }
     }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage != 0;
     t->_usage = d.usage;
+    nvmtl_tex_made(t);
     if (nvmtl_should_warn_shader_write_lost((uint64_t)d.usage, t->_stex ? 1 : 0, (uint32_t)d.textureType, nvmtl_vk_srgb_format(vkf))) {
         static _Atomic unsigned long lost;
         const unsigned long k = atomic_fetch_add(&lost, 1) + 1;
-        if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, k); }
+        if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for shader writes and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, k); }
     nvmtl_texture_desc_swizzle(t, d);
     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
 
@@ -3141,7 +3187,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     if (nvmtl_ws_want_tiled_scaled(surf, plane, w, h, bpp ? bpp : 4)) {
         int wantSt = stex || nvmtl_vk_format_is_storage(vkf);
         if (!nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, wantSt, 2u, 1u, &t->_i)) {
-            t->_xescaleTiled = YES;
+            t->_xescaleTiled = YES; nvmtl_tex_made(t);
             t->_surfSeed = IOSurfaceGetSeed(surf);
             t->_surfSynced = YES;
             const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
@@ -3220,16 +3266,18 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             if (nvmtl_vk_scale_ctl(0, 0, &info) == 0) {
                 const uint32_t nw = (uint32_t)((info >> 48) & 0xffffu), nh = (uint32_t)((info >> 32) & 0xffffu);
                 const uint32_t srcSid = (uint32_t)IOSurfaceGetID(surf);
-                if (srcSid && nw && nh && w == nw && h == nh) {
+                const BOOL panel = nw && nh && w == nw && h == nh;
+                /* The HDMI output copies pixels on the CPU and cannot read a protected surface: it needs the companion too. */
+                if (srcSid && (panel || (IOSurfaceGetPixelFormat(surf) == 0x42475241u && nvmtl_ws_query_hdmi_online()))) {
                     static int no_native_tiled = -1;
                     if (no_native_tiled < 0) {
                         const char *e = getenv("NVMTL_NO_NATIVE_TILED_RT");
                         no_native_tiled = (e && *e && e[0] != '0') ? 1 : 0;
                     }
-                    if (!no_native_tiled) {
+                    if (panel && !no_native_tiled) {
                         int wantSt = stex || nvmtl_vk_format_is_storage(vkf);
                         if (!nvmtl_vk_image_create_typed(w, h, vkf, 4, a8, 1, wantSt, 2u, 1u, &t->_i)) {
-                            t->_xescaleTiled = YES;
+                            t->_xescaleTiled = YES; nvmtl_tex_made(t);
                             t->_surfSeed = IOSurfaceGetSeed(surf);
                             t->_surfSynced = YES;
                             nvlog("xescale: WindowServer native protected scanout surface %u (%ux%u) -> Tile4 + CCS optimal render target",
@@ -3396,6 +3444,10 @@ static inline void nvmtl_surf_pin_append(NVMTLTexture *t) {
     g_surf_pin_count++;
     g_surf_pin_bytes += nvmtl_surf_pin_charge_bytes(t);
 }
+/* A companion holds the only copy of its picture: keep it while WindowServer still holds the surface it stands for. */
+static BOOL nvmtl_surf_pin_scanout(NVMTLTexture *t) {
+    return t->_wsScanoutPinned || (t->_wsCompSurf && t->_surf && (IOSurfaceIsInUse(t->_surf) || CFGetRetainCount(t->_surf) > 1));
+}
 static void nvmtl_surf_pin(NVMTLTexture *t, NSMutableArray *evicted) {
     if (!t || !t->_surf || !nvmtl_surfpin_on()) return;
     const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -3455,7 +3507,7 @@ static void nvmtl_surf_pin(NVMTLTexture *t, NSMutableArray *evicted) {
         const NSUInteger scanLimit = MIN(MAX(g_surf_pin_count / 4, (NSUInteger)1), (NSUInteger)8);
         NVMTLTexture *__unsafe_unretained cur = g_surf_pin_head;
         for (NSUInteger j = 0; cur && j < scanLimit; j++, cur = (__bridge NVMTLTexture *)cur->_pinNext) {
-            if (cur->_wsScanoutPinned || __atomic_load_n(&cur->_resRefs, __ATOMIC_ACQUIRE) > 0) continue;
+            if (nvmtl_surf_pin_scanout(cur) || __atomic_load_n(&cur->_resRefs, __ATOMIC_ACQUIRE) > 0) continue;
             if (!victim) victim = cur;
             const size_t pc = cur->_surf ? IOSurfaceGetPlaneCount(cur->_surf) : 0u;
             const CFIndex rcCap = (CFIndex)(pc > 1u ? pc : 1u);
@@ -3473,7 +3525,7 @@ static void nvmtl_surf_pin(NVMTLTexture *t, NSMutableArray *evicted) {
              * disturbing an in-flight GPU surface. */
             NVMTLTexture *__unsafe_unretained scan = g_surf_pin_head;
             while (scan && scan != g_surf_pin_tail) {
-                if (!scan->_wsScanoutPinned && __atomic_load_n(&scan->_resRefs, __ATOMIC_ACQUIRE) == 0) {
+                if (!nvmtl_surf_pin_scanout(scan) && __atomic_load_n(&scan->_resRefs, __ATOMIC_ACQUIRE) == 0) {
                     victim = scan;
                     break;
                 }
@@ -3541,7 +3593,7 @@ static NSUInteger nvmtl_surf_pin_purge_ex(int level, size_t *outRemBytes, uint64
         while (cur && (g_surf_pin_count > targetC || g_surf_pin_bytes > targetB)) {
             NVMTLTexture *__unsafe_unretained nxt = (__bridge NVMTLTexture *)cur->_pinNext;
             const int resRefs = __atomic_load_n(&cur->_resRefs, __ATOMIC_ACQUIRE);
-            const int wsPinned = cur->_wsScanoutPinned ? 1 : 0;
+            const int wsPinned = nvmtl_surf_pin_scanout(cur) ? 1 : 0;
             const int inUse = cur->_surf ? (IOSurfaceIsInUse(cur->_surf) ? 1 : 0) : 0;
             const long surfRC = cur->_surf ? (long)CFGetRetainCount(cur->_surf) : 0;
             const size_t pc = cur->_surf ? IOSurfaceGetPlaneCount(cur->_surf) : 0u;
@@ -3580,22 +3632,23 @@ static NSUInteger nvmtl_surf_pin_purge_ex(int level, size_t *outRemBytes, uint64
     }
     if (level == NVMTL_PIN_PURGE_IDLE) {
         nvmtl_vk_bpark_drain_all();
-        nvmtl_vk_pool_drain_empty();
         if (!isWs) {
             nvmtl_vk_rt_pool_drain();
             nvmtl_vk_async_stage_pool_drain();
             nvmtl_vk_ring_pool_drain();
         }
+        nvmtl_vk_pool_drain_empty();
     } else if (level == NVMTL_PIN_PURGE_WARN) {
         nvmtl_vk_bpark_drain_all();
+        nvmtl_vk_async_stage_pool_drain();
         nvmtl_vk_pool_drain_empty();
     } else if (level == NVMTL_PIN_PURGE_CRITICAL || level == NVMTL_PIN_PURGE_SLEEP) {
         nvmtl_vk_bpark_drain_all();
         nvmtl_vk_rt_pool_drain();
-        nvmtl_vk_pool_drain_empty();
         nvmtl_vk_async_stage_pool_drain();
         nvmtl_vk_ring_pool_drain();
         nvmtl_vk_keep_pool_drain();
+        nvmtl_vk_pool_drain_empty();
         NVMTLMSLCache *msl = nvmtl_shared_msl_cache_if_init();
         if (msl) [msl clearMemory];
         nvmtl_ram_caches_clear();
@@ -3617,6 +3670,9 @@ static NSUInteger nvmtl_surf_pin_purge(int level, size_t *outRemBytes) {
     return nvmtl_surf_pin_purge_ex(level, outRemBytes, NULL);
 }
 
+static size_t nvmtl_surf_pin_idle_cap(void) {   // what the idle reaper leaves pinned
+    return getprogname() && !strcmp(getprogname(), "WindowServer") ? (128u << 20) : (32u << 20);
+}
 static void nvmtl_surf_pin_arm_idle_reaper_after(uint64_t delayNs) {
     nvmtl_mempressure_install();
     dispatch_queue_t q = g_nvmtl_mempressure_q;
@@ -3630,10 +3686,8 @@ static void nvmtl_surf_pin_arm_idle_reaper_after(uint64_t delayNs) {
         atomic_store_explicit(&g_surf_pin_idle_armed, 0, memory_order_release);
         size_t remBytes = 0;
         uint64_t minRemNs = UINT64_MAX;
-        const int isWsIdle = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
-        const size_t idleCapB = isWsIdle ? (size_t)(128u << 20) : (size_t)(32u << 20);
         const NSUInteger nEvicted = nvmtl_surf_pin_purge_ex(NVMTL_PIN_PURGE_IDLE, &remBytes, &minRemNs);
-        const uint64_t nextDelay = nvmtl_surf_pin_idle_next_delay_ns_ex(remBytes, idleCapB, nEvicted, minRemNs);
+        const uint64_t nextDelay = nvmtl_surf_pin_idle_next_delay_ns_ex(remBytes, nvmtl_surf_pin_idle_cap(), nEvicted, minRemNs);
         if (nextDelay > 0ull) {
             nvmtl_surf_pin_arm_idle_reaper_after(nextDelay);
         }
@@ -3728,7 +3782,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
         NVMTLTexture *t = [NVMTLTexture new];
         __atomic_fetch_add(&backing->_nviews, 1, __ATOMIC_ACQ_REL);
         t->_ropt = ropt;
-        t->_fbo = fbo;
+        t->_fbo = fbo; t->_noGpuOpt = !d.allowGPUOptimizedContents;
         t->_isDrawable = isDrawable;
         t->_parent = backing;
         t->_viewParent = nil;
@@ -3747,7 +3801,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
     }
     NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
     if (alias) {
-        alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = ropt; alias->_fbo = fbo; alias->_isDrawable = isDrawable;
+        alias->_viewParent = nil; alias->_usage = d.usage; alias->_ropt = ropt; alias->_fbo = fbo; alias->_noGpuOpt = !d.allowGPUOptimizedContents; alias->_isDrawable = isDrawable;
         nvmtl_texture_desc_swizzle(alias, d);
         return alias;
     }
@@ -3782,12 +3836,12 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
     if (surf && plane >= MAX((size_t)1, IOSurfaceGetPlaneCount(surf))) return nil;
-    if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) {   // a video frame: decoded on use, never cached or written back
+    if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) {   // a video frame: decoded on use
         if (!surf || w != IOSurfaceGetWidthOfPlane(surf, (uint32_t)plane) || h != IOSurfaceGetHeightOfPlane(surf, (uint32_t)plane)) { nvlog("4:2:2 texture over an IOSurface plane: size mismatch or no surface - nil"); return nil; }
         NVMTLTexture *yt = [NVMTLTexture new];
         yt->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
                   | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
-        yt->_fbo = nvmtl_desc_fbo(d);
+        yt->_fbo = nvmtl_desc_fbo(d); yt->_noGpuOpt = !d.allowGPUOptimizedContents;
         yt->_isDrawable = nvmtl_desc_is_drawable(d);
         yt->_fmt = d.pixelFormat;
         id<MTLTexture> made = nvmtl_make_y422_texture(d, yt);
@@ -3816,8 +3870,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
         if (backing && !backing->_vramOn && nvmtl_same_iosurface_tex(backing, surf)) {
             NSMutableArray *hitEvicted = backing->_pinInList ? nil : [NSMutableArray new];
             nvmtl_surf_pin(backing, hitEvicted); /* O(1) promote; zero-alloc when already pinned */
-            const size_t armThresh = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? (128u << 20) : (32u << 20);
-            const BOOL needIdleArm = (g_surf_pin_bytes > armThresh);
+            const BOOL needIdleArm = (g_surf_pin_bytes > nvmtl_surf_pin_idle_cap());
             os_unfair_lock_unlock(&g_surf_cache_lock);
             if (hitEvicted.count) [hitEvicted removeAllObjects];
             if (needIdleArm) nvmtl_surf_pin_arm_idle_reaper();
@@ -3841,7 +3894,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
     NVMTLTexture *t = [NVMTLTexture new];
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
-    t->_fbo = nvmtl_desc_fbo(d);
+    t->_fbo = nvmtl_desc_fbo(d); t->_noGpuOpt = !d.allowGPUOptimizedContents;
     t->_isDrawable = nvmtl_desc_is_drawable(d);
     t->_fmt = d.pixelFormat;
     const int createRc = nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, sibComp, hostCache);
@@ -3878,7 +3931,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
             nvmtl_surf_pin(t, evicted);
             atomic_fetch_add_explicit(&g_nvmtl_ws_surf_gen, 1, memory_order_relaxed);
         }
-        const BOOL needIdleArm = (g_surf_pin_bytes > (128u << 20));
+        const BOOL needIdleArm = (g_surf_pin_bytes > nvmtl_surf_pin_idle_cap());   // most apps may pin no more than 128 MB
         os_unfair_lock_unlock(&g_surf_cache_lock);
         [evicted removeAllObjects]; /* Deallocate evicted textures outside g_surf_cache_lock */
         if (needIdleArm) nvmtl_surf_pin_arm_idle_reaper();
@@ -3895,6 +3948,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns;
     nvlog("library from SPIR-V: %lu functions", (unsigned long)fns.count); return lib; }
 
+NSString *nvmtl_library_file(id lib) { return lib ? [objc_getAssociatedObject(lib, &gNVMTLLibFileAssoc) firstObject] : nil; }
 static id nvmtl_fail(NSError **err, NSString *why) {
     nvlog("%s", why ? why.UTF8String : "(no reason given)");
     if (err) *err = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
@@ -4003,6 +4057,16 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
                  ? [desc performSelector:@selector(functions)] : nil;
     nvlog("newLibraryWithStitchedDescriptor: %lu graph(s), %lu function(s) supplied",
           (unsigned long)graphs.count, (unsigned long)fns.count);
+    // Apple's stitcher asks an archive for its own private records, so the archives are looked up here and not passed on.
+    if ([desc respondsToSelector:@selector(binaryArchives)] && [(MTLStitchedLibraryDescriptor *)desc binaryArchives].count) {
+        MTLStitchedLibraryDescriptor *plain = [desc copy];
+        if ((plain.options & 1) && !nvmtl_archive_lists(plain.binaryArchives, nvmtl_archive_stitched_key(plain))) {   // MTLStitchedLibraryOptionFailOnBinaryArchiveMiss
+            if (err) *err = nvmtl_archive_miss_error(@"stitched library");
+            return nil;
+        }
+        plain.binaryArchives = @[]; plain.options = MTLStitchedLibraryOptionNone;
+        desc = plain;
+    }
     for (id g in graphs) {
         NSString *gn = [g respondsToSelector:@selector(functionName)]
                      ? [g performSelector:@selector(functionName)] : nil;
@@ -4302,7 +4366,7 @@ static void nvmtl_hash_fn_list(CC_SHA256_CTX *ctx, NSArray *fns) {
     }
 }
 
-static void nvmtl_hash_linked_functions(CC_SHA256_CTX *ctx, MTLLinkedFunctions *lf) {
+static void nvmtl_hash_linked_functions(CC_SHA256_CTX *ctx, MTLLinkedFunctions *lf, NSArray *dylibs) {
     uint8_t present = (lf && nvmtl_linked_functions_has_any(lf)) ? 1u : 0u;
     CC_SHA256_Update(ctx, &present, 1);
     if (!present) return;
@@ -4324,17 +4388,18 @@ static void nvmtl_hash_linked_functions(CC_SHA256_CTX *ctx, MTLLinkedFunctions *
             nvmtl_hash_fn_list(ctx, [gv isKindOfClass:[NSArray class]] ? gv : nil);
         }
     }
+    NSMutableArray *all = [NSMutableArray arrayWithArray:nvmtl_linked_all_table_fns(lf) ?: @[]];
+    for (id gv in grps.allValues) if ([gv isKindOfClass:[NSArray class]]) for (id f in gv) if ([all indexOfObjectIdenticalTo:f] == NSNotFound) [all addObject:f];
+    for (id f in all) if ([f isKindOfClass:[NVMTLFunction class]]) nvmtl_hash_fn_dylibs(ctx, f, dylibs);
 }
 
 static void nvmtl_hash_dylib_list(CC_SHA256_CTX *ctx, NSArray *dylibs) {
     uint32_t cnt = (uint32_t)dylibs.count;
     CC_SHA256_Update(ctx, &cnt, sizeof cnt);
     for (id dl in dylibs) {
-        NSString *inm = [dl respondsToSelector:@selector(installName)] ? ((id (*)(id, SEL))objc_msgSend)(dl, @selector(installName)) : @"";
-        const char *u = inm.UTF8String ?: "";
-        uint32_t ul = (uint32_t)strlen(u);
+        // The container's bytes, hashed below, hold the install name. An empty name here keeps the keys of stored shaders.
+        const uint32_t ul = 0;
         CC_SHA256_Update(ctx, &ul, sizeof ul);
-        CC_SHA256_Update(ctx, u, ul);
         Ivar liv = class_getInstanceVariable([dl class], "_lib");
         id libObj = liv ? object_getIvar(dl, liv) : nil;
         if ([libObj isKindOfClass:[NVMTLLibrary class]]) {
@@ -4357,18 +4422,21 @@ BOOL nvmtl_compute_render_pso_key(MTLRenderPipelineDescriptor *d, NVMTLFunction 
     if (!nvmtl_fn_stage_key(vf, vsk) || !nvmtl_fn_stage_key(ff, fsk)) return NO;
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
-    static const char tag[5] = {'R','P','S','O','3'};
+    const BOOL multi = ((const nvk_rt *)rt_)->multi_viewport;
+    const BOOL fixedPayload = nvmtl_vk_sample_payload_available() && !nvmtl_vk_sample_positions_backend();
+    const char *tag = fixedPayload ? (multi ? "RPSO6" : "RPSO5") : (multi ? "RPSO4" : "RPSO3");
     CC_SHA256_Update(&ctx, tag, 5);
     CC_SHA256_Update(&ctx, vsk, 32);
     CC_SHA256_Update(&ctx, fsk, 32);
-    CC_SHA256_Update(&ctx, rt_, sizeof(nvk_rt));
+    CC_SHA256_Update(&ctx, rt_, offsetof(nvk_rt, multi_viewport));
     nvk_vertex_input zvin;
     memset(&zvin, 0, sizeof zvin);
     CC_SHA256_Update(&ctx, vin_ ? vin_ : &zvin, sizeof(nvk_vertex_input));
     uint32_t envf = (nvmtl_table_ubo() ? 1u : 0u)
                   | (nvmtl_vk_dual_src() ? 2u : 0u)
                   | (nvmtl_vk_fbfetch_enabled() ? 4u : 0u)
-                  | (nvmtl_vk_sample_positions_backend() ? 8u : 0u);
+                  | (nvmtl_vk_sample_positions_backend() ? 8u : 0u)
+                  | (multi ? 16u : 0u) | ((const nvk_rt *)rt_)->any_unit << 5;
     uint32_t meta[4] = { samples, a8mask, envf, td_ ? 1u : 0u };
     CC_SHA256_Update(&ctx, meta, sizeof meta);
     if (d) {
@@ -4382,11 +4450,13 @@ BOOL nvmtl_compute_render_pso_key(MTLRenderPipelineDescriptor *d, NVMTLFunction 
             (uint32_t)d.maxTessellationFactor
         };
         CC_SHA256_Update(&ctx, tess, sizeof tess);
-        nvmtl_hash_linked_functions(&ctx, d.vertexLinkedFunctions);
-        nvmtl_hash_linked_functions(&ctx, d.fragmentLinkedFunctions);
+        nvmtl_hash_linked_functions(&ctx, d.vertexLinkedFunctions, d.vertexPreloadedLibraries);
+        nvmtl_hash_linked_functions(&ctx, d.fragmentLinkedFunctions, d.fragmentPreloadedLibraries);
         nvmtl_hash_dylib_list(&ctx, d.vertexPreloadedLibraries);
         nvmtl_hash_dylib_list(&ctx, d.fragmentPreloadedLibraries);
     }
+    nvmtl_hash_fn_dylibs(&ctx, vf, d.vertexPreloadedLibraries);
+    nvmtl_hash_fn_dylibs(&ctx, ff, d.fragmentPreloadedLibraries);
     CC_SHA256_Final(out_key, &ctx);
     return YES;
 }
@@ -4416,8 +4486,9 @@ BOOL nvmtl_compute_compute_pso_key_ex(NVMTLFunction *f, MTLLinkedFunctions *lf, 
     CC_SHA256_Update(&ctx, sk, 32);
     uint32_t envf = nvmtl_table_ubo() ? 1u : 0u;
     CC_SHA256_Update(&ctx, &envf, sizeof envf);
-    nvmtl_hash_linked_functions(&ctx, lf);
+    nvmtl_hash_linked_functions(&ctx, lf, dylibs);
     nvmtl_hash_dylib_list(&ctx, dylibs);
+    nvmtl_hash_fn_dylibs(&ctx, f, dylibs);
     CC_SHA256_Final(out_key, &ctx);
     return YES;
 }
@@ -4427,7 +4498,7 @@ BOOL nvmtl_compute_compute_pso_key(NVMTLFunction *f, uint8_t out_key[32])
     return nvmtl_compute_compute_pso_key_ex(f, nil, nil, out_key);
 }
 
-static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUInteger askT, NSString *label, uint8_t out_key[32])
+static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUInteger askT, MTLSize required, NSString *label, uint8_t out_key[32])
 {
     (void)label;
     CC_SHA256_CTX ctx;
@@ -4435,7 +4506,7 @@ static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUI
     static const char tag[5] = {'C','R','A','M','1'};
     CC_SHA256_Update(&ctx, tag, 5);
     CC_SHA256_Update(&ctx, pso_key, 32);
-    uint64_t meta[2] = { icb ? 1ull : 0ull, (uint64_t)askT };
+    uint64_t meta[5] = { icb ? 1ull : 0ull, askT, required.width, required.height, required.depth };
     CC_SHA256_Update(&ctx, meta, sizeof meta);
     CC_SHA256_Final(out_key, &ctx);
 }
@@ -4610,6 +4681,11 @@ static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUI
     return [self nvmtlLinkCI:_cmd functions:fns info:info error:err];
 }
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt error:(NSError **)err {
+    // Metal's own library cache leaves this option out of its key, as ours does. A comment at the end keeps both apart.
+    if (@available(macOS 26.0, *)) {
+        const MTLSize t = opt.requiredThreadsPerThreadgroup;
+        if (src && opt && (t.width | t.height | t.depth)) src = [src stringByAppendingFormat:@"\n// required threads %lu %lu %lu\n", (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth];
+    }
     NSData *ckey = !getenv("NVMTL_NO_MSLCACHE") ? nvmtl_msl_cache_key(src, opt, NULL) : nil;
     if (ckey && ckey.length == 32 && nvmtl_fscache_active()) {
         const uint8_t *kbytes = (const uint8_t *)ckey.bytes;
@@ -4739,6 +4815,11 @@ static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUI
     if (!u) return nvmtl_fail(err, [NSString stringWithFormat:@"newDefaultLibraryWithBundle: %@ has no default.metallib", b.bundlePath]);
     return [self newLibraryWithURL:u error:err];
 }
+// Imports relative to the library's own folder make two files with the same content two libraries.
+static BOOL nvmtl_lib_fits_path(id lib, NSString *path) {
+    if (![lib isKindOfClass:[NVMTLLibrary class]] || [nvmtl_library_file(lib) isEqualToString:path]) return YES;
+    return !nvmtl_mtlb_imports_relative(((NVMTLLibrary *)lib)->_raw);
+}
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err {
     if (err) *err = nil;
     NSString *fp = url.isFileURL ? url.absoluteURL.path : nil; struct stat s0; int st0 = fp ? stat(fp.fileSystemRepresentation, &s0) : -1;
@@ -4762,7 +4843,7 @@ static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUI
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(fp, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
     if (ckey.length == 32 && nvmtl_fscache_active()) {
         id<MTLLibrary> ramHit = nvmtl_ram_lib_get((const uint8_t *)ckey.bytes);
-        if (ramHit) return ramHit;
+        if (ramHit && nvmtl_lib_fits_path(ramHit, fp)) return ramHit;
     }
     NSDictionary<NSString *, NSData *> *fns = nvmtl_translate_metallib_k(d, ckey, &stages, &airs);
     if (!fns) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithURL: translation produced nothing for %@", url.path]);
@@ -4790,13 +4871,14 @@ static void nvmtl_compute_ram_cpso_key(const uint8_t pso_key[32], BOOL icb, NSUI
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(path, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
     if (ckey.length == 32 && nvmtl_fscache_active()) {
         id<MTLLibrary> ramHit = nvmtl_ram_lib_get((const uint8_t *)ckey.bytes);
-        if (ramHit) return ramHit;
+        if (ramHit && nvmtl_lib_fits_path(ramHit, path)) return ramHit;
     }
     NSDictionary<NSString *, NSData *> *fns = nvmtl_translate_metallib_k(d, ckey, &stages, &airs);
-    if (!fns.count) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: translation produced nothing for %@", path]);
+    if (!fns) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: translation produced nothing for %@", path]);
     nvlog("newLibraryWithFile: %s -> %lu functions", path.UTF8String, (unsigned long)fns.count);
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
     lib->_rawPath = [path copy];
+    lib->_raw = d;   // the pipeline keys, type, installName, imports and newDynamicLibrary read it; the functions point into it anyway
     objc_setAssociatedObject(lib, &gNVMTLLibKeyAssoc, ckey, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (st0 == 0) objc_setAssociatedObject(lib, &gNVMTLLibFileAssoc, @[lib->_rawPath, [NSData dataWithBytes:&s0 length:sizeof s0]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (ckey.length == 32 && nvmtl_fscache_active()) nvmtl_ram_lib_put((const uint8_t *)ckey.bytes, lib);
@@ -4855,6 +4937,10 @@ static int nvmtl_blend_op(MTLBlendOperation op, uint32_t *v) {
 // to every lane). A factor that reads the destination's alpha must read its colour instead: R8 has no alpha to read.
 static uint32_t nvmtl_a8_factor(uint32_t f) {
     switch (f) {
+    /* The red equation must still use the alpha component of each factor. */
+    case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
     case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
     case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
     case VK_BLEND_FACTOR_SRC1_ALPHA: return VK_BLEND_FACTOR_SRC1_COLOR;
@@ -4881,6 +4967,7 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int 
         return -1;
     return 0;
 }
+static NSString *nvmtl_hex_of_key32(const uint8_t k[32]);
 static NVMTLFunction *nvmtl_empty_fragment(void) {
     static NVMTLFunction *fn; static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -4898,7 +4985,7 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
 MTLRenderPipelineDescriptor *nvmtl_gl_rewrite_descriptor(MTLRenderPipelineDescriptor *d, NSError **err);
 NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err);
 void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
-- (id<MTLRenderPipelineState>)nvmtlBuildRenderPSO:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
+- (id<MTLRenderPipelineState>)nvmtlBuildRenderPSO:(MTLRenderPipelineDescriptor *)d multiViewport:(BOOL)multi anyOffset:(uint32_t)unit options:(MTLPipelineOption)o
                                     captureBlob:(NSData **)outBlob outKey:(uint8_t *)outKey error:(NSError **)err {
     if (err) *err = nil;
     if (outBlob) *outBlob = nil;
@@ -4928,6 +5015,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     }
 
     nvk_rt rt; memset(&rt, 0, sizeof rt); uint32_t a8mask = 0;
+    rt.multi_viewport = multi; rt.any_unit = unit;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -4947,8 +5035,8 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     uint32_t dvk = 0, dasp = 0;
     MTLPixelFormat dpf = d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ? d.depthAttachmentPixelFormat : d.stencilAttachmentPixelFormat;
     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nvmtl_fail(err, @"pipeline: depth/stencil attachment pixel format not carried by this driver");
-    rt.dfmt = dvk; rt.discard = d.rasterizationEnabled ? 0u : 1u;
-    rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
+    rt.dfmt = nvmtl_pass_depth_format(dvk, d.stencilAttachmentPixelFormat); rt.discard = d.rasterizationEnabled ? 0u : 1u;
+    rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled;
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
 
     nvk_vertex_input vin; memset(&vin, 0, sizeof vin); NSMutableString *vdesc = [NSMutableString string];
@@ -4965,7 +5053,8 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     }
 
     uint8_t psoKey[32] = {0}, ramKey[32] = {0};
-    const BOOL havePsoKey = nvmtl_compute_render_pso_key(d, vf, ff, &rt, vin.nattr ? &vin : NULL, rsc, a8mask, NULL, psoKey);
+    // Identical generated vertex programs can own different mesh kernels and descriptor limits.
+    const BOOL havePsoKey = !vf->_meshVertex && nvmtl_compute_render_pso_key(d, vf, ff, &rt, vin.nattr ? &vin : NULL, rsc, a8mask, NULL, psoKey);
     if (havePsoKey) nvmtl_compute_ram_rpso_key(psoKey, d.supportIndirectCommandBuffers, d.label, ramKey);
     if (outKey && havePsoKey) memcpy(outKey, psoKey, 32);
 
@@ -4984,7 +5073,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
             blend.op_rgb, blend.src_alpha, blend.dst_alpha, blend.op_alpha, blend.write_mask, (unsigned)cvk];
         rps->_vdesc = vdesc; rps->_descriptor = [d copy];
         rps->_linkedVert = vf; rps->_linkedFrag = noFrag ? nil : ff;
-        rps->_a8mask = a8mask;
+        rps->_a8mask = a8mask; rps->_anyUnit = unit;
         nvmtl_render_keep_linked(rps, vf, ff);
         return rps;
     };
@@ -5003,12 +5092,12 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
                 return rps;
             }
         }
-        if (failOnMiss) {
+        if (failOnMiss && !nvmtl_archive_lists(d.binaryArchives, nvmtl_hex_of_key32(psoKey))) {
             if (err) *err = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"binary archive miss: render PSO (%@ / %@) not in descriptor.binaryArchives", vf->_fname, ff->_fname]}];
             return nil;
         }
-    } else if (failOnMiss) {
+    } else if (failOnMiss && !(havePsoKey && nvmtl_archive_lists(d.binaryArchives, nvmtl_hex_of_key32(psoKey)))) {
         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_render(d));
         if (why) {
             if (err) *err = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
@@ -5024,19 +5113,21 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     }
 
     /* Tier 2: nvmtl_fscache (RO system + RW user) 1-hop VK_KHR_pipeline_binary replay! */
+    BOOL replaceFsc = NO;
     if (canBinary && fsc) {
         nvmtl_fsc_slice_t sl = {0};
         if (nvmtl_fsc_get(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, &sl)) {
             NSData *blob = [NSData dataWithBytes:sl.data length:sl.size];
             nvmtl_fsc_release(&sl);
-            if (outBlob) { *outBlob = blob; return (id<MTLRenderPipelineState>)finishReplay(blob); }
             NVMTLRenderPipelineState *rps = finishReplay(blob);
             if (rps) {
+                if (outBlob) { *outBlob = blob; return rps; }
                 nvmtl_ram_rpso_put(ramKey, rps);
                 nvlog("pipeline: FSCACHE BINARY HIT (1-hop, 0 SPIR-V, %lu B) %s / %s",
                       (unsigned long)blob.length, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
                 return rps;
             }
+            replaceFsc = YES;
         }
     }
 
@@ -5055,9 +5146,13 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
             if (nvmtl_fsc_get(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, &sl2)) {
                 NSData *b2 = [NSData dataWithBytes:sl2.data length:sl2.size];
                 nvmtl_fsc_release(&sl2);
-                if (outBlob) *outBlob = b2;
                 NVMTLRenderPipelineState *rps2 = finishReplay(b2);
-                if (rps2) { nvmtl_ram_rpso_put(ramKey, rps2); return rps2; }
+                if (rps2) {
+                    if (outBlob) *outBlob = b2;
+                    else nvmtl_ram_rpso_put(ramKey, rps2);
+                    return rps2;
+                }
+                replaceFsc = YES;
             }
         }
     }
@@ -5113,9 +5208,9 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
         endInflight(NO);
         return nvmtl_fail(err, @"pipeline: fragment sample-position payload ABI mismatch");
     }
-    if ([samplePayload isKindOfClass:[NSDictionary class]] && !nvmtl_vk_sample_positions_backend()) {
+    if ([samplePayload isKindOfClass:[NSDictionary class]] && !nvmtl_vk_sample_payload_available()) {
         endInflight(NO);
-        return nvmtl_fail(err, @"pipeline: fragment sample positions require the checked NVIDIA runtime payload contract");
+        return nvmtl_fail(err, @"pipeline: fragment sample positions need standard locations and sufficient push constants");
     }
     for (uint32_t i = 0; i < rt.ncol; i++) {
         const nvk_blend_state *b = &rt.blend[i];
@@ -5153,7 +5248,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
             (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length]);
     }
     NVMTLFunction *ffx = ff;
-    ps->_a8mask = a8mask;
+    ps->_a8mask = a8mask; ps->_anyUnit = unit;
     if (a8mask && !noFrag && !ff->_hashSpirv && (ff->_air || ff->_airBitcode.length || ff->_lib)) {
         NSString *why = nil; NSData *fa = nvmtl_translate_samplers(ff, nil, a8mask, &why);
         if (!fa) { endInflight(NO); return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: A8 target variant of %@ REFUSED: %@", ff->_fname, why ?: @"?"]); }
@@ -5166,7 +5261,13 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
                 nvlog("pipeline: %s writes alpha into A8 target(s) mask %#x (%lu B variant)", ff->_fname.UTF8String, a8mask, (unsigned long)fa.length);
         }
     }
-    NSData *flk = noFrag ? nil : nvmtl_varying_link(vf, ffx); const void *fsb = flk ? flk.bytes : ffx->_spirv.bytes; size_t fsl = flk ? flk.length : ffx->_spirv.length;
+    NSData *flk = noFrag ? nil : nvmtl_varying_link(vf, ffx);
+    const int pidLoc = noFrag ? -1 : nvmtl_mesh_primitive_id_location(vf);
+    if (pidLoc >= 0 && !(flk = nvmtl_mesh_primitive_id_link(flk ?: ffx->_spirv, (uint32_t)pidLoc))) {
+        endInflight(NO);
+        return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: the [[primitive_id]] of the mesh function cannot be linked to %@", ff->_fname]);
+    }
+    const void *fsb = flk ? flk.bytes : ffx->_spirv.bytes; size_t fsl = flk ? flk.length : ffx->_spirv.length;
     uint32_t tpt = 0, tcps = 0; int prc;
     uint8_t *capBin = NULL; size_t capBinLen = 0;
     const BOOL wantCap = (canBinary && (fsc != NULL || outBlob != NULL));
@@ -5180,23 +5281,29 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
         NSNumber *ra = [tr[@"amplification_count"] isKindOfClass:[NSNumber class]] ? tr[@"amplification_count"] : nil;
         NSDictionary *ri = [tr[@"instance_id"] isKindOfClass:[NSDictionary class]] ? tr[@"instance_id"] : nil;
         NSNumber *rl = [ri[@"location"] isKindOfClass:[NSNumber class]] ? ri[@"location"] : nil;
+        NSDictionary *rb = [tr[@"base_instance"] isKindOfClass:[NSDictionary class]] ? tr[@"base_instance"] : nil;
+        NSNumber *rbl = [rb[@"location"] isKindOfClass:[NSNumber class]] ? rb[@"location"] : nil;
         if (ra.unsignedIntValue > 1) { endInflight(NO); return nvmtl_fail(err, @"tess pipeline: REFUSED - vertex amplification with tessellation is not carried"); }
         uint32_t n = rn.unsignedIntValue ? rn.unsignedIntValue : tcps;
         if (rn.unsignedIntValue && tcps && rn.unsignedIntValue != tcps) {
             endInflight(NO);
             return nvmtl_fail(err, [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ reflects %u control points and its module reads %u", vf->_fname, rn.unsignedIntValue, tcps]);
         }
-        if (!n || n > 32) {
+        if (n > 32 || (!n && !tr)) {
             endInflight(NO);
-            return nvmtl_fail(err, [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ has no fixed control-point count in 1..32 (%u)", vf->_fname, n]);
+            return nvmtl_fail(err, [NSString stringWithFormat:@"tess pipeline: REFUSED - %@ has no fixed control-point count in 0..32 (%u)", vf->_fname, n]);
         }
         if (!tr) nvlog("tess pipeline: %s has no reflection - its instance_id Location is inferred from the interface", vf->_fname.UTF8String ?: "?");
         float mf = (float)d.maxTessellationFactor; if (mf > 64.0f) mf = 64.0f; if (mf < 1.0f) mf = 1.0f;
         nvk_tess_desc td = { tpt, n, (uint32_t)d.tessellationPartitionMode, (uint32_t)d.tessellationOutputWindingOrder,
             (uint32_t)d.tessellationFactorStepFunction, d.isTessellationFactorScaleEnabled ? 1u : 0u, (uint32_t)d.tessellationControlPointIndexType,
-            mf, rl ? rl.intValue : -1 };
+            mf, rl ? rl.intValue : -1, rbl ? rbl.intValue : -1 };
         prc = nvmtl_vk_pipeline_create_rt_cap(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, &td, &ps->_p,
                                               wantCap ? &capBin : NULL, wantCap ? &capBinLen : NULL);
+        if (prc && nvmtl_vk_tess_why()[0]) {
+            free(capBin); endInflight(NO);
+            return nvmtl_fail(err, [NSString stringWithFormat:@"tess pipeline: REFUSED - %@: %s", vf->_fname, nvmtl_vk_tess_why()]);
+        }
     } else {
         prc = nvmtl_vk_pipeline_create_rt_cap(vf->_spirv.bytes, vf->_spirv.length, fsb, fsl, &rt, vin.nattr ? &vin : NULL, rsc, NULL, &ps->_p,
                                               wantCap ? &capBin : NULL, wantCap ? &capBinLen : NULL);
@@ -5207,9 +5314,12 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
         nvlog("pipeline FAILED: %s / %s — see the vk: line above for the VkResult", vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]);
     }
+    // Without an exported Vulkan binary, archive the verified pipeline key and rebuild on lookup.
+    if (outBlob && havePsoKey && !(capBin && capBinLen)) *outBlob = [NSData data];
     if (capBin && capBinLen) {
         if (fsc && havePsoKey)
-            (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, capBin, capBinLen, NVMTL_FSC_PUT_ASYNC);
+            (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, capBin, capBinLen,
+                                NVMTL_FSC_PUT_ASYNC | (replaceFsc ? NVMTL_FSC_PUT_REPLACE : 0u));
         if (outBlob)
             *outBlob = [NSData dataWithBytes:capBin length:capBinLen];
         free(capBin);
@@ -5223,12 +5333,12 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
-    return [self nvmtlBuildRenderPSO:d options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:err];
+    return [self nvmtlBuildRenderPSO:d multiViewport:NO anyOffset:0 options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:err];
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
-    id<MTLRenderPipelineState> ps = [self nvmtlBuildRenderPSO:d options:o captureBlob:NULL outKey:NULL error:err];
+    id<MTLRenderPipelineState> ps = [self nvmtlBuildRenderPSO:d multiViewport:NO anyOffset:0 options:o captureBlob:NULL outKey:NULL error:err];
     MTLRenderPipelineDescriptor *rd = (ps && [(id)ps isKindOfClass:[NVMTLRenderPipelineState class]] && ((NVMTLRenderPipelineState *)ps)->_descriptor)
                                       ? ((NVMTLRenderPipelineState *)ps)->_descriptor : d;
     if (r) *r = ps ? (MTLRenderPipelineReflection *)nvmtl_render_reflection(rd) : nil;
@@ -5239,12 +5349,11 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
 NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescriptor *d, uint8_t out_key[32], NSError **err) {
     if (!dev || !d) return nil;
     NSData *blob = nil;
-    id<MTLRenderPipelineState> ps = [(NVMTLDevice *)dev nvmtlBuildRenderPSO:d options:MTLPipelineOptionNone captureBlob:&blob outKey:out_key error:err];
-    (void)ps;
-    return blob;
+    id<MTLRenderPipelineState> ps = [(NVMTLDevice *)dev nvmtlBuildRenderPSO:d multiViewport:NO anyOffset:0 options:MTLPipelineOptionNone captureBlob:&blob outKey:out_key error:err];
+    return ps ? blob : nil;
 }
 
-- (NVMTLRenderPipelineState *)nvmtlTryReplaySamplerVariant:(MTLRenderPipelineDescriptor *)d samplerKey:(NSData *)skey
+- (NVMTLRenderPipelineState *)nvmtlTryReplaySamplerVariant:(MTLRenderPipelineDescriptor *)d multiViewport:(BOOL)multi anyOffset:(uint32_t)unit samplerKey:(NSData *)skey
                                                     outKey:(uint8_t[32])outKey hasKey:(BOOL *)hasKey {
     if (hasKey) *hasKey = NO;
     if (!d || !skey.length || !nvmtl_fscache_active() || !nvmtl_vk_pipeline_binary_active()) return nil;
@@ -5256,6 +5365,7 @@ NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescrip
     if (![(id)vfn isKindOfClass:[NVMTLFunction class]] || ![(id)ffn isKindOfClass:[NVMTLFunction class]]) return nil;
     NVMTLFunction *vf = (NVMTLFunction *)vfn, *ff = (NVMTLFunction *)ffn;
     nvk_rt rt; memset(&rt, 0, sizeof rt); uint32_t a8mask = 0;
+    rt.multi_viewport = multi; rt.any_unit = unit;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -5274,8 +5384,8 @@ NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescrip
     uint32_t dvk = 0, dasp = 0;
     MTLPixelFormat dpf = d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ? d.depthAttachmentPixelFormat : d.stencilAttachmentPixelFormat;
     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nil;
-    rt.dfmt = dvk; rt.discard = d.rasterizationEnabled ? 0u : 1u;
-    rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
+    rt.dfmt = nvmtl_pass_depth_format(dvk, d.stencilAttachmentPixelFormat); rt.discard = d.rasterizationEnabled ? 0u : 1u;
+    rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled;
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
     nvk_vertex_input vin; memset(&vin, 0, sizeof vin);
     MTLVertexDescriptor *vd = d.vertexDescriptor;
@@ -5313,7 +5423,7 @@ NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescrip
         blend.op_rgb, blend.src_alpha, blend.dst_alpha, blend.op_alpha, blend.write_mask, (unsigned)cvk];
     rps->_vdesc = @""; rps->_descriptor = [d copy];
     rps->_linkedVert = vf; rps->_linkedFrag = noFrag ? nil : ff;
-    rps->_a8mask = a8mask;
+    rps->_a8mask = a8mask; rps->_anyUnit = unit;
     nvlog("pipeline: FSCACHE SAMPLER VARIANT HIT (1-hop, 0 LLVM, %zu B) %s / %s",
           blen, vf->_fname.UTF8String ?: "?", ff->_fname.UTF8String ?: "?");
     return rps;
@@ -5433,23 +5543,96 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           (unsigned long)d.maxTotalThreadsPerThreadgroup,
           (int)d.threadGroupSizeIsMultipleOfThreadExecutionWidth);
 }
+// Compute stage_in: the translator reads the layout from the last line of the AIR (wrapper StageInScope), so the function
+// is copied with that line and every cache keyed on the AIR text keeps the layouts apart.
+static id<MTLFunction> nvmtl_stage_in_function(MTLComputePipelineDescriptor *d, id<MTLFunction> f, NSError **err) {
+    MTLStageInputOutputDescriptor *sd = d.stageInputDescriptor;
+    NSMutableString *attrs = [NSMutableString string], *layouts = [NSMutableString string];
+    unsigned na = 0, nl = 0; uint32_t used = 0; BOOL dynamic = NO;
+    for (NSUInteger a = 0; sd && a < 31; a++) {
+        MTLAttributeDescriptor *ad = sd.attributes[a]; if (!ad || ad.format == MTLAttributeFormatInvalid || ad.bufferIndex >= 31) continue;
+        [attrs appendFormat:@" %lu %lu %lu %lu", (unsigned long)a, (unsigned long)ad.bufferIndex, (unsigned long)ad.offset, (unsigned long)ad.format]; na++;
+        if (used & (1u << ad.bufferIndex)) continue;
+        used |= 1u << ad.bufferIndex;
+        MTLBufferLayoutDescriptor *ld = sd.layouts[ad.bufferIndex];
+        NSUInteger stride = ld.stride;
+        if (stride == NSUIntegerMax) { stride = 256; dynamic = YES; }   // MTLBufferLayoutStrideDynamic: a stand-in, see nvmtl_compute_with_strides
+        [layouts appendFormat:@" %lu %lu %lu %lu", (unsigned long)ad.bufferIndex, (unsigned long)stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate]; nl++;
+    }
+    if (!na || ![(id)f isKindOfClass:[NVMTLFunction class]]) return f;
+    if (dynamic) [layouts appendString:@" dynamic"];   // keeps the pipeline apart from one whose stride is the stand-in
+    NVMTLFunction *fn = (NVMTLFunction *)f;
+    NSString *air = nvmtl_fn_air(fn);
+    if (!air) return nvmtl_fail(err, @"pipeline: compute stage_in needs the function's AIR");
+    NVMTLFunction *s = [NVMTLFunction new];
+    s->_stageInLayout = [NSString stringWithFormat:@"\n; nvmtl.stage_in %u%@ %u%@\n", na, attrs, nl, layouts];
+    s->_air = [air stringByAppendingString:s->_stageInLayout];
+    s->_fname = fn->_fname; s->_stage = fn->_stage; s->_fc = fn->_fc; s->_fcv = fn->_fcv; s->_specName = fn->_specName;
+    s->_lib = fn->_lib; s->_needsLink = fn->_needsLink;
+    s->_airBitcode = [s->_air dataUsingEncoding:NSUTF8StringEncoding]; s->_isLinked = YES;
+    return s;
+}
+static BOOL nvmtl_stage_in_is_dynamic(MTLComputePipelineDescriptor *d) {
+    MTLStageInputOutputDescriptor *sd = d.stageInputDescriptor;
+    for (NSUInteger a = 0; sd && a < 31; a++) {
+        MTLAttributeDescriptor *ad = sd.attributes[a];
+        if (ad && ad.format != MTLAttributeFormatInvalid && ad.bufferIndex < 31 && sd.layouts[ad.bufferIndex].stride == NSUIntegerMax) return YES;
+    }
+    return NO;
+}
+/* The pipeline of `base`, whose stage_in has dynamic strides, for the strides of the encoder. Strides are constants of the shader. */
+NVMTLComputePipelineState *nvmtl_compute_with_strides(NVMTLComputePipelineState *base, NSDictionary<NSNumber *, NSNumber *> *strides) {
+    MTLComputePipelineDescriptor *d = [base->_dynDesc copy];
+    MTLStageInputOutputDescriptor *sd = d.stageInputDescriptor;
+    NSMutableString *key = [NSMutableString stringWithString:@"strides"];
+    for (NSUInteger a = 0; a < 31; a++) {
+        MTLAttributeDescriptor *ad = sd.attributes[a];
+        if (!ad || ad.format == MTLAttributeFormatInvalid || ad.bufferIndex >= 31 || sd.layouts[ad.bufferIndex].stride != NSUIntegerMax) continue;
+        NSNumber *st = strides[@(ad.bufferIndex)];
+        if (!st || st.unsignedLongLongValue > UINT32_MAX) return nil;
+        [key appendFormat:@" %lu:%@", (unsigned long)ad.bufferIndex, st];
+        sd.layouts[ad.bufferIndex].stride = st.unsignedIntegerValue;
+    }
+    @synchronized (base) {
+        if (!base->_samplerVariants) base->_samplerVariants = [NSMutableDictionary new];
+        NVMTLComputePipelineState *ps = base->_samplerVariants[key];
+        if (ps) return (id)ps == [NSNull null] ? nil : ps;
+        NSError *e = nil;
+        ps = (NVMTLComputePipelineState *)[gNVMTLMainDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e];
+        if (!ps) nvlog("compute stage_in %s: %s", key.UTF8String, e.localizedDescription.UTF8String ?: "?");
+        base->_samplerVariants[key] = ps ?: (id)[NSNull null];
+        return ps;
+    }
+}
+static MTLSize nvmtl_required_threads(MTLComputePipelineDescriptor *d) {
+    if (@available(macOS 26.0, *)) return d.requiredThreadsPerThreadgroup;
+    return MTLSizeMake(0, 0, 0);
+}
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
     nvmtl_log_compute_descriptor(d);
+    if (!nvmtl_fscache_active() && (o & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
+        NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_compute(d.computeFunction));
+        if (why) { if (r) *r = nil; if (err) *err = nvmtl_archive_miss_error(@"compute pipeline"); return nil; }
+        o &= ~MTLPipelineOptionFailOnBinaryArchiveMiss;
+    }
     id<MTLFunction> kfn = d.computeFunction;
-    if (!nvmtl_fscache_active()) {
+    if (!nvmtl_fscache_active() && !d.stageInputDescriptor) {
         NSError *le = nil; kfn = nvmtl_link_kernel(d, &le);
         if (!kfn) { if (err) *err = le; if (r) *r = nil; return nil; }
     }
+    if (!(kfn = nvmtl_stage_in_function(d, kfn, err))) { if (r) *r = nil; return nil; }
     NSString *tgWhy = nvmtl_tg_mismatch(kfn, d.maxTotalThreadsPerThreadgroup, "compute pipeline");
     if (tgWhy) { if (r) *r = nil; return nvmtl_fail(err, tgWhy); }
     id<MTLComputePipelineState> ps = [self nvmtlBuildComputePSO:kfn archives:d.binaryArchives options:o
                                                             icb:d.supportIndirectCommandBuffers
                                                            askT:d.maxTotalThreadsPerThreadgroup
+                                                       required:nvmtl_required_threads(d)
                                                           label:d.label
                                                 linkedFunctions:d.linkedFunctions
                                              preloadedLibraries:d.preloadedLibraries
                                                     captureBlob:NULL outKey:NULL error:err];
+    if (ps && nvmtl_stage_in_is_dynamic(d)) ((NVMTLComputePipelineState *)ps)->_dynDesc = [d copy];
     if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(((NVMTLComputePipelineState *)ps)->_function ?: kfn) : nil;
     return ps;
 }
@@ -5483,6 +5666,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)lib error:(NSError **)err { return nvmtl_new_dylib(lib, err); }
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)err { return nvmtl_new_dylib_url(url, err); }
 - (BOOL)supportsBinaryArchives { return YES; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
 - (BOOL)supportsTileShaders { return NO; }
 - (void)unloadShaderCaches {
     nvmtl_ram_caches_clear();
@@ -5592,8 +5776,14 @@ static inline uint32_t nvmtl_sat_u32(uint64_t v) { return v > UINT32_MAX ? UINT3
     return t;
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
-    return nil;
+    Class c = NSClassFromString(@"_MTLSharedEvent");
+    id s = h && [c instancesRespondToSelector:@selector(initWithSharedEventHandle:)] ? ((id (*)(id, SEL, id))objc_msgSend)([c alloc], @selector(initWithSharedEventHandle:), h) : nil;
+    return nvmtl_shared_event_import(self, s);
+}
+- (id<MTLSharedEvent>)newSharedEventWithMachPort:(unsigned int)port {
+    Class c = NSClassFromString(@"_MTLSharedEvent");
+    id s = port && [c instancesRespondToSelector:@selector(initWithMachPort:)] ? ((id (*)(id, SEL, unsigned int))objc_msgSend)([c alloc], @selector(initWithMachPort:), port) : nil;
+    return nvmtl_shared_event_import(self, s);
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)dd {
@@ -5657,10 +5847,16 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             @"mip_filter":(@[@"None",@"Nearest",@"Linear"])[MIN((NSUInteger)sd.mipFilter,2u)],
             @"address_mode_s":addresses[sd.sAddressMode],@"address_mode_t":addresses[sd.tAddressMode],@"address_mode_r":addresses[sd.rAddressMode],
             @"coordinates":@"Pixel",@"compare_function":compare[sd.compareFunction],@"max_anisotropy":@(sd.maxAnisotropy),
-            @"lod_min_clamp":@(sd.lodMinClamp),@"lod_max_clamp":@(sd.lodMaxClamp),
+            @"lod_min_clamp":@(fminf(fmaxf(sd.lodMinClamp, 0), FLT_MAX)),@"lod_max_clamp":@(fminf(fmaxf(sd.lodMaxClamp, 0), FLT_MAX)),   // JSON has no INFINITY and no NAN
             @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN((NSUInteger)sd.borderColor,2u)],
             @"reduction":@"WeightedAverage",@"lod_bias":@0};
         s->_pixelId = nvmtl_assign_pixel_sampler_id(s->_pixelState);
+        if (sd.supportArgumentBuffers) {
+            nvmtl_sampler_desc pixel = { .min_filter = (uint32_t)sd.minFilter, .mag_filter = (uint32_t)sd.magFilter,
+                .address_s = (uint32_t)sd.sAddressMode, .address_t = (uint32_t)sd.tAddressMode, .address_r = (uint32_t)sd.rAddressMode,
+                .compare_function = (uint32_t)sd.compareFunction, .max_anisotropy = 1, .border_color = (uint32_t)sd.borderColor, .pixel = 1 };
+            (void)nvmtl_vk_sampler_create_desc(&pixel, &s->_argS);
+        }
 #if !NVMTL_RELEASE
         nvlog("pixel sampler: %s",s->_pixelState.description.UTF8String);
 #endif
@@ -5677,6 +5873,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             .address_r = (uint32_t)sd.rAddressMode, .compare_function = (uint32_t)sd.compareFunction,
             .max_anisotropy = (uint32_t)sd.maxAnisotropy, .border_color = (uint32_t)sd.borderColor,
             .lod_min = sd.lodMinClamp, .lod_max = sd.lodMaxClamp };
+        if (@available(macOS 26.0, *)) { request.lod_bias = sd.lodBias; request.reduction = (uint32_t)sd.reductionMode; }
         failed = nvmtl_vk_sampler_create_desc(&request, &s->_s);
     } else
         failed = nvmtl_vk_sampler_create(linear, repeat, &s->_s);
@@ -5686,7 +5883,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     return s; }
 
 - (id<MTLComputePipelineState>)nvmtlBuildComputePSO:(id<MTLFunction>)fn archives:(NSArray *)archives options:(MTLPipelineOption)o
-                                                icb:(BOOL)icb askT:(NSUInteger)askT label:(NSString *)label
+                                                icb:(BOOL)icb askT:(NSUInteger)askT required:(MTLSize)required label:(NSString *)label
                                     linkedFunctions:(MTLLinkedFunctions *)lfIn preloadedLibraries:(NSArray *)dylibs
                                         captureBlob:(NSData **)outBlob outKey:(uint8_t *)outKey error:(NSError **)err {
     if (err) *err = nil;
@@ -5721,13 +5918,17 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
                                         userInfo:@{ NSLocalizedDescriptionKey: @"function is not a kernel" }];
         return nil;
     }
+    const MTLSize stated = required.width ? nvmtl_air_required_tg(f) : MTLSizeMake(0, 0, 0);
+    if (stated.width && (required.width != stated.width || required.height != stated.height || required.depth != stated.depth))   // MSL 5.1.3: creation fails
+        return nvmtl_fail(err, [NSString stringWithFormat:@"\"%@\" requires %lux%lux%lu threads per threadgroup, the pipeline descriptor asks for %lux%lux%lu", f->_fname,
+            (unsigned long)stated.width, (unsigned long)stated.height, (unsigned long)stated.depth, (unsigned long)required.width, (unsigned long)required.height, (unsigned long)required.depth]);
     // Machine code compiled ahead of time (NVMTLSass.m), from the linker or looked up for this function, runs
     // instead of a Vulkan pipeline, which is then never built for it.
     id sass = f->_sassKernel ?: nvmtl_sass_kernel_for_function(f);
     if (sass && !outBlob) {
         NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
         ps->_function = f; ps->_attrT = nvmtl_air_max_tg(f); ps->_sassKernel = sass; ps->_sassOnly = YES;
-        ps->_icb = icb; ps->_askT = askT; ps->_label = [label copy];
+        ps->_icb = icb; ps->_askT = askT; ps->_required = required; ps->_label = [label copy];
         nvlog("newComputePipelineStateWithFunction: %s -> %p from compiled machine code",
               f->_fname.UTF8String, (__bridge void *)ps);
         return ps;
@@ -5736,7 +5937,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     uint8_t psoKey[32] = {0}, stageKey[32] = {0}, ramKey[32] = {0};
     const BOOL havePsoKey = nvmtl_compute_compute_pso_key_ex(f, lfIn, dylibs, psoKey);
     const BOOL haveStageKey = nvmtl_fn_stage_key(f, stageKey);
-    if (havePsoKey) nvmtl_compute_ram_cpso_key(psoKey, icb, askT, label, ramKey);
+    if (havePsoKey) nvmtl_compute_ram_cpso_key(psoKey, icb, askT, required, label, ramKey);
     if (outKey && havePsoKey) memcpy(outKey, psoKey, 32);
 
     const BOOL failOnMiss = (o & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0;
@@ -5752,13 +5953,14 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
         NVMTLComputePipelineState *cps = [NVMTLComputePipelineState new];
         if (nvmtl_vk_replay_compute_pso_binary(blob.bytes, blob.length, psoKeyPtr, &cps->_p) != 0)
             return nil;
+        cps->_p.ag_owner = (__bridge const void *)cps;
         cps->_function = f;
         cps->_origFunction = origF;
         cps->_linkedFunctions = lfCopy;
         cps->_preloadedLibraries = dylibsCopy;
         cps->_archives = archivesCopy;
         cps->_attrT = nvmtl_air_max_tg(f);
-        cps->_icb = icb; cps->_askT = askT; cps->_label = [label copy];
+        cps->_icb = icb; cps->_askT = askT; cps->_required = required; cps->_label = [label copy];
         cps->_tableFns = tableFnsCopy;
         return cps;
     };
@@ -5788,12 +5990,12 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
                 return cps;
             }
         }
-        if (failOnMiss) {
+        if (failOnMiss && !nvmtl_archive_lists(archives, nvmtl_hex_of_key32(psoKey))) {
             if (err) *err = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
                                             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"binary archive miss: compute PSO (%@) not in descriptor.binaryArchives", f->_fname]}];
             return nil;
         }
-    } else if (failOnMiss) {
+    } else if (failOnMiss && !(havePsoKey && nvmtl_archive_lists(archives, nvmtl_hex_of_key32(psoKey)))) {
         NSString *why = nvmtl_archive_refusal(archives, nvmtl_archive_key_compute(fn));
         if (why) {
             if (err) *err = [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
@@ -5809,19 +6011,21 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     }
 
     /* Tier 2: nvmtl_fscache (RO system + RW user) 1-hop VK_KHR_pipeline_binary replay! */
+    BOOL replaceFsc = NO;
     if (canBinary && fsc) {
         nvmtl_fsc_slice_t sl = {0};
         if (nvmtl_fsc_get(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, &sl)) {
             NSData *blob = [NSData dataWithBytes:sl.data length:sl.size];
             nvmtl_fsc_release(&sl);
-            if (outBlob) { *outBlob = blob; return finishReplay(blob); }
             NVMTLComputePipelineState *cps = finishReplay(blob);
             if (cps) {
+                if (outBlob) { *outBlob = blob; return cps; }
                 nvmtl_ram_cpso_put(ramKey, cps);
                 nvlog("computePipeline: FSCACHE BINARY HIT (1-hop, 0 SPIR-V, %lu B) %s",
                       (unsigned long)blob.length, f->_fname.UTF8String ?: "?");
                 return cps;
             }
+            replaceFsc = YES;
         }
     }
 
@@ -5840,9 +6044,13 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             if (nvmtl_fsc_get(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, &sl2)) {
                 NSData *b2 = [NSData dataWithBytes:sl2.data length:sl2.size];
                 nvmtl_fsc_release(&sl2);
-                if (outBlob) *outBlob = b2;
                 NVMTLComputePipelineState *cps2 = finishReplay(b2);
-                if (cps2) { nvmtl_ram_cpso_put(ramKey, cps2); return cps2; }
+                if (cps2) {
+                    if (outBlob) *outBlob = b2;
+                    else nvmtl_ram_cpso_put(ramKey, cps2);
+                    return cps2;
+                }
+                replaceFsc = YES;
             }
         }
     }
@@ -5861,7 +6069,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             endInflight(NO);
             NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
             ps->_function = f; ps->_attrT = nvmtl_air_max_tg(f); ps->_sassKernel = f->_sassKernel; ps->_sassOnly = YES;
-            ps->_icb = icb; ps->_askT = askT; ps->_label = [label copy];
+            ps->_icb = icb; ps->_askT = askT; ps->_required = required; ps->_label = [label copy];
             return ps;
         }
     }
@@ -5877,6 +6085,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             f = (NVMTLFunction *)lk; fn = lk;
         } else {
             endInflight(NO);
+            if (err && *err) return nil;   // keep the compiler's own message
             return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
         }
     }
@@ -5890,7 +6099,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     ps->_preloadedLibraries = dylibsCopy;
     ps->_archives = archivesCopy;
     ps->_attrT = nvmtl_air_max_tg(f);
-    ps->_icb = icb; ps->_askT = askT; ps->_label = [label copy];
+    ps->_icb = icb; ps->_askT = askT; ps->_required = required; ps->_label = [label copy];
     ps->_tableFns = tableFnsCopy;
     uint8_t *capBin = NULL; size_t capBinLen = 0;
     const BOOL wantCap = (canBinary && (fsc != NULL || outBlob != NULL));
@@ -5904,9 +6113,13 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
         endInflight(NO);
         return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED");
     }
+    ps->_p.ag_owner = (__bridge const void *)ps;
+    // Without an exported Vulkan binary, archive the verified pipeline key and rebuild on lookup.
+    if (outBlob && havePsoKey && !(capBin && capBinLen)) *outBlob = [NSData data];
     if (capBin && capBinLen) {
         if (fsc && havePsoKey)
-            (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, capBin, capBinLen, NVMTL_FSC_PUT_ASYNC);
+            (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_PSO_BINARY, psoKey, capBin, capBinLen,
+                                NVMTL_FSC_PUT_ASYNC | (replaceFsc ? NVMTL_FSC_PUT_REPLACE : 0u));
         if (outBlob)
             *outBlob = [NSData dataWithBytes:capBin length:capBinLen];
         free(capBin);
@@ -5921,34 +6134,37 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
-    return [self nvmtlBuildComputePSO:fn archives:nil options:MTLPipelineOptionNone icb:NO askT:0 label:nil
+    return [self nvmtlBuildComputePSO:fn archives:nil options:MTLPipelineOptionNone icb:NO askT:0 required:MTLSizeMake(0, 0, 0) label:nil
                       linkedFunctions:nil preloadedLibraries:nil captureBlob:NULL outKey:NULL error:err];
 }
 
 NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescriptor *d, uint8_t out_key[32], NSError **err) {
     if (!dev || !d) return nil;
     id<MTLFunction> kfn = d.computeFunction;
-    if (!nvmtl_fscache_active()) {
+    if (!nvmtl_fscache_active() && !d.stageInputDescriptor) {
         NSError *le = nil; kfn = nvmtl_link_kernel(d, &le);
         if (!kfn) { if (err) *err = le; return nil; }
     }
+    if (!(kfn = nvmtl_stage_in_function(d, kfn, err))) return nil;
     NSData *blob = nil;
     id<MTLComputePipelineState> ps = [(NVMTLDevice *)dev nvmtlBuildComputePSO:kfn archives:nil options:MTLPipelineOptionNone
                                                                           icb:d.supportIndirectCommandBuffers
                                                                          askT:d.maxTotalThreadsPerThreadgroup
+                                                                     required:nvmtl_required_threads(d)
                                                                         label:d.label
                                                               linkedFunctions:d.linkedFunctions
                                                            preloadedLibraries:d.preloadedLibraries
                                                                   captureBlob:&blob outKey:out_key error:err];
-    (void)ps;
-    return blob;
+    return ps ? blob : nil;
 }
 
 - (BOOL)supportsRaytracing { return nvmtl_vk_rt_available() != 0; }
 - (BOOL)supportsRaytracingFromRender { return nvmtl_vk_rt_available() != 0; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)n { return NO; }
+- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)d { return nil; }
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)desc {
     MTLAccelerationStructureSizes s = { 0, 0, 0 };
-    static nvmtl_geom geoms[NVMTL_MAX_GEOMS]; int instance = 0; uint32_t icount = 0;
+    nvmtl_geom geoms[NVMTL_MAX_GEOMS]; int instance = 0; uint32_t icount = 0;
     uint32_t n = nvmtl_geoms_from_descriptor(desc, geoms, NVMTL_MAX_GEOMS, &instance, &icount, nil);
     size_t as = 0, sc = 0;
     if (nvmtl_vk_accel_sizes(geoms, n, instance, icount, &as, &sc)) {
@@ -5984,15 +6200,16 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 - (BOOL)supportsInt64 { return YES; }
 - (BOOL)isQuadDataSharingSupported { return YES; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)p {
-    return p == MTLCounterSamplingPointAtDrawBoundary || p == MTLCounterSamplingPointAtDispatchBoundary || p == MTLCounterSamplingPointAtBlitBoundary;
+    return nvmtl_vk_ts_available() && (p == MTLCounterSamplingPointAtDrawBoundary || p == MTLCounterSamplingPointAtDispatchBoundary || p == MTLCounterSamplingPointAtBlitBoundary);
 }
-- (NSArray *)counterSets { return @[nvmtl_timestamp_counter_set()]; }
+- (NSArray *)counterSets { return nvmtl_vk_ts_available() ? @[nvmtl_timestamp_counter_set()] : @[]; }
 - (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)desc error:(NSError **)err {
     const NSUInteger n = desc.sampleCount;
     NSInteger code = MTLCounterSampleBufferErrorInvalid;
     const char *why = !desc ? "no descriptor"
                     : ![desc.counterSet.name isEqualToString:MTLCommonCounterSetTimestamp] ? "a counter set this device does not offer"
-                    : (!n || n > 32768) ? "a sample count outside 1..32768" : NULL;
+                    : (desc.storageMode != MTLStorageModeShared && desc.storageMode != MTLStorageModePrivate) ? "invalid storage mode"
+                    : (!n || n > UINT32_MAX || n > self.maxBufferLength / sizeof(uint64_t)) ? "invalid sample count" : NULL;
     void *pool = why ? NULL : nvmtl_vk_ts_pool_create((uint32_t)n);
     if (!why && !pool) { why = "the query pool could not be made"; code = MTLCounterSampleBufferErrorInternal; }
     if (why) {
@@ -6016,7 +6233,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 }
 - (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)d error:(NSError **)err {
     if (err) *err = nil;
-    NVMTLResidencySet *r = [NVMTLResidencySet new]; r->_dev = self; r->_label = d.label; r->_allocs = [NSMutableArray new];
+    NVMTLResidencySet *r = [NVMTLResidencySet new]; r->_dev = self; r->_label = d.label; r->_allocs = [NSMutableSet new];
     nvlog("newResidencySetWithDescriptor: -> %p (residency is implicit here)", (__bridge void *)r); return r;
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
@@ -6033,6 +6250,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return fs >= 10000 && fs <= 10005; }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)hd {
+    if (hd.type == MTLHeapTypeSparse) return nil; // No Vulkan backing for Metal sparse tiles.
     if (!hd || !hd.size) { nvlog("newHeapWithDescriptor: no size"); return nil; }
     if (nvmtl_vk_init()) return nil;
     if (nvmtl_alloc_blocked()) return nil;
@@ -6067,8 +6285,10 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
     int depth = d && nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0;
     if (!d || (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
     uint32_t mtl_type = (uint32_t)d.textureType;
+    if (![self supportsTextureSampleCount:d.sampleCount] || ((d.sampleCount > 1) != (mtl_type == 4 || mtl_type == 8)) ||
+        (d.sampleCount > 1 && (d.mipmapLevelCount != 1 || d.depth != 1 || (mtl_type == 4 && d.arrayLength != 1)))) return (MTLSizeAndAlign){0, 256};
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
-    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
+    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, (uint32_t)d.sampleCount, depth,
                                   nvmtl_usage_wants_storage((uint64_t)d.usage) && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
@@ -6078,7 +6298,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
     NVMTLIndirectCommandBuffer *icb = [NVMTLIndirectCommandBuffer new];
     icb->_dev = self; icb->_cmds = [NSMutableArray arrayWithCapacity:n];
     icb->_opts = o;
-    for (NSUInteger i = 0; i < n; i++) [icb->_cmds addObject:[NVMTLIndirectCommand new]];
+    for (NSUInteger i = 0; i < n; i++) { NVMTLIndirectCommand *c = [NVMTLIndirectCommand new]; c->_owner = icb; [icb->_cmds addObject:c]; }
     nvlog("newIndirectCommandBufferWithDescriptor: %lu slots -> %p", (unsigned long)n, (__bridge void *)icb);
     return icb;
 }
@@ -6087,29 +6307,41 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)args {
     if (!args.count) { nvlog("newArgumentEncoderWithArguments: 0 argument(s) -> nil"); return nil; }
-    NSMutableArray *fields = [NSMutableArray new]; NSUInteger off = 0;
-    for (MTLArgumentDescriptor *a in args) {
-        NSUInteger sz = 8;
-        switch (a.dataType) {
-            case MTLDataTypeFloat: case MTLDataTypeInt: case MTLDataTypeUInt: sz = 4; break;
-            case MTLDataTypeFloat2: case MTLDataTypeInt2: case MTLDataTypeUInt2: sz = 8; break;
-            case MTLDataTypeFloat3: case MTLDataTypeFloat4: case MTLDataTypeInt4: case MTLDataTypeUInt4: case MTLDataTypeInt3: case MTLDataTypeUInt3: sz = 16; break;
-            case MTLDataTypeFloat4x4: sz = 64; break; case MTLDataTypeFloat3x3: sz = 48; break;
-            case MTLDataTypeHalf: case MTLDataTypeShort: case MTLDataTypeUShort: sz = 2; break;
-            case MTLDataTypeChar: case MTLDataTypeUChar: case MTLDataTypeBool: sz = 1; break;
-            default: sz = 8; break;
+    NSMutableArray *fields = [NSMutableArray new]; NSUInteger off = 0, maxAlign = 1;
+    const struct { MTLDataType base; NSUInteger bytes; } vectors[] = {
+        {MTLDataTypeFloat,4}, {MTLDataTypeHalf,2}, {MTLDataTypeBFloat,2}, {MTLDataTypeInt,4}, {MTLDataTypeUInt,4},
+        {MTLDataTypeShort,2}, {MTLDataTypeUShort,2}, {MTLDataTypeChar,1}, {MTLDataTypeUChar,1},
+        {MTLDataTypeBool,1}, {MTLDataTypeLong,8}, {MTLDataTypeULong,8}
+    };
+    for (MTLArgumentDescriptor *a in [args sortedArrayUsingComparator:^NSComparisonResult(MTLArgumentDescriptor *x, MTLArgumentDescriptor *y) {
+        return [@(x.index) compare:@(y.index)];
+    }]) {
+        NSUInteger align = 8, columns = 1, n = a.arrayLength ?: 1;
+        MTLDataType t = a.dataType;
+        // Matrices are arrays of column vectors. Three lanes occupy four lanes in memory.
+        if ((t >= MTLDataTypeFloat2x2 && t <= MTLDataTypeFloat4x4) ||
+            (t >= MTLDataTypeHalf2x2 && t <= MTLDataTypeHalf4x4)) {
+            BOOL half = t >= MTLDataTypeHalf2x2;
+            NSUInteger m = t - (half ? MTLDataTypeHalf2x2 : MTLDataTypeFloat2x2);
+            columns = 2 + m / 3;
+            t = (half ? MTLDataTypeHalf2 : MTLDataTypeFloat2) + m % 3;
         }
-        NSUInteger align = sz >= 16 ? 16 : sz, n = a.arrayLength ? a.arrayLength : 1;
+        for (NSUInteger i = 0; i < sizeof vectors / sizeof *vectors; i++) {
+            NSUInteger lane = t - vectors[i].base;
+            if (lane < 4) { align = vectors[i].bytes * (lane == 2 ? 4 : lane + 1); break; }
+        }
+        NSUInteger sz = align * columns;
+        maxAlign = MAX(maxAlign, align);
         off = (off + align - 1) / align * align;
         for (NSUInteger k = 0; k < n; k++)
-            [fields addObject:@{ @"argument_index": @(a.index + k), @"field_offset": @(off + k * sz), @"buffer_index": @(NSUIntegerMax), @"descriptor_built": @YES }];
+            [fields addObject:@{ @"argument_index": @(a.index + k), @"field_offset": @(off + k * sz), @"size": @(sz), @"buffer_index": @(NSUIntegerMax), @"descriptor_built": @YES }];
         off += n * sz;
     }
     NVMTLArgumentEncoder *e = [NVMTLArgumentEncoder new];
     e->_fields = fields; e->_fieldByIndex = nvmtl_index_argument_fields(fields);
-    e->_airSize = off;
+    e->_airSize = (off + maxAlign - 1) / maxAlign * maxAlign; e->_airAlign = maxAlign;
     nvmtl_argenc_prebuild(e);
-    nvlog("newArgumentEncoderWithArguments: %lu descriptor(s) -> %lu field(s), %lu bytes", (unsigned long)args.count, (unsigned long)fields.count, (unsigned long)off);
+    nvlog("newArgumentEncoderWithArguments: %lu descriptor(s) -> %lu field(s), %lu bytes", (unsigned long)args.count, (unsigned long)fields.count, (unsigned long)e->_airSize);
     return e;
 }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)nvmtl_vk_allocated_bytes(); }
@@ -6129,7 +6361,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 - (uint64_t)dedicatedMemorySize { return [self hasUnifiedMemory] ? 0ULL : nvmtl_vk_vram_bytes(); }
 
 - (BOOL)nvmtlSampleCountOK:(NSUInteger)n {
-    if (n == 0 || (n & (n - 1)) != 0 || n > 64) return NO;
+    if (n == 0 || (n & (n - 1)) != 0 || n > 8) return NO;
     uint32_t col = 0, dep = 0; nvmtl_vk_pubcaps(&col, &dep, NULL, NULL);
     if (!col) { static int said; if (!said++) nvlog("supportsTextureSampleCount:%lu: NVK reported no sample-count mask (Vulkan down) - answering NO (UNKNOWN)", (unsigned long)n); return NO; }
     return ((col & dep) & (uint32_t)n) != 0;
@@ -6140,22 +6372,8 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 - (NSUInteger)maxBufferLength {
     uint64_t range = 0; nvmtl_vk_pubcaps(NULL, NULL, &range, NULL);
     if (!range) { static int said; if (!said++) nvlog("maxBufferLength: NVK limits unavailable - answering 0 (UNKNOWN)"); return 0; }
-    uint64_t ws = nvmtl_vk_working_set();
-    uint64_t lim, cap;
-    if ([self hasUnifiedMemory]) {
-        uint64_t m4 = nvmtl_vk_max_buffer_size();
-        lim = m4 > range ? m4 : range;
-        cap = 4ull << 30;
-    } else {
-        lim = range;
-        cap = ws / 4 * 3;
-    }
-    uint64_t v = lim < cap ? lim : cap;
-    static int said;
-    if (!said++) nvlog("maxBufferLength -> %llu MB (VK max %llu MB, %s cap %llu MB)",
-                       (unsigned long long)(v >> 20), (unsigned long long)(lim >> 20),
-                       [self hasUnifiedMemory] ? "UMA 4 GiB" : "3/4 working set", (unsigned long long)(cap >> 20));
-    return (NSUInteger)v;
+    if ([self hasUnifiedMemory]) return (NSUInteger)nvmtl_vk_max_buffer_size();
+    return (NSUInteger)MIN(range, nvmtl_vk_working_set() / 4 * 3);
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)fmt {
@@ -6174,7 +6392,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 
-- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return nvmtl_vk_has_raster_order() != 0; }
 - (BOOL)areProgrammableSamplePositionsSupported { return nvmtl_vk_sample_positions_backend() != 0; }
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
     nvmtl_sample_pattern p;
@@ -6193,7 +6411,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
     NSUInteger n = d ? d.maxCommandBufferCount : 0;
     if (d && [d respondsToSelector:@selector(logState)] && [d logState]) {
         static int said;
-        if (!said++) nvlog("newCommandQueueWithDescriptor: an MTLLogState was set - shader logging is not implemented; the queue is created without it");
+        if (!said++) nvlog("newCommandQueueWithDescriptor: an MTLLogState was set - shader logging is not implemented, its messages are dropped");
     }
     return [self newCommandQueueWithMaxCommandBufferCount:n ? n : 64];
 }
@@ -6250,13 +6468,15 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 }
 - (BOOL)isFramebufferReadSupported { return nvmtl_vk_fbfetch_enabled() != 0; }
 - (BOOL)supportsUnalignedVertexFetch { return YES; }
-- (BOOL)supportsArgumentBuffersTier2 { return YES; }
+- (BOOL)supportsArgumentBuffersTier2 { return self.argumentBuffersSupport == MTLArgumentBuffersTier2; }
 - (BOOL)supportsSharedStorageTextures { return YES; }
 - (BOOL)supportsSharedStorageHeapResources { return YES; }
 - (BOOL)supportsMemoryOrderAtomics { return YES; }
 - (BOOL)supportsSRGBwrites { return YES; }
 - (BOOL)supportsPlacementSparse { return NO; }
-- (NSUInteger)maximumConcurrentCompilationTaskCount { return 8; }
+// Threads for the asynchronous builds, which stay limited by memory; an app that asks for the maximum gets one per CPU to plan with.
+- (NSUInteger)maximumConcurrentCompilationTaskCount {
+    return self.shouldMaximizeConcurrentCompilation ? MAX((NSUInteger)9, NSProcessInfo.processInfo.activeProcessorCount) : 8; }
 - (NSUInteger)maxConcurrentExecutingCompilationTasks { return 8; }
 - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)d {
     if (!d || !d.width) return 0;

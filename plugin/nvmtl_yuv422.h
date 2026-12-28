@@ -28,30 +28,34 @@
 
 static inline int nvmtl_y422_is_format(uint32_t mtl_format) { return mtl_format == NVMTL_PF_GBGR422 || mtl_format == NVMTL_PF_BGRG422; }
 
-/* byte offsets inside a 4-byte pair */
-static inline void nvmtl_y422_layout(uint32_t fmt, int *g0, int *g1, int *b, int *r)
+/* Decodes one row of `w` pixels (w even) from packed bytes into RGBA8, a whole pair at a time in 32-bit words so that the
+   compiler can vectorize it: a 4K frame goes through here on the CPU. */
+static inline uint32_t nvmtl_y422_word(const uint8_t *src, uint32_t pair) { uint32_t v; __builtin_memcpy(&v, src + 4u * (size_t)pair, 4); return v; }
+/* c, n: blue in bits 0..7 and red in bits 16..23, of the pixel's own pair and of its neighbour */
+static inline uint32_t nvmtl_y422_rgba(uint32_t c, uint32_t n, uint32_t green)
 {
-    if (fmt == NVMTL_PF_GBGR422) { *g0 = 0; *b = 1; *g1 = 2; *r = 3; }
-    else                         { *b = 0; *g0 = 1; *r = 2; *g1 = 3; }
+    const uint32_t m = ((3u * c + n + 0x00020002u) >> 2) & 0x00FF00FFu;
+    return m >> 16 | m << 16 | green << 8 | 0xFF000000u;
 }
-
-static inline uint8_t nvmtl_y422_mix(uint8_t own, uint8_t other) { return (uint8_t)((3u * own + other + 2u) >> 2); }
-
-/* Decodes one row of `w` pixels (w even) from packed bytes into RGBA8. */
+static inline void nvmtl_y422_decode_pairs(const uint8_t *restrict src, uint32_t first, uint32_t end, uint32_t pairs,
+                                           uint32_t chroma, uint32_t luma, uint8_t *restrict rgba)
+{
+    const uint32_t before = first ? 1u : 0u, after = end < pairs ? 1u : 0u;
+    for (uint32_t k = first; k < end; k++) {
+        const uint32_t w = nvmtl_y422_word(src, k), c = (w >> chroma) & 0x00FF00FFu, y = w >> luma;
+        const uint32_t px[2] = {
+            nvmtl_y422_rgba(c, (nvmtl_y422_word(src, k - before) >> chroma) & 0x00FF00FFu, y & 0xFFu),
+            nvmtl_y422_rgba(c, (nvmtl_y422_word(src, k + after) >> chroma) & 0x00FF00FFu, (y >> 16) & 0xFFu) };
+        __builtin_memcpy(rgba + 8u * (size_t)k, px, 8);
+    }
+}
 static inline void nvmtl_y422_decode_row(uint32_t fmt, const uint8_t *src, uint32_t w, uint8_t *rgba)
 {
-    int g0, g1, b, r; nvmtl_y422_layout(fmt, &g0, &g1, &b, &r);
-    const uint32_t pairs = w / 2;
-    for (uint32_t x = 0; x < w; x++) {
-        const uint32_t k = x / 2, odd = x & 1u;
-        const uint8_t *own = src + 4u * k;
-        const uint8_t *nb = src + 4u * (odd ? (k + 1 < pairs ? k + 1 : k) : (k > 0 ? k - 1 : k));
-        uint8_t *o = rgba + 4u * x;
-        o[0] = nvmtl_y422_mix(own[r], nb[r]);
-        o[1] = own[odd ? g1 : g0];
-        o[2] = nvmtl_y422_mix(own[b], nb[b]);
-        o[3] = 255;
-    }
+    const uint32_t pairs = w / 2, chroma = fmt == NVMTL_PF_GBGR422 ? 8u : 0u, luma = 8u - chroma;
+    if (!pairs) return;
+    nvmtl_y422_decode_pairs(src, 0, 1, pairs, chroma, luma, rgba);
+    if (pairs > 2) nvmtl_y422_decode_pairs(src, 1, pairs - 1, pairs, chroma, luma, rgba);
+    if (pairs > 1) nvmtl_y422_decode_pairs(src, pairs - 1, pairs, pairs, chroma, luma, rgba);
 }
 
 /* the bytes of a packed row of w pixels */

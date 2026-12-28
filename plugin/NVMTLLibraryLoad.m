@@ -333,6 +333,16 @@ static int nvmtl_xlate_ready(void) {
         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
         if (!h) { nvlog("translate: dlopen(%s): %s", xpath, dlerror()); return; }
         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
+        // An install or a roll-back can replace the file under a running app, after the cache key was made from it. The other
+        // release lays out tables and push constants differently, and its shaders would be stored under this one's key.
+        Dl_info di; uint8_t u[16]; char hex[40];
+        if (xlate && !strncmp(gXlateTag, "uuid-", 5) && dladdr((const void *)xlate, &di) && nvmtl_extract_macho_uuid_mem(di.dli_fbase, 65536, u)) {
+            for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", u[i]);
+            if (strncmp(gXlateTag + 5, hex, 32)) {
+                xlate = NULL;
+                nvlog("translate: FAILED - %s was replaced while this app runs; new shaders need a restart of the app", xpath); return;
+            }
+        }
         { char tid[1200];
           nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
                 xlate ? "" : " - it has NO nvmtl_translate"); }
@@ -362,7 +372,7 @@ static int nvmtl_xlate_ready(void) {
         xlate_refl = (nvmtl_refl_fn)dlsym(h, "nvmtl_reflect");
         xlate_refl_fc = (nvmtl_refl_fc_fn)dlsym(h, "nvmtl_reflect_fc");
         void (*setcaps)(uint32_t) = (void (*)(uint32_t))dlsym(h, "nvmtl_translate_set_caps");
-        if (setcaps) setcaps(3u); else nvlog("translate: no nvmtl_translate_set_caps in this translator — written textures stay R32f-declared (one channel)");
+        if (setcaps) setcaps(nvmtl_vk_storage_formatless_caps()); else nvlog("translate: no nvmtl_translate_set_caps in this translator — written textures stay R32f-declared (one channel)");
         if (!xlate) { nvlog("translate: no nvmtl_translate symbol"); return; }
         nvlog("translate: in-process AIR->SPIR-V library loaded");
     });
@@ -860,7 +870,9 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
     uint32_t f = NVMTL_AIRF_KNOWN;
     if ([ll rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound) f |= NVMTL_AIRF_DYLD_TABLE;
     if ([ll rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound) f |= NVMTL_AIRF_ISECT_TABLE;
-    if ([ll rangeOfString:@"!\"air.visible_function_table\""].location != NSNotFound) f |= NVMTL_AIRF_VFT_TABLE;
+    // a table from an argument buffer has no entry metadata, only the calls that read it
+    if ([ll rangeOfString:@"!\"air.visible_function_table\""].location != NSNotFound ||
+        [ll rangeOfString:@"_visible_function_table("].location != NSNotFound) f |= NVMTL_AIRF_VFT_TABLE;
     if (keep) objc_setAssociatedObject(ll, NVMTL_AIRFLAGS_KEY, @(f), OBJC_ASSOCIATION_RETAIN);
     return f;
 }
@@ -1468,7 +1480,8 @@ uint32_t nvmtl_air_bitcode_flags(NSData *air) {
     uint32_t f = NVMTL_AIRF_KNOWN;
     if (memmem(air.bytes, air.length, "air.dyld_lib_table", 18)) f |= NVMTL_AIRF_DYLD_TABLE;
     if (memmem(air.bytes, air.length, "air.intersection_function_table", 31)) f |= NVMTL_AIRF_ISECT_TABLE;
-    if (memmem(air.bytes, air.length, "air.visible_function_table", 26)) f |= NVMTL_AIRF_VFT_TABLE;
+    if (memmem(air.bytes, air.length, "air.visible_function_table", 26) ||
+        memmem(air.bytes, air.length, "_visible_function_table", 23)) f |= NVMTL_AIRF_VFT_TABLE;
     return f;
 }
 
@@ -1490,6 +1503,22 @@ NSString *nvmtl_fn_air(NVMTLFunction *fn) {
     }
 }
 
+static NSData *nvmtl_lib_content_key(NSData *lib);
+static NSData *nvmtl_library_content_key(NVMTLLibrary *lib) {
+    NSData *raw = lib->_raw;
+    if (!raw.length) return nil;
+    @synchronized (raw) { return lib->_libKey ?: (lib->_libKey = nvmtl_lib_content_key(raw)); }
+}
+// A module that calls visible functions of its own library names them only; linking takes their bodies from the library, so the
+// key of the caller must cover the library. The two names are the ones nvmtl_link_stage looks for.
+static void nvmtl_hash_callee_library(NVMTLFunction *fn, NSData *air) {
+    if (![fn->_lib isKindOfClass:[NVMTLLibrary class]] || !air.length) return;
+    if (!memmem(air.bytes, air.length, "air.visible_function_reference", 30) && !memmem(air.bytes, air.length, "air.dyld_flat_table", 19)) return;
+    NSData *key = nvmtl_library_content_key((NVMTLLibrary *)fn->_lib);
+    if (!key) return;
+    uint8_t two[64]; memcpy(two, fn->_bcHash, 32); memcpy(two + 32, key.bytes, 32);
+    nvmtl_fsc_sha256(two, sizeof two, fn->_bcHash);
+}
 BOOL nvmtl_fn_bitcode_hash(NVMTLFunction *fn, uint8_t out[32]) {
     if (!fn || !out) return NO;
     if (fn->_bcHashed) { memcpy(out, fn->_bcHash, 32); return YES; }
@@ -1516,10 +1545,11 @@ BOOL nvmtl_fn_bitcode_hash(NVMTLFunction *fn, uint8_t out[32]) {
             }
             if (src.length) {
                 nvmtl_fsc_sha256(src.bytes, src.length, fn->_bcHash);
+                nvmtl_hash_callee_library(fn, src);
                 fn->_bcHashed = YES;
             } else if (fn->_air.length) {
                 NSData *u = [fn->_air dataUsingEncoding:NSUTF8StringEncoding];
-                if (u.length) { nvmtl_fsc_sha256(u.bytes, u.length, fn->_bcHash); fn->_bcHashed = YES; }
+                if (u.length) { nvmtl_fsc_sha256(u.bytes, u.length, fn->_bcHash); nvmtl_hash_callee_library(fn, u); fn->_bcHashed = YES; }
             } else if (fn->_spirv.length) {
                 nvmtl_fsc_sha256(fn->_spirv.bytes, fn->_spirv.length, fn->_bcHash);
                 fn->_bcHashed = YES;
@@ -1667,6 +1697,46 @@ static NSData *nvmtl_spv_cached(NSString *path) {
     return data;
 }
 
+// A module the translator refuses is refused again on every launch, and finding that out took 23 s for one real kernel.
+// The reason is kept in the cache of translated shaders, under a key that holds the translator's build, so an update asks again.
+#define NVMTL_REFUSAL_KEEP_MS 200   // chosen: a quicker refusal is not worth a file
+static NSString *nvmtl_refusal_key(NSString *ll, NSString *stage, const uint32_t *idx, const uint32_t *sizes,
+                                   const uint8_t *const *payloads, size_t n) {
+    if (getenv("NVMTL_SPVCACHE_OFF") || getenv("NVMTL_FC_FAIL_DUMP") || getenv("NVMTL_FC_DUMP_ALL")) return nil;
+    NVMTLAirDigest *ad = nvmtl_air_state(ll);
+    if (!ad) return nil;
+    NSMutableData *tail = [NSMutableData dataWithBytes:stage.UTF8String length:strlen(stage.UTF8String) + 1];
+    for (size_t k = 0; k < n; k++) {
+        [tail appendBytes:&idx[k] length:sizeof idx[k]]; [tail appendBytes:&sizes[k] length:sizeof sizes[k]];
+        if (sizes[k] && payloads[k]) [tail appendBytes:payloads[k] length:sizes[k]];
+    }
+    NSString *file = nvmtl_fscache_active() ? nil : nvmtl_spvcache_path_air(ad, tail, @"no1");
+    return file ?: nvmtl_spvcache_memo_key_air(ad, tail, @"no1");
+}
+static NSString *nvmtl_known_refusal(NSString *key) {
+    if (!key) return nil;
+    NSData *d = [nvmtl_memo() objectForKey:key];
+    if (!d) {
+        if ([key hasPrefix:@"/"]) { if ((d = nvmtl_cache_read(key))) nvmtl_cache_touch(key); }
+        else if (nvmtl_fscache_active()) {
+            nvmtl_fsc_t *fsc = nvmtl_fsc_global(); nvmtl_fsc_slice_t sl = {0};
+            uint8_t k[32]; nvmtl_fsc_sha256(key.UTF8String, strlen(key.UTF8String), k);
+            if (fsc && nvmtl_fsc_get(fsc, NVMTL_FSC_REC_STAGE_COMPILED, k, &sl)) { d = [NSData dataWithBytes:sl.data length:sl.size]; nvmtl_fsc_release(&sl); }
+        }
+        if (d) [nvmtl_memo() setObject:d forKey:key cost:d.length];
+    }
+    return d.length ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+}
+static void nvmtl_note_refusal(NSString *key, const char *why, uint64_t since) {
+    if (!key || !why[0] || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - since < NVMTL_REFUSAL_KEEP_MS * 1000000ull) return;
+    NSData *d = [NSData dataWithBytes:why length:strlen(why)];
+    [nvmtl_memo() setObject:d forKey:key cost:d.length];
+    if ([key hasPrefix:@"/"]) { nvmtl_cache_io(^{ (void)nvmtl_spvcache_store(key, d); }); return; }
+    nvmtl_fsc_t *fsc = nvmtl_fscache_active() ? nvmtl_fsc_global() : NULL;
+    uint8_t k[32]; nvmtl_fsc_sha256(key.UTF8String, strlen(key.UTF8String), k);
+    if (fsc) (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_STAGE_COMPILED, k, d.bytes, d.length, NVMTL_FSC_PUT_ASYNC);
+}
+
 NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, NSString *name, NSString **error) {
     if (!air || !stage) { if (error) *error = @"missing entry or stage"; return nil; }
     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
@@ -1714,7 +1784,16 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         }
         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
         gSpvMiss++;
+        NSString *rk = nvmtl_refusal_key(ll, stage, NULL, NULL, NULL, 0), *known = nvmtl_known_refusal(rk);
+        if (known) {
+            if (ift && tok._node) nvmtl_fsc_inflight_end(ift, &tok, -1, NULL);
+            nvlog("library: translate %s (%s) refused before: %s", name.UTF8String, stage.UTF8String, known.UTF8String);
+            if (error) *error = known;
+            return nil;
+        }
+        const uint64_t tx = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+            nvmtl_note_refusal(rk, err, tx);
             if (ift && tok._node) nvmtl_fsc_inflight_end(ift, &tok, -1, NULL);
             nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err);
             if (error) *error = @(err);
@@ -1740,7 +1819,11 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         if (hit) gSpvHit++;
         else {
             gSpvMiss++;
+            NSString *rk = nvmtl_refusal_key(ll, stage, NULL, NULL, NULL, 0), *known = nvmtl_known_refusal(rk);
+            if (known) { nvlog("library: translate %s (%s) refused before: %s", name.UTF8String, stage.UTF8String, known.UTF8String); if (error) *error = known; return nil; }
+            const uint64_t tx = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
             if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+                nvmtl_note_refusal(rk, err, tx);
                 nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
             }
             spvData = [NSData dataWithBytes:spv length:spvn];
@@ -2114,6 +2197,16 @@ static void nvmtl_lk1_edge(NSData *lib, uint8_t out[32]) {
     CC_SHA256_CTX h; CC_SHA256_Init(&h); CC_SHA256_Update(&h, &len, sizeof len);
     CC_SHA256_Update(&h, b, (CC_LONG)e); CC_SHA256_Update(&h, b + n - e, (CC_LONG)e); CC_SHA256_Final(out, &h);
 }
+// The key of a library's bytes. SHA-256 costs 3 ms per MB, too much for the 5 to 30 MB libraries that every app loads, so above
+// 4 MB it covers the length and both ends only, and a CRC32C (0.1 ms per MB) covers all bytes.
+static NSData *nvmtl_lib_content_key(NSData *lib) {
+    if (lib.length <= (4u << 20)) return nvmtl_lib_sha256(lib);
+    uint8_t part[36];
+    nvmtl_lk1_edge(lib, part);
+    const uint32_t crc = nvmtl_fsc_crc32c(0, lib.bytes, lib.length);
+    memcpy(part + 32, &crc, 4);
+    return nvmtl_lib_sha256([NSData dataWithBytesNoCopy:part length:sizeof part freeWhenDone:NO]);
+}
 int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
            a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&
@@ -2121,11 +2214,7 @@ int nvmtl_stat_same(const struct stat *a, const struct stat *b) {
 }
 NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *before) {
     if (nvmtl_fscache_active()) {
-        if (!lib.length) return nil;
-        if (lib.length <= (4u << 20)) return nvmtl_lib_sha256(lib);
-        uint8_t edge[32];
-        nvmtl_lk1_edge(lib, edge);
-        return [NSData dataWithBytes:edge length:sizeof edge];
+        return lib.length ? nvmtl_lib_content_key(lib) : nil;
     }
     if (!path.length || !lib.length || getenv("NVMTL_NO_LIBMEMO")) return nil;
     const int weak = getenv("NVMTL_LIBMEMO_WEAK_TEST") != NULL, noct = weak || getenv("NVMTL_LIBMEMO_NOCTIME_TEST") != NULL;
@@ -2410,6 +2499,13 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
     uint8_t *out = NULL; size_t out_len = 0; char e[512] = {0};
     // NVMTL_FC_DUMP_ALL=<dir>: keep every module before it is translated, including one whose translation never returns.
     nvmtl_fc_dump(getenv("NVMTL_FC_DUMP_ALL"), ll, stage, idx, sizes, payloads, n, NULL);
+    NSString *rk = nvmtl_refusal_key(ll, stage, idx, sizes, payloads, n), *known = nvmtl_known_refusal(rk);
+    if (known) {
+        nvlog("function constants: refused before: %s", known.UTF8String);
+        if (err) *err = known;
+        return nil;
+    }
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (n > 0 && nvmtl_fc_spec_on() && xlate_spec && xlate_spec_apply) {
         NSString *why = nil;
         NSData *viaSpec = nvmtl_fc_via_spec(ll, stage, idx, sizes, payloads, n, &why);
@@ -2417,6 +2513,7 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
         nvlog("function constants: the one-module path declined (%s); translating this set", why.UTF8String ?: "?");
     }
     if (xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e) != 0) {
+        nvmtl_note_refusal(rk, e, t0);
         if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
             nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
         else nvlog("function constants: re-translate FAILED: %s", e);
@@ -2533,15 +2630,15 @@ static BOOL nvmtl_fcwarm_unpack(NSData *key, NSString **stage, NSMutableData **p
     NSString *st = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"stage"] : nil;
     if (![fc isKindOfClass:[NSDictionary class]] || ![st isKindOfClass:[NSString class]] || !fc.count || fc.count > 4096) return NO;
     const NSUInteger cap = fc.count;
-    NSMutableData *m = [NSMutableData dataWithLength:cap * (2 * sizeof(uint32_t) + sizeof(uint8_t *) + 16)];
+    NSMutableData *m = nvmtl_fc_storage(cap);
     if (!m) return NO;
     uint32_t *idx = m.mutableBytes, *sz = idx + cap;
     const uint8_t **pay = (const uint8_t **)(sz + cap);
-    uint8_t (*bytes)[16] = (uint8_t (*)[16])(pay + cap);
+    uint8_t (*bytes)[NVMTL_FC_BYTES] = (uint8_t (*)[NVMTL_FC_BYTES])(pay + cap);
     size_t k = 0;
     for (NSString *ks in fc) {
         NSArray *a = fc[ks];
-        if (![ks isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > 16) return NO;
+        if (![ks isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > NVMTL_FC_BYTES) return NO;
         idx[k] = (uint32_t)ks.integerValue; sz[k] = (uint32_t)a.count;
         for (NSUInteger j = 0; j < a.count; j++) {
             if (![a[j] isKindOfClass:[NSNumber class]]) return NO;
@@ -2711,12 +2808,15 @@ BOOL nvmtl_fn_ensure_spirv(NVMTLFunction *fn, NSError **error) {
             __attribute__((objc_precise_lifetime)) NSMutableData *packed = nvmtl_fc_storage(capacity);
             uint32_t *idx = packed.mutableBytes, *sz = idx ? idx + capacity : NULL;
             const uint8_t **pay = sz ? (const uint8_t **)(sz + capacity) : NULL;
-            uint8_t (*bytes)[16] = pay ? (uint8_t (*)[16])(pay + capacity) : NULL;
+            uint8_t (*bytes)[NVMTL_FC_BYTES] = pay ? (uint8_t (*)[NVMTL_FC_BYTES])(pay + capacity) : NULL;
             size_t n = 0;
             if (!packed) return NO;
             for (NSString *k in fn->_fc) {
                 NSArray *a = fn->_fc[k];
-                if (![k isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > 16) continue;
+                if (![k isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > NVMTL_FC_BYTES) {
+                    if (error) *error = [NSError errorWithDomain:@"NVMTL" code:4 userInfo:@{NSLocalizedDescriptionKey:@"malformed function constant"}];
+                    return NO;   /* never compile, or cache, a shader that is missing one of its constants */
+                }
                 idx[n] = (uint32_t)k.integerValue; sz[n] = (uint32_t)a.count;
                 for (NSUInteger m = 0; m < a.count; m++) bytes[n][m] = (uint8_t)[a[m] unsignedCharValue];
                 pay[n] = bytes[n]; n++;
@@ -2740,7 +2840,7 @@ BOOL nvmtl_fn_ensure_spirv(NVMTLFunction *fn, NSError **error) {
             fn->_spirv = spec;
             return YES;
         }
-        if ([fn->_lib isKindOfClass:[NVMTLLibrary class]] && fn->_fname.length) {
+        if (!fn->_stageInLayout && [fn->_lib isKindOfClass:[NVMTLLibrary class]] && fn->_fname.length) {
             NSError *te = nil;
             NSData *es = [(NVMTLLibrary *)fn->_lib nvmtlEntrySpirv:fn->_fname error:&te];
             if (!es) {
@@ -2863,12 +2963,12 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
         __attribute__((objc_precise_lifetime)) NSMutableData *packed = nvmtl_fc_storage(capacity);
         uint32_t *idx = packed.mutableBytes, *sz = idx ? idx + capacity : NULL;
         const uint8_t **pay = sz ? (const uint8_t **)(sz + capacity) : NULL;
-        uint8_t (*bytes)[16] = pay ? (uint8_t (*)[16])(pay + capacity) : NULL; size_t n = 0, dropped = 0;
+        uint8_t (*bytes)[NVMTL_FC_BYTES] = pay ? (uint8_t (*)[NVMTL_FC_BYTES])(pay + capacity) : NULL; size_t n = 0, dropped = 0;
         if (!packed) { snprintf(e, elen, "function constant reflection allocation failed"); return -1; }
         for (NSString *k in fc) {
             NSArray *a = fc[k];
             if (![k isKindOfClass:[NSString class]] ||
-                ![a isKindOfClass:[NSArray class]] || a.count == 0 || a.count > 16) { dropped++; continue; }
+                ![a isKindOfClass:[NSArray class]] || a.count == 0 || a.count > NVMTL_FC_BYTES) { dropped++; continue; }
             idx[n] = (uint32_t)k.integerValue; sz[n] = (uint32_t)a.count;
             for (NSUInteger m = 0; m < a.count; m++) bytes[n][m] = (uint8_t)[a[m] unsignedCharValue];
             pay[n] = bytes[n]; n++;
@@ -3189,10 +3289,12 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
     if (!fn) return nil;
     @synchronized (fn) {
         if (fn->_airNames) return fn->_airNames;
+        BOOL meshStage = [fn->_stage isEqual:@"object"] || [fn->_stage isEqual:@"mesh"];
+        NSMutableArray *meshArgs = meshStage ? [NSMutableArray new] : nil;
         uint8_t anmKey[32] = {0};
         BOOL haveAnmKey = NO;
         nvmtl_fsc_t *fsc = nvmtl_fscache_active() ? nvmtl_fsc_global() : NULL;
-        if (fsc) {
+        if (fsc && !meshStage) { // The cached name format lacks payload and threadgroup layout.
             uint8_t sk[32];
             if (nvmtl_fn_stage_key(fn, sk)) {
                 CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
@@ -3256,6 +3358,10 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         for (NSString *ref0 in refs) {
             NSString *ref = [ref0 stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
             NSString *line = nodes[ref]; if (!line) continue;
+            if (meshStage && ([line containsString:@"!\"air.payload\""] || nvmtl_air_i32_after(line, @"air.address_space") == 3)) {
+                [meshArgs addObject:line];
+                continue;
+            }
             NSString *kind = nil;
             if ([line rangeOfString:@"!\"air.buffer\""].location != NSNotFound || [line rangeOfString:@"!\"air.indirect_buffer\""].location != NSNotFound) kind = @"buffer";
             else if ([line rangeOfString:@"!\"air.texture\""].location != NSNotFound) kind = @"texture";
@@ -3276,7 +3382,7 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         NSUInteger np = 0; for (NSArray *pm in plain.allValues) np += pm.count;
         nvlog("air names: %s — %lu argument(s), %lu struct member(s) named, %lu plain-struct member(s)", fname.UTF8String, (unsigned long)args.count, (unsigned long)members.count, (unsigned long)np);
         /* Publish immutable snapshots only AFTER populating all four dictionaries. */
-        fn->_airNames = @{ @"args": [args copy], @"members": [members copy], @"types": [types copy], @"plain": [plain copy] };
+        fn->_airNames = @{ @"args": [args copy], @"members": [members copy], @"types": [types copy], @"plain": [plain copy], @"meshArgs": meshArgs.copy ?: @[] };
         if (haveAnmKey && fsc) {
             NSData *pd = nvmtl_encode_air_names(fn->_airNames);
             if (pd.length)
@@ -3286,7 +3392,98 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
     }
 }
 
-static NSUInteger nvmtl_air_max_tg_scan(NSString *ll, NSString *fname);   // <wtl>
+static NSUInteger nvmtl_air_max_tg_scan(NSString *ll, NSString *fname, NSString *attribute);   // <wtl>
+// Bytes of an LLVM type as AIR lays it out (a vector is aligned to its size rounded up to a power of two); *p moves past it.
+// 0 = a type this does not know.
+static NSUInteger nvmtl_air_type_size(const char **p, NSDictionary<NSString *, NSString *> *types, NSUInteger *align, int depth)
+{
+    const char *s = *p; while (*s == ' ') s++;
+    NSUInteger size = 0, a = 1; char *end = NULL;
+    if (depth > 32) return 0;
+    if (*s == '[' || (*s == '<' && s[1] != '{')) {   // array, vector
+        const BOOL vector = *s == '<';
+        const unsigned long n = strtoul(s + 1, &end, 10);
+        for (s = end; *s == ' ' || *s == 'x'; s++) {}
+        size = n * nvmtl_air_type_size(&s, types, &a, depth + 1);
+        if (*s != ']' && *s != '>') return 0;
+        s++;
+        if (vector) { for (a = 1; a < size; a *= 2) {} size = a; }
+    } else if (*s == '{' || *s == '<') {   // struct, packed in <>
+        const BOOL packed = *s == '<';
+        for (s += packed ? 2 : 1; *s == ' '; s++) {}
+        while (*s && *s != '}') {
+            NSUInteger ma = 1; const NSUInteger m = nvmtl_air_type_size(&s, types, &ma, depth + 1);
+            if (!m) return 0;
+            if (!packed) { size = (size + ma - 1) / ma * ma; a = MAX(a, ma); }
+            size += m;
+            while (*s == ' ' || *s == ',') s++;
+        }
+        if (*s != '}') return 0;
+        s += packed ? 2 : 1;
+        size = (size + a - 1) / a * a;
+    } else if (*s == '%') {
+        const char *e = s + 1;
+        if (*e == '"') { e = strchr(e + 1, '"'); if (!e) return 0; e++; }
+        else while (isalnum((unsigned char)*e) || *e == '.' || *e == '_' || *e == '$' || *e == '-') e++;
+        const char *body = types[[[NSString alloc] initWithBytes:s length:(NSUInteger)(e - s) encoding:NSUTF8StringEncoding]].UTF8String;
+        if (!body) return 0;
+        size = nvmtl_air_type_size(&body, types, &a, depth + 1); s = e;
+    } else if (*s == 'i') { size = a = (strtoul(s + 1, &end, 10) + 7) / 8; s = end; }
+    else if (!strncmp(s, "half", 4)) { size = a = 2; s += 4; }
+    else if (!strncmp(s, "bfloat", 6)) { size = a = 2; s += 6; }
+    else if (!strncmp(s, "float", 5)) { size = a = 4; s += 5; }
+    else if (!strncmp(s, "double", 6)) { size = a = 8; s += 6; }
+    else if (!strncmp(s, "ptr", 3)) { size = a = 8; s += 3; }
+    else return 0;
+    if (!strncmp(s, " addrspace(", 11)) { const char *close = strchr(s, ')'); if (close) s = close + 1; }
+    while (*s == '*') { size = a = 8; s++; }   // the typed pointers of older AIR
+    *p = s; *align = a; return size;
+}
+// The threadgroup variables a kernel declares itself are the module's addrspace(3) globals ([[threadgroup(n)]] memory is a
+// pointer argument, not a global). Metal gives threadgroup lengths in multiples of 16 bytes.
+static NSUInteger nvmtl_air_static_tg_scan(NSString *ll)
+{
+    NSMutableDictionary<NSString *, NSString *> *types = [NSMutableDictionary new];
+    NSMutableArray<NSString *> *globals = [NSMutableArray new];
+    [ll enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+        if ([line hasPrefix:@"%"]) {
+            const NSRange r = [line rangeOfString:@" = type "];
+            if (r.location != NSNotFound) types[[line substringToIndex:r.location]] = [line substringFromIndex:NSMaxRange(r)];
+        } else if ([line hasPrefix:@"@"] && [line containsString:@" addrspace(3) global "]) [globals addObject:line];
+    }];
+    NSUInteger total = 0;
+    for (NSString *line in globals) {
+        const char *s = strstr(line.UTF8String, " addrspace(3) global ") + strlen(" addrspace(3) global ");
+        NSUInteger a = 1; const NSUInteger size = nvmtl_air_type_size(&s, types, &a, 0);
+        if (!size) { nvlog("staticThreadgroupMemoryLength: unknown type, not counted: %s", line.UTF8String); continue; }
+        const NSRange r = [line rangeOfString:@", align " options:NSBackwardsSearch];
+        if (r.location != NSNotFound) a = MAX(a, (NSUInteger)[line substringFromIndex:NSMaxRange(r)].integerValue);
+        total = (total + a - 1) / a * a + size;
+    }
+    return (total + 15) / 16 * 16;
+}
+NSUInteger nvmtl_air_static_tg(NVMTLFunction *fn)
+{
+    if (!fn) return 0;
+    uint8_t key[32]; BOOL keyed = NO;
+    nvmtl_fsc_t *fsc = nvmtl_fscache_active() ? nvmtl_fsc_global() : NULL;   // the module's text needs LLVM
+    if (fsc && nvmtl_fn_stage_key(fn, key)) {
+        CC_SHA256_CTX c; CC_SHA256_Init(&c); CC_SHA256_Update(&c, "STG1", 4); CC_SHA256_Update(&c, key, 32); CC_SHA256_Final(key, &c);
+        keyed = YES;
+        nvmtl_fsc_slice_t sl = {0};
+        if (nvmtl_fsc_get(fsc, NVMTL_FSC_REC_LIB_INDEX, key, &sl)) {
+            uint32_t v = 0; const BOOL ok = sl.size == sizeof v;
+            if (ok) memcpy(&v, sl.data, sizeof v);
+            nvmtl_fsc_release(&sl);
+            if (ok) return v;
+        }
+    }
+    NSString *ll = nvmtl_fn_air(fn);
+    if (!ll.length) return 0;
+    const uint32_t v = (uint32_t)nvmtl_air_static_tg_scan(ll);
+    if (keyed) (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_LIB_INDEX, key, &v, sizeof v, NVMTL_FSC_PUT_ASYNC);
+    return v;
+}
 NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn)
 {
     if (!fn || !fn->_fname.length) return 0;
@@ -3326,7 +3523,7 @@ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn)
         NSNumber *known = memo[fname];
         if (known) return known.unsignedIntegerValue;
     }
-    const NSUInteger found = nvmtl_air_max_tg_scan(ll, fname);
+    const NSUInteger found = nvmtl_air_max_tg_scan(ll, fname, @"air.max_work_group_size");
     if (memo) @synchronized (ll) { memo[fname] = @(found); }
     if (haveMtgKey && fsc) {
         uint32_t v = (uint32_t)found;
@@ -3335,7 +3532,35 @@ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn)
     return found;
 }
 // </wtl>
-static NSUInteger nvmtl_air_max_tg_scan(NSString *ll, NSString *fname)   // <wtl>
+/* The threadgroup size a kernel is compiled for, {0,0,0} when it states none. The compiler writes it as the function
+ * attribute "work-group-size"="x,y,z", always together with the thread limit that nvmtl_air_max_tg finds quickly. */
+MTLSize nvmtl_air_required_tg(NVMTLFunction *fn)
+{
+    const MTLSize none = MTLSizeMake(0, 0, 0);
+    if (!nvmtl_air_max_tg(fn)) return none;
+    NSString *ll = nvmtl_fn_air(fn);
+    if ([ll rangeOfString:@"\"work-group-size\"=\"" options:NSLiteralSearch].location == NSNotFound) return none;
+    for (NSString *name in @[[NSString stringWithFormat:@"@%@(", fn->_fname], [NSString stringWithFormat:@"@\"%@\"(", fn->_fname]])
+    for (NSRange r = NSMakeRange(0, ll.length);;) {
+        const NSRange m = [ll rangeOfString:name options:NSLiteralSearch range:r];
+        if (m.location == NSNotFound) break;
+        const NSRange ln = [ll lineRangeForRange:m];
+        r = NSMakeRange(NSMaxRange(ln), ll.length - NSMaxRange(ln));
+        NSString *line = [ll substringWithRange:ln];
+        if (![line hasPrefix:@"define "]) continue;
+        const NSRange group = [line rangeOfString:@" #" options:NSBackwardsSearch | NSLiteralSearch];
+        if (group.location == NSNotFound) return none;
+        const NSRange at = [ll rangeOfString:[NSString stringWithFormat:@"\nattributes #%ld = {", (long)[[line substringFromIndex:NSMaxRange(group)] integerValue]] options:NSLiteralSearch];
+        if (at.location == NSNotFound) return none;
+        NSString *text = [ll substringWithRange:[ll lineRangeForRange:NSMakeRange(at.location + 1, 0)]];
+        const NSRange size = [text rangeOfString:@"\"work-group-size\"=\"" options:NSLiteralSearch];
+        if (size.location == NSNotFound) return none;
+        NSArray<NSString *> *v = [[text substringFromIndex:NSMaxRange(size)] componentsSeparatedByString:@","];
+        return v.count < 3 ? none : MTLSizeMake((NSUInteger)v[0].integerValue, (NSUInteger)v[1].integerValue, (NSUInteger)v[2].integerValue);
+    }
+    return none;
+}
+static NSUInteger nvmtl_air_max_tg_scan(NSString *ll, NSString *fname, NSString *attribute)   // <wtl>
 {
     for (NSString *needle in @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]])
     for (NSRange r = NSMakeRange(0, ll.length);;) {
@@ -3347,7 +3572,7 @@ static NSUInteger nvmtl_air_max_tg_scan(NSString *ll, NSString *fname)   // <wtl
         NSString *tail = [ll substringWithRange:NSMakeRange(NSMaxRange(m), NSMaxRange(ln) - NSMaxRange(m))];
         NSArray *refs = [[tail stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"}\r\n "]] componentsSeparatedByString:@", "];
         for (NSUInteger k = 2; k < refs.count; k++) {
-            NSString *want = [NSString stringWithFormat:@"\n%@ = !{!\"air.max_work_group_size\", i32 ", refs[k]];
+            NSString *want = [NSString stringWithFormat:@"\n%@ = !{!\"%@\", i32 ", refs[k], attribute];
             NSRange a = [ll rangeOfString:want options:NSLiteralSearch];
             if (a.location != NSNotFound)
                 return (NSUInteger)MAX(0, [[ll substringWithRange:NSMakeRange(NSMaxRange(a), MIN((NSUInteger)12, ll.length - NSMaxRange(a)))] integerValue]);
@@ -3397,6 +3622,7 @@ static NSArray<NSString *> *nvmtl_air_tuple_tokens(NSString *line)
 // struct), or, for a nested struct - whose member starts with `!"air.struct_type_info", !child` - `i32 id`, the
 // struct's own [[id]]. An encoder addresses a nested member by its struct's id plus its id inside the struct, at the
 // struct's offset plus its own (Metal numbers ImageIO's xdr::colorTransformIn trc.lut 11 at byte 64 this way).
+enum { NVMTL_ARGBUF_MAX = 65536 };   // the most members nvmtl_argenc_prebuild indexes
 static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUInteger baseId, NSUInteger baseOff, NSUInteger depth,
                                   NSUInteger bufferIndex, NSMutableArray *out)
 {
@@ -3411,21 +3637,44 @@ static void nvmtl_air_argbuf_walk(NSDictionary *nodes, NSString *node, NSUIntege
             i++; continue;
         }
         const NSUInteger off = (NSUInteger)[[tok[j] substringFromIndex:4] integerValue], size = (NSUInteger)[[tok[j + 1] substringFromIndex:4] integerValue];
+        const NSUInteger many = MAX(1, [[tok[j + 2] substringFromIndex:4] integerValue]);   // T v[n]: each element follows the last in ids and in bytes
         NSString *ref = tok[j + 6], *name = [tok[j + 4] substringWithRange:NSMakeRange(2, tok[j + 4].length - 3)];
         if (child) {
-            if ([ref hasPrefix:@"i32 "]) nvmtl_air_argbuf_walk(nodes, child, baseId + (NSUInteger)[[ref substringFromIndex:4] integerValue],
-                                                               baseOff + off, depth + 1, bufferIndex, out);
+            NSUInteger id0 = baseId + ([ref hasPrefix:@"i32 "] ? (NSUInteger)[[ref substringFromIndex:4] integerValue] : 0);
+            if ([ref hasPrefix:@"i32 "]) for (NSUInteger k = 0; k < many && out.count < NVMTL_ARGBUF_MAX; k++) {
+                const NSUInteger first = out.count;
+                nvmtl_air_argbuf_walk(nodes, child, id0, baseOff + off + k * size, depth + 1, bufferIndex, out);
+                if (out.count == first) break;
+                for (NSUInteger m = first; m < out.count; m++) id0 = MAX(id0, [out[m][@"argument_index"] unsignedIntegerValue] + 1);
+            }
         } else if ([ref hasPrefix:@"!"]) {
             NSString *leaf = nodes[ref]; NSInteger rel = leaf ? nvmtl_air_i32_after(leaf, @"air.location_index") : -1;
             NSString *kind = [leaf rangeOfString:@"!\"air.indirect_constant\""].location != NSNotFound ? @"constant"
                            : [leaf rangeOfString:@"!\"air.texture\""].location != NSNotFound ? @"texture"
                            : [leaf rangeOfString:@"!\"air.sampler\""].location != NSNotFound ? @"sampler" : @"other";
-            if (rel >= 0)
-                [out addObject:@{ @"buffer_index": @(bufferIndex), @"argument_index": @(baseId + (NSUInteger)rel), @"field_offset": @(baseOff + off),
-                                  @"size": @(size), @"kind": kind, @"name": name }];
+            // array<texture2d<float>, n> is one member of n * 8 bytes whose leaf holds the count: `!"air.location_index", i32 id, i32 n`
+            NSArray<NSString *> *lt = rel >= 0 ? nvmtl_air_tuple_tokens(leaf) : nil; const NSUInteger li = lt ? [lt indexOfObject:@"!\"air.location_index\""] : NSNotFound;
+            const NSUInteger packed = li != NSNotFound && li + 2 < lt.count && [lt[li + 2] hasPrefix:@"i32 "] ? MAX(1, [[lt[li + 2] substringFromIndex:4] integerValue]) : 1;
+            const NSUInteger step = size / packed, count = many * packed;
+            const BOOL nested = [leaf rangeOfString:@"!\"air.indirect_buffer\""].location != NSNotFound;
+            if (rel >= 0) for (NSUInteger k = 0; k < count && out.count < NVMTL_ARGBUF_MAX; k++) {
+                NSDictionary *f = @{ @"buffer_index": @(bufferIndex), @"argument_index": @(baseId + (NSUInteger)rel + k), @"field_offset": @(baseOff + off + k * step),
+                                     @"size": @(step), @"kind": kind, @"name": name };
+                if (nested) { NSMutableDictionary *g = [f mutableCopy]; g[@"leaf"] = leaf; g[@"nodes"] = nodes; f = g; }
+                [out addObject:f];
+            }
         }
         i = j + 7;
     }
+}
+// The members of the struct an `air.indirect_buffer` line points at, and its size and alignment.
+NSArray<NSDictionary *> *nvmtl_air_argbuf_struct(NSDictionary *nodes, NSString *line, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align)
+{
+    if (size) *size = (NSUInteger)MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_size"));
+    if (align) *align = (NSUInteger)MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_align_size"));
+    NSMutableArray *out = [NSMutableArray array]; NSString *st = nvmtl_air_node_after(line, @"air.struct_type_info", 0, NULL);
+    if (st) nvmtl_air_argbuf_walk(nodes, st, 0, 0, 0, bufferIndex, out);
+    return out;
 }
 // Every member of the argument buffer at [[buffer(bufferIndex)]] as the function's AIR declares it, nested structs
 // flattened, and the buffer's size and alignment. The translator's argument_buffer_fields carry only the resources
@@ -3453,18 +3702,13 @@ NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger b
     NSArray *erefs = [[entryLine substringFromIndex:NSMaxRange(er)] componentsSeparatedByString:@", "];
     if (erefs.count < 2) return @[];
     NSString *argsRef = [erefs[1] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"} "]];
-    NSMutableArray *out = [NSMutableArray array];
     for (NSString *ref in nvmtl_air_tuple_tokens(nodes[argsRef])) {
         NSString *line = nodes[ref];
         if ([line rangeOfString:@"!\"air.indirect_buffer\""].location == NSNotFound) continue;
         if (nvmtl_air_i32_after(line, @"air.location_index") != (NSInteger)bufferIndex) continue;
-        if (size) *size = (NSUInteger)MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_size"));
-        if (align) *align = (NSUInteger)MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_align_size"));
-        NSString *st = nvmtl_air_node_after(line, @"air.struct_type_info", 0, NULL);
-        if (st) nvmtl_air_argbuf_walk(nodes, st, 0, 0, 0, bufferIndex, out);
-        break;
+        return nvmtl_air_argbuf_struct(nodes, line, bufferIndex, size, align);
     }
-    return out;
+    return @[];
 }
 
 NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function)
@@ -3534,11 +3778,11 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
         __attribute__((objc_precise_lifetime)) NSMutableData *packed = nvmtl_fc_storage(capacity);
         uint32_t *idx = packed.mutableBytes, *sz = idx ? idx + capacity : NULL;
         const uint8_t **pay = sz ? (const uint8_t **)(sz + capacity) : NULL;
-        uint8_t (*bytes)[16] = pay ? (uint8_t (*)[16])(pay + capacity) : NULL; size_t nfc = 0;
+        uint8_t (*bytes)[NVMTL_FC_BYTES] = pay ? (uint8_t (*)[NVMTL_FC_BYTES])(pay + capacity) : NULL; size_t nfc = 0;
         if (!packed) { if(err)*err=@"function constant variant allocation failed"; if (high && xlate_tglen) xlate_tglen(NULL, 0); return nil; }
         for (NSString *k in fn->_fc) {
             NSArray *a = fn->_fc[k];
-            if (![a isKindOfClass:[NSArray class]] || a.count == 0 || a.count > 16) {
+            if (![a isKindOfClass:[NSArray class]] || a.count == 0 || a.count > NVMTL_FC_BYTES) {
                 if(err)*err=[NSString stringWithFormat:@"function constant %@ cannot be carried into the threadgroup variant", k];
                 if (high && xlate_tglen) xlate_tglen(NULL, 0);
                 return nil;
@@ -3777,7 +4021,7 @@ static BOOL nvmtl_mtlb_dynamic(NSData *raw, NSString **nameOut, NSArray<NSString
     if (n < 0x58 || memcmp(b, "MTLB", 4) != 0) return NO;
     uint64_t flo = 0, fls = 0; memcpy(&flo, b + 0x18, 8); memcpy(&fls, b + 0x20, 8);
     if (flo > n || fls > n - flo) return NO;
-    NSUInteger pos = (NSUInteger)(flo + fls); uint64_t doff = 0, dsz = 0; BOOL have = NO;
+    NSUInteger pos = (NSUInteger)(flo + fls) + 4; uint64_t doff = 0, dsz = 0; BOOL have = NO;   // the size leaves out the entry count
     while (pos + 6 <= n && memcmp(b + pos, "ENDT", 4) != 0) {
         uint16_t len = 0; memcpy(&len, b + pos + 4, 2);
         if (pos + 6 + len > n) return NO;
@@ -3803,15 +4047,103 @@ static BOOL nvmtl_mtlb_dynamic(NSData *raw, NSString **nameOut, NSArray<NSString
     return YES;
 }
 
+BOOL nvmtl_mtlb_imports_relative(NSData *raw) {
+    NSArray<NSString *> *imports = nil; nvmtl_mtlb_dynamic(raw, NULL, &imports);
+    for (NSString *name in imports) if ([name hasPrefix:@"@"]) return YES;
+    return NO;
+}
+
 static NSError *nvmtl_b41_err(NSString *m) {
     nvlog("%s", m.UTF8String);
     return [NSError errorWithDomain:@"NVMTL" code:5 userInfo:@{NSLocalizedDescriptionKey: m}];
 }
 
-static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSError **err)
+static NSError *nvmtl_dylib_err(MTLDynamicLibraryError code, NSString *m) {
+    nvlog("%s", m.UTF8String);
+    return [NSError errorWithDomain:MTLDynamicLibraryDomain code:code userInfo:@{NSLocalizedDescriptionKey: m}];
+}
+// Content hash and imports of an imported file, read once for as long as the file stays the same; nil when it cannot be read.
+static NSArray *nvmtl_import_info(NSString *path)
 {
-    NSString *fnAir = nvmtl_fn_air(fn);
-    if (!fnAir.length) return fn;
+    static NSCache<NSString *, NSArray *> *seen; static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSCache new]; });
+    struct stat now;
+    if (stat(path.fileSystemRepresentation, &now) != 0) return nil;
+    NSArray *hit = [seen objectForKey:path];
+    if (hit && nvmtl_stat_same([hit[0] bytes], &now)) return hit;
+    NSData *raw = [NSData dataWithContentsOfFile:path], *key = raw ? nvmtl_lib_sha256(raw) : nil;
+    if (!key) return nil;
+    NSArray<NSString *> *imports = nil; nvmtl_mtlb_dynamic(nvmtl_extract_air64_mtlb(raw), NULL, &imports);
+    hit = @[[NSData dataWithBytes:&now length:sizeof now], key, imports ?: @[]];
+    [seen setObject:hit forKey:path];
+    return hit;
+}
+// MTLCompileOptions.installName: @executable_path is the folder of the library that holds the entry point, @loader_path the
+// folder of the library that names the import. A name that cannot be resolved stays as it is, and is then not on disk.
+static NSString *nvmtl_install_path(NSString *name, NSString *entryFile, NSString *loaderFile)
+{
+    NSString *file = [name hasPrefix:@"@executable_path/"] ? entryFile : [name hasPrefix:@"@loader_path/"] ? loaderFile : nil;
+    if (!file.length) return name;
+    return [[[file stringByDeletingLastPathComponent] stringByAppendingPathComponent:
+             [name substringFromIndex:[name rangeOfString:@"/"].location + 1]] stringByStandardizingPath];
+}
+// The dynamic libraries nvmtl_link_dylibs searches: the pipeline's, those the function's library was compiled with and those
+// they were compiled with, and in `paths` the files any of them imports and none of them replaces.
+static NSArray *nvmtl_dylibs_for(NVMTLFunction *fn, NSArray *dylibs, NSArray<NSString *> **paths)
+{
+    NSMutableArray *offered = [NSMutableArray arrayWithArray:dylibs ?: @[]], *files = [NSMutableArray new];
+    NSMutableArray<NVMTLLibrary *> *libs = [NSMutableArray new];
+    if ([fn->_lib isKindOfClass:[NVMTLLibrary class]]) [libs addObject:(NVMTLLibrary *)fn->_lib];
+    for (id dl in offered) if ([dl isKindOfClass:[NVMTLDynamicLibrary class]]) [libs addObject:((NVMTLDynamicLibrary *)dl)->_lib];
+    for (NSUInteger i = 0; i < libs.count; i++)
+        for (id dl in objc_getAssociatedObject(libs[i], &kNVMTLCompileDylibs)) {
+            if ([offered indexOfObjectIdenticalTo:dl] != NSNotFound) continue;
+            [offered addObject:dl];
+            if ([dl isKindOfClass:[NVMTLDynamicLibrary class]]) [libs addObject:((NVMTLDynamicLibrary *)dl)->_lib];
+        }
+    NSMutableSet<NSString *> *have = [NSMutableSet new];
+    for (id dl in offered) if ([dl isKindOfClass:[NVMTLDynamicLibrary class]] && ((NVMTLDynamicLibrary *)dl)->_installName) [have addObject:((NVMTLDynamicLibrary *)dl)->_installName];
+    NSString *entry = nvmtl_library_file(fn->_lib);
+    void (^add)(NSArray<NSString *> *, NSString *) = ^(NSArray<NSString *> *imports, NSString *loader) {
+        for (NSString *name in imports) {
+            if ([have containsObject:name]) continue;
+            NSString *path = nvmtl_install_path(name, entry, loader);
+            if (![files containsObject:path]) [files addObject:path];
+        }
+    };
+    for (NVMTLLibrary *l in libs) {
+        NSArray<NSString *> *imports = nil; nvmtl_mtlb_dynamic(l->_raw, NULL, &imports);
+        if (imports.count) add(imports, nvmtl_library_file(l));
+    }
+    for (NSUInteger i = 0; i < files.count; i++) add(nvmtl_import_info(files[i])[2], files[i]);
+    *paths = files;
+    return offered;
+}
+// A pipeline key covers the function and the pipeline's own dynamic libraries. Code from the two other sources goes in here;
+// functions without them add nothing, so their keys stay as they were.
+void nvmtl_hash_fn_dylibs(CC_SHA256_CTX *ctx, NVMTLFunction *fn, NSArray *dylibs)
+{
+    const BOOL table = (fn->_airFlags & NVMTL_AIRF_KNOWN) ? (fn->_airFlags & NVMTL_AIRF_DYLD_TABLE) != 0
+                     : [fn->_air rangeOfString:@"@air.dyld_lib_table"].length != 0;
+    if (!table && !dylibs.count) return;
+    NSArray<NSString *> *paths = nil; NSArray *offered = nvmtl_dylibs_for(fn, dylibs, &paths);
+    for (NSUInteger i = dylibs.count; i < offered.count; i++) {
+        NSData *key = [offered[i] isKindOfClass:[NVMTLDynamicLibrary class]] ? nvmtl_library_content_key(((NVMTLDynamicLibrary *)offered[i])->_lib) : nil;
+        CC_SHA256_Update(ctx, key ? "DYLC" : "DYL0", 4);
+        if (key) CC_SHA256_Update(ctx, key.bytes, (CC_LONG)key.length);
+    }
+    for (NSString *path in paths) {
+        NSData *key = nvmtl_import_info(path)[1];
+        CC_SHA256_Update(ctx, key ? "DYLI" : "DYL0", 4);
+        if (key) CC_SHA256_Update(ctx, key.bytes, (CC_LONG)key.length);
+    }
+}
+
+// `fnAir` (the function's own code, or that of a function of the same library) with the code of its dynamic libraries;
+// the same string when it needs none, nil with an error when a symbol stays open.
+static NSString *nvmtl_link_dylib_air(NVMTLFunction *fn, NSString *fnAir, NSArray *dylibs, NSError **err)
+{
+    if (!fnAir.length) return fnAir;
     NSMutableSet<NSString *> *decl = [NSMutableSet new], *def = [NSMutableSet new];
     [fnAir enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
         BOOL isDecl = [line hasPrefix:@"declare"];
@@ -3821,26 +4153,20 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
         [(isDecl ? decl : def) addObject:s];
     }];
     [decl minusSet:def];
-    if (!decl.count) return fn;
+    if (!decl.count) return fnAir;
     if (!nvmtl_xlate_ready() || !xlate_link_ext) { if (err) *err = nvmtl_b41_err(@"dylib: this translator has no nvmtl_link_externs - rebuild nvmtl_translate-merge with patch_xl_extern.py"); return nil; }
     NSMutableArray<NVMTLLibrary *> *libs = [NSMutableArray new];
     NSMutableString *from = [NSMutableString new];
-    NSMutableArray *offered = [NSMutableArray arrayWithArray:dylibs ?: @[]];
-    NSArray *compiled = fn->_lib ? objc_getAssociatedObject(fn->_lib, &kNVMTLCompileDylibs) : nil;
-    [offered addObjectsFromArray:compiled ?: @[]];
+    MTLDynamicLibraryError code = MTLDynamicLibraryErrorCompilationFailure;
+    NSArray<NSString *> *imports = nil; NSArray *offered = nvmtl_dylibs_for(fn, dylibs, &imports);
     for (id dl in offered) {
         if (![dl isKindOfClass:[NVMTLDynamicLibrary class]]) { [from appendFormat:@" [foreign %@ - skipped]", NSStringFromClass([dl class])]; continue; }
         NVMTLDynamicLibrary *x = dl;
         if (x->_lib && [libs indexOfObjectIdenticalTo:x->_lib] == NSNotFound) { [libs addObject:x->_lib]; [from appendFormat:@" [%@]", x->_installName ?: @"(no installName)"]; }
     }
-    NSArray<NSString *> *imports = nil;
-    NVMTLLibrary *owner = [fn->_lib isKindOfClass:[NVMTLLibrary class]] ? (NVMTLLibrary *)fn->_lib : nil;
-    if (owner) nvmtl_mtlb_dynamic(owner->_raw, NULL, &imports);
     for (NSString *path in imports) {
-        BOOL dup = NO;
-        for (id dl in offered) if ([dl isKindOfClass:[NVMTLDynamicLibrary class]] && [((NVMTLDynamicLibrary *)dl)->_installName isEqualToString:path]) dup = YES;
-        if (dup) continue;
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) { [from appendFormat:@" [installName %@ NOT ON DISK]", path]; continue; }
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) { code = [path hasPrefix:@"@"] ? MTLDynamicLibraryErrorUnresolvedInstallName : MTLDynamicLibraryErrorDependencyLoadFailure;
+            [from appendFormat:@" [installName %@ NOT ON DISK]", path]; continue; }
         NSError *le = nil;
         id l = [(id<MTLDevice>)gNVMTLMainDevice newLibraryWithURL:[NSURL fileURLWithPath:path] error:&le];
         if ([l isKindOfClass:[NVMTLLibrary class]]) { [libs addObject:l]; [from appendFormat:@" [disk %@]", path]; }
@@ -3854,17 +4180,24 @@ static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSEr
     if (!mls) { if (err) *err = nvmtl_b41_err(@"dylib: module table allocation failed"); return nil; }
     for (size_t i = 0; i < n; i++) mls[i] = mods[i].UTF8String;
     uint8_t *out = NULL; size_t len = 0; char e[1024] = {0};
-    int rc = xlate_link_ext(fn->_air.UTF8String, mls, n, &out, &len, e, sizeof e);
+    int rc = xlate_link_ext(fnAir.UTF8String, mls, n, &out, &len, e, sizeof e);
     free(mls);
     if (rc != 0 || !out) {
-        if (err) *err = nvmtl_b41_err([NSString stringWithFormat:@"dylib: \"%@\" needs %@ - %s; searched%@", fn->_fname, want, e[0] ? e : "link failed", from.length ? from : @" nothing (no preloadedLibraries, no compile-time libraries, no DYNL)"]);
+        if (err) *err = nvmtl_dylib_err(code, [NSString stringWithFormat:@"dylib: \"%@\" needs %@ - %s; searched%@", fn->_fname, want, e[0] ? e : "link failed", from.length ? from : @" nothing (no preloadedLibraries, no compile-time libraries, no DYNL)"]);
         return nil;
     }
     NSString *linked = nvmtl_air_text_from_bytes(out, (len && out[len-1] == 0) ? len - 1 : len);
     xlate_free(out, len);
     if (!linked) { if (err) *err = nvmtl_b41_err(@"dylib: linked AIR is not UTF-8"); return nil; }
     nvlog("dylib: \"%s\" extern(s) %s resolved from %zu module(s):%s (%lu -> %lu B AIR)", fn->_fname.UTF8String, want.UTF8String, n,
-          from.UTF8String, (unsigned long)fn->_air.length, (unsigned long)linked.length);
+          from.UTF8String, (unsigned long)fnAir.length, (unsigned long)linked.length);
+    return linked;
+}
+static NVMTLFunction *nvmtl_link_dylibs(NVMTLFunction *fn, NSArray *dylibs, NSError **err)
+{
+    NSString *air = nvmtl_fn_air(fn), *linked = nvmtl_link_dylib_air(fn, air, dylibs, err);
+    if (linked == air) return linked || !air ? fn : nil;
+    if (!linked) return nil;
     NVMTLFunction *df = [NVMTLFunction new];
     df->_spirv = nil; df->_fname = fn->_fname; df->_stage = fn->_stage; df->_air = linked; df->_fc = fn->_fc;
     df->_lib = fn->_lib; df->_fcv = fn->_fcv; df->_specName = fn->_specName; df->_needsLink = YES; df->_isLinked = YES;
@@ -3900,24 +4233,25 @@ BOOL nvmtl_needs_visible_link(NSString *air, NSString *why)
     }
     return r;
 }
+static NSArray<NSString *> *nvmtl_visible_refs_in(NSString *air, char *error, size_t capacity)
+{
+    uint8_t *out = NULL; size_t len = 0;
+    if (xlate_vrefs(air.UTF8String, &out, &len, error, capacity) != 0 || !out) return nil;
+    id refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
+    xlate_free(out, len);
+    if (![refs isKindOfClass:[NSArray class]]) return nil;
+    for (id ref in refs) if (![ref isKindOfClass:[NSString class]]) return nil;
+    return refs;
+}
 static BOOL nvmtl_needs_visible_link_uncached(NSString *air, NSString *why, BOOL *definite)
 {
     if (definite) *definite = NO;
     if (air.length && nvmtl_xlate_ready() && xlate_vrefs) {
-        uint8_t *out = NULL; size_t len = 0; char e[256] = {0};
-        if (xlate_vrefs(air.UTF8String, &out, &len, e, sizeof e) == 0) {
-            id refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
-            xlate_free(out, len);
-            // <wtl>
-            // the query lists direct references only; a function that calls through a visible or intersection
-            // function table has none, and nvmtl_link_stage links it from the table candidates
-            if ([refs isKindOfClass:[NSArray class]]) {
-                if (definite) *definite = YES;
-                return [(NSArray *)refs count] > 0
-                    || [air rangeOfString:@"!\"air.visible_function_table\""].location != NSNotFound
-                    || [air rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound;
-            }
-                    // </wtl>
+        char e[256] = {0};
+        NSArray *refs = nvmtl_visible_refs_in(air, e, sizeof e);
+        if (refs) {
+            if (definite) *definite = YES;
+            return refs.count || (nvmtl_air_text_flags(air) & (NVMTL_AIRF_VFT_TABLE | NVMTL_AIRF_ISECT_TABLE));
         }
     }
     return why && ([why rangeOfString:@"visible function reference"].location != NSNotFound
@@ -4000,6 +4334,23 @@ static MTLLinkedFunctions *nvmtl_linked_merge_additional(MTLLinkedFunctions *ori
     if (bins.count) merged.binaryFunctions = [bins copy];
     return merged;
 }
+/* A linked function's constants belong to it alone, but the linked module has one value per index. Where an index is
+ * already taken with another value, this function's constant moves to a free index: the index is in the name of the
+ * global (`x.MTL_FC_INIT_<index>_<type>`), which is where the translator reads it. */
+static NSString *nvmtl_link_own_constants(NSString *air, NSDictionary *own, NSMutableDictionary *fc) {
+    NSUInteger spare = 65536;   /* Metal's own indexes stop at 65535 */
+    for (NSString *ki in [own.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *mark = [NSString stringWithFormat:@".MTL_FC_INIT_%@_", ki], *to = ki;
+        if (fc[ki] && ![fc[ki] isEqual:own[ki]]) {
+            if ([air rangeOfString:mark options:NSLiteralSearch].location == NSNotFound) continue;   /* it does not read this one */
+            while (fc[to = [@(spare) stringValue]]) spare++;
+            air = [air stringByReplacingOccurrencesOfString:mark withString:[NSString stringWithFormat:@".MTL_FC_INIT_%@_", to]
+                                                    options:NSLiteralSearch range:NSMakeRange(0, air.length)];
+        }
+        fc[to] = own[ki];
+    }
+    return air;
+}
 id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, NSArray *dylibs, NSError **err)
 {
     if (err) *err = nil;
@@ -4016,25 +4367,24 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     const BOOL hasLinked = nvmtl_linked_functions_has_any(lfIn);
     if (!fn->_needsLink && !hasLinked) return fn;
     NSString *fnAir = nvmtl_fn_air(fn);
-    if (!fnAir.length) return fn;
-    if (!nvmtl_xlate_ready() || !xlate_vrefs || !xlate_link) {
+    if (!fnAir.length) {
         if (!fn->_needsLink) return fn;
+        if (err) *err = nvmtl_link_err(@"cannot link a shader without its AIR");
+        return nil;
+    }
+    BOOL usesTable = (nvmtl_air_text_flags(fnAir) & (NVMTL_AIRF_VFT_TABLE | NVMTL_AIRF_ISECT_TABLE)) != 0;
+    if (!nvmtl_xlate_ready() || !xlate_vrefs || !xlate_link) {
+        if (!fn->_needsLink && !usesTable) return fn;
         if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_visible - rebuild nvmtl_translate-merge with patch_xl_link.py");
         return nil;
     }
     uint8_t *out = NULL; size_t len = 0; char e[1024] = {0};
-    NSArray *refs = nil;
-    if (xlate_vrefs(fnAir.UTF8String, &out, &len, e, sizeof e) == 0) {
-        refs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:len] options:0 error:NULL];
-        xlate_free(out, len); out = NULL;
-    }
-    if (![refs isKindOfClass:[NSArray class]]) {
-        if (!fn->_needsLink) return fn;
+    NSArray *refs = nvmtl_visible_refs_in(fnAir, e, sizeof e);
+    if (!refs) {
+        if (!fn->_needsLink && !usesTable) return fn;
         if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"\"%@\": cannot read its visible references (%s)", fn->_fname, e]);
         return nil;
     }
-    BOOL usesTable = [fnAir rangeOfString:@"!\"air.visible_function_table\""].location != NSNotFound
-                  || [fnAir rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound;
     if (!fn->_needsLink && !refs.count && !usesTable) return fn;
     NSMutableArray *cands = [NSMutableArray new];
     MTLLinkedFunctions *lf = lfIn;
@@ -4043,7 +4393,8 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     if ([lf respondsToSelector:@selector(privateFunctions)]) { NSArray *pf = [(id)lf valueForKey:@"privateFunctions"]; if ([pf isKindOfClass:[NSArray class]]) [cands addObjectsFromArray:pf]; }
     for (NSArray *g in lf.groups.allValues) if ([g isKindOfClass:[NSArray class]]) [cands addObjectsFromArray:g];
     NSMutableDictionary<NSString *, NSString *> *mods = [NSMutableDictionary new];
-    NSMutableDictionary *fc = [NSMutableDictionary new];
+    NSMutableDictionary *fc = [fn->_fc mutableCopy] ?: [NSMutableDictionary new];
+    NSMapTable *candAir = [NSMapTable strongToStrongObjectsMapTable];   /* candidate -> its AIR with its own constants */
     NSMutableString *seen = [NSMutableString new];
     for (id c in cands) {
         if (![c isKindOfClass:[NVMTLFunction class]]) { [seen appendFormat:@" [foreign %@ %@]", NSStringFromClass([c class]), [c name]]; continue; }
@@ -4052,30 +4403,70 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
         [seen appendFormat:@" [%@%@%@ air=%lu fc=%lu]", cf->_fname, cf->_specName ? @"/" : @"", cf->_specName ?: @"",
             (unsigned long)cfAir.length, (unsigned long)cf->_fc.count];
         if (!cfAir.length) continue;
-        NSString *air = nvmtl_link_candidate_air(cf, NULL);
+        if ([candAir objectForKey:cf]) continue;
+        NVMTLFunction *full = cf;   // with the code of the dynamic libraries it uses
+        const BOOL named = (nvmtl_air_text_flags(cfAir) & NVMTL_AIRF_DYLD_TABLE) != 0;
+        if (named || dylibs.count) {
+            NSError *de = nil; full = nvmtl_link_dylibs(cf, dylibs, &de);
+            if (!full && named) { if (err) *err = de; return nil; }
+            full = full ?: cf;   // it names no library: what stays open may be on a path that is never taken
+        }
+        NSString *air = nvmtl_link_own_constants(nvmtl_link_candidate_air(full, NULL), cf->_fc, fc);
+        [candAir setObject:air forKey:cf];
         /* Only names the module really defines: validate_linkage() refuses the whole link otherwise. */
         for (NSString *nm in @[cf->_specName ?: @"", cf.name ?: @"", cf->_fname ?: @""])
             if (nm.length && !mods[nm] && nvmtl_air_defines(air, nm)) mods[nm] = air;
-        for (NSString *ki in cf->_fc) {
-            if (fc[ki] && ![fc[ki] isEqual:cf->_fc[ki]]) nvlog("link: constant %s differs between linked functions - first kept", ki.UTF8String);
-            else fc[ki] = cf->_fc[ki];
-        }
     }
-    [fc addEntriesFromDictionary:fn->_fc ?: @{}];
     nvlog("link: \"%s\" references %s; %lu linked function(s):%s", fn->_fname.UTF8String,
           [[refs componentsJoinedByString:@","] UTF8String], (unsigned long)cands.count, seen.UTF8String);
-    NSMutableArray *missing = [NSMutableArray new];
-    for (NSString *s in refs) {
-        if (![s isKindOfClass:[NSString class]]) {
-            if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"\"%@\": malformed visible reference %@", fn->_fname, [s description]]);
-            return nil;
+    // Follow each caller's own library lazily. Only explicit linked functions get table IDs.
+    NSMutableDictionary<NSString *, NSString *> *followed = [NSMutableDictionary new];
+    for (NVMTLFunction *caller in [@[fn] arrayByAddingObjectsFromArray:cands]) {
+        if (![caller isKindOfClass:[NVMTLFunction class]] || ![caller->_lib isKindOfClass:[NVMTLLibrary class]]) continue;
+        NVMTLLibrary *lib = caller->_lib;
+        NSString *air = caller == fn ? fnAir : [candAir objectForKey:caller];
+        if (!air) continue;
+        NSMutableArray *pending = [NSMutableArray arrayWithObject:air];
+        while (pending.count) {
+            NSString *module = pending.lastObject;
+            [pending removeLastObject];
+            if (!usesTable && (nvmtl_air_text_flags(module) & NVMTL_AIRF_VFT_TABLE)) usesTable = YES;
+            if ([module rangeOfString:@"air.visible_function_reference"].location == NSNotFound &&
+                [module rangeOfString:@"@air.dyld_flat_table"].location == NSNotFound) continue;
+            NSArray *names = module == fnAir ? refs : nvmtl_visible_refs_in(module, e, sizeof e);
+            if (!names) {
+                if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"cannot read visible references in %@ (%s)", caller->_fname, e]);
+                return nil;
+            }
+            for (NSString *name in names) {
+                if (![lib->_stages[name] isEqualToString:@"visible"]) continue;
+                NSString *body = lib->_airs[name];
+                if (!nvmtl_air_defines(body, name)) continue;
+                // one module per symbol: each caller must get its own library's function or none
+                if (followed[name] && ![followed[name] isEqualToString:body]) {
+                    if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"\"%@\": two libraries call different visible functions named %@", fn->_fname, name]);
+                    return nil;
+                }
+                if (mods[name]) continue;
+                followed[name] = body;
+                const BOOL named = (nvmtl_air_text_flags(body) & NVMTL_AIRF_DYLD_TABLE) != 0;
+                if (named || dylibs.count) {
+                    NSError *de = nil; NSString *full = nvmtl_link_dylib_air(caller, body, dylibs, &de);
+                    if (!full && named) { if (err) *err = de; return nil; }
+                    body = full ?: body;
+                }
+                mods[name] = nvmtl_link_own_constants(body, caller->_fc, fc);
+                [pending addObject:body];
+            }
         }
-        if (!mods[s]) [missing addObject:s];
     }
+    NSMutableArray *missing = [NSMutableArray new];
+    for (NSString *s in refs) if (!mods[s]) [missing addObject:s];
     if (missing.count)
         nvlog("link: \"%s\": no linked function supplies %s - left unresolved; translation refuses it if a call survives the constants",
               fn->_fname.UTF8String, [[missing componentsJoinedByString:@", "] UTF8String]);
-    NSArray *keys = mods.allKeys; size_t n = keys.count;
+    __attribute__((objc_precise_lifetime)) NSArray *keys = mods.allKeys;
+    size_t n = keys.count;
     const char **syms = calloc(n ? n : 1, sizeof *syms), **mls = calloc(n ? n : 1, sizeof *mls);
     if (!syms || !mls) { free(syms); free(mls); if (err) *err = nvmtl_link_err(@"link table allocation failed"); return nil; }
     for (size_t i = 0; i < n; i++) { syms[i] = [keys[i] UTF8String]; mls[i] = [mods[keys[i]] UTF8String]; }
@@ -4101,19 +4492,19 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
             [tc addObject:c];
         }
         if (!xlate_link_rt) { free(syms); free(mls); if (err) *err = nvmtl_link_err(@"this translator has no nvmtl_link_runtime - rebuild with patch_xl_vft_ffi.py"); return nil; }
-        size_t nr = 0; for (NSString *s in refs) if (mods[s]) nr++;
-        const char **rs = calloc(nr ? nr : 1, sizeof *rs), **rm = calloc(nr ? nr : 1, sizeof *rm);
         const char **cs = calloc(tc.count ? tc.count : 1, sizeof *cs), **cm = calloc(tc.count ? tc.count : 1, sizeof *cm);
-        size_t j = 0; for (NSString *s in refs) if (mods[s]) { rs[j] = s.UTF8String; rm[j] = [mods[s] UTF8String]; j++; }
-        NSMutableArray *keep = [NSMutableArray arrayWithCapacity:tc.count * 2];
+        if (!cs || !cm) { free(syms); free(mls); free(cs); free(cm); if (err) *err = nvmtl_link_err(@"table candidate allocation failed"); return nil; }
+        __attribute__((objc_precise_lifetime)) NSMutableArray *keep = [NSMutableArray arrayWithCapacity:tc.count * 2];
         for (NSUInteger i = 0; i < tc.count; i++) { NVMTLFunction *cf = tc[i]; NSString *cn = nil; NSString *ca = nvmtl_link_candidate_air(cf, &cn);
+            ca = [candAir objectForKey:cf] ?: ca;
             [keep addObject:cn ?: @""]; [keep addObject:ca ?: @""];
             cs[i] = [keep[2 * i] UTF8String]; cm[i] = [keep[2 * i + 1] UTF8String]; }
-        nvlog("link: \"%s\" reads a visible function table - %lu table candidate(s), %zu direct reference(s)", fn->_fname.UTF8String, (unsigned long)tc.count, nr);
-        rc = xlate_link_rt(fn->_air.UTF8String, fn->_stage.UTF8String, rs, rm, nr, cs, cm, tc.count, &out, &len, e, sizeof e);
-        free(rs); free(rm); free(cs); free(cm);
-    } else
-    rc = xlate_link(fn->_air.UTF8String, fn->_stage.UTF8String, syms, mls, n, &out, &len, e, sizeof e);
+        nvlog("link: \"%s\" reads a visible function table - %lu table candidate(s), %zu direct reference(s)", fn->_fname.UTF8String, (unsigned long)tc.count, n);
+        rc = xlate_link_rt(fnAir.UTF8String, fn->_stage.UTF8String, syms, mls, n, cs, cm, tc.count, &out, &len, e, sizeof e);
+        free(cs); free(cm);
+    } else {
+        rc = xlate_link(fnAir.UTF8String, fn->_stage.UTF8String, syms, mls, n, &out, &len, e, sizeof e);
+    }
     free(syms); free(mls);
     if (rc != 0 || !out) {
         // <wtl>
@@ -4126,6 +4517,9 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     NSString *linked = nvmtl_air_text_from_bytes(out, (len && out[len-1] == 0) ? len - 1 : len);
     xlate_free(out, len);
     if (!linked) { if (err) *err = nvmtl_link_err(@"linked AIR is not UTF-8"); return nil; }
+    // LLVM linking drops the comment that supplies compute stage_in offsets and strides.
+    NSString *layout = ((NVMTLFunction *)kIn)->_stageInLayout;
+    if (layout && ![linked containsString:layout]) linked = [linked stringByAppendingString:layout];
     NSString *dumpDir = nvmtl_link_dump_dir();
     if (dumpDir) {
         NSString *dir = dumpDir;
@@ -4137,11 +4531,11 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     }
     size_t nfc = fc.count, k2 = 0;
     uint32_t *idx = calloc(nfc ? nfc : 1, sizeof *idx), *sz = calloc(nfc ? nfc : 1, sizeof *sz);
-    uint8_t (*bytes)[16] = calloc(nfc ? nfc : 1, 16); const uint8_t **pay = calloc(nfc ? nfc : 1, sizeof *pay);
+    uint8_t (*bytes)[NVMTL_FC_BYTES] = calloc(nfc ? nfc : 1, sizeof *bytes); const uint8_t **pay = calloc(nfc ? nfc : 1, sizeof *pay);
     if (!idx || !sz || !bytes || !pay) { free(idx); free(sz); free(bytes); free(pay); if (err) *err = nvmtl_link_err(@"constant table allocation failed"); return nil; }
     for (NSString *ki in fc) {
         NSArray *a = fc[ki];
-        if (![a isKindOfClass:[NSArray class]] || a.count == 0 || a.count > 16) {
+        if (![a isKindOfClass:[NSArray class]] || a.count == 0 || a.count > NVMTL_FC_BYTES) {
             free(idx); free(sz); free(bytes); free(pay);
             if (err) *err = nvmtl_link_err([NSString stringWithFormat:@"constant %@ cannot be carried into the linked kernel", ki]);
             return nil;
@@ -4210,7 +4604,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
 - (void)setFunction:(id<MTLFunctionHandle>)f atIndex:(NSUInteger)i {
     if (i >= _n) { nvlog("visible function table: setFunction atIndex:%lu beyond %lu slots - IGNORED", (unsigned long)i, (unsigned long)_n); return; }
     if (f && ![(id)f isKindOfClass:[NVMTLFunctionHandle class]]) { nvlog("visible function table: foreign handle %s - slot %lu set NULL", NSStringFromClass([(id)f class]).UTF8String, (unsigned long)i); f = nil; }
-    ((uint64_t *)_buf.contents)[i] = f ? ((NVMTLFunctionHandle *)f)->_id : 0;
+    ((uint64_t *)_buf.contents)[1 + i] = f ? ((NVMTLFunctionHandle *)f)->_id : 0;
 }
 - (void)setFunctions:(const id<MTLFunctionHandle> __nullable [])fs withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++) [self setFunction:fs[k] atIndex:r.location + k];
@@ -4233,6 +4627,17 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
 - (id)forwardingTargetForSelector:(SEL)s { return _buf; }
 @end
 
+static id<MTLVisibleFunctionTable> nvmtl_vft_new(MTLVisibleFunctionTableDescriptor *d, const char *what) {
+    NSUInteger n = d.functionCount ? d.functionCount : 1;
+    // the slot count (what size() reads in a shader), then the slots
+    id<MTLBuffer> b = [(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:(n + 1) * sizeof(uint64_t) options:MTLResourceStorageModeShared];
+    if (!b) { nvlog("%s newVisibleFunctionTableWithDescriptor: %lu slots - buffer allocation FAILED -> nil", what, (unsigned long)n); return nil; }
+    memset(b.contents, 0, (n + 1) * sizeof(uint64_t));
+    *(uint64_t *)b.contents = d.functionCount;
+    NVMTLVisibleFunctionTable *t = [NVMTLVisibleFunctionTable new]; t->_buf = b; t->_n = n;
+    nvlog("%s newVisibleFunctionTableWithDescriptor: %lu slot(s) -> %p", what, (unsigned long)n, t);
+    return t;
+}
 #define NVMTL_IFT_BUFFERS 31
 #define NVMTL_IFT_OPAQUE 0x8000000000000001ull
 @interface NVMTLIntersectionFunctionTable : NSObject <MTLIntersectionFunctionTable> { @public id<MTLBuffer> _buf; NSUInteger _n; } @end
@@ -4290,6 +4695,11 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
 - (kern_return_t)setOwnerWithIdentity:(task_id_token_t)t { return nvmtl_owner_check(t); }
 - (id)forwardingTargetForSelector:(SEL)s { return _buf; }
 @end
+static id<MTLBuffer> nvmtl_function_table_buffer(id table, BOOL intersection) {
+    if (intersection)
+        return [table isKindOfClass:[NVMTLIntersectionFunctionTable class]] ? ((NVMTLIntersectionFunctionTable *)table)->_buf : nil;
+    return [table isKindOfClass:[NVMTLVisibleFunctionTable class]] ? ((NVMTLVisibleFunctionTable *)table)->_buf : nil;
+}
 static id<MTLIntersectionFunctionTable> nvmtl_ift_new(MTLIntersectionFunctionTableDescriptor *d, const char *what) {
     const NSUInteger n = d.functionCount ? d.functionCount : 1, bytes = (NVMTL_IFT_BUFFERS + n) * sizeof(uint64_t);
     id<MTLBuffer> b = [(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -4385,13 +4795,7 @@ static id<MTLIntersectionFunctionTable> nvmtl_ift_new(MTLIntersectionFunctionTab
     return [self newComputePipelineStateWithAdditionalBinaryFunctions:functions error:err];
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d {
-    NSUInteger n = d.functionCount ? d.functionCount : 1;
-    id<MTLBuffer> b = [(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:n * sizeof(uint64_t) options:MTLResourceStorageModeShared];
-    if (!b) { nvlog("newVisibleFunctionTableWithDescriptor: %lu slots - buffer allocation FAILED -> nil", (unsigned long)n); return nil; }
-    memset(b.contents, 0, n * sizeof(uint64_t));
-    NVMTLVisibleFunctionTable *t = [NVMTLVisibleFunctionTable new]; t->_buf = b; t->_n = n;
-    nvlog("newVisibleFunctionTableWithDescriptor: %lu slot(s) -> %p", (unsigned long)n, t);
-    return t;
+    return nvmtl_vft_new(d, "compute");
 }
 @end
 @implementation NVMTLComputeCommandEncoder (B39FunctionPointers)
@@ -4430,7 +4834,7 @@ id nvmtl_new_dylib(id<MTLLibrary> lib, NSError **err) {
     }
     NVMTLLibrary *l = (NVMTLLibrary *)lib; const uint8_t *b = l->_raw.bytes;
     if (l->_raw.length < 0x58 || memcmp(b, "MTLB", 4) != 0 || b[0x0A] != 2) {
-        if (err) *err = nvmtl_b41_err([NSString stringWithFormat:@"newDynamicLibrary: not a dynamic library (MTLB file type %d) - compile it with MTLLibraryTypeDynamic",
+        if (err) *err = nvmtl_dylib_err(MTLDynamicLibraryErrorInvalidFile, [NSString stringWithFormat:@"newDynamicLibrary: not a dynamic library (MTLB file type %d) - compile it with MTLLibraryTypeDynamic",
                                        l->_raw.length > 0x0A ? (int)b[0x0A] : -1]);
         return nil;
     }
@@ -4452,20 +4856,22 @@ void nvmtl_render_keep_linked(id ps, id<MTLFunction> vf, id<MTLFunction> ff) {
     if (vf && objc_getAssociatedObject(vf, &kNVMTLTableFns)) objc_setAssociatedObject(ps, &kNVMTLRenderVert, vf, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (ff && objc_getAssociatedObject(ff, &kNVMTLTableFns)) objc_setAssociatedObject(ps, &kNVMTLRenderFrag, ff, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-static id<MTLVisibleFunctionTable> nvmtl_vft_new(MTLVisibleFunctionTableDescriptor *d, const char *what) {
-    NSUInteger n = d.functionCount ? d.functionCount : 1;
-    id<MTLBuffer> b = [(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:n * sizeof(uint64_t) options:MTLResourceStorageModeShared];
-    if (!b) { nvlog("%s newVisibleFunctionTableWithDescriptor: %lu slots - buffer allocation FAILED -> nil", what, (unsigned long)n); return nil; }
-    memset(b.contents, 0, n * sizeof(uint64_t));
-    NVMTLVisibleFunctionTable *t = [NVMTLVisibleFunctionTable new]; t->_buf = b; t->_n = n;
-    nvlog("%s newVisibleFunctionTableWithDescriptor: %lu slot(s) -> %p", what, (unsigned long)n, t);
-    return t;
+static char kNVMTLMeshInfo;
+// The object and mesh stages of a pipeline that was built again from its lowered vertex stage.
+void nvmtl_render_keep_mesh(id ps, id from) {
+    id mesh = objc_getAssociatedObject(from, &kNVMTLMeshInfo);
+    if (mesh) objc_setAssociatedObject(ps, &kNVMTLMeshInfo, mesh, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 @implementation NVMTLRenderPipelineState (B41FunctionPointers)
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithAdditionalBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)desc error:(NSError **)err {
     if (err) *err = nil;
     if (!_descriptor) {
         if (err) *err = nvmtl_b41_err(@"newRenderPipelineStateWithAdditionalBinaryFunctions: pipeline has no stored descriptor");
+        return nil;
+    }
+    if (objc_getAssociatedObject(self, &kNVMTLMeshInfo)) {   // _descriptor is that of the lowered vertex stage
+        nvlog("newRenderPipelineStateWithAdditionalBinaryFunctions: a mesh pipeline - REFUSED");
+        if (err) *err = nvmtl_b41_err(@"newRenderPipelineStateWithAdditionalBinaryFunctions: not supported for a mesh pipeline");
         return nil;
     }
     MTLRenderPipelineDescriptor *nd = [_descriptor copy];
@@ -4499,6 +4905,42 @@ static id<MTLVisibleFunctionTable> nvmtl_vft_new(MTLVisibleFunctionTableDescript
           f.name.UTF8String, (unsigned long)st, (unsigned long)c.count, (unsigned long)all.count);
     return nil;
 }
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)st {
+    if (!name.length) return nil;
+    const BOOL frag = (st & MTLRenderStageFragment) != 0; if (!frag && !(st & MTLRenderStageVertex)) return nil;
+    id lf = objc_getAssociatedObject(self, frag ? &kNVMTLRenderFrag : &kNVMTLRenderVert);
+    NSArray *live = lf ? objc_getAssociatedObject(lf, &kNVMTLTableFns) : nil;
+    NSArray *all = nvmtl_linked_all_table_fns(frag ? _descriptor.fragmentLinkedFunctions : _descriptor.vertexLinkedFunctions);
+    for (NSArray *c in @[live ?: @[], all ?: @[]]) for (id<MTLFunction> f in c) if ([f.name isEqualToString:name]) return [self functionHandleWithFunction:f stage:st];
+    return nil;
+}
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)f stage:(MTLRenderStages)st { return [self functionHandleWithName:f.name stage:st]; }
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)desc error:(NSError **)err {
+    if (desc.tileAdditionalBinaryFunctions.count || desc.objectAdditionalBinaryFunctions.count || desc.meshAdditionalBinaryFunctions.count) {
+        nvlog("newRenderPipelineStateWithBinaryFunctions: binary functions of a tile, object or mesh stage - REFUSED");
+        if (err) *err = nvmtl_b41_err(@"newRenderPipelineStateWithBinaryFunctions: binary functions of a tile, object or mesh stage are not supported");
+        return nil;
+    }
+    MTLRenderPipelineFunctionsDescriptor *d = [MTLRenderPipelineFunctionsDescriptor new];
+    d.vertexAdditionalBinaryFunctions = (NSArray *)desc.vertexAdditionalBinaryFunctions;
+    d.fragmentAdditionalBinaryFunctions = (NSArray *)desc.fragmentAdditionalBinaryFunctions;
+    return [self newRenderPipelineStateWithAdditionalBinaryFunctions:d error:err];
+}
+// Every pipeline of this driver is fully specialized: the descriptor holds what the pipeline has and leaves nothing open.
+- (MTL4PipelineDescriptor *)newRenderPipelineDescriptorForSpecialization {
+    const BOOL mesh = objc_getAssociatedObject(self, &kNVMTLMeshInfo) != nil;
+    MTL4RenderPipelineDescriptor *d = mesh ? (id)[MTL4MeshRenderPipelineDescriptor new] : [MTL4RenderPipelineDescriptor new];
+    d.label = _descriptor.label; d.rasterSampleCount = _descriptor.rasterSampleCount; d.rasterizationEnabled = _descriptor.rasterizationEnabled;
+    if (!mesh) { d.inputPrimitiveTopology = _descriptor.inputPrimitiveTopology; d.vertexDescriptor = _descriptor.vertexDescriptor; }
+    for (NSUInteger i = 0; i < NVMTL_NCOL; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *a = _descriptor.colorAttachments[i]; MTL4RenderPipelineColorAttachmentDescriptor *b = d.colorAttachments[i];
+        b.pixelFormat = a.pixelFormat; b.writeMask = a.writeMask; b.blendingState = a.blendingEnabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+        b.sourceRGBBlendFactor = a.sourceRGBBlendFactor; b.destinationRGBBlendFactor = a.destinationRGBBlendFactor; b.rgbBlendOperation = a.rgbBlendOperation;
+        b.sourceAlphaBlendFactor = a.sourceAlphaBlendFactor; b.destinationAlphaBlendFactor = a.destinationAlphaBlendFactor; b.alphaBlendOperation = a.alphaBlendOperation;
+    }
+    return d;
+}
+- (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d stage:(MTLRenderStages)st {
     return nvmtl_vft_new(d, (st & MTLRenderStageFragment) ? "fragment" : "vertex");
 }
@@ -4577,10 +5019,67 @@ NSString *nvmtl_archive_key_compute(id<MTLFunction> f) {
     NSString *k = nvmtl_fn_key(f); return k ? [@"compute:" stringByAppendingString:k] : nil;
 }
 NSString *nvmtl_archive_key_render(MTLRenderPipelineDescriptor *d) {
-    NSString *v = nvmtl_fn_key(d.vertexFunction), *f = nvmtl_fn_key(d.fragmentFunction);
+    NSString *v = nvmtl_fn_key(d.vertexFunction), *f = d.fragmentFunction ? nvmtl_fn_key(d.fragmentFunction) : @"no-fragment";
     return (v && f) ? [NSString stringWithFormat:@"render:%@|%@", v, f] : nil;
 }
 
+NSString *nvmtl_archive_function_key(id<MTLFunction> f) {
+    uint8_t k[32];
+    if (![(id)f isKindOfClass:[NVMTLFunction class]] || !nvmtl_fn_stage_key((NVMTLFunction *)f, k)) return nil;
+    return [@"function " stringByAppendingString:nvmtl_hex_of_key32(k)];
+}
+// Every node once, in the order it is reached; a repeated one by its number.
+static void nvmtl_stitch_node_key(id node, NSMapTable *seen, NSMutableString *out) {
+    if (!node) { [out appendString:@"-"]; return; }
+    NSNumber *n = [seen objectForKey:node];
+    if (n) { [out appendFormat:@"#%@", n]; return; }
+    [seen setObject:@(seen.count) forKey:node];
+    [out appendFormat:@"(%s", object_getClassName(node)];
+    if ([node respondsToSelector:@selector(name)]) [out appendFormat:@" %@", [node name]];
+    if ([node respondsToSelector:@selector(argumentIndex)]) [out appendFormat:@" %lu", (unsigned long)[(MTLFunctionStitchingInputNode *)node argumentIndex]];
+    if ([node respondsToSelector:@selector(arguments)]) for (id a in [(MTLFunctionStitchingFunctionNode *)node arguments]) nvmtl_stitch_node_key(a, seen, out);
+    if ([node respondsToSelector:@selector(controlDependencies)]) { [out appendString:@" after "]; for (id a in [(MTLFunctionStitchingFunctionNode *)node controlDependencies]) nvmtl_stitch_node_key(a, seen, out); }
+    [out appendString:@")"];
+}
+NSString *nvmtl_archive_stitched_key(MTLStitchedLibraryDescriptor *d) {
+    NSMutableString *k = [NSMutableString stringWithString:@"stitched"];
+    for (id<MTLFunction> f in d.functions) {
+        NSString *fk = nvmtl_archive_function_key(f); if (!fk) return nil;
+        [k appendFormat:@" %@ %@", f.name, fk];
+    }
+    for (MTLFunctionStitchingGraph *g in d.functionGraphs) {
+        NSMapTable *seen = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality valueOptions:0];
+        [k appendFormat:@" graph %@", g.functionName];
+        for (id n in g.nodes) nvmtl_stitch_node_key(n, seen, k);
+        [k appendString:@" out "]; nvmtl_stitch_node_key(g.outputNode, seen, k);
+        for (id a in g.attributes) [k appendFormat:@" %s", object_getClassName(a)];
+    }
+    return k;
+}
+static NSString *nvmtl_archive_mesh_key(MTLMeshRenderPipelineDescriptor *d) {
+    NSMutableString *k = [NSMutableString stringWithString:@"mesh"];
+    for (id f in @[d.objectFunction ?: (id)NSNull.null, d.meshFunction ?: (id)NSNull.null, d.fragmentFunction ?: (id)NSNull.null]) {
+        NSString *fk = f == (id)NSNull.null ? @"-" : nvmtl_archive_function_key(f); if (!fk) return nil;
+        [k appendFormat:@" %@", fk];
+    }
+    for (MTLLinkedFunctions *lf in @[d.objectLinkedFunctions ?: (id)NSNull.null, d.meshLinkedFunctions ?: (id)NSNull.null, d.fragmentLinkedFunctions ?: (id)NSNull.null]) {
+        [k appendString:@" with"];
+        for (id<MTLFunction> f in lf == (id)NSNull.null ? nil : nvmtl_linked_all_table_fns(lf)) {
+            NSString *fk = nvmtl_archive_function_key(f); if (!fk) return nil;
+            [k appendFormat:@" %@", fk];
+        }
+    }
+    [k appendFormat:@" s%lu d%lu t%lu r%d a%d,%d v%lu g%lu", (unsigned long)d.rasterSampleCount, (unsigned long)d.depthAttachmentPixelFormat, (unsigned long)d.stencilAttachmentPixelFormat,
+        d.rasterizationEnabled, d.alphaToCoverageEnabled, d.alphaToOneEnabled, (unsigned long)d.maxVertexAmplificationCount, (unsigned long)d.maxTotalThreadgroupsPerMeshGrid];
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
+        if (c.pixelFormat == MTLPixelFormatInvalid) continue;
+        [k appendFormat:@" c%lu:%lu,%lu,%d,%lu,%lu,%lu,%lu,%lu,%lu", (unsigned long)i, (unsigned long)c.pixelFormat, (unsigned long)c.writeMask, c.blendingEnabled,
+            (unsigned long)c.sourceRGBBlendFactor, (unsigned long)c.destinationRGBBlendFactor, (unsigned long)c.rgbBlendOperation,
+            (unsigned long)c.sourceAlphaBlendFactor, (unsigned long)c.destinationAlphaBlendFactor, (unsigned long)c.alphaBlendOperation];
+    }
+    return k;
+}
 @implementation NVMTLBinaryArchive
 - (void)dealloc {
     if (_arc) { nvmtl_fsc_archive_destroy(_arc); _arc = NULL; }
@@ -4613,6 +5112,17 @@ NSString *nvmtl_archive_key_render(MTLRenderPipelineDescriptor *d) {
         _arc = nvmtl_fsc_archive_create(vk);
     }
     return _arc != NULL;
+}
+- (BOOL)nvmtlList:(NSString *)key what:(const char *)what error:(NSError **)err {
+    if (!key || !nvmtl_fscache_active()) return [self nvmtlAdd:key what:what error:err];
+    uint8_t k[32]; const uint32_t listed = 1;
+    CC_SHA256(key.UTF8String, (CC_LONG)strlen(key.UTF8String), k);
+    @synchronized (self) {
+        if ([self nvmtlEnsureArc] && nvmtl_fsc_archive_put(_arc, NVMTL_FSC_REC_ARCHIVE_META, k, &listed, sizeof listed) == NVMTL_FSC_OK)
+            return [self nvmtlAdd:key what:what error:err];
+    }
+    if (err) *err = nvmtl_b41_err([NSString stringWithFormat:@"binary archive: %s could not be recorded", what]);
+    return NO;
 }
 - (BOOL)nvmtlAdd:(NSString *)key what:(const char *)what error:(NSError **)err {
     if (!key) { if (err) *err = nvmtl_b41_err([NSString stringWithFormat:@"binary archive: %s names a function this driver did not make - not added", what]); return NO; }
@@ -4710,6 +5220,7 @@ void nvmtl_archive_seed_refl(NSArray *archives, NVMTLFunction *fn) {
         uint8_t pkey[32];
         NSData *blob = nvmtl_build_compute_pso_blob_for_archive(gNVMTLMainDevice, d, pkey, err);
         if (!blob) return NO;
+        if (!blob.length) return [self nvmtlList:nvmtl_hex_of_key32(pkey) what:"addComputePipelineFunctions" error:err];
         @synchronized (self) {
             if (![self nvmtlEnsureArc]) { if (err) *err = nvmtl_b41_err(@"binary archive: OOM"); return NO; }
             if (nvmtl_fsc_archive_put(_arc, NVMTL_FSC_REC_PSO_BINARY, pkey, blob.bytes, blob.length) != NVMTL_FSC_OK) {
@@ -4758,6 +5269,7 @@ void nvmtl_archive_seed_refl(NSArray *archives, NVMTLFunction *fn) {
         uint8_t pkey[32];
         NSData *blob = nvmtl_build_render_pso_blob_for_archive(gNVMTLMainDevice, d, pkey, err);
         if (!blob) return NO;
+        if (!blob.length) return [self nvmtlList:nvmtl_hex_of_key32(pkey) what:"addRenderPipelineFunctions" error:err];
         @synchronized (self) {
             if (![self nvmtlEnsureArc]) { if (err) *err = nvmtl_b41_err(@"binary archive: OOM"); return NO; }
             if (nvmtl_fsc_archive_put(_arc, NVMTL_FSC_REC_PSO_BINARY, pkey, blob.bytes, blob.length) != NVMTL_FSC_OK) {
@@ -4789,27 +5301,40 @@ void nvmtl_archive_seed_refl(NSArray *archives, NVMTLFunction *fn) {
     return [self addTileRenderPipelineFunctionsWithDescriptor:d options:0 error:err];
 }
 - (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)d options:(NSUInteger)opts error:(NSError **)err {
-    (void)d; (void)opts;
-    if (err) *err = nvmtl_b41_err(@"binary archive: mesh render pipelines are not implemented by this driver yet - not added");
-    return NO;
+    (void)opts;
+    if (!d) { if (err) *err = nvmtl_b41_err(@"binary archive: addMeshRenderPipelineFunctions without a descriptor"); return NO; }
+    if (![gNVMTLMainDevice newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:err]) return NO;
+    return [self nvmtlList:nvmtl_archive_mesh_key(d) what:"addMeshRenderPipelineFunctions" error:err];
 }
 - (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)d error:(NSError **)err {
     return [self addMeshRenderPipelineFunctionsWithDescriptor:d options:0 error:err];
 }
+- (BOOL)storeMeshRenderPipelineDescriptor:(MTLMeshRenderPipelineDescriptor *)d { return [self addMeshRenderPipelineFunctionsWithDescriptor:d options:0 error:NULL]; }
+- (BOOL)storeTileRenderPipelineDescriptor:(MTLTileRenderPipelineDescriptor *)d { return [self addTileRenderPipelineFunctionsWithDescriptor:d options:0 error:NULL]; }
+// Apple's stitcher keeps libraries under a key of its own. Ours are listed by addLibraryWithDescriptor:, so it finds none here.
+- (id<MTLLibrary>)newStitchedLibraryWithKey:(const void *)key descriptors:(const void *)d { return nil; }
+- (void)addStitchedLibraryWithKey:(const void *)key descriptors:(const void *)d inputFunctions:(id)f library:(id)l {}
 - (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)d error:(NSError **)err {
-    (void)d; (void)err;
-    nvlog("binary archive %p: addLibraryWithDescriptor recorded", self);
-    return YES;
+    MTLStitchedLibraryDescriptor *plain = [d copy];
+    if (!plain) { if (err) *err = nvmtl_b41_err(@"binary archive: addLibraryWithDescriptor without a descriptor"); return NO; }
+    if ([plain respondsToSelector:@selector(setBinaryArchives:)]) { plain.binaryArchives = @[]; plain.options = MTLStitchedLibraryOptionNone; }
+    if (![gNVMTLMainDevice newLibraryWithStitchedDescriptor:plain error:err]) return NO;
+    return [self nvmtlList:nvmtl_archive_stitched_key(plain) what:"addLibraryWithDescriptor" error:err];
 }
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)d library:(id<MTLLibrary>)lib error:(NSError **)err {
     if (!d || !d.name.length) {
         if (err) *err = nvmtl_b41_err(@"binary archive: addFunctionWithDescriptor missing name");
         return NO;
     }
-    if (nvmtl_fscache_active() && [(id)lib isKindOfClass:[NVMTLLibrary class]]) {
+    NSString *listed = nil;
+    if ([(id)lib isKindOfClass:[NVMTLLibrary class]]) {
         NSError *fe = nil;
-        id<MTLFunction> fn = [lib newFunctionWithDescriptor:d error:&fe];
-        if ([fn isKindOfClass:[NVMTLFunction class]]) {
+        MTLFunctionDescriptor *plain = [d copy];
+        plain.binaryArchives = nil; plain.options &= ~(MTLFunctionOptions)(1u << 2);
+        id<MTLFunction> fn = [lib newFunctionWithDescriptor:plain error:&fe];
+        if (!fn) { if (err) *err = fe; return NO; }
+        listed = nvmtl_archive_function_key(fn);
+        if (nvmtl_fscache_active() && [fn isKindOfClass:[NVMTLFunction class]]) {
             NVMTLFunction *nf = (NVMTLFunction *)fn;
             if (nvmtl_fn_ensure_spirv(nf, &fe) && nf->_spirv.length) {
                 uint8_t sk[32];
@@ -4822,7 +5347,7 @@ void nvmtl_archive_seed_refl(NSArray *archives, NVMTLFunction *fn) {
             }
         }
     }
-    return [self nvmtlAdd:[@"function:" stringByAppendingString:d.name ?: @"(nil)"] what:"addFunctionWithDescriptor" error:err];
+    return [self nvmtlList:listed what:"addFunctionWithDescriptor" error:err];
 }
 - (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)opts error:(NSError **)err {
     (void)opts;
@@ -4949,6 +5474,17 @@ BOOL nvmtl_archive_fetch_function_spv(NSArray *archives, const uint8_t key[32], 
     return NO;
 }
 
+BOOL nvmtl_archive_lists(NSArray *archives, NSString *key) {
+    if (!key) return NO;
+    for (id a in archives) if ([a isKindOfClass:[NVMTLBinaryArchive class]]) @synchronized (a) { if ([((NVMTLBinaryArchive *)a)->_keys containsObject:key]) return YES; }
+    uint8_t k[32]; CC_SHA256(key.UTF8String, (CC_LONG)strlen(key.UTF8String), k);
+    return nvmtl_archive_fetch_raw(archives, NVMTL_FSC_REC_ARCHIVE_META, k, NULL);
+}
+NSError *nvmtl_archive_miss_error(NSString *what) {
+    return [NSError errorWithDomain:MTLBinaryArchiveDomain code:MTLBinaryArchiveErrorCompilationFailure
+        userInfo:@{ NSLocalizedDescriptionKey: [what stringByAppendingString:@" is not in the binary archives, and compiling it was ruled out (FailOnBinaryArchiveMiss)"] }];
+}
+
 NSString *nvmtl_archive_refusal(NSArray *archives, NSString *key) {
     if (!archives.count) return nil;
     for (id a in archives)
@@ -4963,21 +5499,52 @@ NSString *nvmtl_archive_refusal(NSArray *archives, NSString *key) {
 }
 
 #pragma mark - batch 42a: mesh shaders (compute emulation - NVK has no VK_EXT_mesh_shader)
-static NSArray *nvmtl_lowered_stage_arguments(NVMTLComputePipelineState *kp, NVMTLFunction *stageFn) {
+@interface NVMTLMeshPayloadArgument : NVMTLArgument <MTLObjectPayloadBinding> @end
+@implementation NVMTLMeshPayloadArgument
+- (NSUInteger)objectPayloadAlignment { return _bufAlign; }
+- (NSUInteger)objectPayloadDataSize { return _bufSize; }
+@end
+@interface NVMTLMeshThreadgroupArgument : NVMTLArgument <MTLThreadgroupBinding> @end
+@implementation NVMTLMeshThreadgroupArgument
+- (NSUInteger)threadgroupMemoryAlignment { return _bufAlign; }
+- (NSUInteger)threadgroupMemoryDataSize { return _bufSize; }
+@end
+static NSArray *nvmtl_lowered_stage_arguments(NVMTLComputePipelineState *kp, NVMTLFunction *stageFn, BOOL payload) {
     if (!kp || !kp->_function || !stageFn) return @[];
     NSDictionary *names = nvmtl_air_names(stageFn);
     NSMutableArray *out = [NSMutableArray new];
-    for (NVMTLArgument *a in nvmtl_arguments_for_function(kp->_function)) {
-        if (a->_type == MTLArgumentTypeBuffer && (a->_index == 29 || a->_index == 30)) continue;
+    for (NVMTLArgument *shared in nvmtl_arguments_for_function(kp->_function)) {
+        // Pipelines with the same kernel share these objects, and each stage names its arguments itself.
+        NVMTLArgument *a = [[shared class] new];
+        a->_name = shared->_name; a->_type = shared->_type; a->_access = shared->_access; a->_index = shared->_index; a->_active = shared->_active;
+        a->_arrayLength = shared->_arrayLength; a->_bufAlign = shared->_bufAlign; a->_bufSize = shared->_bufSize; a->_bufDataType = shared->_bufDataType;
+        a->_bufStruct = shared->_bufStruct; a->_bufPtr = shared->_bufPtr; a->_texType = shared->_texType; a->_texDataType = shared->_texDataType; a->_depth = shared->_depth;
+        if (a->_type == MTLArgumentTypeBuffer && ((payload && a->_index == 29) || a->_index == 30)) continue;
         NSString *k = [NSString stringWithFormat:@"%@:%lu", a->_type == MTLArgumentTypeBuffer ? @"buffer" : a->_type == MTLArgumentTypeTexture ? @"texture" : @"sampler", (unsigned long)a->_index];
         NSString *n = names[@"args"][k]; if ([n isKindOfClass:[NSString class]]) a->_name = n;
+        [out addObject:a];
+    }
+    for (NSString *line in names[@"meshArgs"]) {
+        BOOL isPayload = [line containsString:@"!\"air.payload\""];
+        NSInteger index = isPayload ? 0 : nvmtl_air_i32_after(line, @"air.location_index");
+        if (index < 0) continue;
+        NVMTLArgument *a = isPayload ? (NVMTLArgument *)[NVMTLMeshPayloadArgument new] : [NVMTLMeshThreadgroupArgument new];
+        a->_type = isPayload ? (MTLArgumentType)MTLBindingTypeObjectPayload : MTLArgumentTypeThreadgroupMemory;
+        a->_index = index;
+        a->_name = nvmtl_air_quoted_after(line, @"air.arg_name", 0) ?: @"";
+        a->_bufSize = MAX(0, nvmtl_air_i32_after(line, @"air.arg_type_size"));
+        a->_bufAlign = MAX(1, nvmtl_air_i32_after(line, @"air.arg_type_align_size"));
+        a->_active = ![line containsString:@"!\"air.arg_unused\""];
+        a->_access = isPayload && [stageFn->_stage isEqual:@"mesh"] ? MTLBindingAccessReadOnly : MTLBindingAccessReadWrite;
         [out addObject:a];
     }
     return out;
 }
 @interface NVMTLMeshInfo : NSObject { @public NVMTLComputePipelineState *_k, *_o, *_ki; NVMTLRenderPipelineState *_psi;
-    uint32_t _lay[9], _layi[9], _cap, _capi; NSString *_name, *_indWhy;
+    uint32_t _lay[10], _layi[10], _cap, _capi; NSString *_name, *_indWhy;
     NSUInteger _tgMesh, _tgObj, _gridAsk;
+    MTLSize _requiredMesh, _requiredObject;
+    MTLRenderPipelineReflection *_reflection;
 } @end
 @implementation NVMTLMeshInfo @end
 static char kNVMTLMeshInfo;
@@ -4990,6 +5557,18 @@ static NSUInteger nvmtl_mesh_stage_max(NVMTLMeshInfo *_Nonnull mi, NVMTLComputeP
     return v;
 }
 @implementation NVMTLRenderPipelineState (AppsPSOMesh)
+- (MTLSize)requiredThreadsPerObjectThreadgroup {
+    NVMTLMeshInfo *mi = objc_getAssociatedObject(self, &kNVMTLMeshInfo);
+    return mi ? mi->_requiredObject : MTLSizeMake(0, 0, 0);
+}
+- (MTLSize)requiredThreadsPerMeshThreadgroup {
+    NVMTLMeshInfo *mi = objc_getAssociatedObject(self, &kNVMTLMeshInfo);
+    return mi ? mi->_requiredMesh : MTLSizeMake(0, 0, 0);
+}
+- (MTLRenderPipelineReflection *)reflection {
+    NVMTLMeshInfo *mi = objc_getAssociatedObject(self, &kNVMTLMeshInfo);
+    return mi ? mi->_reflection : nil;
+}
 - (NSUInteger)objectThreadExecutionWidth { NVMTLMeshInfo *mi = objc_getAssociatedObject(self, &kNVMTLMeshInfo);
     return mi && mi->_o ? [mi->_o threadExecutionWidth] : [self threadExecutionWidth]; }
 - (NSUInteger)meshThreadExecutionWidth { NVMTLMeshInfo *mi = objc_getAssociatedObject(self, &kNVMTLMeshInfo);
@@ -5003,8 +5582,9 @@ static NSUInteger nvmtl_mesh_stage_max(NVMTLMeshInfo *_Nonnull mi, NVMTLComputeP
 @end
 @interface NVMTLMeshBinds : NSObject { @public NSMutableDictionary *_obj, *_mesh; } @end
 @implementation NVMTLMeshBinds @end
-static char kNVMTLMeshBinds;
+static char kNVMTLMeshBinds, kNVMTLObjectMemory, kNVMTLMeshSamplers;
 
+int nvmtl_mesh_primitive_id_location(NVMTLFunction *vf);
 static id nvmtl_mesh_fail(NSError **err, NSString *why) {
     nvlog("mesh pipeline: %s", why.UTF8String);
     if (err) *err = [NSError errorWithDomain:@"NVMTL" code:42 userInfo:@{NSLocalizedDescriptionKey: why}];
@@ -5043,6 +5623,18 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
 }
 
 @implementation NVMTLDevice (B42Mesh)
+/* The SPIR-V of a lowered object or mesh kernel. Functions it calls come from privateFunctions, the only linking that Metal
+ * has for mesh pipelines (feature set tables, note 6); *ll becomes the linked AIR then. */
+static NSData *nvmtl_mesh_translate_linked(NSString **ll, NVMTLFunction *src, MTLLinkedFunctions *lf, NSString **why) {
+    if (!lf.privateFunctions.count) return nvmtl_mesh_translate_fc(*ll, @"kernel", src->_fc, why);
+    NVMTLFunction *k = [NVMTLFunction new];
+    k->_air = *ll; k->_fname = src->_fname; k->_stage = @"kernel"; k->_fc = src->_fc; k->_fcv = src->_fcv; k->_lib = src->_lib;
+    MTLLinkedFunctions *own = [MTLLinkedFunctions linkedFunctions]; own.privateFunctions = lf.privateFunctions;
+    NSError *e = nil; NVMTLFunction *linked = (NVMTLFunction *)nvmtl_link_stage(k, own, nil, &e);
+    if (!linked) { *why = e.localizedDescription ?: @"link failed"; return nil; }
+    if (!linked->_spirv.length) return nvmtl_mesh_translate_fc(*ll, @"kernel", src->_fc, why);   // it calls none of them
+    *ll = linked->_air; return linked->_spirv;
+}
 - (NVMTLRenderPipelineState *)nvmtlMeshVariant:(NVMTLFunction *)mf object:(NVMTLFunction *)of fragment:(id)ffn desc:(MTLMeshRenderPipelineDescriptor *)md
     mode:(uint32_t)mode cap:(uint32_t)cap layout:(uint32_t *)lay kernel:(NVMTLComputePipelineState **)kout object:(NVMTLComputePipelineState **)oout why:(NSString **)why {
     uint8_t *oo = NULL, *ko = NULL, *vo = NULL; size_t on = 0, kn = 0, vn = 0; char e[1024] = {0};
@@ -5065,24 +5657,28 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     }
     NSString *w = nil; NSError *pe = nil;
     if (mode == 1) {
-        NSData *ospv = nvmtl_mesh_translate_fc(oll, @"kernel", of->_fc, &w);
+        NSData *ospv = nvmtl_mesh_translate_linked(&oll, of, md.objectLinkedFunctions, &w);
         if (!ospv) { *why = [NSString stringWithFormat:@"object \"%@\" lowered kernel did not translate: %@", of->_fname, w]; return nil; }
         NVMTLFunction *okf = [NVMTLFunction new];
-        okf->_spirv = ospv; okf->_fname = of->_fname; okf->_stage = @"kernel"; okf->_air = oll; okf->_lib = of->_lib;
+        okf->_hashSpirv = YES; okf->_fc = of->_fc; okf->_spirv = ospv; okf->_fname = of->_fname; okf->_stage = @"kernel"; okf->_air = oll; okf->_lib = of->_lib;
         NVMTLComputePipelineState *op = (NVMTLComputePipelineState *)[self newComputePipelineStateWithFunction:okf error:&pe];
         if (!op) { *why = [NSString stringWithFormat:@"object \"%@\": no compute pipeline (%@)", of->_fname, pe.localizedDescription ?: @"?"]; return nil; }
         *oout = op;
     }
-    NSData *kspv = nvmtl_mesh_translate_fc(kll, @"kernel", mf->_fc, &w);
+    NSData *kspv = nvmtl_mesh_translate_linked(&kll, mf, md.meshLinkedFunctions, &w);
     if (!kspv) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
     NSData *vspv = nvmtl_mesh_translate(vll, @"vertex", &w);
     if (!vspv) { *why = [NSString stringWithFormat:@"\"%@\" generated vertex (mode %u) did not translate: %@", mf->_fname, mode, w]; return nil; }
     NVMTLFunction *kf = [NVMTLFunction new];
-    kf->_spirv = kspv; kf->_fname = mf->_fname; kf->_stage = @"kernel"; kf->_air = kll; kf->_lib = mf->_lib;
+    kf->_hashSpirv = YES; kf->_fc = mf->_fc; kf->_spirv = kspv; kf->_fname = mf->_fname; kf->_stage = @"kernel"; kf->_air = kll; kf->_lib = mf->_lib;
     NVMTLComputePipelineState *kp = (NVMTLComputePipelineState *)[self newComputePipelineStateWithFunction:kf error:&pe];
     if (!kp) { *why = [NSString stringWithFormat:@"\"%@\" lowered kernel: no compute pipeline (%@)", mf->_fname, pe.localizedDescription ?: @"?"]; return nil; }
     NVMTLFunction *vf = [NVMTLFunction new];
-    vf->_spirv = vspv; vf->_fname = @"m2v_mesh_vs"; vf->_stage = @"vertex"; vf->_air = vll; vf->_lib = mf->_lib;
+    vf->_meshVertex = YES; vf->_spirv = vspv; vf->_fname = @"m2v_mesh_vs"; vf->_stage = @"vertex"; vf->_air = vll; vf->_lib = mf->_lib;
+    if (lay[9] && nvmtl_mesh_primitive_id_location(vf) < 0 && [nvmtl_fn_air(ffn) containsString:@"!\"air.primitive_id\""]) {
+        *why = @"Mesh writes [[primitive_id]] and fragment reads it. The generated vertex stage has no free location for the primitive ID.";
+        return nil;
+    }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     if (md.label) d.label = md.label;
     d.vertexFunction = vf; d.fragmentFunction = ffn;
@@ -5094,6 +5690,8 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     }
     d.depthAttachmentPixelFormat = md.depthAttachmentPixelFormat; d.stencilAttachmentPixelFormat = md.stencilAttachmentPixelFormat;
     d.rasterSampleCount = md.rasterSampleCount ?: 1; d.alphaToCoverageEnabled = md.alphaToCoverageEnabled;
+    d.alphaToOneEnabled = md.alphaToOneEnabled;
+    d.rasterizationEnabled = md.rasterizationEnabled;
     d.fragmentLinkedFunctions = md.fragmentLinkedFunctions;
     d.supportIndirectCommandBuffers = md.supportIndirectCommandBuffers;
     NVMTLRenderPipelineState *ps = (NVMTLRenderPipelineState *)[self newRenderPipelineStateWithDescriptor:d error:&pe];
@@ -5108,10 +5706,18 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
     if (err) *err = nil;
     if (r) *r = nil;
+    if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+        NSArray *archives = [md respondsToSelector:@selector(binaryArchives)] ? md.binaryArchives : nil;
+        if (!nvmtl_archive_lists(archives, nvmtl_archive_mesh_key(md))) {
+            nvlog("mesh pipeline: not in the binary archives - REFUSED");
+            if (err) *err = nvmtl_archive_miss_error(@"mesh pipeline");
+            return nil;
+        }
+    }
     id ofn = md.objectFunction, mfn = md.meshFunction, ffn = md.fragmentFunction;
-    if (![mfn isKindOfClass:[NVMTLFunction class]] || ![ffn isKindOfClass:[NVMTLFunction class]] || (ofn && ![ofn isKindOfClass:[NVMTLFunction class]]))
+    if (![mfn isKindOfClass:[NVMTLFunction class]] || (ffn && ![ffn isKindOfClass:[NVMTLFunction class]]) || (ofn && ![ofn isKindOfClass:[NVMTLFunction class]]))
         return nvmtl_mesh_fail(err, [NSString stringWithFormat:@"REFUSED - these functions are not ours: object %s, mesh %s, fragment %s",
-                                     ofn ? object_getClassName(ofn) : "-", object_getClassName(mfn), object_getClassName(ffn)]);
+                                     ofn ? object_getClassName(ofn) : "-", object_getClassName(mfn), ffn ? object_getClassName(ffn) : "-"]);
     NVMTLFunction *mf = (NVMTLFunction *)mfn, *of = (NVMTLFunction *)ofn;
     NSString *mAir = nvmtl_fn_air(mf);
     if (![mf->_stage isEqualToString:@"mesh"] || !mAir.length)
@@ -5126,7 +5732,9 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
       if (tw) return nvmtl_fail(err, tw); }
     if (!nvmtl_xlate_ready() || !xlate_lower_mesh2)
         return nvmtl_mesh_fail(err, @"REFUSED - this translator has no nvmtl_lower_mesh2 (rebuild nvmtl_translate-merge with patch_xl_mesh2.py)");
-    uint32_t cap = of ? (uint32_t)(md.maxTotalThreadgroupsPerMeshGrid ?: 1024) : 0;
+    NSUInteger limit = of ? (md.maxTotalThreadgroupsPerMeshGrid ?: nvmtl_air_max_tg_scan(oAir, of->_fname, @"air.max_mesh_work_groups") ?: 1024) : 0;
+    if (limit > UINT32_MAX) return nvmtl_mesh_fail(err, @"mesh grid limit exceeds the indirect dispatch field");
+    uint32_t cap = (uint32_t)limit;
     NVMTLMeshInfo *mi = [NVMTLMeshInfo new]; mi->_name = mf->_fname; mi->_cap = cap;
     NSString *why = nil; NVMTLComputePipelineState *kp = nil, *op = nil;
     NVMTLRenderPipelineState *ps = [self nvmtlMeshVariant:mf object:of fragment:ffn desc:md mode:(of ? 1 : 0) cap:cap layout:mi->_lay kernel:&kp object:&op why:&why];
@@ -5135,6 +5743,10 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     mi->_tgMesh = nvmtl_air_max_tg(mf) ?: md.maxTotalThreadsPerMeshThreadgroup;
     mi->_tgObj = of ? (nvmtl_air_max_tg(of) ?: md.maxTotalThreadsPerObjectThreadgroup) : 0;
     mi->_gridAsk = md.maxTotalThreadgroupsPerMeshGrid;
+    if (@available(macOS 26.0, *)) {
+        mi->_requiredMesh = md.requiredThreadsPerMeshThreadgroup;
+        if (of) mi->_requiredObject = md.requiredThreadsPerObjectThreadgroup;
+    }
     if (!of) {
         mi->_capi = 16384;
         NVMTLComputePipelineState *ki = nil, *unused = nil; NSString *w2 = nil;
@@ -5145,17 +5757,22 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
     }
     objc_setAssociatedObject(ps, &kNVMTLMeshInfo, mi, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     nvlog("mesh pipeline: \"%s\"%s%s / fragment %s -> %p (indirect variant %s, %lu+%lu constant(s))", mf->_fname.UTF8String, of ? " behind " : "",
-          of ? of->_fname.UTF8String : "", [[ffn name] UTF8String], (__bridge void *)ps, of ? "n/a" : (mi->_psi ? "yes" : "NO"),
+          of ? of->_fname.UTF8String : "", [[ffn name] UTF8String] ?: "-", (__bridge void *)ps, of ? "n/a" : (mi->_psi ? "yes" : "NO"),
           (unsigned long)(of ? of->_fc.count : 0), (unsigned long)mf->_fc.count);
-    if (r && ps) {
+    if (r || (o & (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo))) {
         NVMTLRenderPipelineReflection *rr = [NVMTLRenderPipelineReflection new];
-        rr->_o = of ? nvmtl_lowered_stage_arguments(mi->_o, of) : @[];
-        rr->_m = nvmtl_lowered_stage_arguments(mi->_k, mf);
+        rr->_o = of ? nvmtl_lowered_stage_arguments(mi->_o, of, YES) : @[];
+        rr->_m = nvmtl_lowered_stage_arguments(mi->_k, mf, of != nil);
         rr->_f = nvmtl_arguments_for_function((NVMTLFunction *)ffn);
-        *r = (MTLRenderPipelineReflection *)rr;
+        mi->_reflection = (MTLRenderPipelineReflection *)rr;
+        if (r) *r = mi->_reflection;
     }
     return ps;
 }
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)md error:(NSError **)err {
+    return [self newRenderPipelineStateWithMeshDescriptor:md options:MTLPipelineOptionNone reflection:nil error:err]; }
+- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)md completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h {
+    [self newRenderPipelineStateWithMeshDescriptor:md options:MTLPipelineOptionNone completionHandler:^(id<MTLRenderPipelineState> p, MTLRenderPipelineReflection *r, NSError *e) { if (h) h(p, e); }]; }
 - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)md options:(MTLPipelineOption)o
     completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)h {
     MTLMeshRenderPipelineDescriptor *snapshot = [md copy];
@@ -5168,6 +5785,13 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
 }
 @end
 
+// a mesh draw that cannot run must not pass as drawn: the command buffer ends with an error
+static void nvmtl_mesh_refuse(NVMTLRenderCommandEncoder *e, NSString *why) {
+    nvlog("mesh: %s - NOT drawn", why.UTF8String);
+    [e->_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+        userInfo:@{ NSLocalizedDescriptionKey: [@"mesh draw: " stringByAppendingString:why] }]];
+}
+
 @implementation NVMTLRenderCommandEncoder (B42Mesh)
 static NSMutableDictionary *nvmtl_mesh_table(NVMTLRenderCommandEncoder *e, BOOL object) {
     NVMTLMeshBinds *mb = objc_getAssociatedObject(e, &kNVMTLMeshBinds);
@@ -5178,7 +5802,7 @@ static NSMutableDictionary *nvmtl_mesh_table(NVMTLRenderCommandEncoder *e, BOOL 
 static void nvmtl_mesh_note(NVMTLRenderCommandEncoder *e, BOOL object, char kind, NSUInteger i, NSArray *v) {
     NSString *k = [NSString stringWithFormat:@"%c%lu", kind, (unsigned long)i];
     NSMutableDictionary *t = nvmtl_mesh_table(e, object);
-    if (v) t[k] = v; else [t removeObjectForKey:k];
+    t[k] = v ?: @[];   /* nil is replayed too: it empties the slot the last draw filled */
 }
 static void nvmtl_mesh_note_offset(NVMTLRenderCommandEncoder *e, BOOL object, NSUInteger i, NSUInteger off) {
     NSMutableDictionary *t = nvmtl_mesh_table(e, object); NSString *k = [NSString stringWithFormat:@"b%lu", (unsigned long)i];
@@ -5186,44 +5810,104 @@ static void nvmtl_mesh_note_offset(NVMTLRenderCommandEncoder *e, BOOL object, NS
     if (v.count == 2) t[k] = @[v[0], @(off)];
     else nvlog("mesh: set%sBufferOffset at %lu with no buffer bound there - ignored", object ? "Object" : "Mesh", (unsigned long)i);
 }
-static void nvmtl_mesh_replay(NVMTLRenderCommandEncoder *e, NSDictionary *t) {
+static NVMTLComputeCommandEncoder *nvmtl_mesh_compute(NVMTLRenderCommandEncoder *e, BOOL object) {
+    char *key = object ? &kNVMTLObjectMemory : &kNVMTLMeshSamplers;
+    NVMTLComputeCommandEncoder *stage = objc_getAssociatedObject(e, key);
+    if (!stage) {
+        stage = [NVMTLComputeCommandEncoder new];
+        stage->_cb = e->_cb;
+        objc_setAssociatedObject(e, key, stage, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return stage;
+}
+static NVMTLComputePipelineState *nvmtl_mesh_select(NVMTLRenderCommandEncoder *e, NVMTLComputePipelineState *base, BOOL object) {
+    NVMTLComputeCommandEncoder *stage = objc_getAssociatedObject(e, object ? &kNVMTLObjectMemory : &kNVMTLMeshSamplers);
+    if (!stage) return nvmtl_bind_embedded(e->_cb, NVMTL_SET_VERTEX, base->_function, e->_vbufAt, e->_vbufOff) ? base : nil;
+    // Compute variant selection also binds embedded resources from the replayed arguments.
+    stage->_ps = base;
+    for (NSUInteger i = 0; i < NVMTL_NBUFAT; i++) {
+        stage->_cBufAt[i] = e->_vbufAt[i];
+        stage->_cBufOff[i] = e->_vbufOff[i];
+    }
+    NVMTLComputePipelineState *selected = [stage nvmtlSamplerPipeline];
+    if (!selected) nvmtl_mesh_refuse(e, @"stage specialization failed");
+    return selected;
+}
+static void nvmtl_mesh_clamp(NVMTLRenderCommandEncoder *e, BOOL object, NSUInteger i, NVMTLSamplerState *s, float lo, float hi) {
+    lo = fminf(fmaxf(lo, 0), FLT_MAX); hi = fminf(fmaxf(hi, 0), FLT_MAX);   // INFINITY and NAN have no JSON form
+    s = nvmtl_sampler_with_clamp(s, lo, hi);
+    nvmtl_mesh_note(e, object, 's', i, s ? @[s, @(lo), @(hi)] : nil);
+}
+/* Gives a stage the vertex slots with its own bindings in them and nothing else; nvmtlMeshDraw: gives the app's back. */
+static void nvmtl_mesh_replay(NVMTLRenderCommandEncoder *e, BOOL object) {
+    nvmtl_vk_vertex_clear(&e->_cb->_c);
+    for (NSUInteger i = 0; i < NVMTL_NBUFAT; i++) { e->_vbufAt[i] = nil; e->_vbufOff[i] = 0; e->_vbufBase[i] = 0; }
+    NVMTLMeshBinds *mb = objc_getAssociatedObject(e, &kNVMTLMeshBinds);
+    NSDictionary *t = mb ? (object ? mb->_obj : mb->_mesh) : nil;
     for (NSString *k in t) {
-        NSArray *v = t[k]; unichar c = [k characterAtIndex:0]; NSUInteger i = (NSUInteger)[[k substringFromIndex:1] integerValue];
+        NSArray *v = t[k]; if (!v.count) v = nil;
+        unichar c = [k characterAtIndex:0]; NSUInteger i = (NSUInteger)[[k substringFromIndex:1] integerValue];
         if (c == 'b') {
-            if ([v[0] isKindOfClass:[NSData class]]) [e setVertexBytes:[v[0] bytes] length:[v[0] length] atIndex:i];
+            if ([v[0] isKindOfClass:[NSData class]]) {
+                [e setVertexBytes:[v[0] bytes] length:[v[0] length] atIndex:i];
+                if ([v[1] unsignedIntegerValue]) [e setVertexBufferOffset:[v[1] unsignedIntegerValue] atIndex:i];
+            }
             else [e setVertexBuffer:v[0] offset:[v[1] unsignedIntegerValue] atIndex:i];
         } else if (c == 't') [e setVertexTexture:v[0] atIndex:i];
         else if (c == 's') {
-            if (v.count == 3) [e setVertexSamplerState:v[0] lodMinClamp:[v[1] floatValue] lodMaxClamp:[v[2] floatValue] atIndex:i];
-            else [e setVertexSamplerState:v[0] atIndex:i];
+            NVMTLComputeCommandEncoder *stage = nvmtl_mesh_compute(e, object);
+            [stage setSamplerState:v[0] atIndex:i];
+            if (i < 16 && v.count == 3 && stage->_cSampDict[i]) {
+                NSMutableDictionary *state = [stage->_cSampDict[i] mutableCopy];
+                state[@"lod_min_clamp"] = v[1]; state[@"lod_max_clamp"] = v[2];
+                stage->_cSampDict[i] = state;
+                stage->_e78Key = nil; stage->_e78VarSel = nil;
+            }
         }
     }
 }
-#define NVMTL_MESH_BINDERS(Stage, OBJ, FWD) \
-- (void)set##Stage##Buffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i { nvmtl_mesh_note(self, OBJ, 'b', i, b ? @[b, @(off)] : nil); if (FWD) [self setVertexBuffer:b offset:off atIndex:i]; } \
-- (void)set##Stage##BufferOffset:(NSUInteger)off atIndex:(NSUInteger)i { nvmtl_mesh_note_offset(self, OBJ, i, off); if (FWD) [self setVertexBufferOffset:off atIndex:i]; } \
+void nvmtl_mesh_forget(NVMTLRenderCommandEncoder *e) {   // a parallel child's mesh state ends with the child
+    objc_setAssociatedObject(e, &kNVMTLMeshBinds, nil, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(e, &kNVMTLObjectMemory, nil, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(e, &kNVMTLMeshSamplers, nil, OBJC_ASSOCIATION_ASSIGN);
+}
+extern id nvmtl_encoder_twin(id e);
+void nvmtl_mesh_twin(NVMTLRenderCommandEncoder *from, NVMTLRenderCommandEncoder *to) {   // `to` records in a command buffer of its own
+    NVMTLMeshBinds *mb = objc_getAssociatedObject(from, &kNVMTLMeshBinds);
+    if (mb) { [nvmtl_mesh_table(to, YES) setDictionary:mb->_obj]; [nvmtl_mesh_table(to, NO) setDictionary:mb->_mesh]; }
+    for (int k = 0; k < 2; k++) {
+        char *key = k ? &kNVMTLObjectMemory : &kNVMTLMeshSamplers;
+        NVMTLComputeCommandEncoder *stage = objc_getAssociatedObject(from, key);
+        if (!stage) continue;
+        stage = nvmtl_encoder_twin(stage); stage->_cb = to->_cb;
+        objc_setAssociatedObject(to, key, stage, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+#define NVMTL_MESH_BINDERS(Stage, OBJ) \
+- (void)set##Stage##Buffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i { nvmtl_mesh_note(self, OBJ, 'b', i, b ? @[b, @(off)] : nil); } \
+- (void)set##Stage##BufferOffset:(NSUInteger)off atIndex:(NSUInteger)i { nvmtl_mesh_note_offset(self, OBJ, i, off); } \
 - (void)set##Stage##Buffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { \
     for (NSUInteger k = 0; k < r.length; k++) [self set##Stage##Buffer:b[k] offset:o[k] atIndex:r.location + k]; } \
 - (void)set##Stage##Bytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { \
-    nvmtl_mesh_note(self, OBJ, 'b', i, b ? @[[NSData dataWithBytes:b length:l]] : nil); if (FWD) [self setVertexBytes:b length:l atIndex:i]; } \
-- (void)set##Stage##Texture:(id<MTLTexture>)t atIndex:(NSUInteger)i { nvmtl_mesh_note(self, OBJ, 't', i, t ? @[t] : nil); if (FWD) [self setVertexTexture:t atIndex:i]; } \
+    nvmtl_mesh_note(self, OBJ, 'b', i, b ? @[[NSData dataWithBytes:b length:l], @0] : nil); } \
+- (void)set##Stage##Texture:(id<MTLTexture>)t atIndex:(NSUInteger)i { nvmtl_mesh_note(self, OBJ, 't', i, t ? @[t] : nil); } \
 - (void)set##Stage##Textures:(const id<MTLTexture> __unsafe_unretained [])t withRange:(NSRange)r { \
     for (NSUInteger k = 0; k < r.length; k++) [self set##Stage##Texture:t[k] atIndex:r.location + k]; } \
-- (void)set##Stage##SamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { nvmtl_mesh_note(self, OBJ, 's', i, s ? @[s] : nil); if (FWD) [self setVertexSamplerState:s atIndex:i]; } \
+- (void)set##Stage##SamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { nvmtl_mesh_note(self, OBJ, 's', i, s ? @[s] : nil); } \
 - (void)set##Stage##SamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)lo lodMaxClamp:(float)hi atIndex:(NSUInteger)i { \
-    nvmtl_mesh_note(self, OBJ, 's', i, s ? @[s, @(lo), @(hi)] : nil); if (FWD) [self setVertexSamplerState:s lodMinClamp:lo lodMaxClamp:hi atIndex:i]; } \
+    nvmtl_mesh_clamp(self, OBJ, i, (NVMTLSamplerState *)s, lo, hi); } \
 - (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { \
     for (NSUInteger k = 0; k < r.length; k++) [self set##Stage##SamplerState:s[k] atIndex:r.location + k]; } \
 - (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r { \
     for (NSUInteger k = 0; k < r.length; k++) [self set##Stage##SamplerState:s[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location + k]; }
-NVMTL_MESH_BINDERS(Mesh, NO, YES)
-NVMTL_MESH_BINDERS(Object, YES, NO)
+NVMTL_MESH_BINDERS(Mesh, NO)
+NVMTL_MESH_BINDERS(Object, YES)
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i {
-    static int told; if (told++ < 4) nvlog("mesh: setObjectThreadgroupMemoryLength:%lu atIndex:%lu is NOT carried - an object reading that threadgroup memory reads its static size", (unsigned long)l, (unsigned long)i);
+    [nvmtl_mesh_compute(self, YES) setThreadgroupMemoryLength:l atIndex:i];
 }
 - (NVMTLBuffer *)nvmtlMeshScratch:(uint64_t)bytes header:(const uint32_t *)h {
     NVMTLBuffer *sb = (NVMTLBuffer *)[(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate];
-    if (!sb) { nvlog("mesh: %llu B scratch buffer allocation FAILED - NOT drawn", bytes); return nil; }
+    if (!sb) { nvmtl_mesh_refuse(self, [NSString stringWithFormat:@"%llu B scratch buffer allocation failed", bytes]); return nil; }
     NVMTLBuffer *hb = [NVMTLBuffer new];
     if (nvmtl_vk_buffer_create(32, 1, &hb->_b) || !hb->_b.map) { nvlog("mesh: header staging buffer FAILED - NOT drawn"); return nil; }
     memcpy(hb->_b.map, h, 32);
@@ -5240,39 +5924,46 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     return sb;
 }
 - (BOOL)nvmtlMeshResume {
+    [_cb nvmtlReportRefusedOffset];
     if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
         _begun = NO; nvlog("mesh: render pass could not RESUME after the mesh stage - the rest of this encoder is not drawn"); return NO; }
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
-    if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
-    if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    [self nvmtlApplyViewportScissor];
     [self nvmtlApplyDepthStencil];
     return YES;
 }
-- (void)nvmtlMeshObjectDraw:(MTLSize)g object:(MTLSize)ot mesh:(MTLSize)mt info:(NVMTLMeshInfo *)mi {
+- (void)nvmtlMeshObjectDraw:(MTLSize)g threads:(MTLSize)n object:(MTLSize)ot mesh:(MTLSize)mt info:(NVMTLMeshInfo *)mi {
+    // Each object occupies one row of the indirect mesh dispatch.
+    if (g.width > 65535 || g.height > 65535 || g.depth > 65535 || g.width * g.height * g.depth > 65535) {
+        nvmtl_mesh_refuse(self, @"object count exceeds the indirect dispatch Y limit"); return;
+    }
     uint64_t nobj = (uint64_t)g.width * g.height * g.depth;
     if (!nobj || !ot.width || !ot.height || !ot.depth || !mt.width || !mt.height || !mt.depth) return;
     uint32_t tr = mi->_lay[7], rs = mi->_lay[8], block = mi->_lay[6];
-    uint64_t bytes = tr + nobj * rs + nobj * (uint64_t)mi->_cap * block;
-    if (bytes > 0x7fffffffull) { nvlog("mesh: %llu objects x (%u rec + %u x %u B) = %llu B scratch does not fit - NOT drawn", nobj, rs, mi->_cap, block, bytes); return; }
+    if (tr > INT32_MAX || rs + (uint64_t)mi->_cap * block > (INT32_MAX - tr) / nobj) {
+        nvmtl_mesh_refuse(self, [NSString stringWithFormat:@"%llu objects x (%u rec + %u x %u B) exceeds the scratch limit", nobj, rs, mi->_cap, block]); return;
+    }
+    uint64_t bytes = tr + nobj * (rs + (uint64_t)mi->_cap * block);
     uint32_t h[8] = { 0, (uint32_t)nobj, 1, 0,   0, (uint32_t)nobj, 0, 0 };
     NVMTLBuffer *sb = [self nvmtlMeshScratch:bytes header:h];
     if (!sb) return;
     [_cb->_resources addObject:mi->_k]; [_cb->_resources addObject:mi->_o]; [_cb->_resources addObject:_ps];
-    NVMTLMeshBinds *mb = objc_getAssociatedObject(self, &kNVMTLMeshBinds);
-    nvmtl_mesh_replay(self, mb ? mb->_obj : nil);
+    nvmtl_mesh_replay(self, YES);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 29, &sb->_b, 0);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_o->_function, _vbufAt, _vbufOff);
+    NVMTLComputePipelineState *op = nvmtl_mesh_select(self, mi->_o, YES);
+    if (!op) { [self nvmtlMeshResume]; return; }
     uint32_t ol[3] = { (uint32_t)ot.width, (uint32_t)ot.height, (uint32_t)ot.depth };
-    uint32_t tt[3] = { (uint32_t)(g.width * ot.width), (uint32_t)(g.height * ot.height), (uint32_t)(g.depth * ot.depth) };
-    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &mi->_o->_p, tt, ol);
+    uint32_t tt[3] = { (uint32_t)n.width, (uint32_t)n.height, (uint32_t)n.depth };
+    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &op->_p, tt, ol);
     nvmtl_vk_cmd_barrier(&_cb->_c);
-    nvmtl_mesh_replay(self, mb ? mb->_mesh : nil);
+    nvmtl_mesh_replay(self, NO);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 29, &sb->_b, 0);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_k->_function, _vbufAt, _vbufOff);
+    NVMTLComputePipelineState *kp = nvmtl_mesh_select(self, mi->_k, NO);
+    if (!kp) { [self nvmtlMeshResume]; return; }
     uint32_t ml[3] = { (uint32_t)mt.width, (uint32_t)mt.height, (uint32_t)mt.depth };
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &mi->_k->_p, &sb->_b, 0, ml);
+    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &kp->_p, &sb->_b, 0, ml);
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (![self nvmtlMeshResume]) return;
     MTLPrimitiveType pt = mi->_lay[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_lay[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
@@ -5280,16 +5971,40 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
                                              nobj, ol[0], ol[1], ol[2], ml[0], ml[1], ml[2], mi->_cap, bytes);
     [self drawPrimitives:pt indirectBuffer:(id<MTLBuffer>)sb indirectBufferOffset:16];
 }
-- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
+static BOOL nvmtl_mesh_shape_matches(MTLSize required, MTLSize actual) {
+    if (!required.width && !required.height && !required.depth) return YES;
+    if (required.width == actual.width && required.height == actual.height && required.depth == actual.depth) return YES;
+    nvlog("mesh: threadgroup size differs from required size - NOT drawn");
+    return NO;
+}
+- (void)nvmtlDrawMesh:(MTLSize)size threads:(BOOL)threads object:(MTLSize)ot mesh:(MTLSize)mt {
     if (!_begun || !_ps) { nvlog("mesh: draw with no pipeline set"); return; }
     NVMTLMeshInfo *mi = objc_getAssociatedObject(_ps, &kNVMTLMeshInfo);
     if (!mi) { nvlog("mesh: drawMeshThreadgroups with a pipeline that has no mesh stage (%s) - NOT drawn", _ps->_fname.UTF8String); return; }
-    if (mi->_o) { [self nvmtlMeshObjectDraw:g object:ot mesh:mt info:mi]; return; }
+    if (!nvmtl_mesh_shape_matches(mi->_requiredMesh, mt) ||
+        (mi->_o && !nvmtl_mesh_shape_matches(mi->_requiredObject, ot))) return;
+    MTLSize local = mi->_o ? ot : mt;
+    if (!size.width || !size.height || !size.depth || !local.width || !local.height || !local.depth ||
+        !mt.width || !mt.height || !mt.depth) return;
+    if (threads && !mi->_o) {   // MTLRenderCommandEncoder.h: a mesh grid is rounded down to whole threadgroups
+        size = MTLSizeMake(size.width - size.width % mt.width, size.height - size.height % mt.height, size.depth - size.depth % mt.depth);
+        if (!size.width || !size.height || !size.depth) return;
+    }
+    if (((mt.width | mt.height | mt.depth) >> 32) || local.width > UINT32_MAX || local.height > UINT32_MAX || local.depth > UINT32_MAX ||
+        size.width > UINT32_MAX / (threads ? 1 : local.width) ||
+        size.height > UINT32_MAX / (threads ? 1 : local.height) ||
+        size.depth > UINT32_MAX / (threads ? 1 : local.depth)) {
+        nvmtl_mesh_refuse(self, @"grid exceeds dispatch dimensions"); return;
+    }
+    MTLSize n = threads ? size : MTLSizeMake(size.width * local.width, size.height * local.height, size.depth * local.depth);
+    MTLSize g = MTLSizeMake(1 + (n.width - 1) / local.width, 1 + (n.height - 1) / local.height, 1 + (n.depth - 1) / local.depth);
+    if (mi->_o) { [self nvmtlMeshObjectDraw:g threads:n object:ot mesh:mt info:mi]; return; }
+    if (!mi->_lay[6] || g.width * g.height > INT32_MAX / mi->_lay[6] / g.depth) {
+        nvmtl_mesh_refuse(self, @"threadgroup grid exceeds the scratch limit"); return;
+    }
     uint64_t T = (uint64_t)g.width * g.height * g.depth, bytes = T * mi->_lay[6], verts = T * mi->_lay[1] * mi->_lay[2];
-    if (!T || !mt.width || !mt.height || !mt.depth) return;
-    if (bytes > 0x7fffffffull || verts > 0xffffffffull) { nvlog("mesh: %llu threadgroups x %u B does not fit - NOT drawn", T, mi->_lay[6]); return; }
     NVMTLBuffer *sb = (NVMTLBuffer *)[(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate];
-    if (!sb) { nvlog("mesh: %llu B scratch buffer allocation FAILED - NOT drawn", bytes); return; }
+    if (!sb) { nvmtl_mesh_refuse(self, [NSString stringWithFormat:@"%llu B scratch buffer allocation failed", bytes]); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:sb]; [_cb->_resources addObject:mi->_k]; [_cb->_resources addObject:_ps];
     [self nvmtlAccumPassDirtyBounds];
@@ -5297,39 +6012,60 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) nvlog("mesh: scratch clear FAILED - counts may be stale");
     nvmtl_vk_cmd_barrier(&_cb->_c);
+    nvmtl_mesh_replay(self, NO);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_k->_function, _vbufAt, _vbufOff);
+    NVMTLComputePipelineState *kp = nvmtl_mesh_select(self, mi->_k, NO);
+    if (!kp) { [self nvmtlMeshResume]; return; }
     uint32_t l[3] = { (uint32_t)mt.width, (uint32_t)mt.height, (uint32_t)mt.depth };
-    uint32_t t[3] = { (uint32_t)(g.width * mt.width), (uint32_t)(g.height * mt.height), (uint32_t)(g.depth * mt.depth) };
-    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &mi->_k->_p, t, l);
+    uint32_t t[3] = { (uint32_t)n.width, (uint32_t)n.height, (uint32_t)n.depth };
+    nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &kp->_p, t, l);
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
         _begun = NO; nvlog("mesh: render pass could not RESUME after the mesh stage - the rest of this encoder is not drawn"); return; }
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
-    if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
-    if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+    [self nvmtlApplyViewportScissor];
     [self nvmtlApplyDepthStencil];
     MTLPrimitiveType pt = mi->_lay[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_lay[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
     static int told; if (told++ < 4) nvlog("mesh: \"%s\" %llu threadgroup(s) x %ux%ux%u -> %llu B scratch, %llu vertices", mi->_name.UTF8String,
                                              T, l[0], l[1], l[2], bytes, verts);
     [self drawPrimitives:pt vertexStart:0 vertexCount:(NSUInteger)verts instanceCount:1 baseInstance:0];
 }
+/* The stages bind over the vertex slots; the app finds its own bindings there again after the draw. */
+- (void)nvmtlMeshDraw:(void (NS_NOESCAPE ^ _Nonnull)(void))draw {
+    if (!_begun || !_ps) { draw(); return; }   // says why and binds nothing
+    void *keep = nvmtl_vk_vertex_take(&_cb->_c);
+    if (!keep) { nvlog("mesh: out of memory - NOT drawn"); return; }
+    NVMTLBuffer *at[NVMTL_NBUFAT]; NSUInteger off[NVMTL_NBUFAT], base[NVMTL_NBUFAT];
+    for (NSUInteger i = 0; i < NVMTL_NBUFAT; i++) { at[i] = _vbufAt[i]; off[i] = _vbufOff[i]; base[i] = _vbufBase[i]; }
+    draw();
+    for (NSUInteger i = 0; i < NVMTL_NBUFAT; i++) { _vbufAt[i] = at[i]; _vbufOff[i] = off[i]; _vbufBase[i] = base[i]; }
+    nvmtl_vk_vertex_put(&_cb->_c, keep);
+}
+- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
+    [self nvmtlMeshDraw:^{ [self nvmtlDrawMesh:g threads:NO object:ot mesh:mt]; }];
+}
 - (void)drawMeshThreads:(MTLSize)n threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
-    if (!mt.width || !mt.height || !mt.depth) return;
-    MTLSize g = MTLSizeMake((n.width + mt.width - 1) / mt.width, (n.height + mt.height - 1) / mt.height, (n.depth + mt.depth - 1) / mt.depth);
-    [self drawMeshThreadgroups:g threadsPerObjectThreadgroup:ot threadsPerMeshThreadgroup:mt];
+    [self nvmtlMeshDraw:^{ [self nvmtlDrawMesh:n threads:YES object:ot mesh:mt]; }];
 }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)off
     threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
+    [self nvmtlMeshDraw:^{ [self nvmtlDrawMeshIndirect:b offset:off object:ot mesh:mt]; }];
+}
+- (void)nvmtlDrawMeshIndirect:(id<MTLBuffer>)b offset:(NSUInteger)off object:(MTLSize)ot mesh:(MTLSize)mt {
     if (!_begun || !_ps) { nvlog("mesh: indirect draw with no pipeline set"); return; }
     NVMTLMeshInfo *mi = objc_getAssociatedObject(_ps, &kNVMTLMeshInfo);
     if (!mi) { nvlog("mesh: drawMeshThreadgroupsWithIndirectBuffer: with a pipeline that has no mesh stage (%s) - NOT drawn", _ps->_fname.UTF8String); return; }
-    static int told42c;
-    if (mi->_o) { if (told42c++ < 4) nvlog("mesh: \"%s\" object stage + INDIRECT draw is batch 42c - NOT drawn", mi->_name.UTF8String); return; }
-    if (!mi->_psi) { if (told42c++ < 4) nvlog("mesh: \"%s\" has no indirect variant (%s) - NOT drawn", mi->_name.UTF8String, mi->_indWhy.UTF8String ?: "?"); return; }
+    if (!nvmtl_mesh_shape_matches(mi->_requiredMesh, mt)) return;
+    if (mi->_o) {   // the scratch buffer has a row for every object, so their number is needed now
+        uint32_t g[3];
+        if (off & 3) { nvmtl_mesh_refuse(self, @"the indirect buffer needs 12 bytes at a multiple of 4"); return; }
+        if (![_cb nvmtlReadNow:b offset:off length:sizeof g into:g what:@"mesh draw: the object grid"]) return;
+        [self nvmtlDrawMesh:MTLSizeMake(g[0], g[1], g[2]) threads:NO object:ot mesh:mt]; return;
+    }
+    if (!mi->_psi) { nvmtl_mesh_refuse(self, [NSString stringWithFormat:@"%@ has no indirect variant (%@)", mi->_name, mi->_indWhy ?: @"?"]); return; }
     NVMTLBuffer *ab = (NVMTLBuffer *)b;
-    if (!ab || off + 12 > ab->_b.size) { nvlog("mesh: indirect buffer %p offset %lu does not hold 12 bytes - NOT drawn", (__bridge void *)b, (unsigned long)off); return; }
-    if (!mt.width || !mt.height || !mt.depth) return;
+    if (!ab || (off & 3) || off > ab->_b.size || ab->_b.size - off < 12) { nvmtl_mesh_refuse(self, @"the indirect buffer needs 12 bytes at a multiple of 4"); return; }
+    if (!mt.width || !mt.height || !mt.depth || ((mt.width | mt.height | mt.depth) >> 32)) return;
     uint32_t tr = mi->_layi[7], block = mi->_layi[6];
     uint64_t bytes = tr + 16 + (uint64_t)mi->_capi * block;
     uint32_t h[8] = { 0, 1, 1, 0,   0, 1, 0, 0 };
@@ -5340,17 +6076,19 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &ab->_b, off, &sb->_b, tr, 12)) nvlog("mesh: indirect grid copy FAILED - the kernel reads a zero grid");
     nvmtl_vk_cmd_barrier(&_cb->_c);
     [_cb->_resources addObject:mi->_ki]; [_cb->_resources addObject:mi->_psi];
+    nvmtl_mesh_replay(self, NO);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_ki->_function, _vbufAt, _vbufOff);
+    NVMTLComputePipelineState *kp = nvmtl_mesh_select(self, mi->_ki, NO);
+    if (!kp) { [self nvmtlMeshResume]; return; }
     uint32_t ml[3] = { (uint32_t)mt.width, (uint32_t)mt.height, (uint32_t)mt.depth };
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &mi->_ki->_p, &ab->_b, off, ml);
+    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &kp->_p, &ab->_b, off, ml);
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (![self nvmtlMeshResume]) return;
     MTLPrimitiveType pt = mi->_layi[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_layi[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
     static int told; if (told++ < 4) nvlog("mesh: \"%s\" INDIRECT from %p+%lu, mesh %ux%ux%u, cap %u -> %llu B scratch", mi->_name.UTF8String,
                                              (__bridge void *)b, (unsigned long)off, ml[0], ml[1], ml[2], mi->_capi, bytes);
-    NVMTLRenderPipelineState *keep = _ps; _ps = mi->_psi;
-    [self drawPrimitives:pt indirectBuffer:(id<MTLBuffer>)sb indirectBufferOffset:16];
+    NVMTLRenderPipelineState *keep = _ps; _ps = [self nvmtlFitPipeline:mi->_psi];   // like the one it stands in for
+    if (_ps) [self drawPrimitives:pt indirectBuffer:(id<MTLBuffer>)sb indirectBufferOffset:16];
     _ps = keep;
 }
 @end

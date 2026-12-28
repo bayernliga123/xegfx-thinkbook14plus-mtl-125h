@@ -19,8 +19,9 @@ extern "C" {
  *                         (or env NVMTL_SYSTEM_CACHE_DIR; PROT_READ|MAP_SHARED,
  *                         NEVER PROT_EXEC per WebKit.GPUProcess.sb).
  *      - Per-sandbox RW:  {DARWIN_USER_CACHE_DIR}[/{bundle_id}]/com.apple.metal/
- *                         nvmtl_v1/functions{N}.{list,data} (N="" then "1".."15"
- *                         on flock(LOCK_EX|LOCK_NB) contention; matches Apple
+ *                         nvmtl_v1/functions{N}.{list,data} (shared by all processes of
+ *                         the folder, flock() only while one record is written;
+ *                         N="1".."15" when a lock stays taken; matches Apple
  *                         MTLAssetUpgraderD & Chrome v159+ Seatbelt regex;
  *                         survives SYS_fsync -> EPERM in WebKit.GPUProcess.sb).
  *   2. 16-shard in-RAM hash table (O(1) zero-syscall misses) + refcounted
@@ -231,6 +232,9 @@ void nvmtl_fsc_compute_version_key(uint8_t out_key[32],
                                    const char *xlate_tag,
                                    const uint8_t mesa_lc_uuid[16],
                                    uint32_t pci_device_id);
+
+/* False while the process may still change its effective user (loginwindow). */
+bool nvmtl_fsc_euid_is_fixed(void);
 
 /* Resolve & create Seatbelt-universal RW cache directory matching Chrome v159+
  * & Apple MTLAssetUpgraderD grammar:

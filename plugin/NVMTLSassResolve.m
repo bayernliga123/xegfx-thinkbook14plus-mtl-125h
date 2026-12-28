@@ -99,7 +99,7 @@ static BOOL nvmtl_sass_texture_word(NVMTLComputeCommandEncoder *encoder, uint32_
     if (![texture isKindOfClass:NVMTLTexture.class])
         return NVMTL_SASS_NO(error, 1,
             [NSString stringWithFormat:@"Direct SASS: no texture is bound at index %u", index]);
-    void *view = [texture nvview];
+    void *view = storage ? [texture nvview] : [texture nvsampleview];
     if (!view)
         return NVMTL_SASS_NO(error, 1, @"Direct SASS: the bound texture has no view to bind with");
     uint32_t handle = 0;

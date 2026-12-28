@@ -890,6 +890,7 @@ struct nvmtl_fsc {
     char             rw_data_path[NVMTL_FSC_PATH_MAX];
     char             rw_list_path[NVMTL_FSC_PATH_MAX];
     bool             rw_available;
+    bool             rw_lock_missed; /* under rw_io_lock */
 
     /* 16-shard RAM index */
     fsc_shard_t      shards[NVMTL_FSC_SHARDS];
@@ -958,7 +959,7 @@ static inline void fsc_handle_fork_if_needed(nvmtl_fsc_t *c) {
 
 /* Helper: load a .list file into the 16-shard index for either RO or RW tier.
  * Does NOT fault payload pages from .data (O(N_entries) sequential .list scan). */
-static uint64_t load_list_entries(nvmtl_fsc_t *c, int list_fd, uint64_t list_file_size,
+static uint64_t load_list_entries(nvmtl_fsc_t *c, int list_fd, uint64_t first, uint64_t list_file_size,
                                   uint64_t data_file_size, uint8_t tier,
                                   uint64_t *out_max_data_end, uint64_t *out_valid_list_end) {
     uint64_t max_data_end = sizeof(nvmtl_fsc_data_hdr_t);
@@ -971,7 +972,7 @@ static uint64_t load_list_entries(nvmtl_fsc_t *c, int list_fd, uint64_t list_fil
 
     uint64_t raw_entries = (list_file_size - sizeof(nvmtl_fsc_list_hdr_t)) / sizeof(nvmtl_fsc_list_entry_t);
     nvmtl_fsc_list_entry_t batch[128];
-    uint64_t idx = 0u;
+    uint64_t idx = first;
 
     while (idx < raw_entries) {
         uint64_t chunk = raw_entries - idx;
@@ -1001,7 +1002,9 @@ static uint64_t load_list_entries(nvmtl_fsc_t *c, int list_fd, uint64_t list_fil
             os_unfair_lock_lock(&sh->lock);
             bool existed = false;
             fsc_slot_t *sl = shard_find_or_insert_locked(sh, e->rec_type, e->key, h, &existed);
-            if (sl) {
+            if (sl && existed && sl->tier == TIER_PENDING) {
+                /* This process is about to write the same key: its own copy stays, a second record does no harm. */
+            } else if (sl) {
                 /* Later entry (or RW over RO) wins */
                 if (sl->pending_buf) {
                     buf_release(sl->pending_buf);
@@ -1094,7 +1097,7 @@ static void open_ro_tier(nvmtl_fsc_t *c, const nvmtl_fsc_config_t *cfg) {
     snprintf(c->ro_data_path, sizeof(c->ro_data_path), "%s", dpath);
     snprintf(c->ro_list_path, sizeof(c->ro_list_path), "%s", lpath);
 
-    c->ro_entries = load_list_entries(c, lfd, (uint64_t)lst.st_size, (uint64_t)dst.st_size,
+    c->ro_entries = load_list_entries(c, lfd, 0u, (uint64_t)lst.st_size, (uint64_t)dst.st_size,
                                       TIER_RO, NULL, NULL);
     close(lfd);
 }
@@ -1173,7 +1176,62 @@ static int init_fresh_rw_pair_atomic(const char *lpath, const char *dpath,
     return 0;
 }
 
+/* The lock on functions.list may not outlive one write: macOS kills a suspended process (widget, extension) that
+ * holds a file lock (RunningBoard, 0xdead10cc), so processes share the files and lock for one record at a time. */
+static bool rw_file_lock(int fd, int ms) {
+    /* by the clock, not by tries: a background process sleeps ten times longer than it asks for */
+    const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * 1000000u;
+    for (;;) { /* not a blocking flock: the holder may be stopped */
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+        if (errno == EINTR) continue;
+        if (errno != EWOULDBLOCK || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= end) return false;
+        usleep(250);
+    }
+}
+
+static bool rw_remap(nvmtl_fsc_t *c, uint64_t cap) {
+    nvmtl_fsc_buf_t *m = buf_new_mmap(c->rw_data_fd, (size_t)cap);
+    if (!m) return false;
+    os_unfair_lock_lock(&c->rw_map_lock);
+    nvmtl_fsc_buf_t *old = c->rw_map;
+    c->rw_map        = m;
+    c->rw_mapped_cap = cap;
+    os_unfair_lock_unlock(&c->rw_map_lock);
+    buf_release(old); /* active readers retain the old map until nvmtl_fsc_release() */
+    return true;
+}
+
+/* Caller holds rw_io_lock. Takes the file lock and reads what other processes appended since the last time. */
+static bool rw_begin(nvmtl_fsc_t *c) {
+    /* after one miss the records behind it try once and do not wait again: a flush at exit would add up to seconds */
+    c->rw_lock_missed = !rw_file_lock(c->rw_list_fd, c->rw_lock_missed ? 0 : 200);
+    if (c->rw_lock_missed) return false;
+    struct stat lst, dst;
+    bool ok = fstat(c->rw_list_fd, &lst) == 0 && fstat(c->rw_data_fd, &dst) == 0 &&
+              (uint64_t)lst.st_size >= c->rw_list_tail && (uint64_t)dst.st_size >= c->rw_data_tail;
+    if (ok && (uint64_t)lst.st_size >= c->rw_list_tail + sizeof(nvmtl_fsc_list_entry_t)) {
+        /* the map first: a lookup may find a new entry as soon as it is in the index */
+        ok = (uint64_t)dst.st_size <= c->rw_mapped_cap || rw_remap(c, (uint64_t)dst.st_size);
+        if (ok) {
+            uint64_t data_end = 0u, list_end = c->rw_list_tail;
+            c->rw_entries += load_list_entries(c, c->rw_list_fd,
+                                               (c->rw_list_tail - sizeof(nvmtl_fsc_list_hdr_t)) / sizeof(nvmtl_fsc_list_entry_t),
+                                               (uint64_t)lst.st_size, (uint64_t)dst.st_size, TIER_RW, &data_end, &list_end);
+            if (data_end > c->rw_data_tail) c->rw_data_tail = data_end;
+            c->rw_list_tail = list_end;
+        }
+    }
+    if (!ok) (void)flock(c->rw_list_fd, LOCK_UN);
+    return ok;
+}
+
+static void rw_end(nvmtl_fsc_t *c) {
+    (void)flock(c->rw_list_fd, LOCK_UN);
+    pthread_mutex_unlock(&c->rw_io_lock);
+}
+
 static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_base) {
+    int retries = 0;
     uint32_t max_slots = (c->open_flags & NVMTL_FSC_OPEN_NO_ROTATE) ? 1u : NVMTL_FSC_MAX_ROTATE_SLOTS;
 
     for (uint32_t slot = 0; slot < max_slots; slot++) {
@@ -1196,10 +1254,11 @@ static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_b
             continue;
         }
 
-        if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        if (!rw_file_lock(lfd, 100)) {
+            const bool contended = (errno == EWOULDBLOCK);
             close(lfd);
-            if (errno == EWOULDBLOCK || errno == EAGAIN) {
-                continue; /* Contended by another process/instance -> rotate to functions{N}! */
+            if (contended) {
+                continue; /* Held for long (a stopped process, an older driver) -> rotate to functions{N}! */
             }
             return false;
         }
@@ -1209,6 +1268,7 @@ static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_b
         if (fstat(lfd, &fd_st) != 0 || lstat(lpath, &path_st) != 0 ||
             fd_st.st_ino != path_st.st_ino || fd_st.st_dev != path_st.st_dev) {
             close(lfd);
+            if (retries++ < 8) slot--; /* the same slot again: it has new files now */
             continue;
         }
 
@@ -1236,9 +1296,15 @@ static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_b
                 dhdr.schema_ver == NVMTL_FSC_SCHEMA_VERSION &&
                 memcmp(lhdr.version_key, c->version_key, 32u) == 0 &&
                 memcmp(dhdr.version_key, c->version_key, 32u) == 0) {
-                /* Rotate saturated RW slot (>= 95% of max_rw_bytes) cleanly on next open (r61). */
-                const bool near_cap = (c->max_rw_bytes >= (1024ULL * 1024ULL)) &&
-                                      ((uint64_t)dst.st_size >= (c->max_rw_bytes / 100ULL) * 95ULL);
+                /* Rotate saturated RW slot (>= 95% of max_rw_bytes) cleanly on next open (r61). The end of the last record
+                 * counts: the file grows by doubling, so one that is half full can already be as long as the limit. */
+                uint64_t used = (uint64_t)dst.st_size;
+                nvmtl_fsc_list_entry_t last;
+                const off_t at = (off_t)(sizeof(lhdr) + ((uint64_t)lst.st_size - sizeof(lhdr)) / sizeof(last) * sizeof(last)) - (off_t)sizeof(last);
+                if (at >= (off_t)sizeof(lhdr) && pread_full(lfd, &last, sizeof(last), at) == (ssize_t)sizeof(last) &&
+                    last.data_offset >= sizeof(dhdr) && last.data_offset <= used && last.payload_len <= used - last.data_offset)
+                    used = last.data_offset + last.payload_len;
+                const bool near_cap = (c->max_rw_bytes >= (1024ULL * 1024ULL)) && used >= (c->max_rw_bytes / 100ULL) * 95ULL;
                 if (!near_cap) valid_existing = true;
             }
         }
@@ -1252,8 +1318,13 @@ static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_b
                 close(lfd);
                 lfd = new_lfd;
                 dfd = new_dfd;
+            } else if (fstat(dfd, &dst) != 0 || dst.st_size > (off_t)sizeof(nvmtl_fsc_data_hdr_t)) {
+                /* Another process may have these records mapped: cutting the file would crash it. */
+                close(dfd);
+                close(lfd);
+                continue;
             } else {
-                /* Fallback: in-place truncate + header write */
+                /* Fallback for new files where the sandbox forbids .tmp: header write in place */
                 nvmtl_fsc_list_hdr_t lhdr;
                 nvmtl_fsc_data_hdr_t dhdr;
                 memset(&lhdr, 0, sizeof(lhdr));
@@ -1292,6 +1363,7 @@ static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_b
             }
             snprintf(c->rw_data_path, sizeof(c->rw_data_path), "%s", dpath);
             snprintf(c->rw_list_path, sizeof(c->rw_list_path), "%s", lpath);
+            (void)flock(lfd, LOCK_UN);
             return true;
         }
 
@@ -1314,20 +1386,27 @@ static bool try_open_rw_dir(nvmtl_fsc_t *c, const char *rw_dir, const char *rw_b
 
         uint64_t max_data_end = sizeof(nvmtl_fsc_data_hdr_t);
         uint64_t valid_list_end = sizeof(nvmtl_fsc_list_hdr_t);
-        c->rw_entries = load_list_entries(c, lfd, (uint64_t)lst.st_size, (uint64_t)dst.st_size,
+        c->rw_entries = load_list_entries(c, lfd, 0u, (uint64_t)lst.st_size, (uint64_t)dst.st_size,
                                           TIER_RW, &max_data_end, &valid_list_end);
         c->rw_data_tail = max_data_end;
         c->rw_list_tail = valid_list_end;
+        (void)flock(lfd, LOCK_UN);
         return true;
     }
 
     return false;
 }
 
+/* loginwindow (ruid 0) moves its euid between users, so it must not open a cache folder.
+ * WindowServer is also ruid 0, but drops to _windowserver once, in main(), and stays there: without this
+ * exception it built every CoreAnimation pipeline again (~1 s each, on its main thread) at every start. */
+bool nvmtl_fsc_euid_is_fixed(void) {
+    const char *me = getprogname();
+    return getuid() == geteuid() || (geteuid() != 0 && me && strcmp(me, "WindowServer") == 0);
+}
+
 static void open_rw_tier(nvmtl_fsc_t *c, const nvmtl_fsc_config_t *cfg) {
-    /* VariableEUID guard (e.g. loginwindow ruid=0, euid=501): skip RW open/compaction
-     * so we never touch mismatched-UID cache directories across seteuid transitions. */
-    if (getuid() != geteuid()) return;
+    if (!nvmtl_fsc_euid_is_fixed()) return;
 
     const char *rw_base = (cfg->rw_basename && cfg->rw_basename[0]) ? cfg->rw_basename : "functions";
 
@@ -1476,10 +1555,16 @@ static int persist_record_to_rw(nvmtl_fsc_t *c,
         return NVMTL_FSC_OK;
     }
 
+    if (!rw_begin(c)) {
+        pthread_mutex_unlock(&c->rw_io_lock);
+        rollback_pending_slot(sh, rec_type, key, h, put_seq);
+        return NVMTL_FSC_ERR_IO;
+    }
+
     /* Enforce max_rw_bytes cap */
     if (c->max_rw_bytes > 0u &&
         (rec_total > c->max_rw_bytes || c->rw_data_tail > c->max_rw_bytes - rec_total)) {
-        pthread_mutex_unlock(&c->rw_io_lock);
+        rw_end(c);
         atomic_fetch_add_explicit(&c->puts_dropped_cap, 1u, memory_order_relaxed);
         rollback_pending_slot(sh, rec_type, key, h, put_seq);
         return NVMTL_FSC_ERR_CAP;
@@ -1499,26 +1584,16 @@ static int persist_record_to_rw(nvmtl_fsc_t *c,
             if (new_cap < needed) new_cap = needed;
         }
 
-        if (ftruncate(c->rw_data_fd, (off_t)new_cap) != 0) {
-            pthread_mutex_unlock(&c->rw_io_lock);
+        /* Never shorter than another process made it: its map would end behind the file. */
+        struct stat dst;
+        const bool grown = fstat(c->rw_data_fd, &dst) == 0 &&
+                           ((uint64_t)dst.st_size >= new_cap || ftruncate(c->rw_data_fd, (off_t)new_cap) == 0) &&
+                           rw_remap(c, new_cap);
+        if (!grown) {
+            rw_end(c);
             rollback_pending_slot(sh, rec_type, key, h, put_seq);
             return NVMTL_FSC_ERR_IO;
         }
-        nvmtl_fsc_buf_t *new_map = buf_new_mmap(c->rw_data_fd, (size_t)new_cap);
-        if (!new_map) {
-            pthread_mutex_unlock(&c->rw_io_lock);
-            rollback_pending_slot(sh, rec_type, key, h, put_seq);
-            return NVMTL_FSC_ERR_IO;
-        }
-
-        os_unfair_lock_lock(&c->rw_map_lock);
-        nvmtl_fsc_buf_t *old_map = c->rw_map;
-        c->rw_map        = new_map;
-        c->rw_mapped_cap = new_cap;
-        os_unfair_lock_unlock(&c->rw_map_lock);
-
-        /* Safe outside lock: active readers retain old_map until nvmtl_fsc_release() */
-        buf_release(old_map);
     }
 
     /* Build 64B self-verifying record header */
@@ -1533,13 +1608,13 @@ static int persist_record_to_rw(nvmtl_fsc_t *c,
 
     /* Write record header + payload + zero padding to .data BEFORE committing to .list */
     if (pwrite_full(c->rw_data_fd, &rhdr, sizeof(rhdr), (off_t)rec_off) != 0) {
-        pthread_mutex_unlock(&c->rw_io_lock);
+        rw_end(c);
         rollback_pending_slot(sh, rec_type, key, h, put_seq);
         return NVMTL_FSC_ERR_IO;
     }
     if (payload_len > 0u) {
         if (pwrite_full(c->rw_data_fd, payload, payload_len, (off_t)(rec_off + sizeof(rhdr))) != 0) {
-            pthread_mutex_unlock(&c->rw_io_lock);
+            rw_end(c);
             rollback_pending_slot(sh, rec_type, key, h, put_seq);
             return NVMTL_FSC_ERR_IO;
         }
@@ -1549,7 +1624,7 @@ static int persist_record_to_rw(nvmtl_fsc_t *c,
         uint8_t zeros[NVMTL_FSC_ALIGN] = {0};
         if (pwrite_full(c->rw_data_fd, zeros, (size_t)pad_len,
                         (off_t)(rec_off + sizeof(rhdr) + (uint64_t)payload_len)) != 0) {
-            pthread_mutex_unlock(&c->rw_io_lock);
+            rw_end(c);
             rollback_pending_slot(sh, rec_type, key, h, put_seq);
             return NVMTL_FSC_ERR_IO;
         }
@@ -1565,7 +1640,7 @@ static int persist_record_to_rw(nvmtl_fsc_t *c,
     lent.payload_crc32c = payload_crc32c;
 
     if (pwrite_full(c->rw_list_fd, &lent, sizeof(lent), (off_t)c->rw_list_tail) != 0) {
-        pthread_mutex_unlock(&c->rw_io_lock);
+        rw_end(c);
         rollback_pending_slot(sh, rec_type, key, h, put_seq);
         return NVMTL_FSC_ERR_IO;
     }
@@ -1574,7 +1649,7 @@ static int persist_record_to_rw(nvmtl_fsc_t *c,
     c->rw_list_tail += sizeof(lent);
     c->rw_entries++;
 
-    pthread_mutex_unlock(&c->rw_io_lock);
+    rw_end(c);
 
     /* Promote shard slot from TIER_PENDING -> TIER_RW (only if put_seq still matches!) */
     nvmtl_fsc_buf_t *old_pending = NULL;
@@ -1711,7 +1786,7 @@ int nvmtl_fsc_flush(nvmtl_fsc_t *c) {
     if (!c->rw_available) return NVMTL_FSC_OK;
 
     pthread_mutex_lock(&c->rw_io_lock);
-    if (c->rw_available && c->rw_list_fd >= 0 && c->rw_data_fd >= 0) {
+    if (c->rw_available && c->rw_list_fd >= 0 && c->rw_data_fd >= 0 && rw_begin(c)) {
         nvmtl_fsc_list_hdr_t lhdr;
         memset(&lhdr, 0, sizeof(lhdr));
         lhdr.magic            = NVMTL_FSC_LIST_MAGIC;
@@ -1720,6 +1795,7 @@ int nvmtl_fsc_flush(nvmtl_fsc_t *c) {
         lhdr.entry_count      = c->rw_entries;
         lhdr.data_valid_bytes = c->rw_data_tail;
         (void)pwrite_full(c->rw_list_fd, &lhdr, sizeof(lhdr), 0);
+        (void)flock(c->rw_list_fd, LOCK_UN);
 
         os_unfair_lock_lock(&c->rw_map_lock);
         nvmtl_fsc_buf_t *m = c->rw_map;
@@ -1820,9 +1896,7 @@ void nvmtl_fsc_close(nvmtl_fsc_t *c) {
         shard_destroy(&c->shards[i]);
     }
 
-    bool can_trim_rw = false;
     if (c->rw_map) {
-        can_trim_rw = (atomic_load_explicit(&c->rw_map->refcount, memory_order_acquire) == 1u);
         buf_release(c->rw_map);
         c->rw_map = NULL;
     }
@@ -1832,15 +1906,11 @@ void nvmtl_fsc_close(nvmtl_fsc_t *c) {
     }
 
     if (c->rw_data_fd >= 0) {
-        if (can_trim_rw && geteuid() == c->open_euid && getuid() == geteuid() &&
-            c->rw_data_tail >= sizeof(nvmtl_fsc_data_hdr_t)) {
-            (void)ftruncate(c->rw_data_fd, (off_t)c->rw_data_tail);
-        }
-        close(c->rw_data_fd);
+        close(c->rw_data_fd); /* not cut to length: another process may have the rest mapped, and holes cost no space */
         c->rw_data_fd = -1;
     }
     if (c->rw_list_fd >= 0) {
-        close(c->rw_list_fd); /* also releases flock */
+        close(c->rw_list_fd);
         c->rw_list_fd = -1;
     }
 

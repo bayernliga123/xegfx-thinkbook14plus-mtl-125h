@@ -29,7 +29,7 @@ static inline int nvmtl_sampler_info(const nvmtl_sampler_desc *d,
     memset(out, 0, sizeof *out);
     if (!d || !caps || d->min_filter > 1 || d->mag_filter > 1 || d->mip_filter > 2 ||
         d->compare_function > 7 || d->border_color > 2 || d->max_anisotropy < 1 ||
-        d->max_anisotropy > 16 || !isfinite(d->lod_min) || !isfinite(d->lod_max) ||
+        d->max_anisotropy > 16 || !isfinite(d->lod_min) || !isfinite(d->lod_max) || !isfinite(d->lod_bias) || d->reduction > 2 ||
         d->lod_max < d->lod_min) return -1;
     VkSamplerCreateInfo s = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     s.minFilter = d->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -46,6 +46,7 @@ static inline int nvmtl_sampler_info(const nvmtl_sampler_desc *d,
                     d->border_color == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     /* Metal takes any lodMinClamp; a negative one means "no lower clamp" (Blender 4.2 sets -1000 on every sampler).
        WAS refused - every Blender sampler failed and the UI drew without them. LOD 0 is the same floor in Vulkan. */
+    s.mipLodBias = fminf(fmaxf(d->lod_bias, -16.0f), 15.984375f);   /* S4.6 in Metal; hardware and ANV take the same range */
     s.minLod = d->lod_min < 0 ? 0.0f : d->lod_min; s.maxLod = d->lod_max < s.minLod ? s.minLod : d->lod_max;
     if (d->mip_filter == 0) {
 
@@ -55,12 +56,21 @@ static inline int nvmtl_sampler_info(const nvmtl_sampler_desc *d,
 
     s.compareOp = (VkCompareOp)d->compare_function;
     s.maxAnisotropy = 1.0f;
-    if (d->max_anisotropy > 1) {
+    /* Only with two linear filters: once anisotropyEnable is set, Mesa samples NEAREST as anisotropic linear too, and
+       Khronos says to leave it off for nearest (Vulkan-Docs #1361). SceneKit asks for anisotropy on every sampler.
+       shortcut: nearest magnification with linear minification loses anisotropy; a filter of its own in Mesa's
+       vk_to_intel_tex_filter would keep it. */
+    if (d->max_anisotropy > 1 && d->min_filter && d->mag_filter) {
         if (!caps->anisotropy || !isfinite(caps->max_anisotropy) ||
             caps->max_anisotropy < (float)d->max_anisotropy) return -1;
         s.anisotropyEnable = VK_TRUE; s.maxAnisotropy = (float)d->max_anisotropy;
     }
     s.unnormalizedCoordinates = VK_FALSE;
+    if (d->pixel) {   // Vulkan's rules for such a sampler: level 0, one filter, clamped
+        if (d->compare_function || (d->address_s != 0 && d->address_s < 4) || (d->address_t != 0 && d->address_t < 4)) return -1;
+        s.unnormalizedCoordinates = VK_TRUE; s.minFilter = s.magFilter; s.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        s.minLod = s.maxLod = s.mipLodBias = 0; s.anisotropyEnable = VK_FALSE; s.maxAnisotropy = 1.0f;
+    }
     *out = s; return 0;
 }
 #endif
