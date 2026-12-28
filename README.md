@@ -21,7 +21,7 @@ Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/is
 | Other devices | Host bridge `8086:7d14`, NPU `8086:7d1d` (no driver), UMIS RPJYJ512MLR1QWY 512 GB NVMe `1cc4:6b13` (PCIe 16 GT/s), Wi-Fi CNVi `8086:7e40` (subsystem `8086:0094`), Ethernet `8086:550b`, HD Audio `8086:7e28`, SD reader `1217:8621`. The kexts for these are not in this repository. |
 | OS / security | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI on (`NMTrust 1.0.2`), SIP custom `0x0a43` (`430a0000`). Kext Signing, Filesystem Protections and NVRAM Protections are disabled. Debugging Restrictions, DTrace Restrictions and BaseSystem Verification are enabled. |
 
-> **HDMI is specific to Lenovo PCI subsystem `17AA:384C`.** Both [XeGfx 0.0.67](shim/src/xnu/xg_kext.cpp) and [XeGfxIntelFB 0.9.61](kexts/XeGfxIntelFB/intelfb.cpp) check the subsystem ID. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) hardcodes DDI B. On another `8086:7D55` laptop, check the VBT and physical connector routing before adapting the code. Do not spoof the subsystem ID.
+> **HDMI is specific to Lenovo PCI subsystem `17AA:384C`.** Both [XeGfx 0.0.67](shim/src/xnu/xg_kext.cpp) and [XeGfxIntelFB 0.9.62](kexts/XeGfxIntelFB/intelfb.cpp) check the subsystem ID. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) hardcodes DDI B. On another `8086:7D55` laptop, check the VBT and physical connector routing before adapting the code. Do not spoof the subsystem ID.
 
 HDMI audio, laptop speakers and the internal digital microphone (DMIC) worked together with the separate ThinkBook drivers `LatSOFAudio 1.6.19` and `LatSOFMic.driver 1.0.3`. The ThinkBook also uses `VoodooI2CHID 1.0.3` for `SYNA2BA6` touchpad dropouts on HDMI hotplug. It logs `PtpModeSet=0` and `PtpModeReadback=3` (`Error`). The fallback keeps the touchpad working. These drivers are outside this repository.
 
@@ -48,20 +48,19 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
 | Host tests | All 45 pass (`tools/run-host-tests.sh`) |
-| Shader translator tests | 3,041 unit tests and 127 wrapper tests pass. 208 of 225 integration tests pass, see known problems |
+| Shader translator tests | 3,046 unit tests and 128 wrapper tests pass. 210 of 227 integration tests pass, see known problems |
 | Not tested | Sleep and wake with these versions, USB-C DP, battery life, HDCP, HDR. The NPU has no macOS driver. |
 
 ### Known problems
 
 - The laptop had five kernel panics between 2026-12-24 and 2026-12-27. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all five.
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
-- A shader can read old values from a 4x depth target. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
+- A shader can read old values from a 4x depth target in a heap. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
 - The rate menu for the built-in panel does not appear in System Settings (XeGfxIntelFB 0.9.61).
-- A shader that writes a buffer and then reads it through a pointer of another type can get the old value. Found on 2026-12-29, in all versions so far.
 - Members of a packed struct can be read wrongly when they are not aligned to their own size. Found on 2026-12-29: 5 of 9 test kernels were wrong.
 - The display kext does not support Display Stream Compression. A panel that needs it for its highest refresh rate has to run at a lower one.
 - A shader that writes a texture picked at run time from an argument buffer (`args[i].tex.write()`) is refused: the pipeline is not created.
-- 17 of the shader translator's 225 integration tests fail because they need sample shaders that cannot be published. [Details](translator/FORK.md#tests).
+- 17 of the shader translator's 227 integration tests fail because they need sample shaders that cannot be published. [Details](translator/FORK.md#tests).
 
 ### 90 Hz on the internal panel
 
@@ -95,11 +94,11 @@ Other observed NVRAM values worth noting:
 | Folder | Component | Version | Upstream base |
 |---|---|---|---|
 | `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.67` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
-| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.61` | `WTLIntelGfx` `v0.0.47` |
-| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.27` | `WTLIntelGfx` + `samwu07` `xeflip` |
+| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.62` | `WTLIntelGfx` `v0.0.47` |
+| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.28` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | `0.1` (local `r106`) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | `0.1` (local `r107`) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | local Vulkan Video decode/encode; bitstream parser from Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Mesa ANV + libdrm patches | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -108,8 +107,8 @@ Other observed NVRAM values worth noting:
 
 ## Main differences from upstream `WTLIntelGfx` `v0.0.47`
 
-- **Internal eDP and external HDMI (`XeGfxIntelFB 0.9.61`, `XeGfxAGDC 0.1.5`).** Adds 12-bit EDID DTD panel size decoding (`312x195 mm`, sent upstream as [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), HiDPI scaling support (`scalerFeatures`, bilinear cursor scaling), sleep/wake restore, and a persistent Pipe B external HDMI framebuffer supporting hotplug and EDID modes up to 594 MHz. Above 340 MHz the kext checks whether the display still has scrambling on and repairs the link by itself.
-- **Zero-copy GGTT flip and GPU boost (`XeGfxAccel 0.9.27`).** Integrates zero-copy GGTT `xeflip` scanout (built on `samwu07`'s `xeflip_core.h` / `xeflip_glue.inc`), async HDMI Pipe B flip (`hdmi_async.inc`), foreign IOSurface sync, and AC/battery auto-GT frequency boost. A frame counts as done when it is on the screen, which lets WindowServer work with three buffers. While the panel is animating the kext asks `MeteorLakeTopo`, a separate kext that is not published here, to keep the P-cores at 3 GHz or more. Without that kext the request does nothing.
+- **Internal eDP and external HDMI (`XeGfxIntelFB 0.9.62`, `XeGfxAGDC 0.1.5`).** Adds 12-bit EDID DTD panel size decoding (`312x195 mm`, sent upstream as [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), HiDPI scaling support (`scalerFeatures`, bilinear cursor scaling), sleep/wake restore, and a persistent Pipe B external HDMI framebuffer supporting hotplug and EDID modes up to 594 MHz. Above 340 MHz the kext checks whether the display still has scrambling on and repairs the link by itself.
+- **Zero-copy GGTT flip and GPU boost (`XeGfxAccel 0.9.28`).** Integrates zero-copy GGTT `xeflip` scanout (built on `samwu07`'s `xeflip_core.h` / `xeflip_glue.inc`), async HDMI Pipe B flip (`hdmi_async.inc`), foreign IOSurface sync, and AC/battery auto-GT frequency boost. A frame counts as done when it is on the screen, which lets WindowServer work with three buffers. While the panel is animating the kext asks `MeteorLakeTopo`, a separate kext that is not published here, to keep the P-cores at 3 GHz or more. Without that kext the request does nothing.
 - **Kernel shim stability (`XeGfx 0.0.67`).** Fixes the FreeBSD and LinuxKPI shim for long uptime, sleep/wake and userptr memory, and ports about 17 fixes from newer Linux versions. Version 0.0.61 fixed a media-engine race that could corrupt a video until the next keyframe, 0.0.65 a hang of every new app, and 0.0.66 reader lists that RCU and SRCU shared. Embeds GuC, HuC, and GSC firmware when present in `$XEGFX_FW` at link time.
 - **Metal plugin and translator (`plugin/`, `translator/`).** Adds Tahoe Liquid Glass / WindowServer fixes, a shader disk cache (`nvmtl_fscache.c`), tessellation, mesh shaders, argument buffers, separate depth and stencil textures, and many AIR-to-SPIR-V translation fixes ([list](translator/FORK.md)).
 - **AMFI-ON trust policy (`kexts/NMTrust/`).** Allows signed/ad-hoc driver dylibs and `XeVEnc.bundle` to load under `/Library/GPUBundles/` and `/Library/Video/Plug-Ins/XeVEnc.bundle/` without disabling AMFI.

@@ -23,7 +23,7 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Thiết bị khác | Host bridge `8086:7d14`, NPU `8086:7d1d` (không có driver), NVMe UMIS RPJYJ512MLR1QWY 512 GB `1cc4:6b13` (PCIe 16 GT/s), Wi-Fi CNVi `8086:7e40` (subsystem `8086:0094`), Ethernet `8086:550b`, HD Audio `8086:7e28`, đầu đọc thẻ SD `1217:8621`. Kext cho các thiết bị này không nằm trong repo. |
 | HĐH / bảo mật | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`), SIP tùy chỉnh `0x0a43` (`430a0000`). Đang tắt: Kext Signing, Filesystem Protections, NVRAM Protections. Đang bật: Debugging Restrictions, DTrace Restrictions, BaseSystem Verification. |
 
-> **HDMI chỉ dành cho subsystem PCI `17AA:384C` của Lenovo.** Cả [XeGfx 0.0.67](shim/src/xnu/xg_kext.cpp) và [XeGfxIntelFB 0.9.61](kexts/XeGfxIntelFB/intelfb.cpp) đều kiểm tra subsystem ID. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) cố định DDI B. Với laptop `8086:7D55` khác, hãy kiểm tra VBT và đường nối cổng thật trước khi chỉnh mã. Đừng giả subsystem ID.
+> **HDMI chỉ dành cho subsystem PCI `17AA:384C` của Lenovo.** Cả [XeGfx 0.0.67](shim/src/xnu/xg_kext.cpp) và [XeGfxIntelFB 0.9.62](kexts/XeGfxIntelFB/intelfb.cpp) đều kiểm tra subsystem ID. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) cố định DDI B. Với laptop `8086:7D55` khác, hãy kiểm tra VBT và đường nối cổng thật trước khi chỉnh mã. Đừng giả subsystem ID.
 
 Âm thanh HDMI, loa và micro số (DMIC) chạy cùng lúc nhờ hai driver riêng cho ThinkBook là `LatSOFAudio 1.6.19` và `LatSOFMic.driver 1.0.3`. Máy còn dùng `VoodooI2CHID 1.0.3` để touchpad `SYNA2BA6` không bị mất khi cắm hoặc rút HDMI. Driver này vẫn ghi `PtpModeSet=0` và `PtpModeReadback=3` (`Error`), nhưng cơ chế dự phòng giữ cho touchpad hoạt động. Các driver này nằm ngoài repo.
 
@@ -50,20 +50,19 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
 | Test không cần nạp kext | Cả 45 bài đều đạt (`tools/run-host-tests.sh`) |
-| Test bộ dịch shader | 3.041 unit test và 127 test của wrapper đều đạt. Test tích hợp đạt 208 trên 225, xem lỗi đã biết |
+| Test bộ dịch shader | 3.046 unit test và 128 test của wrapper đều đạt. Test tích hợp đạt 210 trên 227, xem lỗi đã biết |
 | Chưa thử | Ngủ/thức với các phiên bản này, USB-C DP, thời lượng pin, HDCP, HDR. NPU không có driver macOS. |
 
 ### Lỗi đã biết
 
 - Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả năm.
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
-- Shader có thể đọc giá trị cũ từ target độ sâu 4x. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
+- Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
 - Menu chọn tần số của màn hình trong không hiện trong System Settings (XeGfxIntelFB 0.9.61).
-- Shader ghi vào một buffer rồi đọc lại qua con trỏ kiểu khác có thể nhận giá trị cũ. Phát hiện ngày 2026-12-29, có ở mọi bản tới nay.
 - Thành phần của packed struct có thể bị đọc sai khi không được căn theo kích thước của chính nó. Phát hiện ngày 2026-12-29: 5 trên 9 kernel thử cho kết quả sai.
 - Kext hiển thị chưa hỗ trợ Display Stream Compression. Tấm nền nào cần nó để đạt tần số cao nhất thì phải chạy ở tần số thấp hơn.
 - Shader ghi vào texture chọn lúc chạy từ argument buffer (`args[i].tex.write()`) bị từ chối: pipeline không được tạo.
-- 17 trên 225 test tích hợp của bộ dịch shader không đạt vì cần shader mẫu không công bố được. [Chi tiết](translator/FORK.md#tests).
+- 17 trên 227 test tích hợp của bộ dịch shader không đạt vì cần shader mẫu không công bố được. [Chi tiết](translator/FORK.md#tests).
 
 ### 90 Hz trên màn hình trong
 
@@ -97,11 +96,11 @@ Các giá trị NVRAM khác đáng lưu ý:
 | Thư mục | Thành phần | Phiên bản | Nguồn gốc |
 |---|---|---|---|
 | `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.67` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
-| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.61` | `WTLIntelGfx` `v0.0.47` |
-| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.27` | `WTLIntelGfx` + `xeflip` của `samwu07` |
+| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.62` | `WTLIntelGfx` `v0.0.47` |
+| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.28` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | `0.1` (bản local `r106`) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | `0.1` (bản local `r107`) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -110,8 +109,8 @@ Các giá trị NVRAM khác đáng lưu ý:
 
 ## Khác biệt chính so với `WTLIntelGfx` `v0.0.47` gốc
 
-- **eDP trong máy và HDMI ngoài (`XeGfxIntelFB 0.9.61`, `XeGfxAGDC 0.1.5`).** Đọc kích thước tấm nền 12 bit từ EDID DTD (`312x195 mm`, đã gửi lên repo gốc ở [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), hỗ trợ co giãn HiDPI (`scalerFeatures`, co giãn con trỏ bilinear), khôi phục sau khi ngủ/thức, và framebuffer HDMI thường trực trên Pipe B, có hotplug và các chế độ EDID tới 594 MHz. Trên 340 MHz, kext kiểm tra màn hình còn bật scrambling hay không và tự khôi phục kết nối.
-- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.27`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Một khung chỉ được tính là xong khi đã lên màn hình, nhờ đó WindowServer dùng được ba bộ đệm. Khi hình trên màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
+- **eDP trong máy và HDMI ngoài (`XeGfxIntelFB 0.9.62`, `XeGfxAGDC 0.1.5`).** Đọc kích thước tấm nền 12 bit từ EDID DTD (`312x195 mm`, đã gửi lên repo gốc ở [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), hỗ trợ co giãn HiDPI (`scalerFeatures`, co giãn con trỏ bilinear), khôi phục sau khi ngủ/thức, và framebuffer HDMI thường trực trên Pipe B, có hotplug và các chế độ EDID tới 594 MHz. Trên 340 MHz, kext kiểm tra màn hình còn bật scrambling hay không và tự khôi phục kết nối.
+- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.28`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Một khung chỉ được tính là xong khi đã lên màn hình, nhờ đó WindowServer dùng được ba bộ đệm. Khi hình trên màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
 - **Độ ổn định của lớp shim trong kernel (`XeGfx 0.0.67`).** Sửa lớp shim FreeBSD và LinuxKPI để chạy lâu ổn định, xử lý ngủ/thức và bộ nhớ userptr, đồng thời đưa về khoảng 17 bản sửa từ các phiên bản Linux mới hơn. Bản 0.0.61 sửa lỗi tranh chấp ở media engine có thể làm hỏng hình video tới khung khóa kế tiếp, 0.0.65 sửa lỗi mọi ứng dụng mới mở đều treo, 0.0.66 sửa danh sách reader mà RCU và SRCU dùng chung. Firmware GuC, HuC và GSC được nhúng khi có trong `$XEGFX_FW` lúc liên kết.
 - **Plugin Metal và bộ dịch (`plugin/`, `translator/`).** Sửa lỗi cho Liquid Glass / WindowServer trên Tahoe, thêm cache shader trên đĩa (`nvmtl_fscache.c`), tessellation, mesh shader, argument buffer, texture độ sâu và stencil tách riêng, cùng nhiều bản sửa cho phần dịch AIR sang SPIR-V ([danh sách](translator/FORK.md), tiếng Anh).
 - **Chính sách tin cậy khi AMFI bật (`kexts/NMTrust/`).** Cho phép dylib driver đã ký/ad-hoc và `XeVEnc.bundle` nạp từ `/Library/GPUBundles/` và `/Library/Video/Plug-Ins/XeVEnc.bundle/` mà không phải tắt AMFI.

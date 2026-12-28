@@ -1,5 +1,33 @@
 # Changelog
 
+## ThinkBook r107 — XeGfxIntelFB 0.9.62, XeGfxAccel 0.9.28, NVMTLDriver r107
+
+Packed on 2026-12-29, not installed yet. This entry covers everything since r106. XeGfx and XeGfxAGDC are unchanged.
+
+### Translator
+
+- A shader that writes a buffer and then reads it through a pointer of another type could get the old value. The module had two variables for that buffer without the mark `Aliased`, so Mesa could move the read in front of the write. A pointer chosen at run time, such as `c ? a : b`, was enough.
+- Translation is about twice as fast. The 108 shaders of Notification Center take 45% of the time they took with r106. The output of 45,312 test shaders is the same as before, apart from the new mark in 232 of them.
+- 3,046 unit tests and 128 wrapper tests pass, and 210 of 227 integration tests. The other 17 need sample shaders that cannot be published.
+
+### NVMTLDriver r107
+
+- After an update of the driver, the translator or Mesa, every app had to compile its pipelines again when it wanted to draw. The driver now keeps how each pipeline was asked for and compiles it ahead in the background. It slows down when half of the cores are busy.
+- 4x depth targets are resolved in the order in which command buffers run, so a shader no longer reads old values from them. Targets in a heap still have this fault.
+- Memory of multisampled targets is reused. A test that asks for new 4x targets all the time needed 62 to 83 ms of CPU time per command buffer. It now needs 9 to 43 ms.
+- A kernel with visible functions that comes from the shader store is linked before a variant for another threadgroup size is built.
+- New test programs in `tools/metal/`: `ms_mixed.m`, `ms_turn.m` and `many_ids.m`.
+
+### XeGfxIntelFB 0.9.62
+
+- The refresh rates of the built-in panel are offered once the display driver is open. 0.9.61 read the list too early, so System Settings had no rate menu.
+
+### XeGfxAccel 0.9.28
+
+- Motion on the second display also holds the minimum CPU clock. Each display is judged by its own refresh rate.
+- On battery, the minimum GPU clock rises step by step while a display misses frames because of the GPU. It falls again when that does not help or is no longer needed.
+- `debug.nvaccel_hdmi_missed` counts missed refreshes on the second display.
+
 ## ThinkBook r106 — NVMTLDriver r106
 
 Installed on the laptop on 2026-12-28. This entry covers everything since r105. The kexts are those of r105.
