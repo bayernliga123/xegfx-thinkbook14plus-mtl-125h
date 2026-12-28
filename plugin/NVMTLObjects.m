@@ -743,7 +743,7 @@ static void nvmtl_managed_mark(NVMTLBuffer *b, NSUInteger lo, NSUInteger hi) {
     os_unfair_lock_unlock(&gManagedLock);
 }
 static os_unfair_lock gZeroLock = OS_UNFAIR_LOCK_INIT;
-static NSHashTable *gZeroOwed;
+static NSHashTable *gZeroOwed, *gMipsOwed;
 static _Atomic int gZeroAny;
 static __thread int gZeroInFlush;
 static _Atomic unsigned long long gZeroHostN, gZeroHostB, gZeroGpuN, gZeroGpuB;
@@ -770,6 +770,10 @@ static size_t nvmtl_zero_one(nvk_cmdbuf *c, id x) {
     nvk_buffer *b = &((NVMTLBuffer *)x)->_b; const size_t w = b->size;
     return b->buf && w && (c ? nvmtl_vk_cmd_fill_buffer(c, b, 0, w, 0) : nvmtl_vk_pre_fill(b, 0, w, 0)) == 0 ? w : 0;
 }
+static size_t nvmtl_mips_one(nvk_cmdbuf *c, NVMTLTexture *t) {
+    if (nvmtl_vk_fill_mipmaps(c, &t->_i)) nvlog("the smaller levels of a texture could not be made");
+    return 0;
+}
 static void nvmtl_zero_flush(void) {
     if (!atomic_load(&gZeroAny) || gZeroInFlush) return;
     gZeroInFlush = 1;
@@ -777,20 +781,22 @@ static void nvmtl_zero_flush(void) {
     NSMutableArray *todo = [NSMutableArray new];
     for (id x in gZeroOwed.allObjects)   // its own upload may have cleared a texture
         if (![x isKindOfClass:[NVMTLTexture class]] || ((NVMTLTexture *)x)->_i.stale == 2) [todo addObject:x];
-    [gZeroOwed removeAllObjects]; atomic_store(&gZeroAny, 0);
+    const NSUInteger clears = todo.count;
+    for (NVMTLTexture *t in gMipsOwed.allObjects) if (!t->_mipsWritten) [todo addObject:t];
+    [gZeroOwed removeAllObjects]; [gMipsOwed removeAllObjects]; atomic_store(&gZeroAny, 0);
     os_unfair_lock_unlock(&gZeroLock);
-    nvk_cmdbuf c; unsigned n = 0; size_t bytes = 0;
+    nvk_cmdbuf c; unsigned n = 0; size_t bytes = 0; NSUInteger at = 0;
     if (todo.count && nvmtl_vk_pre_open()) {
-        for (id x in todo) { const size_t w = nvmtl_zero_one(NULL, x); n += w != 0; bytes += w; }
+        for (id x in todo) { const size_t w = at++ < clears ? nvmtl_zero_one(NULL, x) : nvmtl_mips_one(NULL, x); n += w != 0; bytes += w; }
         nvmtl_pre_release_hook = nvmtl_pre_release;
         nvmtl_vk_pre_hold((__bridge_retained void *)todo);
         const unsigned long long k = atomic_fetch_add(&gZeroGpuN, n); gZeroGpuB += bytes;
-        if (!k || (k >> 12) != ((k + n) >> 12)) nvmtl_zero_census();
+        if (n && (!k || (k >> 12) != ((k + n) >> 12))) nvmtl_zero_census();
     } else if (todo.count && nvmtl_vk_cmd_begin(nvmtl_device_queue(), &c) == 0) {
-        for (id x in todo) { const size_t w = nvmtl_zero_one(&c, x); n += w != 0; bytes += w; }
+        for (id x in todo) { const size_t w = at++ < clears ? nvmtl_zero_one(&c, x) : nvmtl_mips_one(&c, x); n += w != 0; bytes += w; }
         if (nvmtl_vk_submit_wait(&c)) nvlog("zero-fill: GPU clear of %u Private buffers (%zu bytes) FAILED - they hold what VRAM held", n, bytes);
         else { const unsigned long long k = atomic_fetch_add(&gZeroGpuN, n); gZeroGpuB += bytes;
-               if (!k || (k >> 12) != ((k + n) >> 12)) nvmtl_zero_census(); }
+               if (n && (!k || (k >> 12) != ((k + n) >> 12))) nvmtl_zero_census(); }
     } else if (todo.count) nvlog("zero-fill: no command buffer for %lu Private clears - they hold what VRAM held", (unsigned long)todo.count);
     gZeroInFlush = 0;
 }
@@ -807,6 +813,31 @@ static void nvmtl_zero_owe(id x) {
     os_unfair_lock_lock(&gZeroLock);
     if (!gZeroOwed) gZeroOwed = [NSHashTable weakObjectsHashTable];
     @autoreleasepool { [gZeroOwed addObject:x]; }
+    atomic_store(&gZeroAny, 1);
+    nvmtl_pre_submit_hook = nvmtl_presubmit;
+    os_unfair_lock_unlock(&gZeroLock);
+}
+/* Core Animation copies only level 0 of the mipmapped texture it draws a Dock badge digit into and samples it trilinear: the
+ * levels nobody wrote are made from level 0. Metal leaves them undefined, and a command buffer that is encoded later may write
+ * them and run earlier. So a copy only notes its texture. The levels are made in the prologue of the first submission after
+ * the copy's, if no submitted command wrote one; a render or compute encoder that follows in the same command buffer
+ * starts a new part for it. */
+// Not in a heap: its memory may belong to another resource later in the same command buffer. There the levels are made with the copy, and a write counts when it is encoded.
+static BOOL nvmtl_mips_at_once(NVMTLTexture *t) { return t->_heap || t->_subHeap; }
+static BOOL nvmtl_mips_filled_after(NVMTLCommandBuffer *cb, NVMTLTexture *t) { return !t->_mipsWritten && ![cb->_mipWrites containsObject:t]; }
+static void nvmtl_mips_written(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+    t = t->_parent ?: t;
+    if (t->_i.mips <= 1 || t->_mipsWritten) return;
+    if (nvmtl_mips_at_once(t)) { t->_mipsWritten = YES; return; }
+    [cb->_mipFills removeObject:t];
+    if (!cb->_mipWrites) cb->_mipWrites = [NSMutableSet new];
+    [cb->_mipWrites addObject:t];
+}
+void nvmtl_mips_owe(NVMTLTexture *t) {
+    if (t->_mipsWritten) return;
+    os_unfair_lock_lock(&gZeroLock);
+    if (!gMipsOwed) gMipsOwed = [NSHashTable weakObjectsHashTable];
+    @autoreleasepool { [gMipsOwed addObject:t]; }
     atomic_store(&gZeroAny, 1);
     nvmtl_pre_submit_hook = nvmtl_presubmit;
     os_unfair_lock_unlock(&gZeroLock);
@@ -1682,10 +1713,16 @@ static _Atomic int gRtStale;   // stale textures a render pass can have (_rtStal
 void nvmtl_rt_taken(NVMTLTexture *t, BOOL reused) {
     t->_rtBytes = t->_i.alloc;
     nvmtl_vk_rt_pool_live((int64_t)t->_rtBytes);
-    if (reused && !t->_rtStale) { t->_i.stale = !t->_depthAspect && t->_i.bw <= 1; atomic_fetch_add(&gRtStale, 1); __atomic_store_n(&t->_rtStale, 1, __ATOMIC_RELEASE); }
+    if (reused && !t->_rtStale) { t->_i.stale = t->_i.bw <= 1; atomic_fetch_add(&gRtStale, 1); __atomic_store_n(&t->_rtStale, 1, __ATOMIC_RELEASE); }
 }
+// Samples, depth and stencil have compression data that every transition from UNDEFINED resets, with what was drawn. Which
+// command buffer runs first is not known while they are encoded, so new memory too is cleared before the first submission,
+// unless its first pass clears it. DontCare is no such pass: nothing touches an attachment that its pipelines do not name.
+static BOOL nvmtl_first_use_resets(NVMTLTexture *t) { return t->_i.samples > 1 || (t->_i.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT); }
 void nvmtl_tex_made(NVMTLTexture *t) {
-    if (!t->_i.stale || t->_rtStale || !nvmtl_zero_mode()) return;
+    if (nvmtl_first_use_resets(t)) t->_i.stale = 1;
+    else if (!nvmtl_zero_mode()) return;
+    if (!t->_i.stale || t->_rtStale) return;
     const int target = t->_xescaleTiled || (t->_usage & MTLTextureUsageRenderTarget);
     if (target) atomic_fetch_add(&gRtStale, 1);
     __atomic_store_n(&t->_rtStale, target ? 1 : 2, __ATOMIC_RELEASE);
@@ -1695,7 +1732,9 @@ static BOOL nvmtl_rt_claim(NVMTLTexture *t, BOOL overwritten) {
     const BOOL mine = t->_rtStale != 0;
     if (mine) {
         if (t->_i.stale) {   // no submitted command has used the image
-            t->_i.layout = overwritten ? VK_IMAGE_LAYOUT_UNDEFINED : nvmtl_vk_image_zero_layout(&t->_i);
+            // Another thread may load it before the pass that overwrites it is recorded: the layout after that pass, not UNDEFINED.
+            t->_i.layout = !overwritten ? nvmtl_vk_image_zero_layout(&t->_i) : !nvmtl_first_use_resets(t) ? VK_IMAGE_LAYOUT_UNDEFINED
+                         : t->_i.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             t->_i.stale = overwritten ? 0 : 2; if (!overwritten) nvmtl_zero_owe(t);
         } else if (!overwritten) {
             if (nvmtl_vk_rt_pool_renew(&t->_i, t->_isDepthPool, t->_depthAspect)) nvlog("render target: no new image, the old pixels stay");
@@ -1713,10 +1752,9 @@ void nvmtl_rt_zero_pending(NVMTLCommandBuffer *cb) {
     for (NVMTLTexture *t in cb->_rtPending) { nvmtl_vk_cmd_zero_levels(&cb->_c, &t->_i, t->_rtLevels); t->_rtLevels = 0; }
     [cb->_rtPending removeAllObjects];
 }
-// fills: the smaller levels are made from this copy right after it
-static void nvmtl_rt_copy(id<MTLTexture> dst, BOOL fills, NSUInteger level, NSUInteger slice, MTLSize size, MTLOrigin at) {
+static void nvmtl_rt_copy(id<MTLTexture> dst, NSUInteger level, NSUInteger slice, MTLSize size, MTLOrigin at) {
     NVMTLTexture *t = (NVMTLTexture *)dst;
-    if (t && !t->_parent && __atomic_load_n(&t->_rtStale, __ATOMIC_ACQUIRE) && !t->_depthAspect && (t->_i.mips == 1 || fills) && t->_i.layers == 1 && t->_i.samples <= 1
+    if (t && !t->_parent && __atomic_load_n(&t->_rtStale, __ATOMIC_ACQUIRE) && !t->_depthAspect && t->_i.mips == 1 && t->_i.layers == 1 && t->_i.samples <= 1
         && !level && !slice && !at.x && !at.y && !at.z && size.width == t->_i.w && size.height == t->_i.h && size.depth == 1) nvmtl_rt_claim(t, YES);
 }
 static void nvmtl_rt_pass(NVMTLCommandBuffer *cb, MTLRenderPassDescriptor *d) {
@@ -1735,7 +1773,7 @@ static void nvmtl_rt_pass(NVMTLCommandBuffer *cb, MTLRenderPassDescriptor *d) {
         if (!t) continue;
         AREA(t, a.level);
         USE(t, a.level, one && !a.slice && !a.depthPlane
-            && (a.loadAction == MTLLoadActionClear || (a.loadAction == MTLLoadActionDontCare && (nvmtl_rt_root(t)->_rtFresh || nvmtl_rt_root(t)->_i.stale == 1))), NO);   // DontCare is a clear at the first use, a load later; a clear covers the whole level
+            && (a.loadAction == MTLLoadActionClear || (a.loadAction == MTLLoadActionDontCare && !nvmtl_first_use_resets(nvmtl_rt_root(t)) && (nvmtl_rt_root(t)->_rtFresh || nvmtl_rt_root(t)->_i.stale == 1))), NO);   // DontCare is a clear at the first use, a load later; a clear covers the whole level
         if (r) USE(r, a.resolveLevel, one && !a.resolveSlice && !a.resolveDepthPlane && (a.storeAction == MTLStoreActionMultisampleResolve
                                       || a.storeAction == MTLStoreActionStoreAndMultisampleResolve), YES);
     }
@@ -1747,9 +1785,8 @@ static void nvmtl_rt_pass(NVMTLCommandBuffer *cb, MTLRenderPassDescriptor *d) {
     if (dt == st || !dt || !st) {   // a packed format needs both aspects, a pair of two textures is copied together: neither is claimed
         NVMTLTexture *ds = (NVMTLTexture *)(dt ?: st);
         const uint32_t aspects = ds ? nvmtl_rt_root(ds)->_depthAspect : 0;
-        const MTLLoadAction kept = ds && nvmtl_rt_root(ds)->_rtFresh ? MTLLoadActionLoad : MTLLoadActionDontCare;   // DontCare as for colours
         if (ds) USE(ds, dt ? da.level : sa.level, one && (dt == st || (aspects & (aspects - 1)) == 0)
-                    && (!dt || (da.loadAction != MTLLoadActionLoad && da.loadAction != kept)) && (!st || (sa.loadAction != MTLLoadActionLoad && sa.loadAction != kept))
+                    && (!dt || da.loadAction == MTLLoadActionClear) && (!st || sa.loadAction == MTLLoadActionClear)
                     && !(dt ? da.slice : sa.slice), YES);
     }
 #undef USE
@@ -2390,8 +2427,7 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
                                                     (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, (uint32_t)(vol ? region.origin.z + zi : slice + _baseSlice));
     if (rc) nvlog("texture getBytes:slice: readback FAILED");
 }
-// CoreAnimation uploads only level 0 of the mipmapped texture it draws a Dock badge digit into and samples it trilinear,
-// so the levels nobody wrote need filling; a write to a higher level or generateMipmaps sets _mipsWritten and ends that.
+// The same as nvmtl_mips_owe for an upload by the CPU, which is a submission of its own.
 static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, MTLRegion region, NSUInteger level) {
     NVMTLTexture *r = t->_parent ?: t;
     if (level + t->_baseLevel > 0) { r->_mipsWritten = YES; return; }
@@ -2467,7 +2503,7 @@ static inline BOOL nvmtl_replace_ok(NVMTLTexture *t, MTLRegion r, const void *by
     return bytes && row >= (r.size.width + bw - 1) / bw * (t->_i.bpp ?: 4);
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
-    if (nvmtl_replace_ok(self, region, bytes, row)) nvmtl_rt_copy(self, NO, level, 0, region.size, region.origin);
+    if (nvmtl_replace_ok(self, region, bytes, row)) nvmtl_rt_copy(self, level, 0, region.size, region.origin);
     row = nvmtl_1d_row(self, region, row);
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
@@ -2498,7 +2534,7 @@ static inline BOOL nvmtl_replace_ok(NVMTLTexture *t, MTLRegion r, const void *by
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
-    if (nvmtl_replace_ok(self, region, bytes, row)) nvmtl_rt_copy(self, NO, level, slice, region.size, region.origin);
+    if (nvmtl_replace_ok(self, region, bytes, row)) nvmtl_rt_copy(self, level, slice, region.size, region.origin);
     row = nvmtl_1d_row(self, region, row);
     if (!nvmtl_region_fits(region, level, slice)) { nvlog("replaceRegion:slice: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:slice what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
@@ -4783,7 +4819,7 @@ static uint32_t nvmtl_pass_layers(MTLRenderPassDescriptor *d) {
         _colPixfmt[i] = t.pixelFormat;
         _pass.col[i] = [t nvi]; _pass.colw[i] = cw; _pass.colh[i] = ch;
         _pass.col_level[i] = t->_baseLevel + (uint32_t)ca.level; _pass.col_layer[i] = t->_baseSlice + zslice;
-        if (_pass.col_level[i]) (t->_parent ?: t)->_mipsWritten = YES;
+        if (_pass.col_level[i]) nvmtl_mips_written(cb, t);
         _pass.colfmt[i] = tvk;
         MTLClearColor cc = ca.clearColor;   // an A8 target keeps Metal's alpha in its red lane, its clear too
         _pass.clear[i][0] = ta8 ? cc.alpha : cc.red; _pass.clear[i][1] = cc.green; _pass.clear[i][2] = cc.blue; _pass.clear[i][3] = cc.alpha;
@@ -5741,7 +5777,7 @@ static uint32_t nvmtl_depth_part(uint32_t f) { return f >= VK_FORMAT_D16_UNORM_S
         [_cb->_resources addObject:r];
         nvmtl_retain_write(_cb, root);
         root->_rtFresh = r->_rtFresh = NO;
-        if (level) root->_mipsWritten = YES;
+        if (level) nvmtl_mips_written(_cb, root);
         if (root->_surf) nvmtl_surf_dirty_full(_cb, root);
     }
 }
@@ -5866,7 +5902,7 @@ static void nvmtl_pass_ds_readable(nvk_cmdbuf *c, const nvk_pass *ps) {
     [_cb->_resources addObject:r];
     nvmtl_retain_write(_cb, root);
     root->_rtFresh = r->_rtFresh = NO;
-    if (r->_baseLevel || level) root->_mipsWritten = YES;
+    if (r->_baseLevel || level) nvmtl_mips_written(_cb, root);
 }
 /* A resolve known when the drawing starts belongs to that render pass: a pass of its own costs about a tenth more, on the
    CPU and on the GPU. When the encoder has to leave the render pass, nvmtlSuspendPass drops the resolve and
@@ -6708,6 +6744,23 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
 - (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_pk[k].img);
                   free(_pk); _pk = NULL; _npk = 0;
                   nvmtl_vk_heap_destroy(&_hm); free(_fr); _fr = NULL; }
+// A range of a placement heap goes to a new resource. YES: no resource had any of it before.
+- (BOOL)nvmtlPlace:(NSUInteger)len at:(NSUInteger)off {
+    const NSRange r = NSMakeRange(off, MAX(len, 1ul));
+    os_unfair_lock_lock(&_fl);
+    if (!_placed) _placed = [NSMutableIndexSet new];
+    const BOOL first = ![_placed intersectsIndexesInRange:r];
+    [_placed addIndexesInRange:r];
+    os_unfair_lock_unlock(&_fl);
+    return first;
+}
+/* As nvmtl_tex_made, but at once: resources of a heap may share memory, and a clear that waits for the first use could come
+ * after the use of another one. Where another resource was, only the app knows whose turn it is: as before, the first
+ * command buffer that is encoded prepares the image. */
+- (void)nvmtlPlacedTexture:(NVMTLTexture *)t descriptor:(MTLTextureDescriptor *)d {
+    if (![self nvmtlPlace:[_dev heapTextureSizeAndAlignWithDescriptor:d].size at:t->_heapOffset] || _storage != MTLStorageModePrivate || !nvmtl_first_use_resets(t)) return;
+    nvmtl_tex_made(t); nvmtl_rt_claim(t, NO);
+}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt offset:(NSUInteger)off {
     if (_type != MTLHeapTypePlacement) { nvlog("heap newBufferWithLength:offset: on a non-placement heap"); return nil; }
     NVMTLBuffer *b = [NVMTLBuffer new];
@@ -6715,6 +6768,7 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
     b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
     if (nvmtl_vk_buffer_create_placed(len, &_hm, off, &b->_b)) { nvlog("heap newBufferWithLength:%lu offset:%lu FAILED", (unsigned long)len, (unsigned long)off); return nil; }
     b->_heap = self; b->_heapOffset = off;
+    [self nvmtlPlace:len at:off];
     os_unfair_lock_lock(&_fl); if (off + len > _used) _used = off + len; os_unfair_lock_unlock(&_fl);
     [self nvmtlNoteBuffer:b];
     nvlog("heap newBufferWithLength:%lu offset:%lu -> %p", (unsigned long)len, (unsigned long)off, (__bridge void *)b);
@@ -6743,7 +6797,7 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0) {
         if ((type != 2 && type != 3 && type != 4 && type != 5 && type != 6 && type != 8) ||
             nvmtl_vk_depth_create_ex_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, samples, type, layers, t->_mips, &_hm, off, &t->_i)) { nvlog("heap depth texture FAILED (format %lu offset %lu)", (unsigned long)d.pixelFormat, (unsigned long)off); return nil; }
-        t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off;
+        t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off; [self nvmtlPlacedTexture:t descriptor:d];
         nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off, (__bridge void *)t);
         return t;
     }
@@ -6753,7 +6807,7 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
     if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
                                             type, layers, samples, &_hm, off, &t->_i)) {
         nvlog("heap newTextureWithDescriptor: %lux%lu offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off); return nil; }
-    t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage != 0; t->_heap = self; t->_heapOffset = off;
+    t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage != 0; t->_heap = self; t->_heapOffset = off; [self nvmtlPlacedTexture:t descriptor:d];
     nvmtl_texture_desc_swizzle(t, d);
     nvlog("heap newTextureWithDescriptor: %lux%lu%s offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (unsigned long)off, (__bridge void *)t);
     return t;
@@ -6823,6 +6877,7 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
     a->_storage = MTLStorageModePrivate;
     if (nvmtl_vk_buffer_create_placed(len, &_hm, off, &a->_b)) { nvlog("heap newAccelerationStructureWithSize:%lu offset:%lu FAILED", (unsigned long)size, (unsigned long)off); return nil; }
     a->_heap = self; a->_heapOffset = off;
+    [self nvmtlPlace:len at:off];
     os_unfair_lock_lock(&_fl); if (off + len > _used) _used = off + len; os_unfair_lock_unlock(&_fl);
     nvlog("heap newAccelerationStructureWithSize:%lu offset:%lu -> %p", (unsigned long)size, (unsigned long)off, (__bridge void *)a);
     return a;
@@ -7643,7 +7698,7 @@ static void nvmtl_zprobe_drain(void) {
         }
         return;
     }
-    if (nt->_parent && nt->_baseLevel) nt->_parent->_mipsWritten = YES;
+    if (nt->_parent && nt->_baseLevel) nvmtl_mips_written(_cb, nt);
     if (nvmtl_zprobe_on())
         nvmtl_zprobe_record(nt, _ps && _ps->_function ? _ps->_function->_fname.UTF8String : NULL, (unsigned)i, nt->_stex ? 1u : 0u);
     nvmtl_retain_resource(_cb, nt);
@@ -8052,13 +8107,13 @@ static NVMTLTexture *nvmtl_y422_texture(id tex) {
         return;
     }
     NVMTLTexture *s = (NVMTLTexture *)src, *d = (NVMTLTexture *)dst;
-    if (d && dl + d->_baseLevel > 0) (d->_parent ?: d)->_mipsWritten = YES;
+    if (d && dl + d->_baseLevel > 0) nvmtl_mips_written(_cb, d);
     if (!s || !d) { nvlog("blit copyFromTexture: nil"); return; }
     (d->_parent ?: d)->_rtFresh = NO;
     if (sl >= s.mipmapLevelCount || dl >= d.mipmapLevelCount || ss >= nvmtl_texture_slice_count(s) || ds >= nvmtl_texture_slice_count(d)) {
         nvlog("blit copyFromTexture: subresource outside view"); return;
     }
-    nvmtl_rt_copy(d, NO, dl, ds, size, dof);
+    nvmtl_rt_copy(d, dl, ds, size, dof);
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
@@ -8114,7 +8169,7 @@ static NVMTLTexture *nvmtl_y422_texture(id tex) {
     [_cb->_resources addObject:t];
     nvmtl_retain_write(_cb, t);
     { int was = nvtrace_scope([t nvi]->w, [t nvi]->h); nvtrace("MIPS tex %ux%u surf %u", [t nvi]->w, [t nvi]->h, nvmtl_surf_id(t)); g_trace_mute = was; }
-    (t->_parent ?: t)->_mipsWritten = YES;
+    nvmtl_mips_written(_cb, t);
     nvmtl_surface_in_for_cb(_cb, t); nvmtl_surf_dirty_full(_cb, t);
     if (nvmtl_vk_cmd_image_gen_mipmaps_range(&_cb->_c, [t nvi], t->_baseLevel, (uint32_t)t.mipmapLevelCount,
                                              t->_baseSlice, t->_parent ? t->_viewSlices : [t nvi]->layers)) nvlog("generateMipmapsForTexture: FAILED");
@@ -8210,9 +8265,9 @@ static NVMTLTexture *nvmtl_y422_texture(id tex) {
     [_cb->_resources addObject:t];
     nvmtl_retain_write(_cb, t);
     const nvk_image *in = [t nvinfo];
-    const BOOL fills = !dl && in->mtl_type != 7 && !t->_parent && !t->_mipsWritten && !nvmtl_usage_shader_writes(t->_usage) && t.mipmapLevelCount > 1
-                       && !dof.x && !dof.y && size.width == in->w && size.height == in->h && in->bw <= 1;   // the smaller levels are filled below
-    nvmtl_rt_copy(t, fills, dl, ds, size, dof);
+    const BOOL fills = !dl && in->mtl_type != 7 && !t->_parent && !nvmtl_first_use_resets(t) && t.mipmapLevelCount > 1 && nvmtl_mips_filled_after(_cb, t) && !nvmtl_usage_shader_writes(t->_usage)
+                       && !dof.x && !dof.y && size.width == in->w && size.height == in->h && in->bw <= 1;   // the smaller levels are filled later
+    nvmtl_rt_copy(t, dl, ds, size, dof);
     { nvk_image *ti = [t nvi]; uint32_t tl = (uint32_t)nvmtl_texture_slice_count(t), tm = (uint32_t)t.mipmapLevelCount; BOOL vol = ti->mtl_type == 7;
       if (ds >= tl || dl >= tm || ((dof.x | dof.y | size.width | size.height | row) >> 32) || (vol ? (dof.z + size.depth > MAX((NSUInteger)1, t.depth >> dl)) : (size.depth != 1 || dof.z))) {
           nvlog("blit copyFromBuffer:toTexture: slice %lu/%u level %lu/%u depth %lu@z%lu — outside this texture", (unsigned long)ds, tl, (unsigned long)dl, tm, (unsigned long)size.depth, (unsigned long)dof.z); return; } }
@@ -8234,8 +8289,9 @@ static NVMTLTexture *nvmtl_y422_texture(id tex) {
       else if (overwrite) nvmtl_surface_overwrite_recorded(_cb, t);
       { NVMTLTexture *r = t->_parent ?: t;
         r->_rtFresh = NO;
-        if (dl + t->_baseLevel > 0) r->_mipsWritten = YES;
-        else if (!rc && fills && nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); } }
+        if (dl + t->_baseLevel > 0) nvmtl_mips_written(_cb, r);
+        else if (!rc && fills && nvmtl_mips_at_once(t)) { if (nvmtl_vk_cmd_image_gen_mipmaps(&_cb->_c, [t nvi])) nvlog("blit copyFromBuffer:toTexture: mip generation FAILED"); }
+        else if (!rc && fills) { if (!_cb->_mipFills) _cb->_mipFills = [NSMutableSet new]; [_cb->_mipFills addObject:t]; } } }
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)row
    sourceBytesPerImage:(NSUInteger)img sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst
@@ -8424,8 +8480,13 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvmtl_cb_unlock();
     return d;
 }
+// What follows can sample a texture whose smaller levels are due: they are made before the next part.
+- (BOOL)nvmtlShaderEncoder {
+    if (_mipFills.count && !_recordingUnavailable) [self nvmtlSealPartWithSignal:nil value:0 restart:YES];
+    return !_recordingUnavailable;
+}
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
-    if (_recordingUnavailable) return nil;
+    if (![self nvmtlShaderEncoder]) return nil;
     nvmtl_g79_flush(self);
     nvmtl_rt_pass(self, d);
     NVMTLParallelRenderCommandEncoder *p = [NVMTLParallelRenderCommandEncoder new];
@@ -8439,7 +8500,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     return p;
 }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
-    if (_recordingUnavailable) return nil;
+    if (![self nvmtlShaderEncoder]) return nil;
     nvmtl_g79_flush(self);
     _xeKinds |= 4;
     nvmtl_rt_pass(self, d);
@@ -8784,7 +8845,7 @@ static void nvmtl_xe_race_watch(NVMTLCommandBuffer *cb) {
         [self waitUntilCompleted]; nvtrace("CB done #%lu status %ld", k, (long)self.status); }
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
-    if (_recordingUnavailable) return nil;
+    if (![self nvmtlShaderEncoder]) return nil;
     if (_c.compute_encoders == UINT16_MAX) _c.host_copy_untracked = 1;
     else _c.compute_encoders++;
     _xeKinds |= 2;

@@ -12879,6 +12879,18 @@ int nvmtl_vk_cmd_image_gen_mipmaps_range(nvk_cmdbuf *c, nvk_image *img, uint32_t
     return 0;
 }
 
+// The levels below level 0, after a copy into level 0 (which leaves SHADER_READ_ONLY). c: NULL in the prologue of a submission.
+// Works on a copy of the description: other threads are recording with the layout that is tracked in it.
+int nvmtl_vk_fill_mipmaps(nvk_cmdbuf *c, const nvk_image *img)
+{
+    nvmtl_prologue *p = c ? NULL : g_pre_cur;
+    if (!c && !(p && p->begun)) return -1;
+    nvk_image i = *img; i.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (nvmtl_vk_cmd_image_gen_mipmaps(c ? c : &p->cb, &i)) return -1;
+    if (p) p->n++;
+    return 0;
+}
+
 #define NVMTL_BUFFER_USAGE (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | \
         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | \
         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | NVMTL_RT_BUFFER_USAGE)

@@ -126,7 +126,7 @@ id nvmtl_encoder_twin(id e) {
     NVMTLSubmissionPart *made = cb->_parts.lastObject;
     cb->_parts = nil;
     nvmtl_cb_lock();
-    part->resources = made->resources; part->writeResources = made->writeResources; part->scratch = made->scratch;
+    part->resources = made->resources; part->writeResources = made->writeResources; part->scratch = made->scratch; part->mipWrites = made->mipWrites;
     part->copyBindings = made->copyBindings;
     part->commands = made->commands;
     memset(&made->commands, 0, sizeof made->commands);

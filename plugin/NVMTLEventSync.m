@@ -27,6 +27,7 @@
     uint64_t value;
     unsigned encoders;
     NSArray *signals;
+    NSSet<NVMTLTexture *> *mipFills, *mipWrites;   // see nvmtl_mips_owe
     nvmtl_inflight *inflight;
     int aheadFailed;
     BOOL waitFolded;
@@ -1588,6 +1589,7 @@ static NSError *nvmtl_device_removed_error(void)
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     nvmtl_vk_get_host_copy_bindings(&part->commands, part->encoders, &part->copyBindings);
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
+    part->mipFills = _mipFills.count ? _mipFills : nil; part->mipWrites = _mipWrites; _mipFills = _mipWrites = nil;   // nil: nothing is due, the part may share a submission
     [_parts addObject:part];
     [_surfDirty removeAllObjects]; [_scratch removeAllObjects];
     // The repeated-setBytes cache points at ring chunks without owning them; the part now owns those chunks and frees
@@ -2056,6 +2058,9 @@ static BOOL nvmtl_folded_waits_open(NVMTLCommandQueue *q) {
     }
     return q->_foldedWaits.count > 0;
 }
+// Around the submission of a part: from now on a later one makes no level that this one writes; the levels it asks for come after it.
+static void nvmtl_mips_submitting(NVMTLSubmissionPart *part) { for (NVMTLTexture *t in part->mipWrites) t->_mipsWritten = YES; part->mipWrites = nil; }
+static void nvmtl_mips_submitted(NVMTLSubmissionPart *part) { for (NVMTLTexture *t in part->mipFills) nvmtl_mips_owe(t); part->mipFills = nil; }
 // Always called with g_ahead_submit_mtx held (and WITHOUT nvmtl_cb_lock()).
 static BOOL nvmtl_submit_ahead_cb(NVMTLCommandBuffer *cb) {
     for (;;) {
@@ -2183,8 +2188,9 @@ static BOOL nvmtl_submit_ahead_cb(NVMTLCommandBuffer *cb) {
             atomic_store_explicit(&part->foreignInputsReady, 1, memory_order_release);
         }
         [cb nvmtlRecordKernelStart:nvmtl_now_media_time()];
+        nvmtl_mips_submitting(part);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
-        if (!r) [cb nvmtlRecordKernelEnd:nvmtl_now_media_time()];
+        if (!r) { nvmtl_mips_submitted(part); [cb nvmtlRecordKernelEnd:nvmtl_now_media_time()]; }
         else nvmtl_ws_part_foreign_release(part);
 
         BOOL failed = NO, markSched = NO;
@@ -2330,12 +2336,14 @@ static void nvmtl_submit_ahead_queue_chain(NSArray<NVMTLCommandBuffer *> *cbs) {
             batchInf[batchN] = f;
             batchN++;
             idx++;
+            if (part->mipFills) break;   // due before the next command buffer
         }
         nvmtl_cb_unlock();
 
         if (batchN > 0) {
             for (uint32_t k = 0; k < batchN; k++) {
                 for (NVMTLBuffer *buffer in batchPart[k]->copyInputs) nvmtl_buffer_sync_in(buffer);
+                nvmtl_mips_submitting(batchPart[k]);
                 atomic_store_explicit(&batchPart[k]->foreignInputsReady, 1, memory_order_release);
             }
             const CFTimeInterval tStart = nvmtl_now_media_time();
@@ -2345,6 +2353,7 @@ static void nvmtl_submit_ahead_queue_chain(NSArray<NVMTLCommandBuffer *> *cbs) {
                 : nvmtl_vk_submit_begin_batch(batchCmd, batchInf, batchN);
             const CFTimeInterval tEnd = !r ? nvmtl_now_media_time() : tStart;
             if (!r) {
+                nvmtl_mips_submitted(batchPart[batchN - 1]);
                 for (uint32_t k = 0; k < batchN; k++) [batchCb[k] nvmtlRecordKernelEnd:tEnd];
             }
             BOOL markSched[8] = { NO };
@@ -2526,7 +2535,9 @@ static void nvmtl_gsub_ahead_pass1(void) {
             const CFTimeInterval kSubmit = nvmtl_now_media_time();
             [self nvmtlRecordKernelStart:kSubmit];
             [self nvmtlRecordKernelEnd:kSubmit];
+            nvmtl_mips_submitting(part);
             result = nvmtl_vk_submit_wait(&part->commands);
+            if (!result) nvmtl_mips_submitted(part);
             nvmtl_ws_part_foreign_release(part);
         }
         if (result == 0 && _nextPart + 1 >= _parts.count) [self nvmtlMarkScheduled];

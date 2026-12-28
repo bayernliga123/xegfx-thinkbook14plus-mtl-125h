@@ -793,6 +793,7 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
                                   nvk_buffer *b, size_t off, uint32_t row_bytes, uint32_t layer);
 
 int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img);
+int nvmtl_vk_fill_mipmaps(nvk_cmdbuf *c, const nvk_image *img);
 int nvmtl_vk_cmd_image_gen_mipmaps_range(nvk_cmdbuf *c, nvk_image *img, uint32_t base, uint32_t count, uint32_t layer, uint32_t layers);
 
 int nvmtl_vk_surface_share_on(void);

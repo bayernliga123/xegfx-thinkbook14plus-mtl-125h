@@ -557,7 +557,8 @@ void nvmtl_rt_zero_pending(NVMTLCommandBuffer *cb);
 @interface NVMTLCommandQueue () { @public NSString *_label; NSMutableArray<NVMTLResidencySet *> *_sets; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; MTLCommandBufferErrorOption _errorOptions; BOOL _unretained; } @end
-@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
+@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end   // _mipsWritten: a submitted command writes a level below level 0
+void nvmtl_mips_owe(NVMTLTexture *t);
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end
 NVMTLSamplerState *nvmtl_sampler_with_clamp(id<MTLSamplerState> s, float lo, float hi);
@@ -582,7 +583,8 @@ NVMTLSamplerState *nvmtl_sampler_with_clamp(id<MTLSamplerState> s, float lo, flo
 @end
 // _icbUses: [icb, stamp, location, length] of every indirect command buffer that was replayed while encoding.
 // _icbRuns: some part waits for its commands (NVMTLIcbRun)
-@interface NVMTLCommandBuffer () { @public NSMutableArray *_icbUses; BOOL _icbRuns; unsigned _icbBarriers; }
+// _mipFills: textures whose levels below level 0 the driver makes after this part, _mipWrites: textures with such a level written in it
+@interface NVMTLCommandBuffer () { @public NSMutableArray *_icbUses; BOOL _icbRuns; unsigned _icbBarriers; NSMutableSet<NVMTLTexture *> *_mipFills, *_mipWrites; }
 - (void)nvmtlIcbCommit;
 - (NSError *)nvmtlIcbDue;
 @end
@@ -603,7 +605,7 @@ NSUInteger nvmtl_air_static_tg(NVMTLFunction *fn);
 @interface NVMTLTexture () { @public uint32_t _purge; } @end
 @interface NVMTLHeap () { @public uint32_t _purge; } @end
 #include <os/lock.h>
-@interface NVMTLHeap () { @public NSUInteger *_fr; uint32_t _nfr, _cfr; os_unfair_lock _fl; BOOL _backed; } @end
+@interface NVMTLHeap () { @public NSUInteger *_fr; uint32_t _nfr, _cfr; os_unfair_lock _fl; BOOL _backed; NSMutableIndexSet *_placed; } @end   // _placed: what resources of a placement heap ever had, see nvmtlPlace
 @interface NVMTLBuffer () { @public BOOL _subPlaced; } @end
 typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_park_t;
 @interface NVMTLTexture () { @public BOOL _subPlaced, _parkable; uint32_t _pkey[12]; NSUInteger _pkLen; } @end
