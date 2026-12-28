@@ -110,6 +110,17 @@ static inline uint32_t xf_gpu_util_sample(struct xf_gpu_util_state *st,
     return xf_gpu_util_step(st, delta_acc_ns, delta_xf_ns, delta_wall_ns);
 }
 
+/* Time to the next utilization sample. The sample also ends the GT floor after a burst, so it slows down only after
+ * 5 s without GPU work: work that comes back every second or two still finds the 250 ms rate. */
+static inline uint32_t xf_gpu_util_next_ms(uint32_t *idleSamples, int pct)
+{
+    if (pct > 0)
+        *idleSamples = 0u;
+    else if (*idleSamples < 20u)
+        ++*idleSamples;
+    return (*idleSamples >= 20u) ? 1000u : 250u;
+}
+
 struct XfUmaVramStats {
     uint64_t in_use_bytes;
     uint64_t alloc_bytes;

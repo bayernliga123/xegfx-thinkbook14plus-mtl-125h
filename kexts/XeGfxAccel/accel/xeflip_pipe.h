@@ -140,6 +140,10 @@ static inline uint64_t xfSurfHardWedgeNs(uint32_t frameUs)
     return (b > a) ? b : a;
 }
 
+/* A mark this old has lost its READY (the owner failed to send it); a GPU that is only stalled sends it late.
+ * Safety limit, longer than any stall that ends in a finished frame: until then the mark keeps its surface busy. */
+#define XF_SURF_LOST_NS 1000000000ull
+
 /* Adaptive-Hz HDMI surface_gpu wait budget: clamp((T_vbl_us * 9) / 4000, 12, 60) ms. */
 static inline uint32_t xfHdmiWaitMs(uint32_t frameUs)
 {
@@ -165,7 +169,7 @@ static inline uint32_t xfAsyncWaitStepUs(uint32_t frameUs)
  * may complete its IOAccelDisplayPipeTransaction2 synchronously (earlyDone = 1).
  *
  * Conditions:
- *   - pipeMode != 0 (debug.nvaccel_xeflip_pipe == 1)
+ *   - pipeMode != 0 (debug.nvaccel_xeflip_pipe == 1, or 2 while no third surface exists: xfAheadWantsEarly)
  *   - surfGpuOn != 0 (Selector 1 nvXeWsMark active to enforce frontbuffer barrier)
  *   - hasTxn != 0 && txnId != 0 (real IOAccelDisplayPipeTransaction2)
  *   - bootAddr != 0 (valid hardware boot baseline)
@@ -259,6 +263,109 @@ static inline int xfPipeCanEarlyPromote(int pipeMode, int surfGpuOn, int prevOk,
     if (nextTxnId == 0u || nextSlot < 0 || nextSlot == prevSlot)
         return 0;
     return 1;
+}
+
+/*
+ * debug.nvaccel_xeflip_pipe == 2: a transaction completes when its frame is on the panel, not before.
+ *
+ * CoreDisplay frees the surface on the panel when the transaction after it completes, and may hold three surfaces.
+ * With honest completion WindowServer finds the panel's surface and the pending one busy, draws the next frame into a
+ * third one and never waits for the panel; IOAccelDisplayPipe holds that transaction and performs it when the one
+ * before it completes. An early completion hands WindowServer the surface still being scanned out instead.
+ *
+ * Only a pool limited to two surfaces (accelerator-backed mode, a two-drawable direct scanout) needs early completion:
+ * WindowServer then cannot start a frame before the flip. This record decides per frame from the surfaces themselves:
+ *   - a surface that comes back after two others proves a rotation of three: these three complete honestly as long as
+ *     each of them is still presented now and then;
+ *   - a frame that was on its way for a whole refresh (WindowServer had a timer tick to start the next one) and was
+ *     followed by the surface that had just left the panel: no third surface. After XF_AHEAD_MISSES of these
+ *     the rules of mode 1 apply for `span` presents, then one honest frame probes again.
+ */
+#define XF_AHEAD_RING     8u    /* surfaces remembered for debug.nvaccel_xeflip_surfaces; the decision needs three */
+#define XF_AHEAD_RECENT   6u    /* two rotations of three: a pool of three may use them in any order, but not leave one out for longer */
+#define XF_AHEAD_MISSES   4u    /* the first slow frames of an animation make their third surface only now */
+#define XF_AHEAD_IDLE     4u    /* refreshes without a present after which WindowServer was not drawing: no evidence */
+#define XF_AHEAD_SPAN_MIN 64u   /* a failed probe costs one refresh: at most 1 frame in 64 ... */
+#define XF_AHEAD_SPAN_MAX 1024u /* ... and, doubled each time, 1 in 1024; still a probe every few seconds */
+
+struct XfAhead {
+    uint32_t sid[XF_AHEAD_RING]; /* surfaces of the last presents, newest at (n - 1) % XF_AHEAD_RING */
+    uint32_t n;
+    uint32_t three[3];           /* the last three surfaces seen in rotation */
+    uint32_t misses;             /* frames that should have been drawn ahead and were not */
+    uint32_t early;              /* presents left under the rules of mode 1 */
+    uint32_t span;
+    uint32_t slow;               /* the last latched frame completed honestly and took a whole refresh or more */
+};
+
+static inline uint32_t xfAheadPrev(const struct XfAhead *a, uint32_t back)
+{
+    return a->n >= back ? a->sid[(a->n - back) % XF_AHEAD_RING] : 0u;
+}
+
+/* Was `sid` presented within the last two rotations? A pool that has shrunk to two no longer shows its third surface. */
+static inline int xfAheadRecent(const struct XfAhead *a, uint32_t sid)
+{
+    uint32_t back = 1u;
+    while (back <= XF_AHEAD_RECENT && xfAheadPrev(a, back) != sid) back++;
+    return back <= XF_AHEAD_RECENT ? 1 : 0;
+}
+
+/* A present arrives (`sinceLatchUs` after the last latch). Every mode records; only mode 2 uses the result. */
+static inline void xfAheadSubmit(struct XfAhead *a, uint32_t sid, uint64_t sinceLatchUs, uint32_t frameUs)
+{
+    const uint32_t p1 = xfAheadPrev(a, 1u), p2 = xfAheadPrev(a, 2u), p3 = xfAheadPrev(a, 3u);
+    if (sid == p3 && p1 != p2 && p1 != p3 && p2 != p3) {
+        a->three[0] = p1; a->three[1] = p2; a->three[2] = p3;
+    }
+    if (sid != 0u && (sid == a->three[0] || sid == a->three[1] || sid == a->three[2]) &&
+        (sid == a->three[0] || xfAheadRecent(a, a->three[0])) && (sid == a->three[1] || xfAheadRecent(a, a->three[1])) &&
+        (sid == a->three[2] || xfAheadRecent(a, a->three[2]))) {
+        a->misses = a->early = a->span = 0u;
+    } else if (a->early != 0u) {
+        if (--a->early == 0u)
+            a->misses = XF_AHEAD_MISSES - 1u;
+    } else if (a->slow != 0u && sid == p2 && sid != p1 &&
+               sinceLatchUs < (uint64_t)XF_AHEAD_IDLE * xfPipeClampFrameUs(frameUs, 11111u) && ++a->misses >= XF_AHEAD_MISSES) {
+        a->span = a->span == 0u ? XF_AHEAD_SPAN_MIN : (a->span < XF_AHEAD_SPAN_MAX ? a->span * 2u : XF_AHEAD_SPAN_MAX);
+        a->early = a->span;
+    }
+    a->slow = 0u;
+    a->sid[a->n % XF_AHEAD_RING] = sid;
+    if (++a->n == 0u) a->n = XF_AHEAD_RING; /* the ring stays full when the counter wraps */
+}
+
+/* A frame is on the panel, `onWayUs` after its present arrived. */
+static inline void xfAheadLatch(struct XfAhead *a, int early, uint64_t onWayUs, uint32_t frameUs)
+{
+    a->slow = (!early && onWayUs >= (uint64_t)xfPipeClampFrameUs(frameUs, 11111u)) ? 1u : 0u;
+}
+
+/* May this frame complete early at all? 0 = no; the rules of mode 1 (xfPipeCanEarlyStart...) still apply after a 1. */
+static inline int xfAheadWantsEarly(const struct XfAhead *a, int pipeMode)
+{
+    return pipeMode == 2 ? (a->early != 0u ? 1 : 0) : (pipeMode != 0 ? 1 : 0);
+}
+
+/* Number of different surfaces among the last XF_AHEAD_RING presents. */
+static inline int xfAheadSurfaces(const struct XfAhead *a)
+{
+    const uint32_t m = a->n < XF_AHEAD_RING ? a->n : XF_AHEAD_RING;
+    int d = 0;
+    uint32_t i, j;
+    for (i = 0u; i < m; i++) {
+        for (j = 0u; j < i && a->sid[j] != a->sid[i]; j++) {}
+        if (j == i) d++;
+    }
+    return d;
+}
+
+/* WindowServer was drawing (the present came less than a refresh after the last latch) and a refresh went by without a
+ * new frame. Half a refresh of tolerance: latches are whole refreshes apart. */
+static inline int xfMissedVblank(uint64_t sinceLatchUs, uint64_t latchToLatchUs, uint32_t frameUs)
+{
+    const uint64_t T = (uint64_t)xfPipeClampFrameUs(frameUs, 11111u);
+    return (sinceLatchUs < T && 2ull * latchToLatchUs > 3ull * T) ? 1 : 0;
 }
 
 /*

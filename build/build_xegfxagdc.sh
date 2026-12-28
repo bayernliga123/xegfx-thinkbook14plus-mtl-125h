@@ -3,7 +3,7 @@
 # service IOPresentment needs on the Intel GPU before WindowServer gives its framebuffer a display pipe), into
 # $OUTROOT/XeGfxAGDC (default ~/src/XeGfx-build/kexts). Same command line as build/build_agdc.sh.
 # <wtl> project: xegfx | author: watchthelight </wtl>
-set -uo pipefail
+set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd); D="$REPO/kexts/XeGfxAGDC"
 B="${OUTROOT:-$HOME/src/XeGfx-build/kexts}/XeGfxAGDC"; rm -rf "$B"; mkdir -p "$B/XeGfxAGDC.kext/Contents/MacOS"
 SDK="$(xcrun --show-sdk-path)"; KHDR="$SDK/System/Library/Frameworks/Kernel.framework/Headers"

@@ -159,7 +159,7 @@ static IOReturn nvdaK5Answer(IOService *fb, unsigned int cmd, unsigned long *in,
         unsigned long tBytes = 0; bool have = false;
 #ifdef NMX_XEGFX
         if (slot[i] && slot[i]->metaCast("XeGfxHDMIFramebuffer")) {
-            // Read XIFBOnline before and after NVRMTiming to avoid observing a torn hotplug transition (Codex F10).
+            // Read XIFBOnline before and after NVRMTiming to avoid observing a torn hotplug transition.
             bool on1 = false, on2 = false;
             for (int attempt = 0; attempt < 2; attempt++) {
                 OSObject *onObj1 = slot[i]->copyProperty("XIFBOnline");

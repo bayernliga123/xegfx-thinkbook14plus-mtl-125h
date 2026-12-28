@@ -125,7 +125,6 @@ static void nvaccelInstallSysctl(void);
 extern SInt64 gCntPipeInit;
 static void nvXeTraceStart(void);
 static void nvXeTraceStop(void);
-static void nvDrrsStop(void);
 static void nvXeRefreshAllFrameTimings(void);
 static void xfAsyncDrain(bool dropNext);
 static void nvXeFlipShutdown(class NVAccel *accel);   // <xeflip>
@@ -172,7 +171,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.22", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.27", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -580,6 +579,7 @@ public:
     IOMemoryMap        *fTempMap    = nullptr;
     volatile UInt32    *fTempRegs   = nullptr;
     IOTimerEventSource *fTempTimer  = nullptr;
+    unsigned            fIdleSamples = 0;   // consecutive samples without GPU work
     int                 fTempC      = 0;
     UInt32              fTempFails  = 0;
     bool                fTempLogged = false;
@@ -1471,7 +1471,12 @@ public:
         NVAccel *me = (NVAccel *)owner;
         if (!me) return;
         me->sampleTemperature();
-        if (me->fTempTimer) me->fTempTimer->setTimeoutMS(kNvTempIntervalMs);
+#ifdef NMX_XEGFX
+        const unsigned nextMs = xf_gpu_util_next_ms(&me->fIdleSamples, gNvGpuUtilPct);
+#else
+        const unsigned nextMs = kNvTempIntervalMs;
+#endif
+        if (me->fTempTimer) me->fTempTimer->setTimeoutMS(nextMs);
     }
 
     void sampleTemperature() {
@@ -1726,7 +1731,6 @@ public:
 #ifdef NMX_XEGFX
         hdmiShutdown();
         nvXeFlipShutdown(this);   // <xeflip> boot framebuffer back on the panel, surfaces let go
-        nvDrrsStop();
         nvXeTraceStop();
         if (fAvdService) {
             fAvdService->terminate();
@@ -2199,7 +2203,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_us_max, CTLFLAG_RW | CTLFLAG_LOCKE
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vbl_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopVblWaitUs, 0, "last wait for the Intel pipe's vblank, us");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vbl_pipe, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopVblPipe, 0, "Intel pipe whose scanline the copy follows (-1 none found)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_vbl_hit, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gCntIopVblHit, "Intel panel frames copied from the start of a vblank");
-SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_vbl_miss, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gCntIopVblMiss, "Intel panel frames copied without a vblank (no pipe, or none within 25 ms)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_vbl_miss, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gCntIopVblMiss, "Intel panel frames copied without a vblank (no pipe, or none within two refreshes and a quarter)");
 // I-119: clflush drops the source's cache lines before the copy, in case the GPU wrote around the CPU cache; cap reads
 // a 384x384 crop of the panel framebuffer back after the next copy, so the panel can be checked without looking at it.
 static int gIopClflush, gIopCapX, gIopCapY, gIopCapArm, gIopCapSeq;
@@ -2277,7 +2281,7 @@ static int nvaccel_mmio_win_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_mmio_win, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvaccel_mmio_win_sysctl, "S", "64 registers from mmio_addr (root only)");
 
-// <drrs_diag> Live readout of Transcoder A timing and M/N registers
+// <drrs_diag> Live readout of Transcoder A timing and M/N registers. Read-only: the display kext owns them.
 static int nvaccel_drrs_info_sysctl SYSCTL_HANDLER_ARGS
 {
     IOMemoryMap *mmio = __atomic_load_n(&gXeMmio, __ATOMIC_ACQUIRE);
@@ -2285,16 +2289,16 @@ static int nvaccel_drrs_info_sysctl SYSCTL_HANDLER_ARGS
     volatile uint32_t *r = (volatile uint32_t *)mmio->getVirtualAddress();
     if (r[0x70008 / 4] == 0xffffffffu) return ENODEV;
     char buf[512];
-    /* Sync start and end to FRMCOUNT_A rising edge (bounded <=20 ms each) to eliminate
+    /* Sync start and end to FRMCOUNT_A rising edge (bounded, 50 ms each: 24 Hz) to eliminate
      * +/-1 frame quantization error (which previously printed 89.54 Hz on a 90.0009 Hz pipe). */
     uint32_t fc0 = r[0x70040 / 4], fc1 = fc0;
-    for (int i = 0; i < 100 && (fc1 = r[0x70040 / 4]) == fc0 && fc1 != 0xffffffffu; i++) IODelay(200);
+    for (int i = 0; i < 250 && (fc1 = r[0x70040 / 4]) == fc0 && fc1 != 0xffffffffu; i++) IODelay(200);
     if (fc1 == 0xffffffffu) return ENODEV;
     uint64_t t0 = mach_absolute_time();
     IOSleep(200);
     uint32_t fcMid = r[0x70040 / 4], fc2 = fcMid;
     if (fcMid == 0xffffffffu) return ENODEV;
-    for (int i = 0; i < 100 && (fc2 = r[0x70040 / 4]) == fcMid && fc2 != 0xffffffffu; i++) IODelay(100);
+    for (int i = 0; i < 500 && (fc2 = r[0x70040 / 4]) == fcMid && fc2 != 0xffffffffu; i++) IODelay(100);
     if (fc2 == 0xffffffffu) return ENODEV;
     uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     uint32_t frames = fc2 - fc1;
@@ -2317,126 +2321,6 @@ static int nvaccel_drrs_info_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_drrs_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             0, 0, nvaccel_drrs_info_sysctl, "A", "Transcoder A DRRS and timing registers (root only)");
-static uint32_t gOrigDm1 = 0, gOrigDn1 = 0, gOrigLm1 = 0, gOrigLn1 = 0;
-static bool gOrigSaved = false;
-static bool gDrrsApplied = false;
-static thread_call_t gRevertCall = nullptr;
-static volatile SInt32 gDrrsStop = 0;
-static volatile SInt32 gDrrsInRun = 0;
-
-static void drrsRevertTimer(thread_call_param_t, thread_call_param_t) {
-    if (__atomic_load_n(&gDrrsStop, __ATOMIC_ACQUIRE)) return;
-    __atomic_add_fetch(&gDrrsInRun, 1, __ATOMIC_ACQ_REL);
-    IOMemoryMap *mmio = __atomic_load_n(&gXeMmio, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&gDrrsStop, __ATOMIC_ACQUIRE) && mmio && gOrigSaved) {
-        volatile uint32_t *r = (volatile uint32_t *)mmio->getVirtualAddress();
-        if (r[0x70008 / 4] != 0xffffffffu) {
-            r[0x60030 / 4] = gOrigDm1;
-            r[0x60034 / 4] = gOrigDn1;
-            r[0x60040 / 4] = gOrigLm1;
-            r[0x60044 / 4] = gOrigLn1;
-        }
-        __atomic_store_n(&gDrrsApplied, false, __ATOMIC_RELEASE);
-        nvXeRefreshAllFrameTimings();
-        ALOG("drrs: auto-revert timer fired -- restored original 60Hz M/N registers");
-    }
-    __atomic_sub_fetch(&gDrrsInRun, 1, __ATOMIC_ACQ_REL);
-}
-
-static void nvDrrsStop(void) {
-    __atomic_store_n(&gDrrsStop, 1, __ATOMIC_RELEASE);
-    thread_call_t call = gRevertCall;
-    gRevertCall = nullptr;
-    if (call) {
-        thread_call_cancel(call);
-        int spins = 0;
-        while (__atomic_load_n(&gDrrsInRun, __ATOMIC_ACQUIRE) != 0 && spins++ < 200) IOSleep(5);
-        if (__atomic_load_n(&gDrrsInRun, __ATOMIC_ACQUIRE) == 0) {
-            int fspins = 0;
-            while (!thread_call_free(call) && fspins++ < 200) {
-                thread_call_cancel(call);
-                IOSleep(5);
-            }
-        }
-    }
-}
-
-static int nvaccel_drrs_set_sysctl SYSCTL_HANDLER_ARGS
-{
-    if ((uint32_t)kauth_getuid() != 0u) return EPERM;
-    if (__atomic_load_n(&gDrrsStop, __ATOMIC_ACQUIRE)) return ENXIO;
-    IOMemoryMap *mmio = __atomic_load_n(&gXeMmio, __ATOMIC_ACQUIRE);
-    if (!mmio || mmio->getLength() < 0x80000) return ENOENT;
-    volatile uint32_t *r = (volatile uint32_t *)mmio->getVirtualAddress();
-    if (r[0x70008 / 4] == 0xffffffffu) return ENODEV;
-    int cmd = 0;
-    int err = sysctl_handle_int(oidp, &cmd, 0, req);
-    if (err || !req->newptr) return err;
-
-    if (!gOrigSaved) {
-        gOrigDm1 = r[0x60030 / 4];
-        gOrigDn1 = r[0x60034 / 4];
-        gOrigLm1 = r[0x60040 / 4];
-        gOrigLn1 = r[0x60044 / 4];
-        gOrigSaved = true;
-    }
-
-    if (cmd == 0) {
-        if (gRevertCall) thread_call_cancel(gRevertCall);
-        r[0x60030 / 4] = gOrigDm1;
-        r[0x60034 / 4] = gOrigDn1;
-        r[0x60040 / 4] = gOrigLm1;
-        r[0x60044 / 4] = gOrigLn1;
-        __atomic_store_n(&gDrrsApplied, false, __ATOMIC_RELEASE);
-        nvXeRefreshAllFrameTimings();
-        ALOG("drrs: manually restored 60Hz registers (0x%08x 0x%08x 0x%08x 0x%08x)",
-             gOrigDm1, gOrigDn1, gOrigLm1, gOrigLn1);
-        return 0;
-    }
-
-    if (cmd == 1) {
-        /* Guard against repeated 1.5x multiplication: compute strictly once from saved gOrig* and bound <= N and <= 24-bit max. */
-        if (gDrrsApplied) return EALREADY;
-        const uint32_t tu = gOrigDm1 & 0xfe000000u;
-        const uint32_t orig_dm = gOrigDm1 & 0x00ffffffu;
-        const uint32_t orig_dn = gOrigDn1 & 0x00ffffffu;
-        const uint32_t orig_lm = gOrigLm1 & 0x00ffffffu;
-        const uint32_t orig_ln = gOrigLn1 & 0x00ffffffu;
-        const uint64_t new_dm = ((uint64_t)orig_dm * 3ull) / 2ull;
-        const uint64_t new_lm = ((uint64_t)orig_lm * 3ull) / 2ull;
-        if (!orig_dm || !orig_lm || new_dm > 0x00ffffffull || new_lm > 0x00ffffffull ||
-            (orig_dn && new_dm > orig_dn) || (orig_ln && new_lm > orig_ln)) {
-            return ERANGE;
-        }
-
-        ALOG("drrs: testing 90Hz (1.5x M): DATA_M 0x%08x -> 0x%08x, LINK_M 0x%08x -> 0x%08x",
-             r[0x60030 / 4], tu | (uint32_t)new_dm, r[0x60040 / 4], (uint32_t)new_lm);
-
-        r[0x60030 / 4] = tu | (uint32_t)new_dm;
-        r[0x60040 / 4] = (uint32_t)new_lm;
-        __atomic_store_n(&gDrrsApplied, true, __ATOMIC_RELEASE);
-        nvXeRefreshAllFrameTimings();
-
-        if (!gRevertCall) gRevertCall = thread_call_allocate(drrsRevertTimer, nullptr);
-        if (gRevertCall) {
-            uint64_t dl; clock_interval_to_deadline(5, kSecondScale, &dl);
-            thread_call_enter_delayed(gRevertCall, dl);
-            ALOG("drrs: 5-second auto-revert timer armed for safety!");
-        }
-        return 0;
-    }
-
-    if (cmd == 2) {
-        if (!gDrrsApplied) return EINVAL;
-        if (gRevertCall) thread_call_cancel(gRevertCall);
-        ALOG("drrs: 90Hz confirmed by root! Auto-revert timer cancelled.");
-        return 0;
-    }
-
-    return EINVAL;
-}
-SYSCTL_PROC(_debug, OID_AUTO, nvaccel_drrs_set, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-            0, 0, nvaccel_drrs_set_sysctl, "I", "root-only: 0 = restore 60Hz, 1 = test 90Hz (single 1.5x cap + 5s auto-revert), 2 = confirm 90Hz");
 // <backlight> The panel's brightness (2026-11-17): the firmware leaves the eDP backlight on the south display PWM,
 // controller 0 (BXT_BLC_PWM_CTL 0xc8250 enabled, FREQ 0xc8254, DUTY 0xc8258), at 100%, and nothing in macOS drives it.
 // This is the only register the accelerator writes outside the GPU's own path: DUTY of controller 0, as per mille of
@@ -2542,10 +2426,11 @@ static void nvXeVblSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max); sysctl_register_oid(&sysctl__debug_nvaccel_iop_vbl_wait_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_vbl_pipe);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_vbl_hit);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_vbl_miss);
-    sysctl_register_oid(&sysctl__debug_nvaccel_mmio_addr);     sysctl_register_oid(&sysctl__debug_nvaccel_mmio_win); sysctl_register_oid(&sysctl__debug_nvaccel_drrs_info); sysctl_register_oid(&sysctl__debug_nvaccel_drrs_set); sysctl_register_oid(&sysctl__debug_nvaccel_backlight); sysctl_register_oid(&sysctl__debug_nvaccel_fb_pat); sysctl_register_oid(&sysctl__debug_nvaccel_dpcd_addr); sysctl_register_oid(&sysctl__debug_nvaccel_dpcd);
+    sysctl_register_oid(&sysctl__debug_nvaccel_mmio_addr);     sysctl_register_oid(&sysctl__debug_nvaccel_mmio_win); sysctl_register_oid(&sysctl__debug_nvaccel_drrs_info); sysctl_register_oid(&sysctl__debug_nvaccel_backlight); sysctl_register_oid(&sysctl__debug_nvaccel_fb_pat); sysctl_register_oid(&sysctl__debug_nvaccel_dpcd_addr); sysctl_register_oid(&sysctl__debug_nvaccel_dpcd);
 }
 static uint64_t nvXeUs(uint64_t t0) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); return ns / 1000; }
-// Waits (at most 25 ms) until the transcoder showing an h-line mode is in vblank. Read-only: TRANSCONF, TRANS_VTOTAL
+static inline uint32_t nvXeHeadFrameUs(unsigned head);
+// Waits (at most two refreshes and a quarter) until the transcoder showing an h-line mode is in vblank. Read-only: TRANSCONF, TRANS_VTOTAL
 // and PIPEDSL of pipes A-D on display version 12 and later; XeGfx leaves the display to the firmware's mode.
 static bool nvXeWaitVblank(IOPCIDevice *pci, unsigned h)
 {
@@ -2563,12 +2448,12 @@ static bool nvXeWaitVblank(IOPCIDevice *pci, unsigned h)
         if (p < 0) return false;
     }
     volatile uint32_t *dsl = &r[(0x70000 + p * 0x1000) / 4];
-    const uint64_t t0 = mach_absolute_time();
+    const uint64_t t0 = mach_absolute_time(), limitUs = nvXeHeadFrameUs(4u) * 9ull / 4ull;   // a dead pipe never gets there; IOSleep may miss one vblank
     for (;;) {
         const unsigned line = *dsl & 0xfffff;
         if (line >= h) break;
         const uint64_t us = nvXeUs(t0);
-        if (us > 25000) { gIopVblWaitUs = (int)us; return false; }
+        if (us > limitUs) { gIopVblWaitUs = (int)us; return false; }
         // the vblank is a few dozen lines: sleep only while it is far away
         if (h - line > h / 3) IOSleep(1); else IODelay(5);
     }
@@ -2586,6 +2471,16 @@ static int nvSurfGpuIsOn(void);
 #define XEFLIP_BUSY(pipe, txnId) false
 #endif
 static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, unsigned head, IOSurface *s, OSObject *ro, IOAccelDisplayPipeTransaction2 *txn);
+// Every panel transaction that nvXeFlip does not queue is complete when performTransaction returns: a copied or dropped
+// frame, an error, or no picture at all. The frame before it may have completed early and still be on its way to the
+// panel; its surface becomes free with this completion, so wait for the worker first. The presenting thread waits for the
+// same worker in nvXeFlip and nvXeFlipHome; no lock is held here, and with an idle worker this is one read.
+static void nvPanelSettle(unsigned head)
+{
+#ifdef NMX_XEGFX
+    if (head == 4 && xfAsyncAnyBusy()) xfAsyncDrain(false);
+#endif
+}
 #ifdef NMX_XEGFX
 static bool hdmiFbOnline(IOService *fb)
 {
@@ -2627,7 +2522,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
-    if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+    if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); nvPanelSettle(head); return kIOReturnSuccess; }
 #ifdef NMX_XEGFX
     // Defense-in-depth against unpaired displayModeWillChange across display-only wake (#289):
     // if gDisplayModeChanging stayed stuck > 3 s while Pipe A is live and WindowServer is actively presenting,
@@ -2660,7 +2555,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             if (!hdmiSubmit(this, s, a, fb)) OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
         }
-        // Resource-only HDMI path: reserve hdmiPipe/hdmiInRun under hdmiLock so drain/shutdown tracks it (Codex F6).
+        // Resource-only HDMI path: reserve hdmiPipe/hdmiInRun under hdmiLock so drain/shutdown tracks it.
         if (!hdmiSyncEnter(this)) return kIOReturnBusy;
         const IOReturn rr = nvPresentFrame(this, a, fb, head, s, ro, txn);
         hdmiSyncLeave();
@@ -2683,9 +2578,11 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         return kIOReturnSuccess;
     }
     IOSurface *scaledComp = nullptr;
-    if (s && head == 4) {
+    if (s && (head == 4 || head == 3)) {
         scaledComp = nvXeScaleLookup(origSid);
-        if (scaledComp) s = scaledComp;
+        // HDMI only takes a same-size stand-in for a capture-protected surface, never the panel's scaled picture.
+        if (scaledComp && (head == 4 || (scaledComp->getWidth() == s->getWidth() && scaledComp->getHeight() == s->getHeight())))
+            s = scaledComp;
     }
     struct XeScaleGuard {
         IOSurface *p;
@@ -2709,6 +2606,11 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
              res ? *(const volatile unsigned int *)(kr + 0xb8) : 0u, res ? *(const volatile unsigned int *)(kr + 0xc0) : 0u,
              vm ? (unsigned long long)vm->fBytes : 0ull, (vm && vm->fKva) ? 1 : 0, vm ? (int)vm->fScanout : -1);
     }
+    if (s && ((txn && XEFLIP_TRY(a, fb, head, s, pipe, txn, origSid)) || nvAccelIopFlip(fb, head, s, pipe))) {
+        OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
+        return kIOReturnSuccess;
+    }
+    nvPanelSettle(head);
     if (!s && vm && vm->fKva) {
         const unsigned char *rr = (const unsigned char *)res;
         w     = *(const volatile unsigned short *)(rr + 0xb0);
@@ -2717,9 +2619,6 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         if ((unsigned long long)pitch < 4ull * w) NVIOP_FAIL(kIOReturnBadArgument, "resource %ux%u: +0xb8 reads %u, which is not a row pitch (need >= %u) — not a surface buffer", w, h, pitch, 4u * w);
         if ((unsigned long long)h * pitch > vm->fBytes) NVIOP_FAIL(kIOReturnOverrun, "resource %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes);
         src = (const volatile unsigned int *)vm->fKva; fromRes = true;
-    } else if (s && ((txn && XEFLIP_TRY(a, fb, head, s, pipe, txn, origSid)) || nvAccelIopFlip(fb, head, s, pipe))) {
-        OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
-        return kIOReturnSuccess;
     } else if (s) {
         // A copied frame must come from the surface's newest pixels. Copying while they were still only in VRAM put a
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
@@ -2757,7 +2656,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
 #ifdef NMX_XEGFX
     const bool hdmiHead = (head == 3 && fb->metaCast("XeGfxHDMIFramebuffer") != nullptr);
     if (hdmiHead) {
-        // Pre-resolve flip symbol before backbuffer acquisition so commit/abort cannot fail on OOM (Codex F7).
+        // Pre-resolve flip symbol before backbuffer acquisition so commit/abort cannot fail on OOM.
         if (!a->ensureHdmiFlipSym()) {
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
@@ -2771,7 +2670,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         OSAddAtomic64(1, &gHdmiDropped);
         return kIOReturnSuccess;
     }
-    // Require allocationCookie != 0 to confirm double-buffer provider ABI before arming commit/abort (Codex F4).
+    // Require allocationCookie != 0 to confirm double-buffer provider ABI before arming commit/abort.
     const bool hdmiDoubleBuf = (hdmiHead && ret == kIOReturnSuccess && q.allocationCookie != 0ull);
     struct HdmiFlipGuard {
         NVAccel *a;
@@ -2866,6 +2765,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         }
     } else if (head == 4 && gIopVblSync) {
         nvXeIopCapture(d, dpr, w, h, 2);
+        (void)nvXeRefreshHeadFrameUs(fb, 4u, false);   // the wait's limit: a refused frame never reaches nvXeFlip's read of the rate
         OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, h) ? &gCntIopVblHit : &gCntIopVblMiss);
         nvXeIopCapture(d, dpr, w, h, 3);   // anything written into the panel during the vblank (a kernel cursor) shows here
         const uint64_t t0 = mach_absolute_time();
@@ -3127,7 +3027,7 @@ static void nvSurfToNote(unsigned int id)   // surface lock held
         if (gSurfTo[j].id) w += snprintf(gSurfToStr + w, sizeof gSurfToStr - (size_t)w, "%s%#x x%u", w ? ", " : "", gSurfTo[j].id, gSurfTo[j].n);
 }
 static const unsigned kSurfGpuWaitMs = 500;   // legacy fallback on non-XeGfx; XeGfx uses two-tier adaptive presentation timeout + 200 ms hard wedge purge
-struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int firstSeq; uint64_t ownerToken; uint64_t markNs; uint32_t pendingDepth; };
+struct NVSurfPending { unsigned int id; unsigned int seq; unsigned int firstSeq; uint64_t ownerToken; uint64_t markNs; };   // markNs: the newest PENDING
 static NVSurfPending gSurfPend[32];
 static unsigned int gSurfPendSeq;
 static volatile uint32_t gSurfPendActive;
@@ -3197,7 +3097,6 @@ static void nvSurfPurgeOwner(uint64_t ownerToken)
             gSurfPend[i].firstSeq = 0u;
             gSurfPend[i].ownerToken = 0;
             gSurfPend[i].markNs = 0;
-            gSurfPend[i].pendingDepth = 0;
             if (gSurfPendActive > 0u)
                 __atomic_store_n(&gSurfPendActive, gSurfPendActive - 1u, __ATOMIC_RELEASE);
             IOLockWakeup(l, (event_t)&gSurfPend[i], false);
@@ -3209,27 +3108,24 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return !pending;
-    if (pending && (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0
-#ifdef NMX_XEGFX
-        || __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u
-#endif
-        )) return false;
     uint64_t nowNs = 0ull;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     IOLockLock(l);
-    if (pending && (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0
-#ifdef NMX_XEGFX
-        || __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u
-#endif
-        )) {
-        IOLockUnlock(l);
-        return false;
-    }
     unsigned slot = 32;
     for (unsigned i = 0; i < 32; i++) {
         if (gSurfPend[i].id == id) { slot = i; break; }
         if (slot == 32 && !gSurfPend[i].id) slot = i;
     }
+#ifdef NMX_XEGFX
+    for (unsigned i = 0; i < 32 && pending && slot == 32; i++)   // table full: a lost mark gives its place away
+        if (nowNs >= gSurfPend[i].markNs + XF_SURF_LOST_NS) {
+            nvSurfPurgedRecordLocked(gSurfPend[i].id, gSurfPend[i].firstSeq, gSurfPend[i].seq);
+            __atomic_store_n(&gSurfPend[i].id, 0u, __ATOMIC_RELEASE);
+            gSurfPend[i].markNs = 0;
+            __atomic_store_n(&gSurfPendActive, gSurfPendActive - 1u, __ATOMIC_RELEASE);
+            slot = i;
+        }
+#endif
     bool late = false;
     if (pending) {
         if (slot == 32) {
@@ -3239,26 +3135,18 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
         const bool wasEmpty = (gSurfPend[slot].id == 0);
         if (wasEmpty) {
             __atomic_store_n(&gSurfPendActive, gSurfPendActive + 1u, __ATOMIC_RELEASE);
-            gSurfPend[slot].markNs = nowNs;
-            gSurfPend[slot].pendingDepth = 1u;
             gSurfPend[slot].ownerToken = ownerToken;
         } else {
-            /* P1-2/P1-3: reject conflicting owner or depth cap (>=64) BEFORE mutating seq/markNs/owner. */
+            /* P1-2: reject conflicting owner BEFORE mutating seq/markNs/owner. */
             if (gSurfPend[slot].ownerToken != 0ull && ownerToken != 0ull &&
                 gSurfPend[slot].ownerToken != ownerToken) {
                 IOLockUnlock(l);
                 return false;
             }
-            if (gSurfPend[slot].pendingDepth >= 64u) {
-                IOLockUnlock(l);
-                return false;
-            }
-            gSurfPend[slot].pendingDepth++;
-            if (gSurfPend[slot].markNs == 0ull)
-                gSurfPend[slot].markNs = nowNs;
             if (gSurfPend[slot].ownerToken == 0ull)
                 gSurfPend[slot].ownerToken = ownerToken;
         }
+        gSurfPend[slot].markNs = nowNs;
 #ifdef NMX_XEGFX
         (void)xfSurfWriteGenBump(&gSurfWriteGen, (uint32_t)id);
 #endif
@@ -3271,21 +3159,18 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
         if (!wasEmpty)
             IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
     } else if (slot < 32 && gSurfPend[slot].id == id) {
-        /* Generation/owner safety: a delayed READY from a different owner or for an earlier
-         * pipelined frame (pendingDepth > 1) never clears a newer seq. */
+        /* The driver counts the command buffers that write a surface and sends one READY, when the last of them has
+         * finished (nvmtl_ws_release), however many PENDINGs it sent before: a READY closes them all. Counted one
+         * against one, two PENDINGs with one READY, or one lost READY, kept the surface busy for ever.
+         * A READY of another owner closes nothing. */
         if (ownerToken != 0ull && gSurfPend[slot].ownerToken != 0ull &&
             gSurfPend[slot].ownerToken != ownerToken) {
             late = true;
-        } else if (gSurfPend[slot].pendingDepth > 1u) {
-            gSurfPend[slot].pendingDepth--;
-            gSurfPend[slot].markNs = nowNs;
-            IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
         } else {
             __atomic_store_n(&gSurfPend[slot].id, 0u, __ATOMIC_RELEASE);
             gSurfPend[slot].firstSeq = 0u;
             gSurfPend[slot].ownerToken = 0;
             gSurfPend[slot].markNs = 0;
-            gSurfPend[slot].pendingDepth = 0;
             if (gSurfPendActive > 0u)
                 __atomic_store_n(&gSurfPendActive, gSurfPendActive - 1u, __ATOMIC_RELEASE);
             IOLockWakeup(l, (event_t)&gSurfPend[slot], false);
@@ -3353,22 +3238,12 @@ static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
         if (!__atomic_load_n(&gSurfGpuOn, __ATOMIC_ACQUIRE)) break;
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
-        // Check mode-change / sleep flag & epoch BEFORE treating a cleared/missing entry as ready (Codex F3).
+        // Check mode-change / sleep flag & epoch BEFORE treating a cleared/missing entry as ready.
         if (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 ||
 #ifdef NMX_XEGFX
             __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
 #endif
             __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE) != startEpoch) {
-            if (i < 32 && haveStartSeq && gSurfPend[i].seq == startSeq) {
-                __atomic_store_n(&gSurfPend[i].id, 0u, __ATOMIC_RELEASE);
-                gSurfPend[i].firstSeq = 0u;
-                gSurfPend[i].ownerToken = 0;
-                gSurfPend[i].markNs = 0;
-                gSurfPend[i].pendingDepth = 0;
-                if (gSurfPendActive > 0u)
-                    __atomic_store_n(&gSurfPendActive, gSurfPendActive - 1u, __ATOMIC_RELEASE);
-                IOLockWakeup(l, (event_t)&gSurfPend[i], false);
-            }
             ready = false;
             modeAborted = true;
             break;
@@ -3441,23 +3316,32 @@ static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
         if (mach_absolute_time() >= deadline) {
 #ifdef NMX_XEGFX
             /* Two-tier adaptive presentation timeout for BOTH eDP and HDMI (P1-8):
-             * on soft timeout return false (kept/dropped) WITHOUT clearing gSurfPend[i],
-             * unless hard wedge age >= max(200 ms, 12*T_vbl_us) so orphaned slots never leak. */
+             * on soft timeout return false (kept/dropped) WITHOUT clearing gSurfPend[i]: its READY still comes
+             * (a stalled GPU) and must not count for the surface's next frame. Only a lost mark is cleared. */
             uint64_t nowNs = 0ull;
             absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
             const uint64_t hardWedgeNs = xfSurfHardWedgeNs(nvXeHeadFrameUs(hdmi ? 3u : 4u));
             if (gSurfPend[i].seq == startSeq &&
                 gSurfPend[i].markNs != 0ull && nowNs >= gSurfPend[i].markNs &&
-                (nowNs - gSurfPend[i].markNs) >= hardWedgeNs) {
+                (nowNs - gSurfPend[i].markNs) >= XF_SURF_LOST_NS) {
                 nvSurfPurgedRecordLocked(id, gSurfPend[i].firstSeq, gSurfPend[i].seq);
                 __atomic_store_n(&gSurfPend[i].id, 0u, __ATOMIC_RELEASE);
                 gSurfPend[i].firstSeq = 0u;
                 gSurfPend[i].ownerToken = 0;
                 gSurfPend[i].markNs = 0;
-                gSurfPend[i].pendingDepth = 0;
                 if (gSurfPendActive > 0u)
                     __atomic_store_n(&gSurfPendActive, gSurfPendActive - 1u, __ATOMIC_RELEASE);
                 IOLockWakeup(l, (event_t)&gSurfPend[i], false);
+            } else if (!(hdmi ? hdmiGiveWay() : (__atomic_load_n(&gXfAs.hasNext, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&gXfAs.stop, __ATOMIC_ACQUIRE) != 0))) {
+                // Every caller completes the swap when this returns false, and WindowServer never presents that frame
+                // again. Give it up only for a newer one; the last frame of an animation has none, so wait on for it,
+                // one refresh at a time, for a bounded time.
+                uint64_t waitedNs = 0ull;
+                absolutetime_to_nanoseconds(mach_absolute_time() - start, &waitedNs);
+                if (waitedNs < hardWedgeNs) {
+                    clock_interval_to_deadline(nvXeHeadFrameUs(hdmi ? 3u : 4u), kMicrosecondScale, &deadline);
+                    continue;
+                }
             }
             if (hdmi) {
                 OSAddAtomic64(1, &gHdmiDropped);
@@ -3476,7 +3360,6 @@ static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
                 gSurfPend[i].firstSeq = 0u;
                 gSurfPend[i].ownerToken = 0;
                 gSurfPend[i].markNs = 0;
-                gSurfPend[i].pendingDepth = 0;
                 if (gSurfPendActive > 0u)
                     __atomic_store_n(&gSurfPendActive, gSurfPendActive - 1u, __ATOMIC_RELEASE);
                 IOLockWakeup(l, (event_t)&gSurfPend[i], false);
@@ -3489,8 +3372,10 @@ static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
         IOLockSleepDeadline(l, (event_t)&gSurfPend[i], deadline, THREAD_UNINT);
     }
     IOLockUnlock(l);
+    unsigned waitedUs = 0;
     if (waited && !modeAborted && !superseded) {
         uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        waitedUs = (unsigned)(ns / 1000ull);
         nvSurfWaitMaxUpdate(ns / 1000ull);
         OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
     }
@@ -3498,7 +3383,8 @@ static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
         const SInt32 nlog = __atomic_add_fetch(&gSurfToLogged, 1, __ATOMIC_RELAXED);
         if (nlog <= 32) {
             ALOG("surface marks: no ready mark for surface %#x in %u us, kept previous frame (pending %lld, ready %lld, late %lld) [%d/32]",
-                 id, waitBudgetUs, (long long)gCntSurfPend, (long long)gCntSurfReady, (long long)gCntSurfReadyLate, (int)nlog);
+                 id, waitedUs, (long long)__atomic_load_n(&gCntSurfPend, __ATOMIC_RELAXED), (long long)__atomic_load_n(&gCntSurfReady, __ATOMIC_RELAXED),
+                 (long long)__atomic_load_n(&gCntSurfReadyLate, __ATOMIC_RELAXED), (int)nlog);
         }
     }
     return ready;
@@ -3513,17 +3399,10 @@ static void nvDisplayModeWillChangeHook(void)
     __atomic_add_fetch(&gDisplayModeEpoch, 1u, __ATOMIC_ACQ_REL);
     if (IOLock *l = gSurfPendLock) {
         IOLockLock(l);
-        // Clear pending marks across display mode / mirror transitions; bumped gDisplayModeEpoch
-        // guarantees any woken nvSurfWaitReady aborts (ready=false) instead of mistaking purge for ready.
-        for (unsigned i = 0; i < 32; i++) {
-            __atomic_store_n(&gSurfPend[i].id, 0u, __ATOMIC_RELEASE);
-            gSurfPend[i].firstSeq = 0u;
-            gSurfPend[i].ownerToken = 0;
-            gSurfPend[i].markNs = 0;
-            gSurfPend[i].pendingDepth = 0;
+        // The marks stay: the GPU goes on with these frames, and a READY without its mark would count for the
+        // surface's next frame. The bumped gDisplayModeEpoch makes every woken nvSurfWaitReady give up.
+        for (unsigned i = 0; i < 32; i++)
             IOLockWakeup(l, (event_t)&gSurfPend[i], false);
-        }
-        __atomic_store_n(&gSurfPendActive, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(l);
     }
 #ifdef NMX_XEGFX
@@ -3579,15 +3458,8 @@ static void nvXeAccelWillSleep(void *accel, const char *why)
     __atomic_add_fetch(&gDisplayModeEpoch, 1u, __ATOMIC_ACQ_REL);
     if (IOLock *l = gSurfPendLock) {
         IOLockLock(l);
-        for (unsigned i = 0; i < 32; i++) {
-            __atomic_store_n(&gSurfPend[i].id, 0u, __ATOMIC_RELEASE);
-            gSurfPend[i].firstSeq = 0u;
-            gSurfPend[i].ownerToken = 0;
-            gSurfPend[i].markNs = 0;
-            gSurfPend[i].pendingDepth = 0;
+        for (unsigned i = 0; i < 32; i++)   // the marks stay, see nvDisplayModeWillChangeHook
             IOLockWakeup(l, (event_t)&gSurfPend[i], false);
-        }
-        __atomic_store_n(&gSurfPendActive, 0u, __ATOMIC_RELEASE);
         IOLockUnlock(l);
     }
     nvXeForeignWakeWaiters();
@@ -3952,8 +3824,9 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p, uint64_t owner
 #ifdef NMX_XEGFX
     // Hardware frontbuffer scanout barrier: when pipelined 90 Hz flip early-completed frame N,
     // never allow WindowServer to submit GPU writes to the old frontbuffer before VBlank latches frame N.
+    // Any other surface on the panel (its frame's successor was dropped, a mode change) leaves the panel first.
     if (p->surfaceID && (p->plane & 1u) != 0)
-        xfScanoutHoldWait((uint32_t)p->surfaceID);
+        xfPanelSurfaceLeave((uint32_t)p->surfaceID);
 #endif
     if (p->surfaceID && !nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, ownerToken)) return 1;
     return 0;

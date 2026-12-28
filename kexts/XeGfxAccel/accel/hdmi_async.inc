@@ -29,6 +29,13 @@ static bool hdmiCopyCurrent(uint32_t epoch)
            __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE) == epoch;
 }
 
+// Asked by nvSurfWaitReady without hdmiLock: a newer frame waits, or the head is being drained or shut down.
+static bool hdmiGiveWay(void)
+{
+    return __atomic_load_n(&hdmiNext, __ATOMIC_ACQUIRE) != nullptr || __atomic_load_n(&hdmiDrainCount, __ATOMIC_ACQUIRE) > 0 ||
+           __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0;
+}
+
 static void hdmiRun(void *, void *)
 {
     __atomic_add_fetch(&hdmiInRun, 1, __ATOMIC_ACQ_REL);
@@ -42,7 +49,7 @@ static void hdmiRun(void *, void *)
                                HDMI_MODE_CHANGING());
         IOSurface *s = draining ? nullptr : hdmiNext;
         IOSurface *dropped = draining ? hdmiNext : nullptr;
-        hdmiNext = nullptr;
+        __atomic_store_n(&hdmiNext, (IOSurface *)nullptr, __ATOMIC_RELEASE);
         if (!s) {
             __atomic_store_n(&hdmiPipe, (NVDisplayPipe *)nullptr, __ATOMIC_RELEASE);
             hdmiFb = nullptr;
@@ -89,7 +96,8 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
         return true;
     }
     if (!hdmiCall) {
-        hdmiCall = thread_call_allocate_with_options(hdmiRun, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+        // Not PRIORITY_HIGH: that group runs one call at a time, and a 4K copy (4 ms) held up the panel's flips in it.
+        hdmiCall = thread_call_allocate_with_options(hdmiRun, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     }
     if (!hdmiCall) {
         IOLockUnlock(hdmiLock);
@@ -102,7 +110,7 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
     }
     ((OSObject *)s)->retain();
     IOSurface *old = hdmiNext;
-    hdmiNext = s;
+    __atomic_store_n(&hdmiNext, s, __ATOMIC_RELEASE);
     const bool start = (hdmiPipe == nullptr);
     if (start) {
         pipe->retain();
@@ -110,7 +118,7 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
         a->retain(); hdmiAccel = a;
         __atomic_store_n(&hdmiPipe, pipe, __ATOMIC_RELEASE);
         // Serialize initial thread_call_enter under hdmiLock so hdmiShutdown cannot detach/free
-        // hdmiCall between publishing hdmiPipe and scheduling the worker (Codex F1).
+        // hdmiCall between publishing hdmiPipe and scheduling the worker.
         thread_call_enter(hdmiCall);
     }
     IOLockUnlock(hdmiLock);
@@ -154,15 +162,15 @@ static void hdmiSyncLeave(void)
 static bool hdmiDrain(bool permanent)
 {
     if (permanent) __atomic_store_n(&hdmiStopped, 1, __ATOMIC_RELEASE);
-    IOLock *l = hdmiLock;
+    IOLock *l = __atomic_load_n(&hdmiLock, __ATOMIC_ACQUIRE);
     if (!l) return true;
     IOSurface *drop = nullptr;
     IOLockLock(l);
-    hdmiDrainCount++;
+    __atomic_add_fetch(&hdmiDrainCount, 1, __ATOMIC_ACQ_REL);
     if (permanent) __atomic_store_n(&hdmiStopped, 1, __ATOMIC_RELEASE);
     if (hdmiNext) {
         drop = hdmiNext;
-        hdmiNext = nullptr;
+        __atomic_store_n(&hdmiNext, (IOSurface *)nullptr, __ATOMIC_RELEASE);
     }
     uint64_t dl = 0;
     clock_interval_to_deadline(250, kMillisecondScale, &dl);
@@ -173,7 +181,7 @@ static bool hdmiDrain(bool permanent)
         IOLockSleepDeadline(l, (event_t)&hdmiPipe, step, THREAD_UNINT);
     }
     const bool quiesced = (__atomic_load_n(&hdmiPipe, __ATOMIC_ACQUIRE) == nullptr);
-    if (!permanent && hdmiDrainCount > 0) hdmiDrainCount--;
+    if (!permanent && hdmiDrainCount > 0) __atomic_sub_fetch(&hdmiDrainCount, 1, __ATOMIC_ACQ_REL);
     IOLockUnlock(l);
     if (drop) {
         OSAddAtomic64(1, &gHdmiDropped);
@@ -198,7 +206,7 @@ static void hdmiShutdown(void)
         if (hdmiPipe && __atomic_load_n(&hdmiInRun, __ATOMIC_ACQUIRE) == 0) {
             p = hdmiPipe; f = hdmiFb; a = hdmiAccel; s = hdmiNext;
             __atomic_store_n(&hdmiPipe, (NVDisplayPipe *)nullptr, __ATOMIC_RELEASE);
-            hdmiFb = nullptr; hdmiAccel = nullptr; hdmiNext = nullptr;
+            hdmiFb = nullptr; hdmiAccel = nullptr; __atomic_store_n(&hdmiNext, (IOSurface *)nullptr, __ATOMIC_RELEASE);
         }
     }
     IOLockUnlock(hdmiLock);
@@ -211,7 +219,7 @@ static void hdmiShutdown(void)
         while (__atomic_load_n(&hdmiInRun, __ATOMIC_ACQUIRE) != 0 && spins++ < 200) {
             IOSleep(5);
         }
-        // Only free call once hdmiInRun == 0; if still active, leave allocated rather than UAF (Codex F2).
+        // Only free call once hdmiInRun == 0; if still active, leave allocated rather than UAF.
         if (__atomic_load_n(&hdmiInRun, __ATOMIC_ACQUIRE) == 0) {
             int fspins = 0;
             while (!thread_call_free(call) && fspins++ < 200) {

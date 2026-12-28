@@ -60,6 +60,14 @@
 #define XF_AUTOGT_SCALE_Q8_MIN         128u         /* 0.50x floor */
 #define XF_AUTOGT_SCALE_Q8_MAX         384u         /* 1.50x ceiling */
 
+/* Battery: one lone frame or execbuf (caret, clock) is not load. The floor rises from the second one inside 100 ms.
+ * A time before the previous one means two CPUs submitted at once: a burst, not a lone one. */
+#define XF_AUTOGT_BATT_LONE_NS         100000000ull
+static inline int xf_autogt_lone(unsigned long long prevNs, unsigned long long nowNs, int onAC)
+{
+    return !onAC && (prevNs == 0ull || (nowNs > prevNs && nowNs - prevNs > XF_AUTOGT_BATT_LONE_NS));
+}
+
 struct xf_autogt {
     int tier;
     int lastReadyUs;
@@ -468,6 +476,7 @@ static inline int xf_autogt_on_flip_ex(struct xf_autogt *st,
                                        int battMaxMhz)
 {
     const unsigned long long idleNs = (unsigned long long)(idleMs < 50 ? 50 : idleMs) * 1000000ull;
+    const int lone = xf_autogt_lone(st->hasPrevFlip ? st->prevFlipNs : 0ull, nowNs, onAC);
     if (st->hasPrevFlip && nowNs > st->prevFlipNs && (nowNs - st->prevFlipNs) >= idleNs) {
         xf_autogt_reset_flip_state(st);
     }
@@ -477,7 +486,7 @@ static inline int xf_autogt_on_flip_ex(struct xf_autogt *st,
     if (dirtyArea < XF_AUTOGT_DIRTY_T1_PX)
         st->dirtySteppedDown = 0;
 
-    xf_autogt_update_tier(st, nowNs, dirtyArea, 1, onAC);
+    xf_autogt_update_tier(st, nowNs, dirtyArea, !lone, onAC);
 
     return xf_autogt_tier_mhz_ex(xf_autogt_effective_tier(st), onAC, scaleActive,
                                  highMhz, scaledMhz, idleMhz, battMaxMhz);

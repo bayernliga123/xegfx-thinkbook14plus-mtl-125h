@@ -4,7 +4,7 @@
 # The RM -D set and the NVIDIA headers it compiles against come from kext_flags.sh.
 # Environment: OGKM (open-gpu-kernel-modules 615.78.08), OUTROOT (default ~/src/XeGfx-build/kexts).
 # <wtl> project: xegfx | author: watchthelight </wtl>
-set -uo pipefail
+set -euo pipefail
 . "$(dirname "$0")/kext_flags.sh"
 SRC="$REPO/kexts/XeGfxAccel"; name=XeGfxAccel; out="$OUTROOT/$name/xeflip"
 

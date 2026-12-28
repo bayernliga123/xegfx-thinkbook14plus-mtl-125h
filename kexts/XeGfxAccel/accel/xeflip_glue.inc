@@ -24,7 +24,7 @@ static uint64_t nvAccelFlipWaitUs(IOService *fb);
 static uint64_t nvAccelFlipWaitUsEx(IOService *fb, bool *hasPropOut);
 static volatile xf_u8 *volatile gXfPollBar = nullptr;
 static volatile int gXfPollPipe = 0;
-static int gXeFlip = 0, gXeFlipSync = 0, gXeFlipPipe = 1, gXeFlipIdleMs = 10000, gXeFlipClwb = 2, gXeFlipHoldMaxUs = (int)XF_SCANOUT_HOLD_WAIT_MAX_US, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfWsUs = 0, gXfReadyUs = 0, gXfCacheUs = 0, gXfTxnOpts = 0, gXfPlaneOpts = 0, gXfLogs = 0;
+static int gXeFlip = 0, gXeFlipSync = 0, gXeFlipPipe = 2, gXeFlipIdleMs = 10000, gXeFlipClwb = 2, gXeFlipHoldMaxUs = (int)XF_SCANOUT_HOLD_WAIT_MAX_US, gXfLastWhy = 0, gXfMapUs = 0, gXfFlipUs = 0, gXfWsUs = 0, gXfReadyUs = 0, gXfCacheUs = 0, gXfTxnOpts = 0, gXfPlaneOpts = 0, gXfLogs = 0;
 static uint64_t gXfTxnDirtyBits = 0;
 static struct xf gXf;
 static xf_u64 gXfPte[XF_SLOTS][XF_SLOT_PAGES];
@@ -43,6 +43,7 @@ static volatile uint32_t gXeHeadFrameUs[kNvMaxFB] = {
     XF_FRAME_US_FALLBACK_HDMI, XF_FRAME_US_FALLBACK_HDMI, XF_FRAME_US_FALLBACK_HDMI,
     XF_FRAME_US_FALLBACK_HDMI, XF_FRAME_US_FALLBACK_EDP
 };
+static struct xf_rate gXfRate;   // head 4, measured by xfAsyncRun (its only writer)
 static int gXeActiveFrameUs = (int)XF_FRAME_US_FALLBACK_EDP;
 static volatile uint32_t gXeHdmiOnline = 0u;
 static volatile uint32_t gXePublishedFrameUs = 0u;
@@ -88,15 +89,13 @@ static void nvXeRecomputeActiveFrameUs(NVAccel *a)
 }
 static uint32_t nvXeRefreshHeadFrameUs(IOService *fb, unsigned head, bool publishNow)
 {
-    const uint32_t fallback = (head == 3u) ? XF_FRAME_US_FALLBACK_HDMI : XF_FRAME_US_FALLBACK_EDP;
+    const uint32_t measured = (head == 4u) ? __atomic_load_n(&gXfRate.us, __ATOMIC_ACQUIRE) : 0u;
+    const uint32_t fallback = measured ? measured : (head == 3u) ? XF_FRAME_US_FALLBACK_HDMI : XF_FRAME_US_FALLBACK_EDP;
     uint32_t us = fallback;
     if (fb) {
         bool hasProp = false;
         const uint64_t flipWaitUs = nvAccelFlipWaitUsEx(fb, &hasProp);
         us = xf_frame_us_from_flip_wait_ex(hasProp ? 1 : 0, flipWaitUs, fallback);
-    }
-    if (head == 4u && __atomic_load_n(&gDrrsApplied, __ATOMIC_ACQUIRE) && us > 14000u) {
-        us = xf_clamp_frame_us((us * 2u) / 3u, XF_FRAME_US_FALLBACK_EDP);
     }
     if (head < kNvMaxFB)
         __atomic_store_n(&gXeHeadFrameUs[head], us, __ATOMIC_RELEASE);
@@ -186,7 +185,8 @@ static inline XfPipeHwState xfProbePipeHwState(volatile xf_u8 *bar, int pipe)
 static IOService *gXfFb;                            // framebuffer of the last flip (held by the accelerator)
 static uint64_t gXfLastFlip, gXfLastLatchAbs, gXfIdleArmedAt;
 static SInt64 gCntXfFlips, gCntXfMaps, gCntXfHomes, gCntXfIdleHomes, gCntXfKept, gCntXfCopied, gCntXfAsyncWaits, gCntXfAsyncDrops;
-static SInt64 gCntXfEarlyDone, gCntXfScanoutWaits, gCntXfScanoutTimeouts;
+static SInt64 gCntXfEarlyDone, gCntXfScanoutWaits, gCntXfScanoutTimeouts, gCntXfMissed, gCntXfNoThird;
+static int gXfSurfaces = 0;
 static SInt64 gCntXfWakeRebinds = 0, gCntXfSleepEvents = 0, gCntXfWakeEvents = 0;
 static volatile uint32_t gXfSleeping = 0u;
 static volatile uint32_t gXfSleepCleaned = 0u;
@@ -322,8 +322,7 @@ static void xfScanoutHoldWait(uint32_t sid)
     if (!sid ||
         (__atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE) == 0u &&
          __atomic_load_n(&gHdmiCopySid, __ATOMIC_ACQUIRE) == 0u) ||
-        __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
-        __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0)
+        __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u)
         return;
     {
         const uint32_t act = __atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE);
@@ -339,8 +338,7 @@ static void xfScanoutHoldWait(uint32_t sid)
     bool timedOutPipeA = false, timedOutHdmi = false;
     IOLockLock(sl);
     for (;;) {
-        if (__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
-            __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0)
+        if (__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u)
             break;
         int matchMask = xfScanoutOrHdmiHoldMatches(
             __atomic_load_n(&gXfScanoutHold.active, __ATOMIC_ACQUIRE),
@@ -504,7 +502,12 @@ SYSCTL_STRING(_debug, OID_AUTO, nvaccel_xeflip_ggtt, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_sync, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipSync, 0,
            "0 = Async VBlank Worker (default, non-blocking WS); 1 = synchronous flip");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_pipe, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipPipe, 0,
-           "1 = tear-free multi-buffer pipelined 90Hz flip (default); 0 = phase-locked post-VBlank");
+           "2 = complete a frame when it is on the panel, so that WindowServer draws ahead into a third surface; early "
+           "completion only while there is none (default); 1 = early completion; 0 = phase-locked post-VBlank");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_surfaces, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXfSurfaces, 0,
+           "different surfaces among the last 8 presents (3 = WindowServer draws ahead)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_missed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfMissed, "refreshes missed: a frame latched more than one refresh after the last although WindowServer was drawing");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_no_third, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfNoThird, "presents under early completion in mode 2 because no third surface was seen");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_hold_max_us, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipHoldMaxUs, 0,
            "max wait for frontbuffer scanout barrier, us (default 60000, clamped 1000..100000)");
 static int nvxeflip_clwb_sysctl SYSCTL_HANDLER_ARGS
@@ -684,6 +687,9 @@ static void nvXeFlipSysctls(void)
 {
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip);          sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_sync);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_pipe);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_surfaces);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_missed);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_no_third);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_hold_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_idle_ms);
@@ -852,11 +858,24 @@ static XfAsync gXfAs = {
     nullptr, nullptr, nullptr, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, -1, -1,
     nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0
 };
+static struct XfAhead gXfAhead;                      // under gXfAsLock
 static IOLock *gXfAsLock;
 static IOLock *xfAsLock(void)
 {
     if (!gXfAsLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXfAsLock)) IOLockFree(l); }
     return gXfAsLock;
+}
+static inline uint64_t nvXeUsBetween(uint64_t from, uint64_t to)
+{
+    uint64_t ns = 0ull;
+    if (to > from) absolutetime_to_nanoseconds(to - from, &ns);
+    return ns / 1000ull;
+}
+static void xfAheadPresentLocked(uint32_t sid, uint64_t now, uint32_t frameUs)
+{
+    xfAheadSubmit(&gXfAhead, sid, nvXeUsBetween(__atomic_load_n(&gXfLastLatchAbs, __ATOMIC_ACQUIRE), now), frameUs);
+    __atomic_store_n(&gXfSurfaces, xfAheadSurfaces(&gXfAhead), __ATOMIC_RELAXED);
+    if (gXeFlipPipe == 2 && gXfAhead.early != 0u) OSAddAtomic64(1, &gCntXfNoThird);
 }
 static bool xfShowShouldAbort(unsigned long long t0, unsigned int n)
 {
@@ -1253,20 +1272,20 @@ static void xfAsyncRun(void *, void *)
                                __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) == 0u &&
                                xf_pipe_on(gXf.bar, gXf.pipe) != 0) ? 1 : 0;
         const int forceSurf = (__atomic_exchange_n(&gXfForceSurfProgram, 0u, __ATOMIC_ACQ_REL) != 0u) ? 1 : 0;
-        const xf_u32 rawLive = pipeOnNow ? xf_rd(gXf.bar, XF_PLANE_SURFLIVE(gXf.pipe)) : 0xffffffffu;
-        const xf_u32 curLive = xf_mmio_dead(rawLive) ? 0xfffff000u : (rawLive & ~0xfffu);
-        const int ok = !clwbMapOk
-                       ? 0
-                       : ((pipeOnNow && want != 0u && !xf_mmio_dead(rawLive) && !forceSurf && curLive == want)
-                          ? 1
-                          : ((pipeOnNow && want != 0u) ? xf_show_ex(&gXf, want, forceSurf) : 0));
+        const int ok = (clwbMapOk && pipeOnNow && want != 0u) ? xf_show_ex(&gXf, want, forceSurf) : 0;
         if (!ok && forceSurf)
             __atomic_store_n(&gXfForceSurfProgram, 1u, __ATOMIC_RELEASE);
         const uint64_t latchAbs = mach_absolute_time();
+        const uint64_t prevLatchAbs = __atomic_load_n(&gXfLastLatchAbs, __ATOMIC_ACQUIRE);
         gXfFlipUs = (int)nvXeUs(t1);
         xfTimingAdd(&gXfLatchTotalUs, &gXfLatchMaxUs, (uint64_t)gXfFlipUs);
         OSAddAtomic64(1, &gXfPresentSamples);
         if (ok && gXf.bar) OSAddAtomic64((SInt64)(xf_rd(gXf.bar, XF_PIPEDSL(gXf.pipe)) & 0xfffffu), &gXfLatchDslTotal);
+        if (ok) {
+            uint64_t latchNs = 0;
+            absolutetime_to_nanoseconds(latchAbs, &latchNs);
+            xf_rate_latch(&gXfRate, latchNs, xf_rd(gXf.bar, XF_FRMCOUNT(gXf.pipe)));
+        }
         bool postLatchHousekeep = false;
         SInt64 flipNum = 0;
         if (ok) {
@@ -1321,7 +1340,13 @@ static void xfAsyncRun(void *, void *)
 #else
             0;
 #endif
-        const int pipeModeEff = (gXeFlipPipe && xfPipeReadyMarginSafeEx(readyEmaSnap, readyUsNow, nvXeHeadFrameUs(4u))) ? 1 : 0;
+        const uint32_t frameUsNow = nvXeHeadFrameUs(4u);
+        if (ok) {
+            xfAheadLatch(&gXfAhead, curEarlyDone ? 1 : 0, nvXeUsBetween(subAbs, latchAbs), frameUsNow);
+            if (prevLatchAbs && xfMissedVblank(nvXeUsBetween(prevLatchAbs, subAbs), nvXeUsBetween(prevLatchAbs, latchAbs), frameUsNow))
+                OSAddAtomic64(1, &gCntXfMissed);
+        }
+        const int pipeModeEff = (xfAheadWantsEarly(&gXfAhead, gXeFlipPipe) && xfPipeReadyMarginSafeEx(readyEmaSnap, readyUsNow, frameUsNow)) ? 1 : 0;
         xfPipePlanStep(ok ? 1 : 0, curEarlyDone ? 1 : 0, slot,
                        hasNextNow, gXfAs.nextSlot, gXfAs.nextTxnId,
                        __atomic_load_n(&gXfAs.stop, __ATOMIC_ACQUIRE) ? 1 : 0,
@@ -1570,7 +1595,7 @@ static bool xfHomeWithCopy(NVAccel *a, bool drainRetired)
     if (xf_mmio_dead(rawLive)) return false;
     const xf_u32 live = rawLive & ~0xfffu;
     gXf.front = live;
-    if (live == gXf.boot && (!gXf.pending || gXf.pending == gXf.boot)) return true;
+    if (xf_shows(&gXf, gXf.boot) && (!gXf.pending || gXf.pending == gXf.boot)) return true;
     const int i = xf_slot_of(&gXf, live);
     if (a && gXfFb && i >= 0 && i < XF_SLOTS && gXfMd[i]) {
         struct NVRMVramRequest q; bzero(&q, sizeof q); q.version = NVRM_VRAM_ABI_VERSION;
@@ -1594,6 +1619,46 @@ static bool xfHomeWithCopy(NVAccel *a, bool drainRetired)
         xfScanoutHoldClear();
     }
     return homed;
+}
+// WindowServer is about to draw into `sid`. CoreDisplay calls a surface free when the transaction after it completes, also
+// when that frame never reached the panel (dropped after a GPU stall, refused in a mode change), so `sid` can still be on
+// the panel. As in drm (a framebuffer is released after the flip that replaces it), it leaves the panel first: a frame on
+// its way replaces it, or else a copy of it in the boot framebuffer does. The limit is the time after which the worker
+// gives a frame up (nvSurfWaitReady, same value) and two refreshes: one because it looks once per refresh, one to spare.
+// A dead panel or worker never holds WindowServer longer than that and one wait at the barrier.
+static void xfPanelSurfaceLeave(uint32_t sid)
+{
+    IOLock *l = gXfLock;
+    NVAccel *a = l ? NVAccel::retainLive() : nullptr;
+    const uint32_t frameUs = nvXeHeadFrameUs(4u);
+    const uint64_t start = mach_absolute_time(), limitUs = xfSurfHardWedgeNs(frameUs) / 1000ull + 2ull * frameUs;
+    for (;;) {
+        xfScanoutHoldWait(sid);
+        if (!l) break;
+        bool again = false;
+        IOLockLock(l);
+        const bool sleeping = __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u;
+        // Asleep the registers may be off: nvXeFlipOnSleep empties the slots when it has shown the boot framebuffer.
+        const xf_u32 raw = (!sleeping && gXf.bar && gXf.boot && xf_pipe_on(gXf.bar, gXf.pipe))
+                           ? xf_rd(gXf.bar, XF_PLANE_SURFLIVE(gXf.pipe)) : 0xffffffffu;
+        for (int i = 0; i < XF_SLOTS; i++) {
+            if (gXfSlotDstSid[i] != sid && gXfSlotOrigSid[i] != sid) continue;
+            if (sleeping) { again = true; break; }
+            if (xf_mmio_dead(raw) || (raw & ~0xfffu) != xf_slot_addr(&gXf, i)) continue;
+            if (IOLock *al = xfAsLock()) {
+                IOLockLock(al);
+                again = __atomic_load_n(&gXfAs.busy, __ATOMIC_ACQUIRE) != 0;
+                if (again) xfScanoutHoldSet(gXfSlotDstSid[i], gXfSlotOrigSid[i], raw);   // the worker clears it
+                IOLockUnlock(al);
+            }
+            if (!again && a && xfHomeWithCopy(a)) OSAddAtomic64(1, &gCntXfHomes);
+            break;
+        }
+        IOLockUnlock(l);
+        if (!again || nvXeUs(start) >= limitUs) break;
+        if (sleeping) IOSleep(15);
+    }
+    if (a) a->release();
 }
 static void xfIdle(void *, void *)
 {
@@ -2259,7 +2324,8 @@ static void nvXeGtOnUtilSample(uint64_t deltaAccNs, uint64_t deltaWallNs)
     __atomic_store_n(&gXeGtUtilTier, gXeGtState.utilTier, __ATOMIC_RELEASE);
     __atomic_store_n(&gXeGtTier, effTier, __ATOMIC_RELEASE);
     if (gXeGtState.utilTier > 0) {
-        __atomic_store_n(&gXeGtLastKickAbs, nowAbs, __ATOMIC_RELEASE);
+        if (accPm >= 50u)   /* a sample without work must not hold the floor for another idle period */
+            __atomic_store_n(&gXeGtLastKickAbs, nowAbs, __ATOMIC_RELEASE);
         if (!gXeGtIdleArmed) {
             gXeGtIdleArmed = true;
             needArmIdle = true;
@@ -2366,6 +2432,12 @@ static void nvXeGtOnExecbuf(void)
     if (!gXeAutoGtBoost) return;
     if (__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
         __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0) return;
+    static uint64_t sLastExecNs = 0;
+    uint64_t execNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &execNs);
+    if (xf_autogt_lone(__atomic_exchange_n(&sLastExecNs, execNs, __ATOMIC_ACQ_REL), execNs,
+                       __atomic_load_n(&gXeOnAC, __ATOMIC_ACQUIRE)))
+        return;
     if (__atomic_load_n(&gXeGtTier, __ATOMIC_ACQUIRE) != 0) {
         /* Keep idle deadline fresh while active sandboxed 'XGDR' execbufs run so GT never sawtooths to RPn every 600 ms. */
         if (__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) == 0u &&
@@ -3095,7 +3167,7 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
                 }
             }
         }
-        /* P0-1/P0-3 (Codex #1034/#1068): revalidate enable, sleep, mode-change, and epoch under lock
+        /* P0-1/P0-3: revalidate enable, sleep, mode-change, and epoch under lock
          * right before committing acquisition on ALL paths (contended AND uncontended). */
         if (!__atomic_load_n(&gForeignSurfOn, __ATOMIC_ACQUIRE)) {
             status = XF_FOREIGN_STATUS_OFF;
@@ -3533,6 +3605,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
                 (mappedNewSlot && (i == gXfAs.curSlot || i == gXfAs.nextSlot))) {
                 IOLockUnlock(al);
             } else if (__atomic_load_n(&gXfAs.busy, __ATOMIC_ACQUIRE)) {
+                xfAheadPresentLocked(effectiveOrigSid, tws0, headFrameUs);
                 IOSurface *old = gXfAs.nextS;
                 void *oldPipe = gXfAs.nextPipe;
                 IOService *oldFb = gXfAs.nextFb;
@@ -3565,6 +3638,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
             } else {
                 if (!gXfAs.call) gXfAs.call = thread_call_allocate_with_options(xfAsyncRun, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
                 if (gXfAs.call) {
+                    xfAheadPresentLocked(effectiveOrigSid, tws0, headFrameUs);
                     const int readyEmaSnap =
 #ifdef NMX_XEGFX
                         __atomic_load_n(&gXeWsReadyEmaUs, __ATOMIC_RELAXED);
@@ -3572,7 +3646,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
                         0;
 #endif
                     const int lastReadySnap = __atomic_load_n(&gXfReadyUs, __ATOMIC_RELAXED);
-                    const int earlyStart = xfPipeCanEarlyStartAdaptive(gXeFlipPipe, nvSurfGpuIsOn(),
+                    const int earlyStart = xfPipeCanEarlyStartAdaptive(xfAheadWantsEarly(&gXfAhead, gXeFlipPipe), nvSurfGpuIsOn(),
                                                                        txn != nullptr ? 1 : 0, txnId,
                                                                        gXf.boot, targetAddr, curLiveFront,
                                                                        readyEmaSnap, lastReadySnap,

@@ -77,6 +77,7 @@ struct xf {
 	xf_u32 boot;			/* the boot framebuffer's GGTT address (PLANE_SURF before the first flip) */
 	xf_u32 front;			/* what PLANE_SURF shows now: boot or a slot */
 	xf_u32 pending;			/* most recent address written to PLANE_SURF (may not have latched yet) */
+	xf_u32 written;			/* the last address xf_show_ex wrote, taken or not; 0 before the first */
 	xf_u64 tick;
 	struct xf_slot s[XF_SLOTS];
 	xf_u32 base[XF_SLOTS];		/* GGTT address of each slot once xf_place() ran; 0 = no usable range */
@@ -153,6 +154,25 @@ static inline xf_u32 xf_frame_us_from_flip_wait(xf_u64 flipWaitUs, xf_u32 fallba
 	if (flipWaitUs == 0ull || flipWaitUs == 50000ull)
 		return fallbackUs;
 	return xf_frame_us_from_flip_wait_ex(1, flipWaitUs, fallbackUs);
+}
+
+/* The refresh period as the panel runs, from its frame counter at two latches XF_RATE_FRAMES or more apart. For a panel
+ * whose framebuffer could not say its rate (NVRMFlipWaitUs). A pause longer than the window (sleep, idle) starts anew. */
+#define XF_RATE_FRAMES 32u
+struct xf_rate { xf_u64 ns; xf_u32 fc, us; };
+static inline void xf_rate_latch(struct xf_rate *r, xf_u64 nowNs, xf_u32 fc)
+{
+	const xf_u32 n = fc - r->fc;
+
+	if (r->ns && n < XF_RATE_FRAMES)
+		return;
+	if (r->ns && n <= 4u * XF_RATE_FRAMES && nowNs > r->ns) {
+		const xf_u64 us = (nowNs - r->ns) / 1000ull / n;
+		if (us >= XF_FRAME_US_MIN - XF_FRAME_US_MIN / 100u && us <= XF_FRAME_US_MAX + XF_FRAME_US_MAX / 100u)
+			__atomic_store_n(&r->us, xf_clamp_frame_us((xf_u32)us, 0u), __ATOMIC_RELEASE);
+	}
+	r->ns = nowNs;
+	r->fc = fc;
 }
 
 static inline xf_u32 xf_vtotal_from_reg(xf_u32 vh, xf_u32 rawVtotalReg)
@@ -391,6 +411,18 @@ static int xf_map(struct xf *x, int i, xf_u64 key, const xf_u64 *phys, xf_u32 n)
 	return XF_OK;
 }
 
+/* 1: the panel shows surf and no other flip is on its way: one written and then given up (sleep, stop) is still taken at
+ * the next vblank, whatever SURFLIVE says. x->written is our last write; PLANE_SURF also shows a write of somebody else, if
+ * it reads back the last address written (not documented, so nothing here depends on it). Not sure means 0: written again. */
+static inline int xf_shows(const struct xf *x, xf_u32 surf)
+{
+	const xf_u32 live = xf_rd(x->bar, XF_PLANE_SURFLIVE(x->pipe));
+	const xf_u32 last = xf_rd(x->bar, XF_PLANE_SURF(x->pipe));
+
+	return !xf_mmio_dead(live) && !xf_mmio_dead(last) && (live & ~0xfffu) == surf && (last & ~0xfffu) == surf &&
+	       (!x->written || x->written == surf);
+}
+
 /* PLANE_SURF := surf (its low flag bits kept); 1 when SURFLIVE shows it after a VBlank (FRMCOUNT != f0).
  * When forceWrite != 0 (first flip after sleep/wake or GGTT re-pin), unconditionally re-programs PLANE_SURF
  * even if SURFLIVE already equals surf so display fetch reloads from the freshly pinned GGTT PTEs. */
@@ -407,12 +439,13 @@ static int xf_show_ex(struct xf *x, xf_u32 surf, int forceWrite)
 	live = xf_rd(bar, XF_PLANE_SURFLIVE(x->pipe));
 	if (xf_mmio_dead(live))
 		return 0;
-	if (!forceWrite && (live & ~0xfffu) == surf)
+	if (!forceWrite && xf_shows(x, surf))
 		return 1;
 	reg = xf_rd(bar, XF_PLANE_SURF(x->pipe));
 	f0 = xf_rd(bar, XF_FRMCOUNT(x->pipe));
 	if (xf_mmio_dead(reg) || xf_mmio_dead(f0))
 		return 0;
+	x->written = surf;
 	xf_wr(bar, XF_PLANE_SURF(x->pipe), surf | (reg & 0xfffu));
 	t0 = XF_SHOW_CLOCK_START();
 	for (n = 0; n < 200u; n++) {
@@ -500,7 +533,7 @@ static int xf_home(struct xf *x)
 		return 0;
 	live = raw & ~0xfffu;
 	x->front = live;
-	if (live == x->boot && (!x->pending || x->pending == x->boot))
+	if (xf_shows(x, x->boot) && (!x->pending || x->pending == x->boot))
 		return 1;
 	if (!xf_show(x, x->boot))
 		return 0;
