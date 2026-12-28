@@ -2,6 +2,7 @@ use metal2vulkan::meta::TextureDimension;
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{
     DescriptorBindingRange, DescriptorLayout, ResourceKind, ShaderReflection,
+    BINDLESS_HEAP_BINDING, BINDLESS_HEAP_SET, BINDLESS_SAMPLER_BINDING, BINDLESS_STORAGE_BINDING,
     DEFAULT_DESCRIPTOR_LAYOUT, SAMPLER_BINDING_RANGE, TEXTURE_BINDING_RANGE,
 };
 use metal2vulkan::translate_sanitized_native_reflected;
@@ -76,7 +77,10 @@ fn assert_reflection_covers_declarations(
 ) -> BTreeSet<(u32, u32)> {
     let declared = bindings_the_module_declares(spirv);
     let reported = bindings_reflection_reports(reflection);
-    let unreported = declared.difference(&reported).collect::<Vec<_>>();
+    // The driver binds its texture and sampler heap to every pipeline whose module names that set; it reads this from the
+    // module, not from the reflection. The heap has these two bindings and no others.
+    let heap = [BINDLESS_HEAP_BINDING, BINDLESS_SAMPLER_BINDING].map(|binding| (BINDLESS_HEAP_SET, binding));
+    let unreported = declared.difference(&reported).filter(|at| !heap.contains(at)).collect::<Vec<_>>();
     assert!(
         unreported.is_empty(),
         "{label} decorates {unreported:?} on a variable but reflection does not report those \
@@ -134,7 +138,13 @@ fn a_sampler_less_texture_read_needs_no_sampler_descriptor() {
         !text.contains("OpTypeSampler"),
         "no sampler is bound, so no sampler type should survive:\n{text}"
     );
-    assert_eq!(declared.len(), 2, "one sampled and one write texture");
+    let texture_heap = (BINDLESS_HEAP_SET, BINDLESS_HEAP_BINDING);
+    let address_table = (0, 640);
+    assert_eq!(
+        declared,
+        BTreeSet::from([(0, 482), address_table, texture_heap]),
+        "the write texture at index 2, and the read one through the table and the heap"
+    );
 }
 
 const UNCONSUMED_NULL_TEXTURE: &str = r#"target triple = "spirv-unknown-vulkan1.2"
@@ -319,7 +329,7 @@ fn a_runtime_descriptor_array_reports_the_capacity_the_module_declares() {
     .expect("the descriptor-array kernel translates");
 
     assert_reflection_covers_declarations("the descriptor-array kernel", &spirv, &reflection);
-    let declared = array_lengths_the_module_declares(&spirv);
+    let declared = array_lengths_the_module_declares(&spirv, &reflection);
     assert!(
         declared.values().any(|length| *length > 1),
         "this fixture is only meaningful if the module declares a descriptor array; got {declared:?}"
@@ -383,10 +393,10 @@ fn a_fixed_descriptor_array_reports_its_declared_length_not_the_ceiling() {
 
         assert_reflection_covers_declarations(label, &spirv, &reflection);
 
-        let declared = array_lengths_the_module_declares(&spirv);
+        let declared = array_lengths_the_module_declares(&spirv, &reflection);
         assert!(
             declared.values().any(|length| *length == declared_length),
-            "{label} should declare an OpTypeArray of {declared_length}; got {declared:?}"
+            "{label} should read an array of {declared_length} textures; got {declared:?}"
         );
 
         assert_eq!(
@@ -423,7 +433,7 @@ fn assert_counts_cover_declared_arrays(
         let slot = reported.entry(location.binding).or_default();
         *slot = (*slot).max(location.count);
     }
-    let declared = array_lengths_the_module_declares(spirv);
+    let declared = array_lengths_the_module_declares(spirv, reflection);
     let mut checked = 0;
     for (binding, length) in &declared {
         let Some(count) = reported.get(binding) else {
@@ -440,7 +450,10 @@ fn assert_counts_cover_declared_arrays(
     checked
 }
 
-fn array_lengths_the_module_declares(spirv: &[u8]) -> std::collections::BTreeMap<u32, u32> {
+/// The length of the array at each binding. An array of read textures has no variable of its own: element i comes from the
+/// driver's heap at the slot in cell 64 + first + min(i, length - 1) of the address table, and is counted at the binding the
+/// reflection gives its first element.
+fn array_lengths_the_module_declares(spirv: &[u8], reflection: &ShaderReflection) -> std::collections::BTreeMap<u32, u32> {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
     let mut constants: Vec<(String, u32)> = Vec::new();
     let mut arrays: Vec<(String, String)> = Vec::new();
@@ -495,6 +508,14 @@ fn array_lengths_the_module_declares(spirv: &[u8]) -> std::collections::BTreeMap
         };
         let slot = declared.entry(binding).or_insert(1);
         *slot = (*slot).max(length);
+    }
+    let lines = text.lines().map(|line| line.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let constant = |id: &str| constants.iter().find(|(c, _)| c == id).map(|(_, value)| *value);
+    for clamp in lines.iter().filter(|words| words.get(5) == Some(&"UMin")) {
+        let cell = lines.iter().find(|words| words.get(2) == Some(&"OpIAdd") && words[5] == clamp[0]);
+        if let (Some(first), Some(last)) = (cell.and_then(|words| constant(words[4])), constant(clamp[7])) {
+            declared.insert(reflection.descriptor_layout.sampled_textures.start + first - 64, last + 1);
+        }
     }
     declared
 }
@@ -928,8 +949,8 @@ fn a_constexpr_sampler_no_sample_reads_is_not_reported() {
             &spirv,
             &reflection
         ),
-        2,
-        "the two sampled states are reported and the unread one is not"
+        3,
+        "the address table and the two sampled states are reported and the unread one is not"
     );
 
     let reported = reflection
@@ -1005,4 +1026,60 @@ fn native_ray_instance_user_id_table_refuses_a_real_buffer_collision() {
     )
     .unwrap_err();
     assert!(error.contains("31") && error.contains("collid"), "{error}");
+}
+
+/// `args[i].output` where each argument buffer element is one texture: the image is found through the driver's heap.
+const COMPUTED_HANDLE: &str = r#"target triple = "air64_v28-apple-macosx26.5.0"
+
+%Args = type { %"struct.metal::texture2d" }
+%"struct.metal::texture2d" = type { ptr addrspace(1) }
+
+define void @k(ptr addrspace(2) %args, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %n = zext i32 %i to i64
+  %field = getelementptr inbounds %Args, ptr addrspace(2) %args, i64 %n, i32 0, i32 0
+  %tex = load ptr addrspace(1), ptr addrspace(2) %field, align 8
+USE
+  ret void
+}
+
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !6, !7}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}
+!4 = !{i32 0, i32 8, i32 0, !"texture2d<float, ACCESS>", !"output", !"air.indirect_argument", !5}
+!5 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.ACCESS", !"air.arg_type_name", !"texture2d<float, ACCESS>", !"air.arg_name", !"output"}
+!6 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
+"#;
+
+#[test]
+fn a_write_through_a_computed_handle_is_refused_when_the_driver_has_no_heap_of_storage_images() {
+    let write = COMPUTED_HANDLE.replace("ACCESS", "write").replace(
+        "USE",
+        "  tail call void @air.write_texture_2d.v4f32(ptr addrspace(1) %tex, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 0, i32 2)",
+    );
+    let read = COMPUTED_HANDLE.replace("ACCESS", "read").replace(
+        "USE",
+        "  %w = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) %tex, i32 0)\n  store i32 %w, ptr addrspace(1) %out, align 4",
+    );
+    let heap = |source: &str, no_bindless_storage| {
+        let options = TransformOptions { no_bindless_storage, ..TransformOptions::default() };
+        metal2vulkan::translate_native_no_retry_constructed_with_options(source, Stage::Kernel, options).map(|spirv| {
+            bindings_the_module_declares(&spirv)
+                .into_iter()
+                .filter_map(|(set, binding)| (set == BINDLESS_HEAP_SET).then_some(binding))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(heap(&write, false), Ok(vec![BINDLESS_STORAGE_BINDING]));
+    let error = heap(&write, true).expect_err("the driver has nothing at that binding");
+    assert!(error.contains("binding 2 of the driver's heap"), "{error}");
+    for without in [false, true] {
+        assert_eq!(heap(&read, without), Ok(vec![BINDLESS_HEAP_BINDING]), "sampled images are in every heap");
+    }
 }

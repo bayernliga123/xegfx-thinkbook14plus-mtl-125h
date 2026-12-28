@@ -259,8 +259,8 @@ fn an_arrayed_wrapper_still_refuses() {
     let error = translate_sanitized_native(WRAPPED_ARRAY, Stage::Fragment, &tmp())
         .expect_err("one of several declared textures must not be the only one bound");
     assert!(
-        error.contains("does not surface") && error.contains("air.texture"),
-        "the refusal names the resource that was missed: {error}"
+        error.contains("air.sample_texture_2d") && error.contains("unresolved argument-buffer texture handle"),
+        "the refusal names the call whose texture is not bound: {error}"
     );
 }
 

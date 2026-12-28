@@ -39,34 +39,29 @@ fn asm_of(spv: &[u8]) -> String {
         .join("\n")
 }
 
-fn structure_variable(asm: &str) -> (String, Option<u32>, Option<u32>) {
-    let ty = asm
-        .lines()
-        .find(|l| l.contains("= OpTypeAccelerationStructureKHR"))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no OpTypeAccelerationStructureKHR in\n{asm}"))
-        .to_string();
-    let ptr = asm
-        .lines()
-        .find(|l| l.ends_with(&format!("= OpTypePointer UniformConstant {ty}")))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no UniformConstant pointer to {ty} in\n{asm}"))
-        .to_string();
-    let var = asm
-        .lines()
-        .find(|l| l.ends_with(&format!("= OpVariable {ptr} UniformConstant")))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no UniformConstant variable of {ptr} in\n{asm}"))
-        .to_string();
-    let decoration = |name: &str| -> Option<u32> {
-        asm.lines()
-            .find(|l| l.starts_with(&format!("OpDecorate {var} {name} ")))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|n| n.parse().ok())
+/// The buffer index of the structure the module queries. A structure bound as a buffer argument has no descriptor of its own:
+/// its device address is read from the driver's address table (binding 640), whose cell n holds the address of buffer n.
+fn structure_table_cell(asm: &str) -> u32 {
+    let lines: Vec<Vec<&str>> = asm.lines().map(|l| l.split_whitespace().collect()).collect();
+    let def = |id: &str| {
+        lines.iter().find(|w| w.len() > 2 && w[0] == id && w[1] == "=").unwrap_or_else(|| panic!("{id} in\n{asm}"))
     };
-    let set = decoration("DescriptorSet");
-    let binding = decoration("Binding");
-    (var, set, binding)
+    let query = lines.iter().find(|w| w[0] == "OpRayQueryInitializeKHR").unwrap_or_else(|| panic!("no query in\n{asm}"));
+    let mut value = def(query[2]);
+    assert_eq!(value[2], "OpConvertUToAccelerationStructureKHR", "{asm}");
+    value = def(value[4]);
+    if value[2] == "OpBitcast" {
+        value = def(value[4]);
+    }
+    assert_eq!(value[2], "OpLoad", "{asm}");
+    let chain = def(value[4]);
+    for (name, wanted) in [("DescriptorSet", "0"), ("Binding", "640")] {
+        assert!(asm.lines().any(|l| l == format!("OpDecorate {} {name} {wanted}", chain[4])), "{name} of the table\n{asm}");
+    }
+    assert!(!asm.lines().any(|l| l.contains("OpTypePointer UniformConstant")), "a structure descriptor nobody binds\n{asm}");
+    let [member, cell] = [5, 6].map(|i| def(chain[i]).last().unwrap().parse::<u32>().unwrap());
+    assert_eq!(member, 0, "{asm}");
+    cell
 }
 
 fn uint_constant(asm: &str, value: u32) -> Option<String> {
@@ -116,14 +111,7 @@ fn v_rt_vertex_acceleration_structure_at_buffer_0_translates_and_binds_like_a_bu
     assert!(result.is_ok(), "v_rt must translate: {:?}", result.err());
     let spv = result.unwrap();
     let asm = asm_of(&spv);
-    let (var, set, binding) = structure_variable(&asm);
-    assert_eq!(set, Some(0), "{var} DescriptorSet\n{asm}");
-    assert_eq!(
-        binding,
-        Some(0),
-        "{var} Binding: the structure is `as [[buffer(0)]]`\n{asm}"
-    );
-    assert!(asm.contains("OpRayQueryInitializeKHR"), "{asm}");
+    assert_eq!(structure_table_cell(&asm), 0, "the structure is `as [[buffer(0)]]`\n{asm}");
     let r = reflect(V_RT, Stage::Vertex);
     let (param, descriptor) = shadow_binding(&r, 0);
     assert_eq!(param, Some(1));
@@ -140,14 +128,7 @@ fn f_rt_fragment_acceleration_structure_at_buffer_0_translates_and_binds_like_a_
     assert!(result.is_ok(), "f_rt must translate: {:?}", result.err());
     let spv = result.unwrap();
     let asm = asm_of(&spv);
-    let (var, set, binding) = structure_variable(&asm);
-    assert_eq!(set, Some(0), "{var} DescriptorSet\n{asm}");
-    assert_eq!(
-        binding,
-        Some(0),
-        "{var} Binding: the structure is `as [[buffer(0)]]`\n{asm}"
-    );
-    assert!(asm.contains("OpRayQueryInitializeKHR"), "{asm}");
+    assert_eq!(structure_table_cell(&asm), 0, "the structure is `as [[buffer(0)]]`\n{asm}");
     let r = reflect(F_RT, Stage::Fragment);
     let (param, descriptor) = shadow_binding(&r, 0);
     assert_eq!(param, Some(4));
@@ -244,14 +225,14 @@ fn rq_unq_unqueried_structure_parameter_mints_no_structure() {
 }
 
 #[test]
-fn rq_direct_parameter_keeps_the_load_path() {
+fn rq_direct_parameter_is_read_from_the_cell_of_its_buffer_index() {
     let t = tmp("rq");
-    let spv = translate(RQ, Stage::Kernel).expect("rq translates");
-    let asm = asm_of(&spv);
-    assert!(asm.contains("OpTypeAccelerationStructureKHR"), "{asm}");
-    assert!(
-        !asm.contains("OpConvertUToAccelerationStructureKHR"),
-        "{asm}"
-    );
-    tools::spirv_val_bytes(&spv, &t).expect("spirv-val rq");
+    let moved = RQ.replace(r#"!"air.instance_acceleration_structure", !"air.location_index", i32 0,"#, r#"!"air.instance_acceleration_structure", !"air.location_index", i32 5,"#);
+    assert_ne!(moved, RQ, "the structure must move to buffer(5)");
+    for (ll, index) in [(RQ, 0), (&moved, 5)] {
+        let spv = translate(ll, Stage::Kernel).expect("rq translates");
+        assert_eq!(structure_table_cell(&asm_of(&spv)), index);
+        assert_eq!(shadow_binding(&reflect(ll, Stage::Kernel), index).1, Some((0, index)), "the reflection names the same buffer");
+        tools::spirv_val_bytes(&spv, &t).expect("spirv-val rq");
+    }
 }

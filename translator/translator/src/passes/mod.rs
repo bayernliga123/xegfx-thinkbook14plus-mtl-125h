@@ -144,6 +144,9 @@ pub struct TransformOptions {
     pub no_rasterization_rate_maps: bool,
     /// The device has no 16x8 half tiles: products of half matrices use shuffles like the others.
     pub no_cooperative_matrices: bool,
+    /// The driver's heap set has only the sampled images and the samplers (bindings 0 and 1): a module that writes a
+    /// texture, or reads a texel buffer, through a handle it computes is refused instead of naming a missing binding.
+    pub no_bindless_storage: bool,
     /// The plugin reserved heap slots 1..5 for typed dummies: a null resource id reads the dummy of the declared
     /// image dimensionality instead of slot 0 (reflect::BINDLESS_DUMMY_SLOT_*).
     pub typed_dummy_slots: bool,
@@ -169,6 +172,7 @@ impl Default for TransformOptions {
             raster_sample_count: None,
             no_rasterization_rate_maps: false,
             no_cooperative_matrices: false,
+            no_bindless_storage: false,
             typed_dummy_slots: false,
             vertex_amplification_count: 1,
             kernel_stage_in: KernelStageIn::default(),

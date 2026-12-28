@@ -71,7 +71,13 @@ fn a_value_asked_for_at_an_offset_and_at_the_centroid_is_interpolated_on_the_inp
     assert!(asm.contains("OpCapability InterpolationFunction"), "{asm}");
     assert_eq!(asm.matches("InterpolateAtOffset").count(), 1, "{asm}");
     // Metal counts from the corner of the pixel, Vulkan from its centre.
-    assert_eq!(asm.matches("OpFSub %v2float").count(), 1, "{asm}");
+    let lines: Vec<Vec<&str>> = asm.lines().map(|l| l.split_whitespace().collect()).collect();
+    let def = |id: &str| lines.iter().find(|w| w.len() > 2 && w[0] == id && w[1] == "=").unwrap_or_else(|| panic!("{id} in\n{asm}"));
+    let pair = |id: &str| def(id)[4..].iter().map(|c| def(c).last().unwrap().parse::<f32>().unwrap()).collect::<Vec<_>>();
+    let call = lines.iter().find(|w| w.contains(&"InterpolateAtOffset")).unwrap();
+    let shift = def(call.last().unwrap());
+    assert_eq!(shift[2], "OpFSub", "{asm}");
+    assert_eq!((pair(shift[4]), pair(shift[5])), (vec![0.25; 2], vec![0.5; 2]), "{asm}");
     assert_eq!(asm.matches("InterpolateAtCentroid").count(), 1, "{asm}");
     assert!(!asm.contains("NoPerspective"), "a perspective input keeps perspective interpolation:\n{asm}");
     spirv_val(&spv);

@@ -100,11 +100,8 @@ fn with_type(ir: &str, name: &str) -> String {
             r#"!"float3", !"air.arg_name", !"bary""#,
             &format!(r#"!"{name}", !"air.arg_name", !"bary""#),
         );
-    if ir.starts_with('<') {
-        ll.replace("extractelement <3 x float>", &format!("extractelement {ir}"))
-    } else {
-        ll.replace("%x = extractelement <3 x float> %bary, i32 0", "%x = fadd float %bary, 0.000000e+00")
-    }
+    // the replacement above has already given the extractelement its new type; a scalar has no element to extract
+    ll.replace("%x = extractelement float %bary, i32 0", "%x = fadd float %bary, 0.000000e+00")
 }
 
 #[test]

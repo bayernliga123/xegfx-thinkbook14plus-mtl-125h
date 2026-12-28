@@ -1780,6 +1780,17 @@ fn finish_module(
         options.descriptor_layout,
         ray_instance_user_id_table_binding,
     )?;
+    if options.no_bindless_storage {
+        let heap = spirv_module::descriptor_bindings_in_set(&out, reflect::BINDLESS_HEAP_SET);
+        if let Some(binding) = heap.iter().filter(|binding| **binding >= reflect::BINDLESS_STORAGE_BINDING).min() {
+            return Err(format!(
+                "the texture written, or the texture buffer read, through a computed argument-buffer handle needs binding \
+                 {binding} of the driver's heap (set {}), which this driver does not have",
+                reflect::BINDLESS_HEAP_SET
+            )
+            .into());
+        }
+    }
     let declared = spirv_module::descriptor_bindings_in_set(&out, options.descriptor_layout.set);
     let placeholder_descriptor_bindings = placeholder_descriptor_bindings
         .into_iter()

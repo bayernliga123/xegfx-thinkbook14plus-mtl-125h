@@ -7,6 +7,9 @@ use metal2vulkan::passes::{
 };
 use metal2vulkan::{disassemble, translate_native_no_retry_constructed_with_options};
 
+mod support;
+use support::Val;
+
 const KERNEL: &str = include_str!("fixtures/gl/kernel_stage_in_three_attributes.ll");
 
 fn layout(stride: u32, offsets: [u32; 3]) -> KernelStageIn {
@@ -43,17 +46,53 @@ fn spirv_val(spv: &[u8]) {
     }
 }
 
-#[test]
-fn three_attributes_in_one_24_byte_stride_are_read_from_one_buffer_by_the_descriptor() {
-    let spv = translate(layout(24, [0, 12, 16])).unwrap_or_else(|e| panic!("the layout must translate: {e}"));
+/// Runs the kernel for every element of a buffer that ends with the last attribute byte and compares with the bytes put there.
+/// The kernel stores p + c.xyz + (uv, 0); the three attributes have different magnitudes, so none can stand in for another.
+fn reads_every_element(stride: u32, offsets: [u32; 3]) {
+    let label = format!("stride {stride}, offsets {offsets:?}");
+    let spv = translate(layout(stride, offsets)).unwrap_or_else(|e| panic!("{label}: {e}"));
+    spirv_val(&spv);
     let asm = disassemble(&spv).expect("disassemble");
     // the kernel's own output array, and one runtime array of 32-bit words for all three attributes
-    assert_eq!(asm.matches("OpTypeRuntimeArray").count(), 2, "{asm}");
-    assert!(asm.lines().any(|l| l.trim_end().ends_with("OpConstant  %7  6") || l.contains("OpIMul") && asm.contains("  6\n")), "the element stride is six words:\n{asm}");
-    // 3 + 1 + 2 words are loaded, and the packed bytes are unpacked as unorm
-    assert!(asm.contains("UnpackUnorm4x8"), "{asm}");
-    assert!(asm.matches("OpAccessChain").count() >= 6, "{asm}");
-    spirv_val(&spv);
+    assert_eq!(asm.matches("OpTypeRuntimeArray").count(), 2, "{label}:\n{asm}");
+    const ELEMENTS: usize = 6;
+    let p = |i: usize, k: usize| (64 * (3 * i + k + 1)) as f32;
+    let c = |i: usize, k: usize| (17 + 40 * i + 9 * k) as u8;
+    let uv = |i: usize, k: usize| (2 * (2 * i + k + 1)) as f32;
+    let end = (offsets[0] + 12).max(offsets[1] + 4).max(offsets[2] + 8) as usize;
+    let mut bytes = vec![0xA5u8; (ELEMENTS - 1) * stride as usize + end];
+    for i in 0..ELEMENTS {
+        let at = |a: usize| i * stride as usize + offsets[a] as usize;
+        for k in 0..3 { bytes[at(0) + 4 * k..][..4].copy_from_slice(&p(i, k).to_le_bytes()); }
+        for k in 0..4 { bytes[at(1) + k] = c(i, k); }
+        for k in 0..2 { bytes[at(2) + 4 * k..][..4].copy_from_slice(&uv(i, k).to_le_bytes()); }
+    }
+    for i in 0..ELEMENTS {
+        let stores = support::run(
+            &asm,
+            &|name| {
+                assert_eq!(name, "BuiltIn GlobalInvocationId");
+                Val::List([i as u64, 0, 0].map(Val::Int).to_vec())
+            },
+            &|set, binding, path| {
+                assert_eq!((set, binding, path[0]), (0, 1, 0), "all attributes come from buffer 1");
+                // what lies behind the end of the buffer is garbage and must not reach the result
+                let byte = |k: usize| bytes.get(path[1] as usize * 4 + k).copied().unwrap_or(0xEE);
+                Val::Int(u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]).into())
+            },
+        );
+        assert_eq!(stores.len(), 3, "{label}");
+        for (k, (binding, path, value)) in stores.iter().enumerate() {
+            assert_eq!((*binding, path.as_slice()), (0, &[0, i as u64, k as u64][..]), "{label}");
+            let want = p(i, k) + f32::from(c(i, k)) / 255.0 + if k < 2 { uv(i, k) } else { 0.0 };
+            assert!((value.float() - want).abs() < 1e-3, "{label}: element {i} lane {k} is {}, not {want}\n{asm}", value.float());
+        }
+    }
+}
+
+#[test]
+fn three_attributes_in_one_24_byte_stride_are_read_from_one_buffer_by_the_descriptor() {
+    reads_every_element(24, [0, 12, 16]);
 }
 
 #[test]
@@ -67,10 +106,34 @@ fn a_12_byte_stride_changes_the_element_step_and_nothing_else() {
 }
 
 #[test]
-fn a_stride_that_is_not_a_whole_number_of_words_is_refused_not_misread() {
-    match translate(layout(22, [0, 12, 16])) {
-        Ok(spv) => panic!("a 22-byte stride translated ({} bytes)", spv.len()),
-        Err(e) => assert!(e.contains("4-byte aligned"), "{e}"),
+fn a_stride_or_offset_that_is_not_a_whole_number_of_words_is_read_from_the_right_bytes() {
+    // packed: 12 bytes of float3, 4 of uchar4 and 8 of float2 that begin inside a word
+    reads_every_element(26, [0, 12, 18]);
+    reads_every_element(25, [0, 12, 17]);
+    reads_every_element(27, [2, 14, 18]);
+    reads_every_element(27, [1, 23, 13]);
+}
+
+#[test]
+fn attributes_that_overlap_in_a_22_byte_stride_are_read_where_the_descriptor_puts_them() {
+    // offset 16 + 8 bytes is more than the stride: uv runs into the next element, which the shared bytes must show
+    let spv = translate(layout(22, [0, 12, 16])).unwrap_or_else(|e| panic!("{e}"));
+    spirv_val(&spv);
+    let asm = disassemble(&spv).expect("disassemble");
+    let bytes: Vec<u8> = (0..160u32).map(|n| if n % 2 == 0 { 0x40 + (n / 2 % 8) as u8 } else { 0x41 }).collect();
+    let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    for i in 0..5usize {
+        let stores = support::run(
+            &asm,
+            &|_| Val::List([i as u64, 0, 0].map(Val::Int).to_vec()),
+            &|_, _, path| Val::Int(u32::from_le_bytes(bytes[path[1] as usize * 4..][..4].try_into().unwrap()).into()),
+        );
+        for (k, (_, _, value)) in stores.iter().enumerate() {
+            let at = 22 * i;
+            let sum = f32::from(bytes[at + 12 + k]) / 255.0 + float(at + 4 * k);
+            let want = sum + if k < 2 { float(at + 16 + 4 * k) } else { 0.0 };
+            assert_eq!(value.float(), want, "element {i} lane {k}\n{asm}");
+        }
     }
 }
 

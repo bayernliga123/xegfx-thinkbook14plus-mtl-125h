@@ -1,6 +1,6 @@
 use metal2vulkan::meta::{TextureComponent, TextureDimension, TextureShape};
 use metal2vulkan::passes::{Stage, TransformOptions};
-use metal2vulkan::reflect::ShaderReflection;
+use metal2vulkan::reflect::{ShaderReflection, TEXTURE_BINDING_RANGE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -262,6 +262,19 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
             }
             _ => {}
         }
+    }
+    // A texture argument that is only read has no variable of its own: its image comes from the driver's heap, at the slot in
+    // cell 64 + n of the address table for texture argument n. It counts at the binding the reflection gives argument n.
+    let lines = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let def = |id: &str| lines.iter().find(|w| w.len() > 2 && w[0] == id && w[1] == "=");
+    for chain in lines.iter().filter(|w| w.len() == 6 && w[2] == "OpAccessChain") {
+        let slot = def(chain[5]).filter(|w| w[2] == "OpBitwiseAnd").and_then(|w| def(w[4])).filter(|w| w[2] == "OpLoad");
+        let Some(cell) = slot.and_then(|w| def(w[4])).filter(|w| w[2] == "OpAccessChain" && w.len() > 6) else {
+            continue;
+        };
+        let cell = def(cell[6]).and_then(|w| w.last()?.parse::<u32>().ok()).expect("a constant table cell");
+        variables.insert(format!("argument of {}", chain[0]), chain[3].to_string());
+        bindings.push((format!("argument of {}", chain[0]), TEXTURE_BINDING_RANGE.start + cell - 64));
     }
     let mut declared: HashMap<u32, Option<TextureShape>> = HashMap::new();
     for (variable, binding) in bindings {

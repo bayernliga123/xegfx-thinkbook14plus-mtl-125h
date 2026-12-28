@@ -155,6 +155,8 @@ fn apply_tg(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pass
     o.typed_dummy_slots = CAPS.load(Ordering::Relaxed) & 8 != 0;
     // Bit 4: the device multiplies 16x8 tiles of half (NVIDIA; Meteor Lake has no systolic array and offers no size).
     o.no_cooperative_matrices = CAPS.load(Ordering::Relaxed) & 16 == 0;
+    // Bit 5: the plugin's heap (set 2) has storage images and texel buffers at bindings 2, 3 and 4 besides 0 and 1.
+    o.no_bindless_storage = CAPS.load(Ordering::Relaxed) & 32 == 0;
     for (index, length) in threadgroup_lengths() {
         match o.with_threadgroup_memory_length(index, length) {
             Ok(next) => o = next,
@@ -1614,6 +1616,7 @@ mod stage_in_tests {
         let (attribute, layout) = o.kernel_stage_in.attribute(0).expect("attribute 0 is described");
         assert_eq!((attribute.buffer_index, attribute.offset), (1, 0));
         assert_eq!(layout.stride, 12);
+        assert!(o.no_bindless_storage, "a plugin that does not set bit 5 has no storage images in its heap");
         assert_eq!(nvmtl_translate_set_kernel_stage_in(std::ptr::null(), 0), 1);
         {
             let _scope = StageInScope::from_air("define\n; nvmtl.stage_in 1 0 1 0 36 1 1 4 5 1\n").expect("layout").expect("present");

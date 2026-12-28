@@ -1,7 +1,11 @@
-use metal2vulkan::passes::Stage;
-use metal2vulkan::translate_sanitized_native;
+use metal2vulkan::passes::{Stage, TransformOptions};
+use metal2vulkan::{disassemble, translate_sanitized_native, translate_sanitized_native_reflected};
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
+
+mod support;
+use support::Val;
 
 fn tmp() -> PathBuf {
     let d = env::temp_dir().join(format!("m2v_must_fallback_{}", std::process::id()));
@@ -96,7 +100,7 @@ fn visible_function_table_call_fallbacks() {
     );
     assert_fallback(
         &ll,
-        "unsupported indirect call through function pointer %fp",
+        "unlinked Metal visible function table call @air.get_function_pointer_visible_function_table",
     );
 }
 
@@ -187,7 +191,7 @@ fn a_static_initializer_is_recognised_by_its_air_section_not_its_name() {
     assert_ne!(unsectioned, dead_side, "the section must be removed");
     assert_fallback(
         &unsectioned,
-        "unsupported indirect call through function pointer %fp",
+        "unlinked Metal visible function table call @air.get_function_pointer_visible_function_table",
     );
 }
 
@@ -196,7 +200,7 @@ fn live_visible_function_table_call_still_fallbacks_under_a_function_constant() 
     let ll = fc_gated_vft("label %use, label %done");
     assert_fallback(
         &ll,
-        "unsupported indirect call through function pointer %fp",
+        "unlinked Metal visible function table call @air.get_function_pointer_visible_function_table",
     );
 }
 
@@ -526,7 +530,7 @@ define fastcc void @store_vec(ptr %0) {
 }
 
 #[test]
-fn a_runtime_selected_sampler_state_fallbacks() {
+fn a_runtime_selected_sampler_state_samples_with_the_state_the_branch_chose() {
     const FRAGMENT: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 
 @__air_sampler_state = internal addrspace(2) constant i64 -9188470239253757879, align 8
@@ -562,16 +566,35 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
              ptr addrspace(2) @__air_sampler_state.1",
         )
         .replace("SAMPLER_OPERAND", "%s");
-    match translate_sanitized_native(&selected, Stage::Fragment, &tmp()) {
-        Ok(spv) => panic!(
-            "expected a clean FALLBACK but translate succeeded ({} bytes); a sample through a \
-             default sampler neither branch asked for is a silently wrong module",
-            spv.len()
-        ),
-        Err(e) => assert!(
-            e.contains("sampler operand is a pointer"),
-            "FALLBACK diagnostic should name the unrecovered sampler operand; got: {e}"
-        ),
+    let (spv, reflection) =
+        translate_sanitized_native_reflected(&selected, Stage::Fragment, &tmp(), TransformOptions::default())
+            .expect("a sampler chosen between two constexpr states translates");
+    // binding -> the state word the driver makes that sampler from
+    let states: HashMap<u32, u64> = reflection
+        .bindings
+        .iter()
+        .filter_map(|b| Some((b.descriptor?.binding, b.static_sampler?.raw_words[0])))
+        .collect();
+    let asm = disassemble(&spv).expect("disassemble");
+    for (edge, word) in [(1.5, -9188470239253757879i64), (1.0, -9188470239253757879), (0.5, -9188470239253755831)] {
+        let stores = support::run(
+            &asm,
+            &|name| {
+                let at = if name == "Location 0" { vec![edge, 0.25] } else { vec![0.0; 4] };
+                Val::List(at.into_iter().map(Val::Float).collect())
+            },
+            &|set, binding, path| match (set, binding) {
+                (0, 640) => Val::Int(path[1]),
+                (2, 0) => Val::Named(format!("table word {}", path[0])),
+                (0, _) => Val::Named(format!("state {}", states[&binding] as i64)),
+                other => panic!("nothing is bound at {other:?}"),
+            },
+        );
+        let [(0, _, color)] = &stores[..] else { panic!("one colour is written, not {stores:?}") };
+        let want: Vec<Val> = (0..4)
+            .map(|lane| Val::Named(format!("table word 64 state {word} [{edge:?}, 0.25] lane {lane}")))
+            .collect();
+        assert_eq!(color.list(), want, "coord.x = {edge}:\n{asm}");
     }
 
     for state in ["@__air_sampler_state", "@__air_sampler_state.1"] {
