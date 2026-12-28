@@ -326,7 +326,7 @@ impl Emitter {
                 Op::CompositeConstruct,
                 Some(result_ty_id),
                 Some(result),
-                lane_ids.into_iter().map(Operand::IdRef).collect(),
+                lane_ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
             ));
         }
         Ok(())

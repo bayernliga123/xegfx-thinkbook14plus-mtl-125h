@@ -209,7 +209,7 @@ impl Emitter {
             Some(result),
             std::iter::once(Operand::IdRef(ptr))
                 .chain(std::iter::repeat_n(Operand::IdRef(zero), depth))
-                .collect(),
+                .collect::<Vec<_>>(),
         ));
         Ok((result, ty))
     }

@@ -169,7 +169,7 @@ pub(in crate::native) fn prune_unreachable(f: &mut crate::spirv_module::Function
                 }
                 i += 2;
             }
-            inst.operands = kept;
+            inst.operands = kept.into();
         }
     }
     removed || phi_fixed || merge_fixed
@@ -518,7 +518,7 @@ mod tests {
                 Some(result),
                 arms.iter()
                     .flat_map(|(value, parent)| [Operand::IdRef(*value), Operand::IdRef(*parent)])
-                    .collect(),
+                    .collect::<Vec<_>>(),
             )
         };
         let join = |body: Vec<Instruction>| {

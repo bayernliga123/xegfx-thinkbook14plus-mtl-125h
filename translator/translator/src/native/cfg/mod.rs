@@ -5,6 +5,9 @@ mod convergence;
 mod exit_check;
 pub(super) mod structured_emit;
 mod blocks;
+mod dense;
+#[cfg(test)]
+mod merges_by_name;
 pub(super) mod structured_order;
 
 pub(super) use clone_crossarm::rename_tokens;
@@ -25,10 +28,12 @@ pub(super) use structured_emit::{
     CROSS_ARM_EDGE_MAX_BLOCKS, STRUCTURED_PLAN_MAX_BLOCKS,
 };
 
+pub(super) use dense::{infer_branch_merges, infer_merges, infer_switch_merges};
+#[cfg(test)]
+pub(super) use dense::infer_loop_merges;
 pub(super) use blocks::{
     funnel_shared_branch_dispatches, implicit_entry_block_name, index_branch_merges_by_header,
-    infer_bounded_branch_merges_by_header, infer_branch_merges, infer_direct_branch_merges,
-    infer_loop_merges, infer_switch_merges, infer_switch_merges_bounded,
+    infer_bounded_branch_merges_by_header, infer_direct_branch_merges, infer_switch_merges_bounded,
     lower_unstructured_switches, refunnel_one_deep_shared_arm, split_source_body_blocks,
     switch_default_is_inferred_merge,
 };

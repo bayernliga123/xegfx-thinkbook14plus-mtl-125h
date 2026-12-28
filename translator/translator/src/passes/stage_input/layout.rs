@@ -156,7 +156,7 @@ impl Ctx {
         Ok((var, image_ty))
     }
 
-    pub(super) fn const_zero(&mut self, ty: Word, _defs: &HashMap<Word, Instruction>) -> Word {
+    pub(super) fn const_zero(&mut self, ty: Word, _defs: &crate::idmap::Defs) -> Word {
         let id = self.module.fresh_id();
         self.new_globals
             .push(Instruction::new(Op::Undef, Some(ty), Some(id), vec![]));
@@ -224,7 +224,7 @@ impl Ctx {
                 self.new_globals.push(crate::passes::type_inst(
                     Op::TypeStruct,
                     st,
-                    fixed.into_iter().map(Operand::IdRef).collect(),
+                    fixed.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                 ));
                 st
             }
@@ -236,7 +236,7 @@ impl Ctx {
 pub(in crate::passes) fn decorate_block_struct(
     ctx: &mut Ctx,
     struct_ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     ctx.module.annotations.push(Instruction::new(
         Op::Decorate,
@@ -250,7 +250,7 @@ pub(in crate::passes) fn decorate_block_struct(
     decorate_layout_recursive(ctx, struct_ty, defs);
 }
 
-fn decorate_layout_recursive(ctx: &mut Ctx, ty: Word, defs: &HashMap<Word, Instruction>) {
+fn decorate_layout_recursive(ctx: &mut Ctx, ty: Word, defs: &crate::idmap::Defs) {
     if !ctx.laid_out.insert(ty) {
         return;
     }
@@ -335,7 +335,7 @@ pub(in crate::passes) fn drop_unconsumed_placeholder_descriptor_loads(ctx: &mut 
 pub(in crate::passes) fn layout_ty_size_align(
     ctx: &Ctx,
     ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> (u32, u32) {
     crate::layout::spirv_size_align(
         ty,

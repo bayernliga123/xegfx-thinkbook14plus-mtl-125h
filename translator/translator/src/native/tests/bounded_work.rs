@@ -206,7 +206,7 @@ fn shared_phi_arms_still_require_every_address() {
 }
 
 fn op(code: Op, ty: Word, result: Word, operands: &[Word]) -> Instruction {
-    Instruction::new(code, Some(ty), Some(result), operands.iter().copied().map(IdRef).collect())
+    Instruction::new(code, Some(ty), Some(result), operands.iter().copied().map(IdRef).collect::<Vec<_>>())
 }
 
 #[test]

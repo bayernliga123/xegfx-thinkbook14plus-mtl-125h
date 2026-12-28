@@ -1,7 +1,7 @@
 use super::cfg::{
     funnel_shared_branch_dispatches, index_branch_merges_by_header,
     infer_bounded_branch_merges_by_header, infer_branch_merges, infer_direct_branch_merges,
-    infer_loop_merges, infer_switch_merges, infer_switch_merges_bounded,
+    infer_switch_merges, infer_switch_merges_bounded,
     lower_unstructured_switches, privatize_reused_emitted_merge_targets,
     refunnel_one_deep_shared_arm, LoopMergeInfo,
 };
@@ -18,7 +18,7 @@ use super::parse::{
 use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::Operand;
 use crate::spirv_module::{
-    is_block_terminator, Block, Function, Instruction, Module, ModuleHeader,
+    is_block_terminator, Block, Function, Instruction, Module, ModuleHeader, Operands,
 };
 use crate::types::TypeInterner;
 use std::rc::Rc;
@@ -39,12 +39,15 @@ pub(super) mod pointer_network;
 mod pointers;
 mod staged;
 mod types;
+mod values;
 
 #[cfg(test)]
 mod layout_tests;
 
 use helpers::*;
 use staged::staged_emit;
+use crate::idmap::GlobalSites;
+use values::Values;
 
 #[derive(Default)]
 struct PointerPointees {
@@ -107,7 +110,8 @@ pub(super) struct Emitter {
     air_data_layout: Option<crate::layout::AirDataLayout>,
     interner: TypeInterner,
     glsl_ext: Option<Word>,
-    values: HashMap<String, (Word, LlType)>,
+    values: Values,
+    global_sites: std::cell::RefCell<GlobalSites>,
     fast_float_products: HashMap<String, (TypedValue, TypedValue)>,
     fast_contract_adds: HashSet<String>,
     fast_uncontracted_sums: HashSet<String>,
@@ -505,7 +509,8 @@ impl Emitter {
             air_data_layout,
             interner: TypeInterner::new(),
             glsl_ext: None,
-            values: HashMap::default(),
+            values: Values::default(),
+            global_sites: Default::default(),
             fast_float_products: HashMap::default(),
             fast_contract_adds: HashSet::default(),
             fast_uncontracted_sums: HashSet::default(),
@@ -1881,7 +1886,7 @@ impl Emitter {
             .types_global_values
             .iter()
             .filter_map(|inst| inst.result_id.map(|id| (id, inst.clone())))
-            .collect::<HashMap<_, _>>();
+            .collect::<crate::idmap::Defs>();
         let mut fields_by_null: HashMap<Word, Vec<(Word, usize)>> = HashMap::default();
         let mut unsupported_use = HashSet::default();
         for function in &self.module.functions {
@@ -2244,7 +2249,7 @@ impl Emitter {
         &mut self,
         mixed_fields: &HashSet<(Word, usize)>,
         address_values: &HashSet<Word>,
-        type_defs: &HashMap<Word, Instruction>,
+        type_defs: &crate::idmap::Defs,
         address_ty: Word,
         zero: Word,
     ) -> Result<(), String> {
@@ -2672,7 +2677,7 @@ impl Emitter {
                 .types_global_values
                 .iter()
                 .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-                .collect::<HashMap<_, _>>();
+                .collect::<crate::idmap::Defs>();
             for function in &mut self.module.functions {
                 for instruction in function
                     .blocks
@@ -2716,7 +2721,7 @@ impl Emitter {
         original: Word,
         paths: &HashSet<Vec<u32>>,
         address_ty: Word,
-        type_defs: &HashMap<Word, Instruction>,
+        type_defs: &crate::idmap::Defs,
         cache: &mut HashMap<(Word, Vec<Vec<u32>>), Word>,
     ) -> Result<Word, String> {
         if paths.iter().any(Vec::is_empty) {
@@ -3014,7 +3019,7 @@ impl Emitter {
     }
 
     fn rewrite_private_scalar_offset_access_chains(&mut self) {
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         for inst in &self.module.types_global_values {
             if let Some(id) = inst.result_id {
                 defs.insert(id, inst.clone());
@@ -3170,7 +3175,7 @@ impl Emitter {
         &mut self,
         lhs: Word,
         rhs: Word,
-        defs: &HashMap<Word, Instruction>,
+        defs: &crate::idmap::Defs,
         insertions: &mut Vec<Instruction>,
     ) -> Option<Word> {
         match (const_int_value(defs, lhs), const_int_value(defs, rhs)) {
@@ -3234,7 +3239,7 @@ impl Emitter {
         op: Op,
         result_type: Option<Word>,
         result_id: Option<Word>,
-        operands: Vec<Operand>,
+        operands: impl Into<Operands>,
     ) -> Instruction {
         Instruction::new(op, result_type, result_id, operands)
     }
@@ -3243,7 +3248,7 @@ impl Emitter {
 fn aggregate_path_target(
     mut aggregate_type: Word,
     path: &[u32],
-    definitions: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
 ) -> Option<(Word, usize)> {
     let mut target = None;
     for index in path {
@@ -3265,7 +3270,7 @@ fn aggregate_path_target(
 fn aggregate_path_leaf_type(
     mut aggregate_type: Word,
     path: &[u32],
-    definitions: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
 ) -> Option<Word> {
     for index in path {
         let definition = definitions.get(&aggregate_type)?;
@@ -3284,12 +3289,12 @@ fn aggregate_path_leaf_type(
 
 fn aggregate_pointer_leaf_paths(
     aggregate_type: Word,
-    definitions: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
 ) -> Vec<Vec<u32>> {
     fn visit(
         ty: Word,
         prefix: &mut Vec<u32>,
-        definitions: &HashMap<Word, Instruction>,
+        definitions: &crate::idmap::Defs,
         paths: &mut Vec<Vec<u32>>,
     ) {
         let Some(definition) = definitions.get(&ty) else {
@@ -3325,11 +3330,11 @@ fn aggregate_pointer_leaf_paths(
 
 use crate::spirv_module::ptr_access_chain_allowed_storage;
 
-fn result_type_of_id(defs: &HashMap<Word, Instruction>, id: Word) -> Option<Word> {
+fn result_type_of_id(defs: &crate::idmap::Defs, id: Word) -> Option<Word> {
     defs.get(&id).and_then(|inst| inst.result_type)
 }
 
-fn const_int_value(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u64> {
+fn const_int_value(defs: &crate::idmap::Defs, id: Word) -> Option<u64> {
     let inst = defs.get(&id)?;
     if inst.class.opcode != Op::Constant {
         return None;
@@ -3361,7 +3366,7 @@ fn index_const_operands(types: &[Instruction], ty: Word, value: u64) -> Option<V
     }
 }
 
-fn spirv_type_is_scalar(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+fn spirv_type_is_scalar(defs: &crate::idmap::Defs, ty: Word) -> bool {
     defs.get(&ty).is_some_and(|inst| {
         matches!(
             inst.class.opcode,
@@ -3371,7 +3376,7 @@ fn spirv_type_is_scalar(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
 }
 
 fn access_chain_step_type(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     composite_ty: Word,
     index: &Operand,
 ) -> Option<Word> {

@@ -78,7 +78,7 @@ pub(in crate::passes) fn lower_implicit_imageblock_load(
             std::iter::once(Operand::IdRef(read_result))
                 .chain(std::iter::once(Operand::IdRef(read_result)))
                 .chain((0..lanes).map(Operand::LiteralBit32))
-                .collect(),
+                .collect::<Vec<_>>(),
         ));
         (prefix, prefix_ty)
     } else {
@@ -193,7 +193,7 @@ pub(in crate::passes) fn lower_implicit_imageblock_store(
                 (0..4)
                     .map(|lane| Operand::LiteralBit32(if lane < lanes { lane } else { u32::MAX })),
             )
-            .collect();
+            .collect::<Vec<_>>();
         out.push(Instruction::new(
             Op::VectorShuffle,
             Some(storage_ty),
@@ -719,7 +719,7 @@ fn lower_nextafter_or_half_sign(
         let id = ctx.module.fresh_id();
         out.push(Instruction::new(
             opcode, Some(ty), Some(id),
-            ids.iter().copied().map(Operand::IdRef).collect(),
+            ids.iter().copied().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         id
     };

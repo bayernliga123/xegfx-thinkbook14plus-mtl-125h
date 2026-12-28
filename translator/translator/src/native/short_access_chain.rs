@@ -16,7 +16,7 @@ use super::*;
 /// looping.
 const MAX_DESCENT: usize = 8;
 
-fn first_child(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<Word> {
+fn first_child(defs: &crate::idmap::Defs, ty: Word) -> Option<Word> {
     let def = defs.get(&ty)?;
     match def.class.opcode {
         Op::TypeStruct | Op::TypeArray | Op::TypeRuntimeArray | Op::TypeVector | Op::TypeMatrix => {
@@ -29,7 +29,7 @@ fn first_child(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<Word> {
     }
 }
 
-fn constant_u32(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u32> {
+fn constant_u32(defs: &crate::idmap::Defs, id: Word) -> Option<u32> {
     let def = defs.get(&id)?;
     if def.class.opcode != Op::Constant {
         return None;
@@ -40,7 +40,7 @@ fn constant_u32(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u32> {
     }
 }
 
-fn pointee(defs: &HashMap<Word, Instruction>, pointer_ty: Word) -> Option<Word> {
+fn pointee(defs: &crate::idmap::Defs, pointer_ty: Word) -> Option<Word> {
     let def = defs.get(&pointer_ty)?;
     if def.class.opcode != Op::TypePointer {
         return None;
@@ -53,7 +53,7 @@ fn pointee(defs: &HashMap<Word, Instruction>, pointer_ty: Word) -> Option<Word> 
 
 /// The type an index path selects, or None when the path cannot be walked (a non-constant struct index, or an
 /// index into a non-composite) - those are the validator's to report, not ours to guess at.
-fn selected_type(defs: &HashMap<Word, Instruction>, mut current: Word, indices: &[Operand]) -> Option<Word> {
+fn selected_type(defs: &crate::idmap::Defs, mut current: Word, indices: &[Operand]) -> Option<Word> {
     for index in indices {
         let Operand::IdRef(index) = index else { return None };
         let def = defs.get(&current)?;
@@ -76,7 +76,7 @@ fn selected_type(defs: &HashMap<Word, Instruction>, mut current: Word, indices: 
 }
 
 /// How many zero indices take `selected` down to `want` through first members only, or None.
-fn first_member_depth(defs: &HashMap<Word, Instruction>, selected: Word, want: Word) -> Option<usize> {
+fn first_member_depth(defs: &crate::idmap::Defs, selected: Word, want: Word) -> Option<usize> {
     let mut ty = selected;
     for depth in 0..=MAX_DESCENT {
         if ty == want {
@@ -126,7 +126,7 @@ fn u32_zero(module: &mut Module) -> Word {
 
 /// Repairs every access chain that is short only by first-member descent; returns how many it repaired.
 pub(super) fn decay_short_access_chains(module: &mut Module) -> usize {
-    let defs: HashMap<Word, Instruction> = module
+    let defs: crate::idmap::Defs = module
         .types_global_values
         .iter()
         .filter_map(|i| i.result_id.map(|id| (id, i.clone())))
@@ -198,7 +198,7 @@ mod tests {
 
     /// The type graph of the failing kernel in miniature: u64 = %1, struct { u64, u64 } = %2,
     /// struct { u32, u64 } = %6, pointers in Workgroup memory.
-    fn defs() -> HashMap<Word, Instruction> {
+    fn defs() -> crate::idmap::Defs {
         let wg = Operand::StorageClass(StorageClass::Workgroup);
         [
             ty(Op::TypeInt, 1, vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)]),

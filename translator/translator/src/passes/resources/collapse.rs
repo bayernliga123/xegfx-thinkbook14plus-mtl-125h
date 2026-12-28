@@ -8,7 +8,7 @@ pub(in crate::passes) fn apply_bindings(
     entry_idx: usize,
     bindings: Vec<(Word, ParamBinding)>,
     buffer_structs: &[(Word, Word)],
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Result<(), String> {
     let mut loads: Vec<Instruction> = vec![];
     let mut splices: Vec<(Word, Word)> = vec![];
@@ -429,7 +429,7 @@ pub(in crate::passes) fn apply_bindings(
                         Op::CompositeConstruct,
                         Some(vector_ty),
                         Some(vector),
-                        components.into_iter().map(Operand::IdRef).collect(),
+                        components.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                     ));
                     vector
                 };
@@ -473,7 +473,7 @@ pub(in crate::passes) fn apply_bindings(
                             .iter()
                             .copied()
                             .map(Operand::IdRef)
-                            .collect(),
+                            .collect::<Vec<_>>(),
                     ));
                     vector
                 };
@@ -1353,7 +1353,7 @@ use crate::passes::stage_input::input_attachment_vector_type;
 pub(in crate::passes) fn rewrite_ulong_uint2_memory_reinterprets(
     ctx: &mut Ctx,
     entry_idx: usize,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     let types = combined_type_defs(ctx, defs);
     let mut value_types = combined_value_types(ctx, entry_idx);
@@ -1492,7 +1492,7 @@ pub(in crate::passes) fn rewrite_ulong_uint2_memory_reinterprets(
 }
 
 pub(in crate::passes) fn pointer_value_pointee(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     pointer: Word,
 ) -> Option<Word> {
@@ -1631,7 +1631,7 @@ pub(in crate::passes) fn collapse_late_pointer_and_opaque_wrappers(
     ctx: &mut Ctx,
     entry_idx: usize,
 ) -> Result<(), String> {
-    let type_defs = combined_type_defs(ctx, &HashMap::default());
+    let type_defs = combined_type_defs(ctx, &Default::default());
     let resource_values = ctx
         .new_globals
         .iter()
@@ -1727,7 +1727,7 @@ pub(in crate::passes) fn collapse_late_pointer_and_opaque_wrappers(
 }
 
 fn ptr_storage_from_type(
-    type_defs: &HashMap<Word, Instruction>,
+    type_defs: &crate::idmap::Defs,
     pointer_type: Word,
 ) -> Option<StorageClass> {
     let pointer_def = type_defs.get(&pointer_type)?;
@@ -1763,7 +1763,7 @@ pub(in crate::passes) fn remove_dead_resource_wrapper_ops(
     resource_values: &HashSet<Word>,
 ) {
     let value_types = function_value_types(ctx, entry_idx);
-    let type_defs = combined_type_defs(ctx, &HashMap::default());
+    let type_defs = combined_type_defs(ctx, &Default::default());
     let resource_projection_roots = resource_values
         .iter()
         .copied()
@@ -1844,7 +1844,7 @@ pub(in crate::passes) fn remove_dead_resource_wrapper_ops(
 }
 
 fn opaque_resource_type(
-    type_defs: &HashMap<Word, Instruction>,
+    type_defs: &crate::idmap::Defs,
     ty: Word,
     seen: &mut HashSet<Word>,
 ) -> bool {

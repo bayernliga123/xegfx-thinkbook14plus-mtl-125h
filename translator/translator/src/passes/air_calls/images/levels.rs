@@ -58,7 +58,7 @@ pub(in crate::passes) fn storage_level_count(
     for step in [8, 4, 2, 1] {
         let mut op = |ctx: &mut Ctx, out: &mut Vec<Instruction>, op, ty, operands: &[Word]| {
             let id = ctx.module.fresh_id();
-            out.push(Instruction::new(op, Some(ty), Some(id), operands.iter().map(|o| Operand::IdRef(*o)).collect()));
+            out.push(Instruction::new(op, Some(ty), Some(id), operands.iter().map(|o| Operand::IdRef(*o)).collect::<Vec<_>>()));
             id
         };
         let (add, last) = (ctx.const_uint(step), ctx.const_uint(step - 1));

@@ -95,8 +95,10 @@ fn mark_aliased(m: &mut rspirv::dr::Module, table: u32, roots: &[(u32, u32, u32)
             taken.insert(i.operands.get(2).and_then(id).and_then(|n| defs.get(&n)).filter(|d| d.class.opcode == Op::Constant).and_then(|d| lit(&d.operands[0])));
         }
     }
+    // the translator has marked the buffers that have a variable for each type; a decoration may stand only once
+    let marked: HashSet<u32> = m.annotations.iter().filter(|a| a.operands.get(1) == Some(&Operand::Decoration(Decoration::Aliased))).filter_map(|a| id(&a.operands[0])).collect();
     let shared: Vec<_> = roots.iter().filter(|r| r.0 != table && !nonwritable.contains(&r.0) && (taken.contains(&Some(r.2)) || taken.contains(&None)))
-        .map(|r| inst(Op::Decorate, None, None, vec![Operand::IdRef(r.0), Operand::Decoration(Decoration::Aliased)])).collect();
+        .filter(|r| !marked.contains(&r.0)).map(|r| inst(Op::Decorate, None, None, vec![Operand::IdRef(r.0), Operand::Decoration(Decoration::Aliased)])).collect();
     let any = !shared.is_empty();
     m.annotations.extend(shared);
     any

@@ -26,17 +26,14 @@ pub(crate) fn air_declares_an_observable_write(air_ll: &str) -> bool {
         if line.starts_with("store ") && line.contains("ptr addrspace(1)") {
             return true;
         }
-        AIR_OBSERVABLE_WRITE_MARKERS
-            .iter()
-            .any(|marker| line.contains(marker))
-            || calls_a_device_atomic_write(line)
+        // every marker begins at the sign of a function's name
+        line.match_indices('@').any(|(at, _)| {
+            let name = &line[at..];
+            (name.starts_with("@air.") || name.starts_with("@llvm."))
+                && (AIR_OBSERVABLE_WRITE_MARKERS.iter().any(|marker| name.starts_with(marker))
+                    || name.strip_prefix("@air.atomic.global.").is_some_and(|call| !call.starts_with("load")))
+        })
     })
-}
-
-fn calls_a_device_atomic_write(line: &str) -> bool {
-    const MARKER: &str = "@air.atomic.global.";
-    line.match_indices(MARKER)
-        .any(|(start, _)| !line[start + MARKER.len()..].starts_with("load"))
 }
 
 pub(crate) fn air_declares_an_imageblock_write(air_ll: &str) -> bool {

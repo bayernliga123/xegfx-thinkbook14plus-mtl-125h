@@ -13,7 +13,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
     }
     let names = air_names(&ctx.module);
 
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for blk in &ctx.module.functions[entry_idx].blocks {
         for inst in &blk.instructions {
             if let Some(rid) = inst.result_id {
@@ -253,7 +253,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         return;
     }
 
-    let mut new_access_chains: HashMap<Word, Instruction> = HashMap::default();
+    let mut new_access_chains: crate::idmap::Defs = Default::default();
     let mut retyped_load_ptr: HashMap<Word, (Word, Word)> = HashMap::default();
     let mut dead_roots: Vec<Word> = Vec::new();
     for &handle in &handle_order {
@@ -387,7 +387,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
                     let mut load = inst;
                     load.class.opcode = Op::Load;
                     load.result_type = Some(image_ty);
-                    load.operands = vec![Operand::IdRef(p)];
+                    load.operands = vec![Operand::IdRef(p)].into();
                     rebuilt.push(load);
                     continue;
                 }
@@ -738,7 +738,7 @@ fn dynamic_array_element(
 fn local_table_array_elements(
     ctx: &Ctx,
     entry_idx: usize,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     fact: &crate::emit_sidecar::LocalPointerDynamicFieldLoad,
     fixed_handles: &HashMap<Word, (Word, Word)>,
     reaching: Option<Option<&crate::slot_reaching::DynamicLoadResult<Word>>>,
@@ -801,7 +801,7 @@ fn local_table_array_elements(
 }
 
 fn fixed_descriptor_element(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     fixed_handles: &HashMap<Word, (Word, Word)>,
     mut value: Word,
 ) -> Option<(Word, Word)> {
@@ -878,7 +878,7 @@ fn fixed_array_element(
 
 fn resolve_array_element(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ptr: Word,
 ) -> Option<(Word, Word)> {
     if ctx.image_array_vars.contains_key(&ptr) {
@@ -907,7 +907,7 @@ fn resolve_array_element(
     }
 }
 
-fn resolve_ptr_root(ctx: &Ctx, defs: &HashMap<Word, Instruction>, mut ptr: Word) -> Option<Word> {
+fn resolve_ptr_root(ctx: &Ctx, defs: &crate::idmap::Defs, mut ptr: Word) -> Option<Word> {
     for _ in 0..8 {
         if ctx.image_array_vars.contains_key(&ptr) {
             return Some(ptr);
@@ -934,7 +934,7 @@ fn resolve_ptr_root(ctx: &Ctx, defs: &HashMap<Word, Instruction>, mut ptr: Word)
 }
 
 fn resolve_inserted_value(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     mut composite: Word,
     path: &[u32],
 ) -> Option<Word> {
@@ -1161,7 +1161,7 @@ mod tests {
         let poison = ctx.module.fresh_id();
         let aggregate = ctx.module.fresh_id();
         let extracted = ctx.module.fresh_id();
-        let defs = crate::fxhash::map_from([
+        let defs = crate::idmap::Defs::from_iter([
             (
                 alias,
                 Instruction::new(Op::Bitcast, None, Some(alias), vec![Operand::IdRef(root)]),

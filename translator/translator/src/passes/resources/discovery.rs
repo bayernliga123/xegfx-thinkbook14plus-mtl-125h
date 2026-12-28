@@ -60,7 +60,7 @@ pub(super) fn resource_source(
 }
 
 pub(in crate::passes) fn data_pointer_pointee(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     pty: Word,
 ) -> Option<Word> {
     let pointee = ptr_pointee(defs, pty)?;
@@ -81,7 +81,7 @@ pub(in crate::passes) fn data_pointer_pointee(
 }
 
 pub(in crate::passes) fn access_chains_include_wrapper_member0(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     func: &Function,
     pid: Word,
 ) -> bool {
@@ -112,7 +112,7 @@ pub(in crate::passes) fn access_chains_include_wrapper_member0(
     saw_chain
 }
 
-fn const_int_literal(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u64> {
+fn const_int_literal(defs: &crate::idmap::Defs, id: Word) -> Option<u64> {
     let inst = defs.get(&id)?;
     if inst.class.opcode != Op::Constant {
         return None;
@@ -125,7 +125,7 @@ fn const_int_literal(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u64>
 }
 
 fn type_after_access_indices(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Operand],
 ) -> Option<Word> {
@@ -179,7 +179,7 @@ fn value_result_type(ctx: &Ctx, func: &Function, value: Word) -> Option<Word> {
 }
 
 pub(in crate::passes) fn access_chain_matches_direct_struct_path(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     struct_ty: Word,
     indices: &[Operand],
     result_ptr_ty: Option<Word>,
@@ -194,7 +194,7 @@ pub(in crate::passes) fn access_chain_matches_direct_struct_path(
 }
 
 pub(in crate::passes) fn struct_buffer_needs_record_array(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     func: &Function,
     pid: Word,
     struct_ty: Word,
@@ -249,7 +249,7 @@ pub(in crate::passes) fn buffer_has_multi_index_access_chains(func: &Function, p
 }
 
 pub(in crate::passes) fn buffer_access_chains_match_struct_path(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     func: &Function,
     pid: Word,
     struct_ty: Word,
@@ -276,7 +276,7 @@ pub(in crate::passes) fn buffer_access_chains_match_struct_path(
 }
 
 pub(in crate::passes) fn buffer_has_struct_path_access_chain(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     func: &Function,
     pid: Word,
     struct_ty: Word,

@@ -279,7 +279,7 @@ impl Emitter {
             .types_global_values
             .iter()
             .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-            .collect::<HashMap<_, _>>();
+            .collect::<crate::idmap::Defs>();
         let (size, align) = crate::layout::spirv_size_align(
             cell_ty,
             &defs,

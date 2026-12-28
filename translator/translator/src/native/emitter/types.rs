@@ -694,7 +694,7 @@ impl Emitter {
                 Op::CompositeConstruct,
                 Some(result_type),
                 Some(result),
-                (0..*count).map(|_| Operand::IdRef(lane_id)).collect(),
+                (0..*count).map(|_| Operand::IdRef(lane_id)).collect::<Vec<_>>(),
             ));
             return Ok(result);
         }
@@ -862,7 +862,7 @@ impl Emitter {
             Op::ConstantComposite,
             Some(result_type),
             Some(result),
-            constituents.into_iter().map(Operand::IdRef).collect(),
+            constituents.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         self.interner.composite_constants.insert(key, result);
         Ok(result)
@@ -1003,7 +1003,7 @@ impl Emitter {
                     Op::ConstantComposite,
                     Some(result_type),
                     Some(result),
-                    (0..*lanes).map(|_| Operand::IdRef(scalar)).collect(),
+                    (0..*lanes).map(|_| Operand::IdRef(scalar)).collect::<Vec<_>>(),
                 ));
                 Ok(result)
             }

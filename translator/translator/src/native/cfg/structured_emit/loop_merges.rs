@@ -1145,10 +1145,8 @@ pub(in crate::native) fn privatize_reused_emitted_merge_targets(
     }
 
     shared.sort_by_cached_key(|claim| {
-        let dominated = blocks
-            .iter()
-            .filter(|block| dominance.dominates(&claim.header, &block.name))
-            .count();
+        let below = dominance.below(&claim.header);
+        let dominated = blocks.iter().filter(|block| below(&block.name)).count();
         (claim.target.clone(), dominated, claim.header.clone())
     });
     let mut counter = next_selection_merge_suffix(blocks);
@@ -1157,11 +1155,9 @@ pub(in crate::native) fn privatize_reused_emitted_merge_targets(
         let predecessors = blocks
             .iter()
             .filter(|block| {
-                dominance.dominates(&claim.header, &block.name)
+                branches_to(block, &claim.target)
+                    && dominance.dominates(&claim.header, &block.name)
                     && !dominance.dominates(&claim.target, &block.name)
-                    && block_successors(block)
-                        .iter()
-                        .any(|target| target == &claim.target)
             })
             .map(|block| block.name.clone())
             .collect::<Vec<_>>();
@@ -1954,6 +1950,11 @@ fn unique_selection_merges_with_loop_exit_and_forced_inner(
         .collect();
     headers.sort_by_cached_key(|b| std::cmp::Reverse(depth(&b.name)));
 
+    let block_at = blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| (block.name.as_str(), at))
+        .collect::<HashMap<_, _>>();
     let mut cur_forest = (!construct_tree_owned).then(|| analyze(&out));
     #[derive(Clone, Debug)]
     struct CtOwnedPred {
@@ -2018,6 +2019,7 @@ fn unique_selection_merges_with_loop_exit_and_forced_inner(
                     &forest,
                     loop_merges,
                     &source_selection_merges,
+                    &block_at,
                     &b.name,
                     &natural,
                 )

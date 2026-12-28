@@ -377,14 +377,14 @@ pub(in crate::passes) fn rewrite_exact_raw_byte_block_memory(ctx: &mut Ctx, entr
         .types_global_values
         .iter()
         .filter_map(|inst| inst.result_id.map(|result| (result, inst.clone())))
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     let types = combined_type_defs(ctx, &existing_types);
     let definitions = ctx.module.functions[entry_idx]
         .blocks
         .iter()
         .flat_map(|block| block.instructions.iter())
         .filter_map(|inst| inst.result_id.map(|result| (result, inst.clone())))
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     let mut exact_offsets = ctx
         .emit_sidecar
         .buffer_access_offsets
@@ -410,7 +410,11 @@ pub(in crate::passes) fn rewrite_exact_raw_byte_block_memory(ctx: &mut Ctx, entr
         })
         .collect();
     let mut source_inferred_ids = Vec::new();
-    for (&result, definition) in &definitions {
+    // Visited in the order of a hash map, as `propagate_exact_offsets_to_ancestors` explains.
+    let in_order = (!ctx.emit_sidecar.buffer_root_source_types.is_empty())
+        .then(|| definitions_in_hash_order(ctx, entry_idx))
+        .unwrap_or_default();
+    for (&result, &definition) in &in_order {
         if !matches!(
             definition.class.opcode,
             Op::AccessChain | Op::InBoundsAccessChain
@@ -454,9 +458,9 @@ pub(in crate::passes) fn rewrite_exact_raw_byte_block_memory(ctx: &mut Ctx, entr
     let authored_exact_ids = exact_offsets.keys().copied().collect::<HashSet<_>>();
     propagate_exact_offsets_to_ancestors(
         ctx,
+        entry_idx,
         &mut exact_offsets,
         &authored_exact_ids,
-        &definitions,
         &types,
         &value_types,
     );
@@ -809,7 +813,7 @@ pub(in crate::passes) fn rewrite_exact_raw_byte_block_memory(ctx: &mut Ctx, entr
 
 fn raw_root_load_shape(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     root: Word,
     result_ty: Word,
@@ -842,7 +846,7 @@ fn raw_root_load_shape(
 
 fn source_access_affine(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Word],
 ) -> Option<(u32, Vec<(Word, u32)>, Word)> {
@@ -1019,8 +1023,8 @@ fn persist_exact_offsets(
 fn pointer_has_invalid_raw_byte_block_ancestor(
     ctx: &Ctx,
     pointer: Word,
-    definitions: &HashMap<Word, Instruction>,
-    types: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     memo: &mut HashMap<Word, bool>,
     visiting: &mut HashSet<Word>,
@@ -1094,18 +1098,32 @@ fn pointer_has_invalid_raw_byte_block_ancestor(
     invalid
 }
 
+fn definitions_in_hash_order(ctx: &Ctx, entry_idx: usize) -> HashMap<Word, &Instruction> {
+    ctx.module.functions[entry_idx]
+        .blocks
+        .iter()
+        .flat_map(|block| block.instructions.iter())
+        .filter_map(|inst| inst.result_id.map(|result| (result, inst)))
+        .collect()
+}
+
 fn propagate_exact_offsets_to_ancestors(
     ctx: &Ctx,
+    entry_idx: usize,
     exact_offsets: &mut HashMap<Word, (Word, u64)>,
     authored_exact_ids: &HashSet<Word>,
-    definitions: &HashMap<Word, Instruction>,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
 ) {
+    if exact_offsets.is_empty() {
+        return;
+    }
+    // Two chains may disagree about their base, and then the order in which they are visited counts.
+    let in_order = definitions_in_hash_order(ctx, entry_idx);
     let mut ambiguous = HashSet::default();
     loop {
         let mut changed = false;
-        for (&result, definition) in definitions {
+        for (&result, &definition) in &in_order {
             if !matches!(
                 definition.class.opcode,
                 Op::AccessChain | Op::InBoundsAccessChain
@@ -1170,8 +1188,8 @@ pub(in crate::passes) fn inherited_exact_byte_offset(
     ctx: &Ctx,
     pointer: Word,
     exact_offsets: &HashMap<Word, (Word, u64)>,
-    definitions: &HashMap<Word, Instruction>,
-    types: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     seen: &mut HashSet<Word>,
 ) -> Option<(Word, u64)> {
@@ -1228,8 +1246,8 @@ pub(in crate::passes) fn inherited_affine_byte_offset(
     ctx: &Ctx,
     pointer: Word,
     affine_offsets: &HashMap<Word, (Word, u32, Vec<(Word, u32)>)>,
-    definitions: &HashMap<Word, Instruction>,
-    types: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     seen: &mut HashSet<Word>,
 ) -> Option<(Word, u32, Vec<(Word, u32)>)> {

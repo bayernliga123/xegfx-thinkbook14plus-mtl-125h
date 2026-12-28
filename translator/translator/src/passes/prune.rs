@@ -84,7 +84,7 @@ fn prune_function(function: &mut Function) {
                 !kept.is_empty(),
                 "phi lost every incoming pair while pruning unreachable blocks"
             );
-            inst.operands = kept;
+            inst.operands = kept.into();
         }
     }
 }

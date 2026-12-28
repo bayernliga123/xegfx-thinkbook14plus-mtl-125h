@@ -16,6 +16,7 @@ mod fc_air_specialize;
 mod fc_specialize;
 pub(crate) mod float16;
 pub mod fxhash;
+mod idmap;
 pub mod ift_runtime;
 mod layout;
 pub mod linked_functions;
@@ -98,6 +99,16 @@ pub const TILE_TEXTURE_BASE: u32 = native::tile_imageblock::TILE_TEXTURE_BASE;
 /// The module in the one form that the passes on the text read; every entry from outside begins with it.
 pub fn canonical_text(ll: &str) -> std::borrow::Cow<'_, str> {
     native::canonical::canonical(ll)
+}
+
+/// `canonical_text` for a caller inside `with_parse_cache`: kept there with the texts made from it.
+pub fn canonical_text_cached(ll: &str) -> impl std::ops::Deref<Target = str> + '_ {
+    native::canonical_air_text(ll)
+}
+
+/// Whether the cache of `with_parse_cache` outlives it on this thread, until another shader comes (see parse_cache).
+pub fn keep_parse_cache(keep: bool) {
+    native::ir::parse_cache::keep_for_next(keep);
 }
 
 fn lower_air_text_if_enabled(san_ll: &str) -> Text<'_> {

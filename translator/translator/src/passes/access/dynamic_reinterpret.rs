@@ -1402,7 +1402,7 @@ pub(in crate::passes) fn rewrite_dynamic_homogeneous_struct_index_load(
                         Op::CompositeConstruct,
                         Some(cond_ty),
                         Some(cond),
-                        (0..lanes).map(|_| Operand::IdRef(cmp)).collect(),
+                        (0..lanes).map(|_| Operand::IdRef(cmp)).collect::<Vec<_>>(),
                     ));
                     cond
                 };
@@ -1478,7 +1478,7 @@ pub(in crate::passes) fn rewrite_chained_element_reinterpret(
         }
     }
 
-    let mut chain_def: HashMap<Word, Instruction> = HashMap::default();
+    let mut chain_def: crate::idmap::Defs = Default::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             if matches!(inst.class.opcode, Op::InBoundsAccessChain | Op::AccessChain) {
@@ -1803,7 +1803,7 @@ pub(in crate::passes) fn rewrite_byte_buffer_chained_reinterpret(
         })
         .collect();
 
-    let mut chain_def: HashMap<Word, Instruction> = HashMap::default();
+    let mut chain_def: crate::idmap::Defs = Default::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             if matches!(inst.class.opcode, Op::InBoundsAccessChain | Op::AccessChain) {

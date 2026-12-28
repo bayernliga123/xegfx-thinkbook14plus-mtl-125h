@@ -713,7 +713,7 @@ mod tests {
             Operand::IdRef(11),
             Operand::IdRef(62),
             Operand::IdRef(15),
-        ];
+        ].into();
         ctx
     }
     #[test]

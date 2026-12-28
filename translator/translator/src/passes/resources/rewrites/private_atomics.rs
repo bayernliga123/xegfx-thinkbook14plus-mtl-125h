@@ -156,7 +156,7 @@ pub(in crate::passes) fn rewrite_private_zero_root_loads(ctx: &mut Ctx, roots: &
                     }
                 }
                 instruction.class.opcode = Op::CopyObject;
-                instruction.operands = vec![Operand::IdRef(null)];
+                instruction.operands = vec![Operand::IdRef(null)].into();
             }
         }
     }
@@ -166,7 +166,7 @@ pub(in crate::passes) fn rewrite_private_pointer_atomics(ctx: &mut Ctx) {
     let mut result_types: HashMap<Word, Word> = HashMap::default();
     let mut ptr_storages: HashMap<Word, StorageClass> = HashMap::default();
     let mut ptr_pointees: HashMap<Word, Word> = HashMap::default();
-    let mut definitions: HashMap<Word, Instruction> = HashMap::default();
+    let mut definitions: crate::idmap::Defs = Default::default();
     for inst in ctx
         .module
         .types_global_values
@@ -520,10 +520,10 @@ pub(in crate::passes) fn lower_one_private_atomic(
 
 pub(in crate::passes) fn plan_raw_byte_atomic_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     atomic: &Instruction,
@@ -582,7 +582,7 @@ pub(in crate::passes) fn plan_raw_byte_atomic_rewrite(
 
 pub(in crate::passes) fn access_path_leaf_type(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Word],
 ) -> Option<Word> {
@@ -619,10 +619,10 @@ pub(in crate::passes) fn atomic_i32_value_operands(op: Op) -> Option<&'static [u
 
 pub(in crate::passes) fn plan_raw_word_pointer_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     ptr: Word,
@@ -667,10 +667,10 @@ pub(in crate::passes) fn plan_raw_word_pointer_rewrite(
 
 pub(in crate::passes) fn plan_structured_raw_word_pointer_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     ptr: Word,
@@ -728,7 +728,7 @@ pub(in crate::passes) fn plan_structured_raw_word_pointer_rewrite(
 
 pub(in crate::passes) fn runtime_array_word_index(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     block_ty: Word,
     indices: &[Word],
@@ -764,7 +764,7 @@ pub(in crate::passes) fn runtime_array_word_index(
 
 pub(in crate::passes) fn coerce_storage_buffer_word_index_to_uint(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     index: Word,
     prefix: &mut Vec<Instruction>,
@@ -793,15 +793,15 @@ pub(in crate::passes) fn coerce_storage_buffer_word_index_to_uint(
 
 pub(in crate::passes) fn combined_type_defs(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
-) -> HashMap<Word, Instruction> {
+    defs: &crate::idmap::Defs,
+) -> crate::idmap::Defs {
     let mut types = ctx
         .module
         .types_global_values
         .iter()
         .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-        .collect::<HashMap<_, _>>();
-    types.extend(defs.clone());
+        .collect::<crate::idmap::Defs>();
+    types.extend_from(defs);
     for inst in &ctx.new_globals {
         if let Some(id) = inst.result_id {
             types.insert(id, inst.clone());
@@ -838,7 +838,7 @@ pub(in crate::passes) fn combined_value_types(ctx: &Ctx, entry_idx: usize) -> Ha
 }
 
 pub(in crate::passes) fn raw_word_chain_offset(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     operands: &[Operand],
 ) -> Option<u32> {
     match operands {
@@ -852,7 +852,7 @@ pub(in crate::passes) fn raw_word_chain_offset(
 
 pub(in crate::passes) fn access_path_byte_offset(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Word],
 ) -> Option<u32> {
@@ -861,7 +861,7 @@ pub(in crate::passes) fn access_path_byte_offset(
 
 pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Word],
 ) -> Option<(u32, Word)> {
@@ -931,7 +931,7 @@ pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
 }
 
 pub(in crate::passes) fn direct_raw_root_word_index(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     operands: &[Operand],
 ) -> Option<Word> {
     match operands {
@@ -943,7 +943,7 @@ pub(in crate::passes) fn direct_raw_root_word_index(
 }
 
 pub(in crate::passes) fn raw_byte_buffer_index(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Word],
 ) -> Option<Word> {
@@ -974,7 +974,7 @@ pub(in crate::passes) fn raw_byte_buffer_index(
 
 pub(in crate::passes) fn raw_store_word_index(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     byte_index: Word,
     prefix: &mut Vec<Instruction>,
@@ -1013,7 +1013,7 @@ pub(in crate::passes) fn raw_store_word_index(
     Some(word_index)
 }
 
-pub(in crate::passes) fn const_u32(types: &HashMap<Word, Instruction>, id: Word) -> Option<u32> {
+pub(in crate::passes) fn const_u32(types: &crate::idmap::Defs, id: Word) -> Option<u32> {
     let inst = types.get(&id)?;
     if inst.class.opcode != Op::Constant {
         return None;
@@ -1025,7 +1025,7 @@ pub(in crate::passes) fn const_u32(types: &HashMap<Word, Instruction>, id: Word)
     }
 }
 
-pub(in crate::passes) fn is_uint_type(types: &HashMap<Word, Instruction>, id: Word) -> bool {
+pub(in crate::passes) fn is_uint_type(types: &crate::idmap::Defs, id: Word) -> bool {
     types.get(&id).is_some_and(|inst| {
         inst.class.opcode == Op::TypeInt
             && inst.operands.first() == Some(&Operand::LiteralBit32(32))
@@ -1033,7 +1033,7 @@ pub(in crate::passes) fn is_uint_type(types: &HashMap<Word, Instruction>, id: Wo
     })
 }
 
-pub(in crate::passes) fn is_uchar_type(types: &HashMap<Word, Instruction>, id: Word) -> bool {
+pub(in crate::passes) fn is_uchar_type(types: &crate::idmap::Defs, id: Word) -> bool {
     types.get(&id).is_some_and(|inst| {
         inst.class.opcode == Op::TypeInt
             && inst.operands.first() == Some(&Operand::LiteralBit32(8))
@@ -1041,7 +1041,7 @@ pub(in crate::passes) fn is_uchar_type(types: &HashMap<Word, Instruction>, id: W
     })
 }
 
-pub(in crate::passes) fn is_float32_type(types: &HashMap<Word, Instruction>, id: Word) -> bool {
+pub(in crate::passes) fn is_float32_type(types: &crate::idmap::Defs, id: Word) -> bool {
     types.get(&id).is_some_and(|inst| {
         inst.class.opcode == Op::TypeFloat
             && inst.operands.first() == Some(&Operand::LiteralBit32(32))
@@ -1049,7 +1049,7 @@ pub(in crate::passes) fn is_float32_type(types: &HashMap<Word, Instruction>, id:
 }
 
 pub(in crate::passes) fn is_integer_type_with_width(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     id: Word,
     bits: u32,
 ) -> bool {
@@ -1060,7 +1060,7 @@ pub(in crate::passes) fn is_integer_type_with_width(
 }
 
 pub(in crate::passes) fn raw_store_object_kind(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     id: Word,
 ) -> Option<RawStoreObject> {
     if is_uint_type(types, id) {
@@ -1091,8 +1091,8 @@ pub(in crate::passes) fn descriptor_binding(module: &Module, var: Word) -> Optio
 pub(in crate::passes) fn create_raw_alias_buffer(
     ctx: &mut Ctx,
     binding: u32,
-    defs: &HashMap<Word, Instruction>,
-    types: &mut HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
+    types: &mut crate::idmap::Defs,
 ) -> Word {
     let uint = ctx.ty_uint();
     let runtime = ctx.ty_runtime_array(uint);
@@ -1128,7 +1128,7 @@ pub(in crate::passes) fn member0_type(def: &Instruction) -> Option<Word> {
 }
 
 pub(in crate::passes) fn runtime_array_block_element_type(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     block_ty: Word,
 ) -> Option<Word> {
     let runtime_array = member0_type(types.get(&block_ty)?)?;
@@ -1136,7 +1136,7 @@ pub(in crate::passes) fn runtime_array_block_element_type(
 }
 
 pub(in crate::passes) fn path_to_leaf(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     block_ty: Word,
     target: Word,
 ) -> Option<Vec<u32>> {

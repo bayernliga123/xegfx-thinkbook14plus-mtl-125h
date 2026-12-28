@@ -2,7 +2,7 @@ use super::*;
 
 pub(in crate::passes) fn bind_kernel_uvec3_builtin(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     bindings: &mut Vec<(Word, ParamBinding)>,
     pid: Word,
     pty: Word,
@@ -14,7 +14,7 @@ pub(in crate::passes) fn bind_kernel_uvec3_builtin(
 
 pub(in crate::passes) fn bind_kernel_uvec3_builtin_var(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     bindings: &mut Vec<(Word, ParamBinding)>,
     pid: Word,
     pty: Word,
@@ -67,7 +67,7 @@ pub(in crate::passes) fn bind_kernel_uvec3_builtin_var(
 
 pub(in crate::passes) fn const_kernel_local_size(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     values: [u32; 3],
 ) -> Option<Word> {
@@ -111,7 +111,7 @@ pub(in crate::passes) fn const_ivec(ctx: &mut Ctx, ty: Word, values: &[i32]) -> 
 }
 
 pub(in crate::passes) fn is_raw_uint_buffer_block(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> bool {
     let Some(block) = defs.get(&ty) else {

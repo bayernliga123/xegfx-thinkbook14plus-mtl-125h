@@ -71,7 +71,7 @@ impl CfgBuilder {
                         Operand::IdRef(uint),
                         parameter_ids.len(),
                     ))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             ),
         ];
         if entry_point {

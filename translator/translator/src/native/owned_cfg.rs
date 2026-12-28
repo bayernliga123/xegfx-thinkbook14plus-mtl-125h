@@ -6724,7 +6724,7 @@ mod tests {
                     number as u32,
                 )))
                 .chain(arguments.iter().copied().map(Operand::IdRef))
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -7732,7 +7732,7 @@ mod tests {
                 opcode,
                 Some(result_type),
                 Some(40),
-                operands.iter().copied().map(Operand::IdRef).collect(),
+                operands.iter().copied().map(Operand::IdRef).collect::<Vec<_>>(),
             )
         };
         let invalid = [
@@ -8315,7 +8315,7 @@ mod tests {
             Op::TypeStruct,
             None,
             Some(9),
-            (0..12).map(|_| Operand::IdRef(7)).collect(),
+            (0..12).map(|_| Operand::IdRef(7)).collect::<Vec<_>>(),
         );
         let definitions = [&int, &pointer, &wide]
             .into_iter()

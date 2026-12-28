@@ -1,5 +1,5 @@
 use super::blocks::{
-    block_successors, conditional_branch_targets, index_branch_merges_by_header, synthetic_block,
+    block_successors, branches_to, conditional_branch_targets, index_branch_merges_by_header, synthetic_block,
 };
 use super::convergence::{has_convergent_call, keeps_convergence};
 use super::graph::block_dominators;
@@ -4259,6 +4259,7 @@ mod tests {
                 &forest,
                 &HashMap::default(),
                 &source_merges,
+                &blocks.iter().enumerate().map(|(at, block)| (block.name.as_str(), at)).collect(),
                 "%inner",
                 "%outer_merge",
             ),

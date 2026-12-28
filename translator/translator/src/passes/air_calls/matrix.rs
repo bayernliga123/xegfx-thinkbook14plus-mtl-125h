@@ -2260,7 +2260,7 @@ pub(in crate::passes) fn lower_agx2_matmad(
         Op::CompositeConstruct,
         Some(rty),
         Some(res),
-        accumulators.into_iter().map(Operand::IdRef).collect(),
+        accumulators.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
     ));
     Ok(out)
 }

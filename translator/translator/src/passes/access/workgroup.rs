@@ -90,7 +90,7 @@ pub(in crate::passes) fn remodel_workgroup_flatword_aggregate(ctx: &mut Ctx, ent
     let uint_ty = ctx.ty_uint();
 
     let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::default();
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for inst in ctx
         .new_globals
         .iter()
@@ -193,7 +193,7 @@ pub(in crate::passes) fn remodel_workgroup_single_field_struct_array(
     entry_idx: usize,
 ) {
     let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::default();
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for inst in ctx
         .new_globals
         .iter()
@@ -442,7 +442,7 @@ pub(in crate::passes) fn remodel_workgroup_floatarray_atomic_as_uint(
     };
 
     let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::default();
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for inst in ctx
         .new_globals
         .iter()
@@ -460,8 +460,10 @@ pub(in crate::passes) fn remodel_workgroup_floatarray_atomic_as_uint(
         }
     }
 
-    let int32_types: HashSet<Word> = defs
-        .values()
+    let int32_types: HashSet<Word> = ctx
+        .new_globals
+        .iter()
+        .chain(ctx.module.types_global_values.iter())
         .filter(|inst| {
             inst.class.opcode == Op::TypeInt
                 && inst.operands.first() == Some(&Operand::LiteralBit32(32))

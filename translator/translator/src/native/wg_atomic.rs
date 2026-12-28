@@ -537,7 +537,7 @@ fn clone_f2i(
                 Op::TypeStruct,
                 None,
                 Some(id),
-                fields.into_iter().map(Operand::IdRef).collect(),
+                fields.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
             ));
             memo.insert(ty, id);
             Some(id)

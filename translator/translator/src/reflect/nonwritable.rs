@@ -2,11 +2,49 @@ use super::footprint::{addressing_is_logical, descriptor_keys, Analyzer, Descrip
 use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::{Instruction, Module, Operand};
 use spirv::{Decoration, Op, StorageClass, Word};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn decorate_unwritten_descriptors(module: &mut Module) {
     decorate_unwritten_storage_buffers(module);
     decorate_unwritten_storage_images(module);
+    decorate_shared_descriptors(module);
+}
+
+/// A buffer that the shader writes and uses as two types has one variable for each type. SPIR-V promises that such
+/// variables share no memory unless all of them carry Aliased: without it Mesa moves a load past a store through the
+/// other variable, and the shader reads the old value.
+fn decorate_shared_descriptors(module: &mut Module) {
+    let mut variables = storage_buffer_descriptor_variables(module);
+    variables.extend(storage_image_descriptor_variables(module));
+    let unwritten = module
+        .annotations
+        .iter()
+        .filter(|a| a.operands.get(1) == Some(&Operand::Decoration(Decoration::NonWritable)))
+        .filter_map(|a| match a.operands.first() {
+            Some(Operand::IdRef(id)) => Some(*id),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let mut groups = BTreeMap::<DescriptorKey, Vec<Word>>::new();
+    for (id, key) in variables {
+        groups.entry(key).or_default().push(id);
+    }
+    for ids in groups.into_values() {
+        if ids.len() < 2 || ids.iter().all(|id| unwritten.contains(id)) {
+            continue;
+        }
+        module.annotations.extend(ids.into_iter().map(|id| {
+            Instruction::new(
+                Op::Decorate,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(id),
+                    Operand::Decoration(Decoration::Aliased),
+                ],
+            )
+        }));
+    }
 }
 
 fn storage_buffer_descriptor_variables(module: &Module) -> Vec<(Word, DescriptorKey)> {

@@ -1716,9 +1716,10 @@ impl Emitter {
                     self.switch_merges = infer_switch_merges_bounded(&body_blocks);
                 }
             } else {
-                self.branch_merges = infer_branch_merges(&body_blocks);
-                self.loop_merges = infer_loop_merges(&body_blocks);
-                self.switch_merges = infer_switch_merges(&body_blocks);
+                let merges = crate::native::cfg::infer_merges(&body_blocks);
+                self.branch_merges = merges.branches;
+                self.loop_merges = merges.loops;
+                self.switch_merges = merges.switches;
             }
             if !self.branch_merges_header_only {
                 index_branch_merges_by_header(
@@ -3025,7 +3026,7 @@ impl Emitter {
             }
         }
         for (instruction_index, operands) in phi_updates {
-            blocks[target_index].instructions[instruction_index].operands = operands;
+            blocks[target_index].instructions[instruction_index].operands = operands.into();
         }
         blocks.insert(
             target_index,

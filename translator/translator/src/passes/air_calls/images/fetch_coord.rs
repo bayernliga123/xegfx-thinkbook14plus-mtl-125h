@@ -1003,7 +1003,7 @@ pub(in crate::passes) fn cube_fetch_as_center_sample(
             Op::CompositeConstruct,
             Some(v3f),
             Some(id),
-            c.iter().map(|w| Operand::IdRef(*w)).collect(),
+            c.iter().map(|w| Operand::IdRef(*w)).collect::<Vec<_>>(),
         ));
         id
     };

@@ -4,7 +4,7 @@ use crate::passes::stage_input::array_type;
 pub(in crate::passes) fn split_explicit_layout_type_aliases(
     ctx: &mut Ctx,
     buffer_structs: &[(Word, Word)],
-    defs: &mut HashMap<Word, Instruction>,
+    defs: &mut crate::idmap::Defs,
 ) {
     let block_structs = buffer_structs
         .iter()
@@ -162,7 +162,7 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
 fn split_nested_block_root_aliases(
     ctx: &mut Ctx,
     block_structs: &HashSet<Word>,
-    defs: &mut HashMap<Word, Instruction>,
+    defs: &mut crate::idmap::Defs,
 ) {
     let mut roots = block_structs.iter().copied().collect::<Vec<_>>();
     roots.sort_unstable();
@@ -235,7 +235,7 @@ fn clone_nested_block_path(
     ctx: &mut Ctx,
     ty: Word,
     block_structs: &HashSet<Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     resolved: &mut HashMap<Word, Word>,
     cloned_types: &mut Vec<Instruction>,
 ) -> Word {
@@ -304,7 +304,7 @@ pub(in crate::passes) fn clone_unlaid_layout_conflicts(
     ctx: &mut Ctx,
     ty: Word,
     laid_out_types: &HashSet<Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     resolved: &mut HashMap<Word, Word>,
     cloned_types: &mut Vec<Instruction>,
 ) -> Word {
@@ -373,8 +373,8 @@ pub(in crate::passes) fn clone_unlaid_layout_conflicts(
 pub(in crate::passes) fn repoint_unlaid_pointer_types(
     instructions: &mut [Instruction],
     cloned: &HashMap<Word, Word>,
-    defs: &mut HashMap<Word, Instruction>,
-    cache_updates: &mut Vec<(Word, Vec<Operand>, Vec<Operand>)>,
+    defs: &mut crate::idmap::Defs,
+    cache_updates: &mut Vec<(Word, Operands, Operands)>,
 ) {
     for inst in instructions {
         if inst.class.opcode != Op::TypePointer {
@@ -407,7 +407,7 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
 
 pub(in crate::passes) fn layout_types_reachable_from(
     roots: &HashSet<Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> HashSet<Word> {
     let mut seen: HashSet<Word> = HashSet::default();
     let mut stack: Vec<Word> = roots.iter().copied().collect();
@@ -462,7 +462,7 @@ pub(in crate::passes) fn build_workgroup_air_type(ctx: &mut Ctx, ty: &AirType) -
             let fields = members
                 .iter()
                 .map(|member| Operand::IdRef(build_workgroup_air_type(ctx, &member.ty)))
-                .collect();
+                .collect::<Vec<_>>();
             let st = ctx.module.fresh_id();
             ctx.new_globals.push(type_inst(Op::TypeStruct, st, fields));
             st
@@ -474,7 +474,7 @@ pub(in crate::passes) fn build_workgroup_air_type(ctx: &mut Ctx, ty: &AirType) -
 }
 
 pub(in crate::passes) fn is_raw_workgroup_array(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> bool {
     let Some((elem, _len)) = array_type(defs, ty) else {

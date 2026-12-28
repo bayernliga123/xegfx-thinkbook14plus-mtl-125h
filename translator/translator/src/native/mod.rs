@@ -95,17 +95,36 @@ pub(crate) fn lower_air_text(san_ll: &str) -> ir::parse_cache::Text<'_> {
         (false, true) => "lower_air_text_bda",
         (true, true) => "lower_air_text_no_ptr_phi_bda",
     };
-    ir::parse_cache::text_pass(pass, san_ll, |ll| lower_air_text_uncached(Cow::Borrowed(ll), !skip_phi))
+    // a caller that already holds the canonical text and one that holds the text as it came share all that follows
+    let canonical = match canonical_air_text(san_ll) {
+        // unchanged, so the result may borrow from the caller's text
+        text if ir::parse_cache::same_text(&text, san_ll) => ir::parse_cache::Text::Borrowed(san_ll),
+        text => text,
+    };
+    match canonical {
+        ir::parse_cache::Text::Borrowed(text) => {
+            ir::parse_cache::text_pass(pass, text, |ll| lower_canonical_text(Cow::Borrowed(ll), !skip_phi))
+        }
+        ir::parse_cache::Text::Shared(text) => ir::parse_cache::Text::Shared(
+            match ir::parse_cache::text_pass(pass, &text, |ll| lower_canonical_text(Cow::Borrowed(ll), !skip_phi)) {
+                ir::parse_cache::Text::Shared(out) => out,
+                ir::parse_cache::Text::Borrowed(_) => text.clone(),
+            },
+        ),
+    }
 }
 
-fn lower_air_text_uncached(mut text: Cow<'_, str>, sink_phi: bool) -> Cow<'_, str> {
+pub(crate) fn canonical_air_text(ll: &str) -> ir::parse_cache::Text<'_> {
+    ir::parse_cache::text_pass("canonical", ll, canonical::canonical)
+}
+
+fn lower_canonical_text(mut text: Cow<'_, str>, sink_phi: bool) -> Cow<'_, str> {
     // Borrowed means unchanged. Keep the previous allocation even after an earlier rewrite.
     let mut apply = |pass: fn(&str) -> Cow<'_, str>| {
         if let Cow::Owned(next) = pass(&text) {
             text = Cow::Owned(next);
         }
     };
-    apply(canonical::canonical);
     apply(wide_ints::lower);
     apply(wide_vectors::lower);
     // Older toolchains encode constexpr samplers as integers in the call.
@@ -133,7 +152,11 @@ fn lower_air_text_uncached(mut text: Cow<'_, str>, sink_phi: bool) -> Cow<'_, st
 
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
     // The owned path always sinks pointer phi loads, including in diagnostic mode.
-    lower_air_text_uncached(Cow::Owned(san_ll), true).into_owned()
+    let canonical = match canonical::canonical(&san_ll) {
+        Cow::Owned(text) => text,
+        Cow::Borrowed(_) => san_ll,
+    };
+    lower_canonical_text(Cow::Owned(canonical), true).into_owned()
 }
 
 pub use diagnostics::{

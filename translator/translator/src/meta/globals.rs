@@ -66,6 +66,7 @@ impl StaticIntGlobals {
     }
 }
 
+#[derive(Clone)]
 struct StaticInitGlobals {
     values: HashMap<String, StaticValue>,
     unknown: HashSet<String>,
@@ -91,7 +92,32 @@ pub(super) fn static_init_int_global_values(ll: &str) -> StaticIntGlobals {
     }
 }
 
+thread_local! {
+    /// The answers for the shader in work, each with its whole text; the parse cache empties it with its own entries.
+    static KNOWN: std::cell::RefCell<Vec<(String, StaticInitGlobals)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn forget_static_init_values() {
+    KNOWN.with(|known| known.borrow_mut().clear());
+}
+
+/// The metadata of each stage and the parser ask this of the same text.
 fn static_init_global_values(ll: &str) -> StaticInitGlobals {
+    use crate::native::ir::parse_cache;
+    if !parse_cache::is_active() {
+        return static_init_global_values_uncached(ll);
+    }
+    let known = KNOWN.with(|known| {
+        known.borrow().iter().find(|(text, _)| parse_cache::same_text(text, ll)).map(|(_, values)| values.clone())
+    });
+    known.unwrap_or_else(|| {
+        let values = static_init_global_values_uncached(ll);
+        KNOWN.with(|known| known.borrow_mut().push((ll.to_owned(), values.clone())));
+        values
+    })
+}
+
+fn static_init_global_values_uncached(ll: &str) -> StaticInitGlobals {
     let mut globals = parse_static_global_initializers(ll);
     let mut unknown = HashSet::default();
     let mut all_unknown = false;
@@ -526,9 +552,14 @@ fn parse_value_kind(ty: &str) -> DeclaredGlobalKind {
     DeclaredGlobalKind::Other
 }
 
+/// The lines whose first letter is `sign`.
+fn lines_beginning_with(ll: &str, sign: char) -> impl Iterator<Item = &str> {
+    ll.lines().filter(move |line| line.trim_start().starts_with(sign))
+}
+
 fn parse_global_declared_kinds(ll: &str) -> HashMap<String, DeclaredGlobalKind> {
     let mut kinds = HashMap::default();
-    for raw in ll.lines() {
+    for raw in lines_beginning_with(ll, '@') {
         let line = raw.split(';').next().unwrap_or(raw).trim();
         if !line.starts_with('@') || !(line.contains(" global ") || line.contains(" constant ")) {
             continue;
@@ -605,7 +636,7 @@ fn eval_static_rhs_checked(
 
 fn parse_static_global_initializers(ll: &str) -> HashMap<String, StaticValue> {
     let mut globals = HashMap::default();
-    for raw in ll.lines() {
+    for raw in lines_beginning_with(ll, '@') {
         let line = raw.split(';').next().unwrap_or(raw).trim();
         if !line.starts_with('@') || !(line.contains(" global ") || line.contains(" constant ")) {
             continue;
@@ -978,11 +1009,8 @@ fn split_top_level(list: &str) -> Vec<&str> {
 impl<'a> Layouts<'a> {
     fn new(ll: &'a str) -> Self {
         let mut named = HashMap::default();
-        for raw in ll.lines() {
+        for raw in lines_beginning_with(ll, '%') {
             let line = raw.trim();
-            if !line.starts_with('%') {
-                continue;
-            }
             if let Some((name, body)) = line.split_once(" = type ") {
                 named.insert(name.trim().to_string(), body.trim());
             }
@@ -1263,12 +1291,9 @@ fn is_known_pure_or_static_eval_call(inst: &str) -> bool {
 }
 
 fn candidate_structs(ll: &str) -> HashSet<String> {
-    ll.lines()
+    lines_beginning_with(ll, '@')
         .filter_map(|raw| {
             let line = raw.trim();
-            if !line.starts_with('@') {
-                return None;
-            }
             let (name, rest) = line.split_once(" = ")?;
             let ok = rest.starts_with("internal ")
                 && rest.contains(" addrspace(2) global ")

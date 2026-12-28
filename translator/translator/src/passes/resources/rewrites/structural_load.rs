@@ -3,8 +3,8 @@ use super::*;
 pub(in crate::passes) fn combined_value_defs(
     ctx: &Ctx,
     entry_idx: usize,
-) -> HashMap<Word, Instruction> {
-    let mut value_defs = HashMap::default();
+) -> crate::idmap::Defs {
+    let mut value_defs = crate::idmap::Defs::default();
     for inst in ctx
         .module
         .types_global_values
@@ -33,7 +33,7 @@ pub(in crate::passes) fn combined_value_defs(
 pub(in crate::passes) fn rewritten_pointer_constant_operands(
     ctx: &mut Ctx,
     value_types: &mut HashMap<Word, Word>,
-    value_defs: &mut HashMap<Word, Instruction>,
+    value_defs: &mut crate::idmap::Defs,
     op: Op,
     operands: &[Operand],
     new_ty: Word,
@@ -133,7 +133,7 @@ pub(in crate::passes) fn record_pointer_leaf_use(
 pub(in crate::passes) fn rewrite_structural_result_types(
     ctx: &mut Ctx,
     entry_idx: usize,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     let types = combined_type_defs(ctx, defs);
     let mut value_types = combined_value_types(ctx, entry_idx);
@@ -160,7 +160,7 @@ pub(in crate::passes) fn rewrite_structural_result_types(
 
 pub(in crate::passes) fn structural_result_replacement(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     inst: &Instruction,
 ) -> Option<Word> {
@@ -208,7 +208,7 @@ pub(in crate::passes) fn structural_result_replacement(
 
 pub(in crate::passes) fn pointer_pointee_including_new(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ptr_ty: Word,
 ) -> Option<Word> {
     ptr_pointee(defs, ptr_ty).or_else(|| {
@@ -225,7 +225,7 @@ pub(in crate::passes) fn pointer_pointee_including_new(
 
 pub(in crate::passes) fn canonical_rooted_access_pointee(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     roots: &HashSet<Word>,
     op: Op,
@@ -256,13 +256,13 @@ pub(in crate::passes) fn canonical_rooted_access_pointee(
 
 pub(in crate::passes) fn types_structurally_match(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     a: Word,
     b: Word,
 ) -> bool {
     fn inner(
         ctx: &Ctx,
-        defs: &HashMap<Word, Instruction>,
+        defs: &crate::idmap::Defs,
         a: Word,
         b: Word,
         seen: &mut HashSet<(Word, Word)>,
@@ -335,7 +335,7 @@ pub(in crate::passes) fn types_structurally_match(
 
 pub(in crate::passes) fn type_def_including_new(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> Option<Instruction> {
     defs.get(&ty).cloned().or_else(|| {

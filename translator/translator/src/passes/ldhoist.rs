@@ -274,7 +274,7 @@ mod tests {
             opcode,
             ty,
             id,
-            operands.iter().map(|o| Operand::IdRef(*o)).collect(),
+            operands.iter().map(|o| Operand::IdRef(*o)).collect::<Vec<_>>(),
         )
     }
 

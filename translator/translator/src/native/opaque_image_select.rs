@@ -1175,7 +1175,7 @@ fn rewrite_nested_opaque_image_phis(module: &mut Module) -> bool {
                         Operand::IdRef(*label),
                     ],
                 })
-                .collect();
+                .collect::<Vec<_>>();
             replacements.insert(
                 node.site,
                 vec![Instruction::new(

@@ -2,7 +2,9 @@
 //!
 //! The cache lives only while a `ParseScope` is held on this thread (`crate::with_parse_cache`, entered once per translation
 //! by the C entry points); outside one it is off, and dropping the outermost scope empties it, so no module outlives the
-//! translation that parsed it. An entry keeps its whole key, the text included, so a lookup can never return a module parsed
+//! translation that parsed it. A thread that says so (`keep_for_next`, the wrapper's workers) empties it later: when the
+//! next scope stores its first text without having found one here, which is another shader. The reflection asked for
+//! right after a translation then finds that translation's texts and modules. An entry keeps its whole key, the text included, so a lookup can never return a module parsed
 //! from other input. Keep refusals and successful parses until the outer scope ends, including across splices.
 use super::{LlModule, Rc};
 use std::borrow::Cow;
@@ -46,11 +48,45 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     depth: usize,
+    keep: bool,
+    /// Left by an earlier scope, and nothing of it was asked for in this one.
+    left_over: bool,
     entries: Vec<Entry>,
     texts: Vec<(&'static str, Rc<String>, Rc<String>)>,
 }
 
+/// More text than this is not kept for the next scope.
+const KEPT_TEXT: usize = 2 << 20;
+
+/// Whether this thread's cache stays until another shader comes.
+pub(crate) fn keep_for_next(keep: bool) {
+    CACHE.with(|cache| cache.borrow_mut().keep = keep);
+}
+
 impl Cache {
+    fn empty(&mut self) {
+        self.entries.clear();
+        self.texts.clear();
+        self.left_over = false;
+        crate::STAGE_META.with(|cache| cache.borrow_mut().clear());
+        crate::meta::forget_static_init_values();
+        crate::REFUSED.with(|refused| refused.borrow_mut().clear());
+    }
+
+    /// Each text once, however many passes name it.
+    fn text_bytes(&self) -> usize {
+        let mut texts: Vec<_> = self.texts.iter().flat_map(|(_, input, output)| [input, output]).collect();
+        texts.sort_unstable_by_key(|text| Rc::as_ptr(text));
+        texts.dedup_by_key(|text| Rc::as_ptr(text));
+        texts.iter().map(|text| text.len()).sum()
+    }
+
+    fn before_store(&mut self) {
+        if self.left_over {
+            self.empty();
+        }
+    }
+
     // Compare only against live owners. A caller can recycle a String allocation between attempts.
     fn key(&self, ll: &str) -> Rc<String> {
         self.texts.iter().rev().flat_map(|(_, input, output)| [output, input])
@@ -72,7 +108,13 @@ pub(crate) struct ParseScope {
 
 impl ParseScope {
     pub(crate) fn enter() -> ParseScope {
-        CACHE.with(|cache| cache.borrow_mut().depth += 1);
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.depth += 1;
+            if cache.depth == 1 {
+                cache.left_over = !cache.texts.is_empty() || !cache.entries.is_empty();
+            }
+        });
         ParseScope {
             _not_send: PhantomData,
         }
@@ -85,9 +127,11 @@ impl Drop for ParseScope {
             let mut cache = cache.borrow_mut();
             cache.depth -= 1;
             if cache.depth == 0 {
-                *cache = Cache::default();
-                crate::STAGE_META.with(|cache| cache.borrow_mut().clear());
-                crate::REFUSED.with(|refused| refused.borrow_mut().clear());
+                if cache.keep && !std::thread::panicking() && cache.text_bytes() <= KEPT_TEXT {
+                    crate::REFUSED.with(|refused| refused.borrow_mut().clear());
+                } else {
+                    cache.empty();
+                }
             }
         });
     }
@@ -110,8 +154,8 @@ pub(super) fn get(
     entry_name: Option<&str>,
 ) -> Option<Result<Rc<LlModule>, String>> {
     CACHE.with(|cache| {
-        cache
-            .borrow()
+        let mut cache = cache.borrow_mut();
+        let hit = cache
             .entries
             .iter()
             .find(|e| {
@@ -120,7 +164,9 @@ pub(super) fn get(
                     && e.entry_name.as_deref() == entry_name
                     && same_text(&e.ll, ll)
             })
-            .map(|e| e.module.clone())
+            .map(|e| e.module.clone());
+        cache.left_over &= hit.is_none();
+        hit
     })
 }
 
@@ -136,6 +182,7 @@ pub(super) fn put(
         if cache.depth == 0 {
             return;
         }
+        cache.before_store();
         let ll = cache.key(ll);
         cache.entries.push(Entry {
             ll,
@@ -171,9 +218,12 @@ pub(crate) fn text_pass<'a>(
         };
     }
     let hit = CACHE.with(|cache| {
-        cache.borrow().texts.iter()
+        let mut cache = cache.borrow_mut();
+        let hit = cache.texts.iter()
             .find(|(p, key, _)| *p == pass && same_text(key, input))
-            .map(|(_, _, out)| Rc::clone(out))
+            .map(|(_, _, out)| Rc::clone(out));
+        cache.left_over &= hit.is_none();
+        hit
     });
     if let Some(out) = hit {
         return Text::Shared(out);
@@ -181,6 +231,7 @@ pub(crate) fn text_pass<'a>(
     let result = run(input);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
+        cache.before_store();
         let key = cache.key(input);
         let out = match result {
             Cow::Borrowed(_) => Rc::clone(&key),
@@ -265,6 +316,38 @@ mod tests {
             "y",
             "outside a scope a text pass runs"
         );
+    }
+
+    #[test]
+    fn a_kept_cache_serves_the_same_shader_again_and_is_emptied_by_another() {
+        std::thread::spawn(|| {
+            keep_for_next(true);
+            let first = {
+                let _scope = ParseScope::enter();
+                text_pass("t", A, |_| Cow::Borrowed(A));
+                LlModule::parse(A).unwrap()
+            };
+            {
+                let _scope = ParseScope::enter();
+                text_pass("t", &A.to_owned(), |_| panic!("kept"));
+                assert!(Rc::ptr_eq(&first, &LlModule::parse(A).unwrap()));
+                text_pass("u", A, |ll| Cow::Owned(format!("{ll};")));
+            }
+            assert_eq!(CACHE.with(|c| c.borrow().texts.len()), 2);
+            {
+                let _scope = ParseScope::enter();
+                text_pass("t", B, |_| Cow::Borrowed(B));
+                assert_eq!(CACHE.with(|c| (c.borrow().texts.len(), c.borrow().entries.len())), (1, 0));
+            }
+            assert_eq!(Rc::strong_count(&first), 1, "another shader's store empties the cache");
+            {
+                let _scope = ParseScope::enter();
+                text_pass("large", "x", |_| Cow::Owned("x".repeat(KEPT_TEXT)));
+            }
+            assert!(CACHE.with(|c| c.borrow().texts.is_empty()), "a large text is not kept");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

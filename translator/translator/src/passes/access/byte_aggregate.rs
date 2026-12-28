@@ -19,7 +19,7 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
     entry_idx: usize,
 ) -> Result<(), String> {
     let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::default();
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for inst in ctx
         .new_globals
         .iter()
@@ -462,7 +462,7 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
 
 pub(in crate::passes) fn retype_demoted_copymemory_placeholder(ctx: &mut Ctx, entry_idx: usize) {
     let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::default();
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for inst in ctx
         .new_globals
         .iter()
@@ -547,7 +547,7 @@ pub(in crate::passes) fn retype_demoted_copymemory_placeholder(ctx: &mut Ctx, en
         {
             ctx.module.types_global_values[p].result_type = Some(new_ptr);
             ctx.module.types_global_values[p].operands =
-                vec![Operand::StorageClass(StorageClass::Private)];
+                vec![Operand::StorageClass(StorageClass::Private)].into();
             let tail = ctx.module.types_global_values.split_off(p);
             ctx.module.types_global_values.extend(synthesized);
             ctx.module.types_global_values.extend(tail);
@@ -557,7 +557,7 @@ pub(in crate::passes) fn retype_demoted_copymemory_placeholder(ctx: &mut Ctx, en
             .position(|i| i.class.opcode == Op::Variable && i.result_id == Some(var))
         {
             ctx.new_globals[p].result_type = Some(new_ptr);
-            ctx.new_globals[p].operands = vec![Operand::StorageClass(StorageClass::Private)];
+            ctx.new_globals[p].operands = vec![Operand::StorageClass(StorageClass::Private)].into();
             let tail = ctx.new_globals.split_off(p);
             ctx.new_globals.extend(synthesized);
             ctx.new_globals.extend(tail);
@@ -578,7 +578,7 @@ pub(in crate::passes) fn retype_private_direct_memory_placeholders(ctx: &mut Ctx
                 .result_id
                 .map(|result| (result, instruction.clone()))
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     let value_types = ctx
         .module
         .types_global_values
@@ -740,7 +740,7 @@ pub(in crate::passes) fn retype_private_direct_memory_placeholders(ctx: &mut Ctx
                         vec![
                             Operand::StorageClass(StorageClass::Private),
                             Operand::IdRef(object_ty),
-                        ],
+                        ].into(),
                     ),
                     pointer_ty,
                 );
@@ -764,7 +764,7 @@ pub(in crate::passes) fn retype_private_direct_memory_placeholders(ctx: &mut Ctx
                 );
                 variable_pos += 1;
                 ctx.struct_cache
-                    .insert((Op::ConstantNull, Some(object_ty), vec![]), initializer);
+                    .insert((Op::ConstantNull, Some(object_ty), vec![].into()), initializer);
                 initializer
             });
         let variable = &mut ctx.module.types_global_values[variable_pos];
@@ -772,7 +772,7 @@ pub(in crate::passes) fn retype_private_direct_memory_placeholders(ctx: &mut Ctx
         variable.operands = vec![
             Operand::StorageClass(StorageClass::Private),
             Operand::IdRef(initializer),
-        ];
+        ].into();
     }
 }
 

@@ -857,9 +857,7 @@ impl Emitter {
                 &indices,
                 instructions,
             )? {
-                if let Some(entry) = self.values.get_mut(name) {
-                    entry.0 = flat_result;
-                }
+                self.values.set_id(name, flat_result);
                 self.pointer_storage
                     .insert(name.to_string(), access_storage);
                 self.pointer_pointees
@@ -2029,7 +2027,7 @@ impl Emitter {
         if !matches!(storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
             return Ok(indices);
         }
-        let name = self.global_values.iter().chain(&self.values).find(|(_, (id, _))| *id == root).map(|(name, _)| name.clone());
+        let name = self.global_values.iter().chain(self.values.iter()).find(|(_, (id, _))| *id == root).map(|(name, _)| name.clone());
         let Some(ty) = name.and_then(|name| self.pointer_pointees.get(&name).cloned()) else { return Ok(indices) };
         let mut path = vec![TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) }];
         path.extend(indices);

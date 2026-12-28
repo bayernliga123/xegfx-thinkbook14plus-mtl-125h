@@ -883,7 +883,7 @@ pub(in crate::passes) fn lower_fast_ldexp(
                 Op::CompositeConstruct,
                 Some(vector_ty),
                 Some(splat),
-                (0..n).map(|_| Operand::IdRef(scalar_exp)).collect(),
+                (0..n).map(|_| Operand::IdRef(scalar_exp)).collect::<Vec<_>>(),
             ));
             splat
         }

@@ -422,7 +422,7 @@ impl Emitter {
             index_predicate(pred),
             Some(boolean),
             Some(result),
-            ids.into_iter().map(Operand::IdRef).collect(),
+            ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         Ok(true)
     }

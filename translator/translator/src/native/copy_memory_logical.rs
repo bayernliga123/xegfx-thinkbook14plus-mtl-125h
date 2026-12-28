@@ -11,7 +11,7 @@ use crate::spirv_module::{Instruction, Module, Operand};
 use spirv::{Op, Word};
 use std::collections::HashMap;
 
-fn logical_match(defs: &HashMap<Word, Instruction>, a: Word, b: Word, depth: u32) -> bool {
+fn logical_match(defs: &crate::idmap::Defs, a: Word, b: Word, depth: u32) -> bool {
     if a == b {
         return true;
     }
@@ -44,7 +44,7 @@ fn logical_match(defs: &HashMap<Word, Instruction>, a: Word, b: Word, depth: u32
 }
 
 pub(super) fn split_mismatched_copy_memory(module: &mut Module) -> bool {
-    let defs: HashMap<Word, Instruction> = module
+    let defs: crate::idmap::Defs = module
         .types_global_values
         .iter()
         .filter_map(|i| i.result_id.map(|id| (id, i.clone())))

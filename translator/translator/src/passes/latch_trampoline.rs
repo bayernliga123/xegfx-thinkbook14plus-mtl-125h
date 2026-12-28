@@ -179,7 +179,7 @@ mod tests {
             opcode,
             None,
             None,
-            operands.iter().map(|id| Operand::IdRef(*id)).collect(),
+            operands.iter().map(|id| Operand::IdRef(*id)).collect::<Vec<_>>(),
         )
     }
 
@@ -265,7 +265,7 @@ mod tests {
     fn terminator(module: &Module, label: Word) -> Vec<Operand> {
         block_of(module, label)
             .and_then(|block| block.instructions.last())
-            .map(|instruction| instruction.operands.clone())
+            .map(|instruction| instruction.operands.to_vec())
             .unwrap_or_default()
     }
 

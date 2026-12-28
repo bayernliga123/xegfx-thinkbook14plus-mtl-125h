@@ -111,7 +111,7 @@ pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) -
                     let mut load = inst;
                     load.class.opcode = Op::Load;
                     load.result_type = Some(sty);
-                    load.operands = vec![Operand::IdRef(var)];
+                    load.operands = vec![Operand::IdRef(var)].into();
                     rebuilt.push(load);
                     continue;
                 }

@@ -1364,7 +1364,7 @@ pub(in crate::passes) fn lower_unpack_fields(
         Op::CompositeConstruct,
         Some(v_float),
         Some(vec_res),
-        comps.iter().map(|c| Operand::IdRef(*c)).collect(),
+        comps.iter().map(|c| Operand::IdRef(*c)).collect::<Vec<_>>(),
     ));
     out.extend(narrow);
     Ok(out)
@@ -1473,7 +1473,7 @@ pub(in crate::passes) fn lower_unpack_rg11b10f(
         Op::CompositeConstruct,
         Some(v_float),
         Some(vec_res),
-        comps.iter().map(|c| Operand::IdRef(*c)).collect(),
+        comps.iter().map(|c| Operand::IdRef(*c)).collect::<Vec<_>>(),
     ));
     out.extend(narrow);
     Ok(out)
@@ -1575,7 +1575,7 @@ pub(in crate::passes) fn lower_unpack_rgb9e5(
         Op::CompositeConstruct,
         Some(v_float),
         Some(vec_res),
-        comps.iter().map(|c| Operand::IdRef(*c)).collect(),
+        comps.iter().map(|c| Operand::IdRef(*c)).collect::<Vec<_>>(),
     ));
     out.extend(narrow);
     Ok(out)

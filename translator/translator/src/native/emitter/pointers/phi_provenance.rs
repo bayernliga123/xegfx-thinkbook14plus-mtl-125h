@@ -858,9 +858,8 @@ impl Emitter {
         self.global_values
             .values()
             .any(|(id, ty)| *id == root && matches!(ty, LlType::Ptr(3)))
-            || self.values.iter().any(|(name, (id, _))| {
-                *id == root
-                    && self.pointer_storage.get(name) == Some(&StorageClass::Workgroup)
+            || self.values.any_named(root, |name, _| {
+                self.pointer_storage.get(name) == Some(&StorageClass::Workgroup)
                     && self.pointer_pointees.get(name).is_some_and(|pointee| {
                         matches!(
                             pointee,
@@ -877,22 +876,22 @@ impl Emitter {
         self.is_indexed_container_root(root, Some(StorageClass::Workgroup))
     }
 
+    /// The type, constant or variable with this id.
+    pub(in crate::native::emitter) fn global_of(&self, id: Word) -> Option<&Instruction> {
+        self.global_sites.borrow_mut().find(&self.module.types_global_values, id)
+    }
+
     pub(in crate::native::emitter) fn is_indexed_container_root(
         &self,
         root: Word,
         storage: Option<StorageClass>,
     ) -> bool {
         let emitted_global_is_indexed_container = self
-            .module
-            .types_global_values
-            .iter()
-            .find(|inst| inst.class.opcode == Op::Variable && inst.result_id == Some(root))
+            .global_of(root)
+            .filter(|inst| inst.class.opcode == Op::Variable)
             .and_then(|variable| variable.result_type)
-            .and_then(|pointer_type| {
-                self.module.types_global_values.iter().find(|inst| {
-                    inst.class.opcode == Op::TypePointer && inst.result_id == Some(pointer_type)
-                })
-            })
+            .and_then(|pointer_type| self.global_of(pointer_type))
+            .filter(|inst| inst.class.opcode == Op::TypePointer)
             .and_then(|pointer_type| {
                 let matches_storage = storage.is_none_or(|storage| {
                     pointer_type.operands.first() == Some(&Operand::StorageClass(storage))
@@ -902,12 +901,7 @@ impl Emitter {
                     _ => None,
                 }
             })
-            .and_then(|pointee| {
-                self.module
-                    .types_global_values
-                    .iter()
-                    .find(|inst| inst.result_id == Some(pointee))
-            })
+            .and_then(|pointee| self.global_of(pointee))
             .is_some_and(|pointee| {
                 matches!(
                     pointee.class.opcode,
@@ -930,11 +924,8 @@ impl Emitter {
                         matches!(pointee, LlType::Array(_, _) | LlType::Struct(_))
                     })
             })
-            || self.values.iter().any(|(name, (id, _))| {
-                *id == root
-                    && storage
-                        .map(|storage| self.pointer_storage.get(name) == Some(&storage))
-                        .unwrap_or(true)
+            || self.values.any_named(root, |name, _| {
+                storage.is_none_or(|storage| self.pointer_storage.get(name) == Some(&storage))
                     && self.pointer_pointees.get(name).is_some_and(|pointee| {
                         matches!(pointee, LlType::Array(_, _) | LlType::Struct(_))
                     })

@@ -251,7 +251,7 @@ impl<'a> Builder<'a> {
 
     fn op(&mut self, op: Op, ty: Word, args: &[Word]) -> Word {
         let id = self.ctx.module.fresh_id();
-        let operands = args.iter().map(|&a| Operand::IdRef(a)).collect();
+        let operands = args.iter().map(|&a| Operand::IdRef(a)).collect::<Vec<_>>();
         self.out
             .push(Instruction::new(op, Some(ty), Some(id), operands));
         id

@@ -34,11 +34,7 @@ pub(in crate::passes) fn type_def_of(ctx: &Ctx, ty: Word) -> Option<Instruction>
             return definition.cloned();
         }
     }
-    ctx.new_globals
-        .iter()
-        .chain(ctx.module.types_global_values.iter())
-        .find(|g| g.result_id == Some(ty))
-        .cloned()
+    ctx.global_def(ty).cloned()
 }
 
 pub(in crate::passes) fn value_def_instruction(ctx: &Ctx, value: Word) -> Option<Instruction> {

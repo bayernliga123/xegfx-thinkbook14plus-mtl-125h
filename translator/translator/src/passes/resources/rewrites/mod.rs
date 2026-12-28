@@ -18,7 +18,7 @@ mod tests {
     use crate::spirv_module::ModuleHeader;
     use spirv::FunctionControl;
 
-    fn defs_from_module(module: &Module) -> HashMap<Word, Instruction> {
+    fn defs_from_module(module: &Module) -> crate::idmap::Defs {
         module
             .types_global_values
             .iter()

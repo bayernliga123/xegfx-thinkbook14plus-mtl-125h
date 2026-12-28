@@ -576,7 +576,7 @@ impl Emitter {
         let operands = ids
             .into_iter()
             .flat_map(|(id, label)| [Operand::IdRef(id), Operand::IdRef(label)])
-            .collect();
+            .collect::<Vec<_>>();
         instructions.push(Self::inst(
             Op::Phi,
             Some(result_type),
@@ -1232,7 +1232,7 @@ impl Emitter {
                         pred,
                         Some(result_type),
                         Some(result),
-                        offsets.into_iter().map(Operand::IdRef).collect(),
+                        offsets.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                     ));
                     return Ok(());
                 }

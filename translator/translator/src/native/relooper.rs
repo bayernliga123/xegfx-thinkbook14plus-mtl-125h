@@ -1,7 +1,7 @@
 use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
-use crate::spirv_module::{Block, Function, Instruction};
+use crate::spirv_module::{Block, Function, Instruction, Operands};
 use spirv::{ExecutionModel, Op, StorageClass, Word};
 
 pub(super) struct ReloopDecline {
@@ -527,7 +527,7 @@ fn load_spill(tc: &mut TypeCtx<'_>, spill: &Spill, instructions: &mut Vec<Instru
             let values = members
                 .iter()
                 .map(|member| Operand::IdRef(load_spill(tc, member, instructions)))
-                .collect();
+                .collect::<Vec<_>>();
             let reconstructed = tc.fresh();
             instructions.push(Instruction::new(
                 Op::CompositeConstruct,
@@ -1002,10 +1002,10 @@ fn rewrite_function(
 
     let mut remat_phi_invariant: HashSet<Word> = HashSet::default();
     for (&pid, (_, incoming)) in &remat_phi {
-        let key_of = |v: Word| -> (u32, Vec<Operand>) {
+        let key_of = |v: Word| -> (u32, Operands) {
             match remat.get(&v) {
                 Some(inst) => (inst.class.opcode as u32, inst.operands.clone()),
-                None => (u32::MAX, vec![Operand::IdRef(v)]),
+                None => (u32::MAX, vec![Operand::IdRef(v)].into()),
             }
         };
         let mut keys = incoming.iter().map(|(v, _)| key_of(*v));
@@ -2282,7 +2282,7 @@ mod tests {
                 Op::Branch,
                 None,
                 None,
-                targets.iter().copied().map(Operand::IdRef).collect(),
+                targets.iter().copied().map(Operand::IdRef).collect::<Vec<_>>(),
             )],
         };
         // 1 -> 2 -> (3 | 4) -> 5, then 5 -> 7 directly or over 6, and the loop 7 -> 7 -> 8

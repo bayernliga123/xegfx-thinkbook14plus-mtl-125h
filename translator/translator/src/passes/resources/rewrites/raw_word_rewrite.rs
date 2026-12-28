@@ -17,7 +17,7 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
     ctx: &mut Ctx,
     entry_idx: usize,
     buffer_structs: &[(Word, Word)],
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Result<(), String> {
     let buffer_types: HashMap<Word, Word> = buffer_structs.iter().copied().collect();
     if buffer_types.is_empty() {
@@ -185,7 +185,7 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
                                     Operand::IdRef(raw_var),
                                     Operand::IdRef(zero),
                                     Operand::IdRef(word),
-                                ];
+                                ].into();
                                 ii += 1;
                                 continue;
                             }
@@ -237,7 +237,7 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
                                         Operand::IdRef(raw_var),
                                         Operand::IdRef(zero),
                                         Operand::IdRef(word),
-                                    ];
+                                    ].into();
                                     ii += 1;
                                     continue;
                                 }
@@ -319,7 +319,7 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
                                                 Operand::IdRef(raw_var),
                                                 Operand::IdRef(zero),
                                                 Operand::IdRef(word),
-                                            ];
+                                            ].into();
                                             ii += 1;
                                             continue;
                                         }
@@ -483,8 +483,8 @@ pub(in crate::passes) struct RawLoadRewrite {
 
 #[derive(Clone, Copy)]
 struct StructuredRawInputs<'a> {
-    types: &'a HashMap<Word, Instruction>,
-    defs: &'a HashMap<Word, Instruction>,
+    types: &'a crate::idmap::Defs,
+    defs: &'a crate::idmap::Defs,
     buffer_types: &'a HashMap<Word, Word>,
     paths: &'a HashMap<Word, BufferAccessPath>,
     exact_raw_facts: &'a HashMap<Word, (Word, u32)>,
@@ -745,10 +745,10 @@ fn plan_structured_raw_subword_load_rewrite(
 
 pub(in crate::passes) fn plan_mismatched_raw_word_load_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     exact_raw_facts: &HashMap<Word, (Word, u32)>,
@@ -851,7 +851,7 @@ pub(in crate::passes) fn plan_mismatched_raw_word_load_rewrite(
     match result_kind {
         RawStoreObject::Uint32 => {
             let mut replacement = load.clone();
-            replacement.operands = vec![Operand::IdRef(pointer.ptr)];
+            replacement.operands = vec![Operand::IdRef(pointer.ptr)].into();
             Some(RawLoadRewrite {
                 prefix: pointer.prefix,
                 replacement,
@@ -883,10 +883,10 @@ pub(in crate::passes) fn plan_mismatched_raw_word_load_rewrite(
 
 pub(in crate::passes) fn plan_raw_byte_store_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     exact_raw_facts: &HashMap<Word, (Word, u32)>,
@@ -965,7 +965,7 @@ pub(in crate::passes) fn plan_raw_byte_store_rewrite(
     prelude.extend(pointer.prefix);
 
     let mut replacement = store.clone();
-    replacement.operands = vec![Operand::IdRef(pointer.ptr), Operand::IdRef(object)];
+    replacement.operands = vec![Operand::IdRef(pointer.ptr), Operand::IdRef(object)].into();
 
     Some(RawStoreRewrite {
         prefix: prelude,
@@ -975,7 +975,7 @@ pub(in crate::passes) fn plan_raw_byte_store_rewrite(
 
 fn plan_aligned_structured_leaf_load_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
@@ -1035,7 +1035,7 @@ fn plan_aligned_structured_leaf_load_rewrite(
 #[allow(clippy::too_many_arguments)]
 fn plan_structured_leaf_load(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     path: &BufferAccessPath,
     leaf_ty: Word,
@@ -1101,10 +1101,10 @@ pub(in crate::passes) struct StructuredRawWordAccess {
 
 pub(in crate::passes) fn plan_structured_raw_word_load_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     exact_raw_facts: &HashMap<Word, (Word, u32)>,
@@ -1225,10 +1225,10 @@ pub(in crate::passes) fn plan_structured_raw_word_load_rewrite(
 
 pub(in crate::passes) fn plan_structured_raw_word_store_rewrite(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     exact_raw_facts: &HashMap<Word, (Word, u32)>,
@@ -1290,9 +1290,9 @@ pub(in crate::passes) fn plan_structured_raw_word_store_rewrite(
 
 pub(in crate::passes) fn structured_raw_word_access(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     raw_alias_vars: &mut HashMap<Word, Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     buffer_types: &HashMap<Word, Word>,
     paths: &HashMap<Word, BufferAccessPath>,
     exact_raw_facts: &HashMap<Word, (Word, u32)>,
@@ -1352,7 +1352,7 @@ fn exact_raw_word_fact(
     }
 }
 
-fn is_raw_uint_word_block(types: &HashMap<Word, Instruction>, block_ty: Word) -> bool {
+fn is_raw_uint_word_block(types: &crate::idmap::Defs, block_ty: Word) -> bool {
     let Some(block) = types.get(&block_ty) else {
         return false;
     };
@@ -1372,7 +1372,7 @@ fn is_raw_uint_word_block(types: &HashMap<Word, Instruction>, block_ty: Word) ->
 }
 
 fn pointer_storage(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     pointer: Word,
 ) -> Option<StorageClass> {
@@ -1448,14 +1448,14 @@ pub(in crate::passes) fn rewrite_exact_raw_word_loads(ctx: &mut Ctx, entry_idx: 
     if ctx.emit_sidecar.buffer_access_offsets.is_empty() {
         return;
     }
-    let types = combined_type_defs(ctx, &HashMap::default());
+    let types = combined_type_defs(ctx, &Default::default());
     let mut value_types = combined_value_types(ctx, entry_idx);
     let definitions = ctx.module.functions[entry_idx]
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
         .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     let facts = ctx
         .emit_sidecar
         .buffer_access_offsets
@@ -1590,14 +1590,14 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
     if ctx.emit_sidecar.buffer_access_affine_offsets.is_empty() {
         return;
     }
-    let types = combined_type_defs(ctx, &HashMap::default());
+    let types = combined_type_defs(ctx, &Default::default());
     let mut value_types = combined_value_types(ctx, entry_idx);
     let definitions = ctx.module.functions[entry_idx]
         .blocks
         .iter()
         .flat_map(|block| &block.instructions)
         .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     let mut affine_offsets = ctx
         .emit_sidecar
         .buffer_access_affine_offsets
@@ -1850,7 +1850,7 @@ pub(in crate::passes) fn rewrite_affine_raw_word_loads(ctx: &mut Ctx, entry_idx:
 }
 
 fn raw_32bit_load_shape(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     result_ty: Word,
 ) -> Option<(Word, u32)> {
     if is_integer_type_with_width(types, result_ty, 32) || is_float32_type(types, result_ty) {
@@ -1903,7 +1903,7 @@ fn raw_word_load_at_index(
 
 fn plan_exact_raw_word_typed_load(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &mut HashMap<Word, Word>,
     raw_var: Word,
     storage: StorageClass,
@@ -1996,9 +1996,9 @@ fn plan_exact_raw_word_typed_load(
 
 fn zero_offset_raw_word_root(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
-    definitions: &HashMap<Word, Instruction>,
+    definitions: &crate::idmap::Defs,
     root: Word,
 ) -> Option<Word> {
     let mut current = root;

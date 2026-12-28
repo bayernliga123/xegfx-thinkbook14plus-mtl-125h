@@ -565,6 +565,36 @@ fn first_type_from(toks: &[&str], candidate: &mut String) -> Option<LlType> {
         toks[first].as_bytes().first(),
         Some(b'v' | b'm' | b'f' | b'h' | b'b' | b'i' | b'%' | b'p' | b'<' | b'{' | b'[')
     );
+    if !toks[first..].iter().any(|t| t.contains(['*', '"'])) {
+        if !opens {
+            return None;
+        }
+        // Without a star or a quoted name only one run can be a type: the one word, or up to the closing bracket.
+        if !matches!(toks[first].as_bytes()[0], b'<' | b'{' | b'[') {
+            return parse_type(toks[first].trim_end_matches(',')).ok();
+        }
+        candidate.clear();
+        let mut depth = 0i32;
+        for token in &toks[first..] {
+            if !candidate.is_empty() {
+                candidate.push(' ');
+            }
+            candidate.push_str(token);
+            for byte in token.bytes() {
+                match byte {
+                    b'<' | b'[' | b'{' | b'(' => depth += 1,
+                    b'>' | b']' | b'}' | b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth == 0 {
+                if let Ok(ty) = parse_type(candidate.trim_end_matches(',')) {
+                    return Some(ty);
+                }
+                break;
+            }
+        }
+    }
     let start = if opens { first } else { first.max(toks.iter().position(|t| t.contains('*'))?) };
     if start == 0 {
         if let Ok(ty) = parse_type(toks[0].trim_end_matches(',')) {
@@ -690,6 +720,15 @@ mod first_type_tests {
             "extractelement <4 x float> %v, i32 2",
             "call bfloat @b(bfloat %x)",
             "call metadata @m()",
+            "fmul fast <4 x float> %a, %b",
+            "fadd nnan ninf [2 x { <2 x half>, i32 }] %a, %b",
+            "call fast <{ i8, <3 x float> }> @p(<4 x i32> %a)",
+            "extractvalue { <4 x float>, i8 } %t, 0",
+            "call <4 x bogus> @q(<2 x i32> %a)",
+            "call { bogus, i32 } @q({ i32, i32 } %a)",
+            "call <4 x i8 @cut",
+            "phi %\"class.a b\" [ %a, %b ]",
+            "load ptr addrspace(1), ptr %p, align 8",
         ];
         for line in lines {
             for start in 0..3 {

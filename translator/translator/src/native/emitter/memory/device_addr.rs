@@ -126,7 +126,7 @@ impl Emitter {
                             Op::CompositeConstruct,
                             Some(result_type),
                             Some(result),
-                            lane_ids.into_iter().map(Operand::IdRef).collect(),
+                            lane_ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                         ));
                         return Ok(());
                     }
@@ -198,7 +198,7 @@ impl Emitter {
                             Op::CompositeConstruct,
                             Some(result_type),
                             Some(result),
-                            lane_ids.into_iter().map(Operand::IdRef).collect(),
+                            lane_ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                         ));
                         return Ok(());
                     }
@@ -250,7 +250,7 @@ impl Emitter {
                     Op::CompositeConstruct,
                     Some(result_type),
                     Some(result),
-                    lane_ids.into_iter().map(Operand::IdRef).collect(),
+                    lane_ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                 ));
             }
             LlType::Array(elem, len) => {
@@ -275,7 +275,7 @@ impl Emitter {
                     Op::CompositeConstruct,
                     Some(result_type),
                     Some(result),
-                    ids.into_iter().map(Operand::IdRef).collect(),
+                    ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                 ));
             }
             ref record @ (LlType::Struct(ref fields) | LlType::PackedStruct(ref fields)) => {
@@ -295,7 +295,7 @@ impl Emitter {
                     Op::CompositeConstruct,
                     Some(result_type),
                     Some(result),
-                    ids.into_iter().map(Operand::IdRef).collect(),
+                    ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                 ));
             }
             scalar => {
@@ -575,7 +575,7 @@ impl Emitter {
             Op::TypeStruct,
             None,
             Some(struct_ty),
-            member_tys.iter().map(|&t| Operand::IdRef(t)).collect(),
+            member_tys.iter().map(|&t| Operand::IdRef(t)).collect::<Vec<_>>(),
         ));
         let address_ty = self.type_id(&LlType::Int(64))?;
         let bool_ty = self.type_id(&LlType::Bool)?;
@@ -643,7 +643,7 @@ impl Emitter {
             Op::CompositeConstruct,
             Some(struct_ty),
             Some(packed),
-            loaded_ids.into_iter().map(Operand::IdRef).collect(),
+            loaded_ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         live_instructions.push(Self::inst(
             Op::Branch,

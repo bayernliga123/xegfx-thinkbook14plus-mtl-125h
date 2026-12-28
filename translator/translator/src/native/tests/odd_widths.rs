@@ -416,7 +416,7 @@ entry:
     let m = emit(array_ll);
     assert_eq!(byte_indices(&m, Op::Load), [3]);
 
-    let defs = crate::fxhash::map_from([
+    let defs = crate::idmap::Defs::from_iter([
         (1, Instruction::new(Op::TypeBool, None, Some(1), vec![])),
         (
             2,
@@ -489,7 +489,7 @@ entry:
     assert_eq!(wg_arr.class.opcode, Op::TypeArray);
     let wg_len = literal(&tg, &wg_arr.operands[1]);
     let wg_elem = id_ref_operand(&wg_arr.operands[0]).unwrap();
-    let defs: HashMap<Word, Instruction> = tg
+    let defs: crate::idmap::Defs = tg
         .types_global_values
         .iter()
         .filter_map(|i| Some((i.result_id?, i.clone())))

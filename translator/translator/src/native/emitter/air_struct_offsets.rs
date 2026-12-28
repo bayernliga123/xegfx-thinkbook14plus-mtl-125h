@@ -46,7 +46,7 @@ impl Emitter {
             .types_global_values
             .iter()
             .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-            .collect::<HashMap<_, _>>();
+            .collect::<crate::idmap::Defs>();
 
         let param_count = param_types.len();
         for (index, param_type) in param_types.into_iter().enumerate() {
@@ -103,7 +103,7 @@ impl Emitter {
     }
 }
 
-fn emitted_carries_members(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+fn emitted_carries_members(defs: &crate::idmap::Defs, ty: Word) -> bool {
     let mut current = ty;
     for _ in 0..8 {
         let Some(def) = defs.get(&current) else {
@@ -129,7 +129,7 @@ fn emitted_carries_members(defs: &HashMap<Word, Instruction>, ty: Word) -> bool 
     false
 }
 
-fn pointer_pointee(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<Word> {
+fn pointer_pointee(defs: &crate::idmap::Defs, ty: Word) -> Option<Word> {
     let def = defs.get(&ty)?;
     (def.class.opcode == Op::TypePointer).then_some(())?;
     match def.operands.get(1)? {
@@ -140,7 +140,7 @@ fn pointer_pointee(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<Word> 
 
 fn remember_existing_air_struct_offsets(
     offsets_by_type: &mut HashMap<Word, Vec<u32>>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     struct_ty: Word,
     layout: &AirType,
     air_data_layout: Option<&crate::layout::AirDataLayout>,
@@ -159,7 +159,7 @@ fn remember_existing_air_struct_offsets(
 
 fn remember_existing_air_struct_offsets_inner(
     offsets_by_type: &mut HashMap<Word, Vec<u32>>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     struct_ty: Word,
     members: &[AirMember],
     air_data_layout: Option<&crate::layout::AirDataLayout>,
@@ -205,7 +205,7 @@ fn remember_existing_air_struct_offsets_inner(
 
 fn remember_nested_existing_air_struct_offsets(
     offsets_by_type: &mut HashMap<Word, Vec<u32>>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     def: &Instruction,
     members: &[AirMember],
     air_data_layout: Option<&crate::layout::AirDataLayout>,
@@ -237,7 +237,7 @@ fn remember_nested_existing_air_struct_offsets(
 
 fn remember_existing_air_type_offsets(
     offsets_by_type: &mut HashMap<Word, Vec<u32>>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     air_ty: &AirType,
     air_data_layout: Option<&crate::layout::AirDataLayout>,
@@ -268,7 +268,7 @@ fn remember_existing_air_type_offsets(
 }
 
 fn map_existing_air_struct_offsets(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     def: &Instruction,
     members: &[AirMember],
     air_data_layout: Option<&crate::layout::AirDataLayout>,
@@ -308,7 +308,7 @@ fn map_existing_air_struct_offsets(
 }
 
 fn air_type_matches_existing(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     air_ty: &AirType,
     air_data_layout: Option<&crate::layout::AirDataLayout>,
@@ -345,7 +345,7 @@ fn air_type_matches_existing(
     }
 }
 
-fn scalar_type_matches(defs: &HashMap<Word, Instruction>, ty: Word, scalar: AirScalar) -> bool {
+fn scalar_type_matches(defs: &crate::idmap::Defs, ty: Word, scalar: AirScalar) -> bool {
     match scalar {
         AirScalar::Float => type_float_width(defs, ty).is_some(),
         AirScalar::Half => type_float_width(defs, ty) == Some(16),
@@ -364,7 +364,7 @@ fn scalar_type_matches(defs: &HashMap<Word, Instruction>, ty: Word, scalar: AirS
 }
 
 fn vector_type_matches(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     scalar: AirScalar,
     lanes: u32,
@@ -385,7 +385,7 @@ fn vector_type_matches(
 }
 
 fn array_type_matches(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     scalar: AirScalar,
     len: u32,
@@ -397,7 +397,7 @@ fn array_type_matches(
 }
 
 fn matrix_type_matches(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     scalar: AirScalar,
     cols: u32,
@@ -424,7 +424,7 @@ use crate::spirv_module::type_int_width;
 
 use crate::spirv_module::type_float_width;
 
-fn is_backend_padding_array(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+fn is_backend_padding_array(defs: &crate::idmap::Defs, ty: Word) -> bool {
     if type_int_width(defs, ty) == Some(8) {
         return true;
     }
@@ -443,7 +443,7 @@ mod tests {
         let byte_ty = 1;
         let inner_ty = 2;
         let outer_ty = 3;
-        let defs = crate::fxhash::map_from([
+        let defs = crate::idmap::Defs::from_iter([
             (
                 byte_ty,
                 Instruction::new(

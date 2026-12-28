@@ -411,7 +411,7 @@ impl<'a> SpirvLayout<'a> {
 
 pub(crate) fn spirv_size_align(
     ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     rule: SpirvLayout<'_>,
 ) -> (u32, u32) {
     let Some(def) = defs.get(&ty) else {
@@ -488,7 +488,7 @@ pub(crate) fn spirv_size_align(
 pub(crate) fn spirv_struct_member(
     struct_ty: Word,
     member_index: usize,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     rule: SpirvLayout<'_>,
 ) -> Option<(u32, Word)> {
     let def = defs.get(&struct_ty)?;
@@ -513,7 +513,7 @@ pub(crate) fn spirv_struct_member(
     None
 }
 
-fn array_len(defs: &HashMap<Word, Instruction>, def: &Instruction) -> Option<u32> {
+fn array_len(defs: &crate::idmap::Defs, def: &Instruction) -> Option<u32> {
     let Operand::IdRef(constant) = def.operands.get(1)? else {
         return None;
     };
@@ -627,7 +627,7 @@ mod tests {
         let byte_ty = 1;
         let vector_ty = 2;
         let struct_ty = 3;
-        let defs = crate::fxhash::map_from([
+        let defs = crate::idmap::Defs::from_iter([
             (
                 byte_ty,
                 Instruction::new(
@@ -672,7 +672,7 @@ mod tests {
         let uint_ty = 1;
         let struct_ty = 2;
         let runtime_array_ty = 3;
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(
             uint_ty,
             Instruction::new(
@@ -727,7 +727,7 @@ mod tests {
         let vec3_array_ty = 7u32;
         let len2 = 8u32;
         let uint_ty = 9u32;
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(
             float_ty,
             Instruction::new(
@@ -809,7 +809,7 @@ mod tests {
         let uchar_ty = 1u32;
         let v3uchar_ty = 2u32;
         let struct_ty = 3u32;
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(
             uchar_ty,
             Instruction::new(
@@ -877,7 +877,7 @@ mod tests {
                         Operand::LiteralBit32(0),
                     ]
                 };
-                let defs = crate::fxhash::map_from([
+                let defs = crate::idmap::Defs::from_iter([
                     (
                         component_ty,
                         Instruction::new(scalar_op, None, Some(component_ty), scalar_operands),

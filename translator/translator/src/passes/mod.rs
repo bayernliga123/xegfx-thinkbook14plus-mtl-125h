@@ -7,7 +7,7 @@ use crate::reflect::{
     SAMPLER_ARGUMENT_COUNT_USIZE, TEXTURE_ARGUMENT_COUNT_USIZE,
     THREADGROUP_BUFFER_ARGUMENT_COUNT_USIZE,
 };
-use crate::spirv_module::{is_block_terminator, Block, Function, Instruction, Module, Operand};
+use crate::spirv_module::{is_block_terminator, Block, Function, Instruction, Module, Operand, Operands};
 use spirv::{
     BuiltIn, Decoration, Dim, FunctionControl, ImageFormat, MemorySemantics, Op, Scope,
     StorageClass, Word,
@@ -430,11 +430,13 @@ struct Ctx {
     new_globals: Vec<Instruction>,
     synth_cache: HashMap<SynthCacheKey, Word>,
     singleton_types: HashMap<SingletonType, Word>,
-    struct_cache: HashMap<(Op, Option<Word>, Vec<Operand>), Word>,
+    struct_cache: HashMap<(Op, Option<Word>, Operands), Word>,
     phase_value_types: Option<HashMap<Word, Word>>,
     /// (pointer, placeholder) of a used load that a pass turned into a zero.
     zeroed_placeholder_load: Option<(Word, Word)>,
     phase_type_positions: Option<HashMap<Word, (bool, usize)>>,
+    /// Where `new_globals` and the module's globals define their ids.
+    global_sites: std::cell::RefCell<(crate::idmap::GlobalSites, crate::idmap::GlobalSites)>,
     image_dims: HashMap<Word, (Dim, bool)>,
     image_comp: HashMap<Word, ImageComp>,
     image_multisampled: HashSet<Word>,
@@ -539,6 +541,7 @@ impl Ctx {
             phase_value_types: None,
             zeroed_placeholder_load: None,
             phase_type_positions: None,
+            global_sites: Default::default(),
             image_dims: HashMap::default(),
             image_comp: HashMap::default(),
             image_multisampled: HashSet::default(),
@@ -843,7 +846,7 @@ fn storage_image_format_needs_extended_capability(format: ImageFormat) -> bool {
     )
 }
 
-fn type_inst(op: Op, result: Word, operands: Vec<Operand>) -> Instruction {
+fn type_inst(op: Op, result: Word, operands: impl Into<Operands>) -> Instruction {
     Instruction::new(op, None, Some(result), operands)
 }
 
@@ -1041,8 +1044,8 @@ mod sampler_state_alias_tests {
     }
 }
 
-fn type_defs(module: &Module) -> HashMap<Word, Instruction> {
-    let mut m = HashMap::default();
+fn type_defs(module: &Module) -> crate::idmap::Defs {
+    let mut m = crate::idmap::Defs::default();
     for inst in &module.types_global_values {
         if let Some(rid) = inst.result_id {
             m.insert(rid, inst.clone());
@@ -1051,7 +1054,7 @@ fn type_defs(module: &Module) -> HashMap<Word, Instruction> {
     m
 }
 
-fn ptr_pointee(defs: &HashMap<Word, Instruction>, ptr: Word) -> Option<Word> {
+fn ptr_pointee(defs: &crate::idmap::Defs, ptr: Word) -> Option<Word> {
     let inst = defs.get(&ptr)?;
     if inst.class.opcode == Op::TypePointer {
         if let Operand::IdRef(p) = inst.operands[1] {
@@ -1061,7 +1064,7 @@ fn ptr_pointee(defs: &HashMap<Word, Instruction>, ptr: Word) -> Option<Word> {
     None
 }
 
-fn ptr_storage(defs: &HashMap<Word, Instruction>, ptr: Word) -> Option<StorageClass> {
+fn ptr_storage(defs: &crate::idmap::Defs, ptr: Word) -> Option<StorageClass> {
     let inst = defs.get(&ptr)?;
     if inst.class.opcode == Op::TypePointer {
         if let Operand::StorageClass(sc) = inst.operands[0] {
@@ -1095,23 +1098,29 @@ impl Ctx {
         }
     }
 
+    /// The type, constant or variable with this id, the ones not yet in the module first.
+    fn global_def(&self, id: Word) -> Option<&Instruction> {
+        let (new, old) = &mut *self.global_sites.borrow_mut();
+        new.find(&self.new_globals, id).or_else(|| old.find(&self.module.types_global_values, id))
+    }
+
     fn get_or_create(&mut self, op: Op, result_type: Option<Word>, operands: Vec<Operand>) -> Word {
+        let operands = Operands::from(operands);
         let key = (op, result_type, operands.clone());
         if let Some(&id) = self.struct_cache.get(&key) {
             // A cleanup between passes can drop an unused global this cache still names (a ConstantNull the NaN-to-zero
             // conversion then selected: "owned Select references undefined id", Blender's light-probe kernel). Hand an id
             // out only while it is still defined.
-            if self
-                .module
-                .types_global_values
-                .iter()
-                .chain(self.new_globals.iter())
-                .any(|inst| inst.result_id == Some(id))
-            {
+            if self.global_def(id).is_some() {
                 return id;
             }
             self.struct_cache.remove(&key);
         }
+        let literal = |operand: Option<&Operand>| match operand {
+            Some(Operand::LiteralBit32(value)) => Some(*value),
+            _ => None,
+        };
+        let wanted = literal(operands.first());
         let mut highest_definition = 0;
         let mut existing = None;
         for inst in self
@@ -1121,8 +1130,10 @@ impl Ctx {
             .chain(self.new_globals.iter())
         {
             highest_definition = highest_definition.max(inst.result_id.unwrap_or(0));
+            // The first operand on its own: among thousands of constants of one type nearly all differ there.
             if inst.class.opcode == op
                 && inst.result_type == result_type
+                && literal(inst.operands.first()) == wanted
                 && inst.operands == operands
             {
                 if let Some(rid) = inst.result_id {
@@ -1246,7 +1257,7 @@ impl Ctx {
                 self.new_globals.push(type_inst(
                     Op::TypeStruct,
                     st,
-                    mtys.into_iter().map(Operand::IdRef).collect(),
+                    mtys.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
                 ));
                 st
             }
@@ -1499,7 +1510,7 @@ impl Ctx {
             Op::SpecConstantComposite,
             Some(vector_ty),
             Some(id),
-            ids.into_iter().map(Operand::IdRef).collect(),
+            ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         self.module.annotations.push(Instruction::new(
             Op::Decorate,

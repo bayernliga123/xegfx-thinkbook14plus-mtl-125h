@@ -26,7 +26,7 @@ pub(in crate::passes) fn texture_type_hints(
 pub(in crate::passes) use crate::spirv_module::array_type;
 
 pub(in crate::passes) fn fragment_input_needs_flat(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> bool {
     let Some(def) = defs.get(&ty) else {
@@ -79,7 +79,7 @@ pub(in crate::passes) fn fragment_varying_interface_type(
     frag: Option<&FragMeta>,
     loc: u32,
     ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Word {
     let transport_ty = byte_varying_interface_type(ctx, ty);
     if transport_ty != ty {
@@ -99,7 +99,7 @@ pub(in crate::passes) fn vertex_attribute_interface_type(
     vert: Option<&VertMeta>,
     loc: u32,
     ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Word {
     let widened = byte_varying_interface_type(ctx, ty);
     if widened != ty && float_component_width(ctx, widened).is_some() {
@@ -148,7 +148,7 @@ fn integer_interface_type_for_shape(
     bits: u32,
     signed: bool,
     lanes: u32,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Option<Word> {
     if lanes == 1 {
         let (actual_bits, _) = type_int_shape(defs, ty)?;
@@ -185,7 +185,7 @@ fn integer_interface_type_like(
     bits: u32,
     signed: bool,
     lanes: u32,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Option<Word> {
     if lanes == 1 {
         let (actual_bits, _) = type_int_shape(defs, ty)?;
@@ -226,7 +226,7 @@ fn integer_scalar_type(ctx: &mut Ctx, bits: u32, signed: bool) -> Word {
 }
 
 pub(in crate::passes) fn type_int_shape(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> Option<(u32, bool)> {
     let def = defs.get(&ty)?;
@@ -244,7 +244,7 @@ pub(in crate::passes) fn type_int_shape(
     Some((bits, signed))
 }
 
-pub(in crate::passes) fn type_contains_bool(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+pub(in crate::passes) fn type_contains_bool(defs: &crate::idmap::Defs, ty: Word) -> bool {
     let Some(def) = defs.get(&ty) else {
         return false;
     };
@@ -258,7 +258,7 @@ pub(in crate::passes) fn type_contains_bool(defs: &HashMap<Word, Instruction>, t
     }
 }
 
-pub(in crate::passes) fn is_scalar_bool(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+pub(in crate::passes) fn is_scalar_bool(defs: &crate::idmap::Defs, ty: Word) -> bool {
     defs.get(&ty)
         .is_some_and(|def| def.class.opcode == Op::TypeBool)
 }
@@ -268,7 +268,7 @@ pub(in crate::passes) use crate::spirv_module::type_float_width;
 pub(in crate::passes) use crate::spirv_module::type_int_width;
 
 pub(in crate::passes) fn is_backend_padding_array(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> bool {
     let Some((elem, _len)) = array_type(defs, ty) else {
@@ -330,7 +330,7 @@ pub(in crate::passes) fn bind_kernel_v3uint_builtin_once(
 
 pub(in crate::passes) fn bind_kernel_threads_per_grid(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     bindings: &mut Vec<(Word, ParamBinding)>,
     pid: Word,
     pty: Word,
@@ -381,7 +381,7 @@ pub(in crate::passes) fn color_input_index(
 
 pub(in crate::passes) fn input_attachment_read_types(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     param_ty: Word,
 ) -> Result<(Word, Word), String> {
     let (component_ty, lanes) = scalar_or_vector_component(defs, param_ty)
@@ -415,7 +415,7 @@ pub(in crate::passes) fn input_attachment_vector_type(
 }
 
 pub(in crate::passes) fn scalar_or_vector_component(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
 ) -> Option<(Word, Option<u32>)> {
     match defs.get(&ty).map(|inst| inst.class.opcode) {
@@ -437,7 +437,7 @@ pub(in crate::passes) fn scalar_or_vector_component(
 }
 
 pub(in crate::passes) fn is_float_width(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     width: u32,
 ) -> bool {

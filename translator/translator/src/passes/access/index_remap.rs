@@ -413,7 +413,7 @@ pub(in crate::passes) fn remap_dynamic_word_index_to_array_member(ctx: &mut Ctx,
         }
     };
 
-    let mut value_def: HashMap<Word, (Op, Vec<Operand>)> = HashMap::default();
+    let mut value_def: HashMap<Word, (Op, Operands)> = HashMap::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             if let Some(id) = inst.result_id {
@@ -715,7 +715,7 @@ pub(in crate::passes) fn remap_dynamic_word_index_to_array_struct_field(
         }
     };
 
-    let mut value_def: HashMap<Word, (Op, Vec<Operand>)> = HashMap::default();
+    let mut value_def: HashMap<Word, (Op, Operands)> = HashMap::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             if let Some(id) = inst.result_id {
@@ -991,7 +991,7 @@ pub(in crate::passes) fn remap_dynamic_word_index_to_array_struct_field(
             Operand::IdRef(base),
             Operand::IdRef(member_id),
             Operand::IdRef(e.elem),
-        ];
+        ].into();
         inst.operands
             .extend(field_ids.into_iter().map(Operand::IdRef));
     }

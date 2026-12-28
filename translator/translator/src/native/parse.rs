@@ -1122,19 +1122,15 @@ fn split_trailing_addrspace(s: &str) -> Result<(&str, u32), String> {
 }
 
 fn strip_leading_fast_math_flags(mut s: &str) -> &str {
-    loop {
-        let toks = split_top_level_whitespace(s);
-        let Some(flag) = toks.first().copied() else {
-            return s;
-        };
-        if !matches!(
-            flag,
-            "fast" | "nnan" | "ninf" | "nsz" | "arcp" | "contract" | "afn" | "reassoc" | "volatile"
-        ) {
-            return s;
-        }
-        s = s[flag.len()..].trim_start();
+    const FLAGS: [&str; 9] =
+        ["fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc", "volatile"];
+    // a flag is the whole first word; most texts are a type and end here at their first letter
+    while let Some(rest) = FLAGS.iter().find_map(|flag| {
+        s.strip_prefix(flag).filter(|rest| rest.chars().next().is_none_or(char::is_whitespace))
+    }) {
+        s = rest.trim_start();
     }
+    s
 }
 
 pub(super) fn parse_struct_fields(s: &str) -> Result<Vec<LlType>, String> {

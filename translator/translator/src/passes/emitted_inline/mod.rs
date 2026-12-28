@@ -111,21 +111,22 @@ fn clone_inlined_value_decorations(ctx: &mut Ctx, cloned_results: &[(Word, Word)
     if cloned_results.is_empty() {
         return;
     }
+    let mut decorations = HashMap::<Word, Vec<&Instruction>>::default();
+    for annotation in &ctx.module.annotations {
+        if let (Op::Decorate, Some(Operand::IdRef(target))) =
+            (annotation.class.opcode, annotation.operands.first())
+        {
+            decorations.entry(*target).or_default().push(annotation);
+        }
+    }
     let carried = cloned_results
         .iter()
-        .flat_map(|&(old, fresh)| {
-            ctx.module
-                .annotations
-                .iter()
-                .filter(move |annotation| {
-                    annotation.class.opcode == Op::Decorate
-                        && annotation.operands.first() == Some(&Operand::IdRef(old))
-                })
-                .map(move |annotation| {
-                    let mut cloned = annotation.clone();
-                    cloned.operands[0] = Operand::IdRef(fresh);
-                    cloned
-                })
+        .flat_map(|(old, fresh)| {
+            decorations.get(old).into_iter().flatten().map(|annotation| {
+                let mut cloned = (*annotation).clone();
+                cloned.operands[0] = Operand::IdRef(*fresh);
+                cloned
+            })
         })
         .collect::<Vec<_>>();
     ctx.module.annotations.extend(carried);
@@ -283,7 +284,7 @@ fn is_member_access_chain(op: Op) -> bool {
     matches!(op, Op::AccessChain | Op::InBoundsAccessChain)
 }
 
-fn const_int_value(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u64> {
+fn const_int_value(defs: &crate::idmap::Defs, id: Word) -> Option<u64> {
     let inst = defs.get(&id)?;
     if inst.class.opcode != Op::Constant {
         return None;
@@ -295,7 +296,7 @@ fn const_int_value(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u64> {
 }
 
 fn walk_access_chain_type(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     mut cur: Word,
     indices: &[Operand],
 ) -> Option<Word> {
@@ -360,7 +361,7 @@ struct ByteViewPlan {
     scalar_ty: Word,
 }
 
-fn uchar_array_info(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<(Word, u32)> {
+fn uchar_array_info(defs: &crate::idmap::Defs, ty: Word) -> Option<(Word, u32)> {
     let def = defs.get(&ty)?;
     if def.class.opcode != Op::TypeArray {
         return None;
@@ -381,7 +382,7 @@ fn uchar_array_info(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<(Word
     Some((*elem, len))
 }
 
-fn scalar_byte_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
+fn scalar_byte_width(defs: &crate::idmap::Defs, ty: Word) -> Option<u32> {
     let def = defs.get(&ty)?;
     match def.class.opcode {
         Op::TypeInt | Op::TypeFloat => match def.operands.first()? {
@@ -394,7 +395,7 @@ fn scalar_byte_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32>
 
 fn struct_member_byte_offset(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     struct_ty: Word,
     member: usize,
 ) -> Option<u32> {
@@ -412,7 +413,7 @@ fn struct_member_byte_offset(
 
 fn const_member_byte_offset(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     mut cur: Word,
     indices: &[Operand],
 ) -> Option<(u32, Word)> {
@@ -875,7 +876,7 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         }
         let defs = type_defs_with_new_globals(ctx);
         let result_types = collect_result_types(ctx);
-        let mut chains: HashMap<Word, Instruction> = HashMap::default();
+        let mut chains: crate::idmap::Defs = Default::default();
         for blk in &ctx.module.functions[entry_idx].blocks {
             for inst in &blk.instructions {
                 if is_member_access_chain(inst.class.opcode) {
@@ -1061,7 +1062,7 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         let mut new_ops = vec![Operand::IdRef(d_root)];
         new_ops.extend(merged);
         let inst = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[insert_at];
-        inst.operands = new_ops;
+        inst.operands = new_ops.into();
     }
 }
 
@@ -1363,10 +1364,11 @@ fn decay_array_arguments(
             wanted.push((id, parameter_type, argument));
         }
     }
-    let Some(uint) = defs.iter().find_map(|(&id, def)| {
+    // A module declares this type once at most.
+    let Some(uint) = ctx.module.types_global_values.iter().chain(&ctx.new_globals).find_map(|def| {
         (def.class.opcode == Op::TypeInt
             && def.operands == [Operand::LiteralBit32(32), Operand::LiteralBit32(0)])
-        .then_some(id)
+        .then_some(def.result_id?)
     }) else {
         return 0;
     };
@@ -1859,7 +1861,7 @@ fn split_inlined_selection_merge(ctx: &mut Ctx, entry_idx: usize, header_id: Wor
     if let Some(merge_block) = func.blocks.get_mut(merge_idx) {
         for (inst_idx, operands) in merge_phi_updates {
             if let Some(inst) = merge_block.instructions.get_mut(inst_idx) {
-                inst.operands = operands;
+                inst.operands = operands.into();
             }
         }
     }
@@ -2007,7 +2009,7 @@ fn record_result_type(result_types: &mut HashMap<Word, Word>, inst: &Instruction
     }
 }
 
-fn type_defs_with_new_globals(ctx: &Ctx) -> HashMap<Word, Instruction> {
+fn type_defs_with_new_globals(ctx: &Ctx) -> crate::idmap::Defs {
     let mut defs = type_defs(&ctx.module);
     for inst in &ctx.new_globals {
         if let Some(result) = inst.result_id {

@@ -2889,9 +2889,8 @@ impl Emitter {
             return Ok(());
         }
         let ptr = self.value_id_in(&load.ptr.value, &load.ptr.ty, instructions)?;
-        let pointer_is_undefined = self.module.types_global_values.iter().any(|instruction| {
-            instruction.result_id == Some(ptr) && instruction.class.opcode == Op::Undef
-        });
+        let pointer_is_undefined =
+            self.global_of(ptr).is_some_and(|instruction| instruction.class.opcode == Op::Undef);
         if pointer_is_undefined {
             let undefined = self.undef_id(&result_ty)?;
             instructions.push(Self::inst(

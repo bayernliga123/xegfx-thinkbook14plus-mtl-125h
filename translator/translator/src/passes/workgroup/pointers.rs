@@ -9,7 +9,7 @@ pub(in crate::passes) fn rewrite_workgroup_root_access(
     ctx: &mut Ctx,
     entry_idx: usize,
     var: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     let types = combined_type_defs(ctx, defs);
     let value_types = combined_value_types(ctx, entry_idx);
@@ -177,14 +177,14 @@ pub(in crate::passes) fn rewrite_collapsed_buffer(
     block_ty: Word,
     prepend_member0: bool,
     typed_aliases: &[(Word, Word)],
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     let u0 = ctx.const_uint(0);
 
     let mut types = defs.clone();
     for g in &ctx.new_globals {
         if let Some(id) = g.result_id {
-            types.entry(id).or_insert_with(|| g.clone());
+            types.insert_new(id, || g.clone());
         }
     }
     let value_types = combined_value_types(ctx, entry_idx);
@@ -251,7 +251,7 @@ pub(in crate::passes) fn rewrite_collapsed_buffer(
                     Operand::IdRef(var),
                     Operand::IdRef(u0),
                     Operand::IdRef(index),
-                ];
+                ].into();
                 inst.result_type = Some(ptr_ty);
                 continue;
             }
@@ -356,7 +356,7 @@ pub(in crate::passes) fn rewrite_collapsed_buffer(
                 operands.extend(indices);
                 let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, pointee);
                 let inst = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[ii];
-                inst.operands = operands;
+                inst.operands = operands.into();
                 inst.result_type = Some(ptr_ty);
                 continue;
             }
@@ -510,7 +510,7 @@ pub(in crate::passes) fn rewrite_pointer_storage(
     entry_idx: usize,
     root_vars: &[Word],
     target_sc: StorageClass,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Result<(), String> {
     let direct_roots: HashSet<Word> = root_vars
         .iter()
@@ -772,7 +772,7 @@ pub(in crate::passes) fn rewrite_pointer_storage(
 
 pub(in crate::passes) fn rooted_pointee_stride_plan(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     op: Op,
     old_ptr_ty: Word,
@@ -815,7 +815,7 @@ pub(in crate::passes) fn rooted_pointee_stride_plan(
 
 pub(in crate::passes) fn rewritten_rooted_pointer_pointee(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     roots: &HashSet<Word>,
     op: Op,
@@ -850,7 +850,7 @@ pub(in crate::passes) fn rewritten_rooted_pointer_pointee(
 
 pub(in crate::passes) fn rooted_operand_pointer_pointee(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     roots: &HashSet<Word>,
     operands: &[Operand],

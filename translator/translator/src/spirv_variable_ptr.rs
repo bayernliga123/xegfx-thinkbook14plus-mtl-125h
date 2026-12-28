@@ -144,7 +144,7 @@ pub(crate) fn lower_zero_base_storage_buffer_ptr_access_chains(module: &mut Modu
                     pos += 1;
                 }
                 block.instructions[pos].class.opcode = Op::AccessChain;
-                block.instructions[pos].operands = rewrite.operands;
+                block.instructions[pos].operands = rewrite.operands.into();
                 changed += 1;
                 pos += 1;
                 continue;

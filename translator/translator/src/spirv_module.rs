@@ -1,6 +1,7 @@
 use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_binary::{self, Error as ParseError};
 use spirv::{Decoration, Op, Word};
+use std::rc::Rc;
 
 pub(crate) use crate::spirv_operand::Operand;
 use crate::spirv_operand::{Assemble, Disassemble};
@@ -96,7 +97,7 @@ pub(crate) fn block_successors_by_label(blocks: &[Block]) -> HashMap<Word, Vec<W
         .collect()
 }
 
-pub(crate) fn array_type(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<(Word, u32)> {
+pub(crate) fn array_type(defs: &crate::idmap::Defs, ty: Word) -> Option<(Word, u32)> {
     let def = defs.get(&ty)?;
     if def.class.opcode != Op::TypeArray {
         return None;
@@ -118,7 +119,7 @@ pub(crate) fn array_type(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<
     Some((elem, len))
 }
 
-pub(crate) fn type_int_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
+pub(crate) fn type_int_width(defs: &crate::idmap::Defs, ty: Word) -> Option<u32> {
     let def = defs.get(&ty)?;
     (def.class.opcode == Op::TypeInt).then(|| match def.operands.first() {
         Some(Operand::LiteralBit32(width)) => *width,
@@ -126,7 +127,7 @@ pub(crate) fn type_int_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Opt
     })
 }
 
-pub(crate) fn type_float_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
+pub(crate) fn type_float_width(defs: &crate::idmap::Defs, ty: Word) -> Option<u32> {
     let def = defs.get(&ty)?;
     (def.class.opcode == Op::TypeFloat).then(|| match def.operands.first() {
         Some(Operand::LiteralBit32(width)) => *width,
@@ -298,7 +299,7 @@ pub(crate) struct Instruction {
     pub(crate) class: InstructionClass,
     pub(crate) result_type: Option<Word>,
     pub(crate) result_id: Option<Word>,
-    pub(crate) operands: Vec<Operand>,
+    pub(crate) operands: Operands,
 }
 
 impl Instruction {
@@ -306,14 +307,106 @@ impl Instruction {
         opcode: Op,
         result_type: Option<Word>,
         result_id: Option<Word>,
-        operands: Vec<Operand>,
+        operands: impl Into<Operands>,
     ) -> Self {
         Self {
             class: InstructionClass { opcode },
             result_type,
             result_id,
-            operands,
+            operands: operands.into(),
         }
+    }
+}
+
+/// The operands of an instruction. Nearly every pass keeps copies of instructions to look them up while it edits the
+/// module, so a copy shares the list, and the first change to one of them gives it a list of its own.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Operands(Rc<Vec<Operand>>);
+
+impl std::fmt::Debug for Operands {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::ops::Deref for Operands {
+    type Target = Vec<Operand>;
+    #[inline]
+    fn deref(&self) -> &Vec<Operand> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Operands {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<Operand> {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Operand>> for Operands {
+    fn from(operands: Vec<Operand>) -> Self {
+        Operands(Rc::new(operands))
+    }
+}
+
+impl From<Operands> for Vec<Operand> {
+    fn from(operands: Operands) -> Self {
+        Rc::unwrap_or_clone(operands.0)
+    }
+}
+
+impl FromIterator<Operand> for Operands {
+    fn from_iter<I: IntoIterator<Item = Operand>>(operands: I) -> Self {
+        Vec::from_iter(operands).into()
+    }
+}
+
+impl PartialEq<Vec<Operand>> for Operands {
+    fn eq(&self, other: &Vec<Operand>) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<[Operand]> for Operands {
+    fn eq(&self, other: &[Operand]) -> bool {
+        self.0[..] == *other
+    }
+}
+
+impl PartialEq<&[Operand]> for Operands {
+    fn eq(&self, other: &&[Operand]) -> bool {
+        self.0[..] == **other
+    }
+}
+
+impl<const N: usize> PartialEq<[Operand; N]> for Operands {
+    fn eq(&self, other: &[Operand; N]) -> bool {
+        self.0[..] == other[..]
+    }
+}
+
+impl IntoIterator for Operands {
+    type Item = Operand;
+    type IntoIter = std::vec::IntoIter<Operand>;
+    fn into_iter(self) -> Self::IntoIter {
+        Vec::from(self).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Operands {
+    type Item = &'a Operand;
+    type IntoIter = std::slice::Iter<'a, Operand>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Operands {
+    type Item = &'a mut Operand;
+    type IntoIter = std::slice::IterMut<'a, Operand>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 

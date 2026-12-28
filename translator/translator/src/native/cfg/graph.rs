@@ -174,6 +174,20 @@ impl Dominators {
         self.dominates_derived(dominator, node)
     }
 
+    /// `dominates` for many nodes and one dominator.
+    pub(in crate::native) fn below<'a>(&'a self, dominator: &'a str) -> impl Fn(&str) -> bool + 'a {
+        let interval = self.index.get(dominator).and_then(|index| self.intervals[*index]);
+        move |node| {
+            if !self.pass_throughs.is_empty() {
+                return self.dominates(dominator, node);
+            }
+            dominator == node
+                || interval.zip(self.index.get(node).and_then(|index| self.intervals[*index])).is_some_and(
+                    |((dom_in, dom_out), (node_in, node_out))| dom_in <= node_in && node_out <= dom_out,
+                )
+        }
+    }
+
     fn dominates_derived(&self, dominator: &str, node: &str) -> bool {
         if dominator == node {
             return true;

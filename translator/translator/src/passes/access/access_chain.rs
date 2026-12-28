@@ -13,7 +13,7 @@ pub(in crate::passes) fn signed_access_index(ctx: &Ctx, id: Word) -> Option<i64>
 
 pub(in crate::passes) fn narrow_access_chain_indices(ctx: &mut Ctx, entry_idx: usize) {
     let value_types = function_value_types(ctx, entry_idx);
-    let mut defs: Option<HashMap<Word, Instruction>> = None;
+    let mut defs: Option<crate::idmap::Defs> = None;
     let wg_narrow = std::env::var_os("NVMTL_NO_WG_NARROW").is_none();
     let n_blocks = ctx.module.functions[entry_idx].blocks.len();
     for bi in 0..n_blocks {
@@ -128,7 +128,7 @@ fn int_type_width(ctx: &Ctx, ty: Word) -> Option<u32> {
 
 fn narrow_index_low32(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     memo: &mut HashMap<Word, Word>,
     pre: &mut Vec<Instruction>,
@@ -1045,7 +1045,7 @@ pub(in crate::passes) fn decorate_ptr_access_chain_base_strides(ctx: &mut Ctx) {
             .result_type = Some(pointer_type);
     }
 
-    let mut defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut defs: crate::idmap::Defs = Default::default();
     for inst in ctx
         .new_globals
         .iter()

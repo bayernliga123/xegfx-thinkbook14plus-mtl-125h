@@ -141,7 +141,7 @@ fn specialize_fc_definedness(
         let const_id = bool_constant_for(module, bool_ty, value, &mut const_for);
         let inst = &mut module.functions[function_idx].blocks[block_idx].instructions[inst_idx];
         if inst.operands.first() != Some(&Operand::IdRef(const_id)) {
-            inst.operands = vec![Operand::IdRef(const_id)];
+            inst.operands = vec![Operand::IdRef(const_id)].into();
             changed = true;
         }
     }
@@ -266,7 +266,7 @@ fn materialize_zero_fc_initializers(module: &mut crate::spirv_module::Module) ->
                         Op::ConstantComposite,
                         Some(value_ty),
                         Some(id),
-                        (0..count).map(|_| Operand::IdRef(scalar_id)).collect(),
+                        (0..count).map(|_| Operand::IdRef(scalar_id)).collect::<Vec<_>>(),
                     ),
                 );
                 id
@@ -525,7 +525,7 @@ pub fn specialize_function_constants_as_spec_ids(
                 Op::SpecConstantComposite,
                 Some(value_ty),
                 Some(id),
-                lanes.iter().copied().map(Operand::IdRef).collect(),
+                lanes.iter().copied().map(Operand::IdRef).collect::<Vec<_>>(),
             ));
             id
         } else {
@@ -604,7 +604,7 @@ pub fn specialize_function_constants_as_spec_ids(
                 table.push(SpecConstantEntry { fc_index: idx, lane: 15, spec_id, size: 4, byte_offset: 0 });
                 id
             });
-            module.functions[fi].blocks[bi].instructions[ii].operands = vec![Operand::IdRef(flag)];
+            module.functions[fi].blocks[bi].instructions[ii].operands = vec![Operand::IdRef(flag)].into();
         }
     }
     table.sort_by_key(|e| e.spec_id);
@@ -876,7 +876,7 @@ fn specialize_function_constant_bytes_impl(
                         Op::ConstantComposite,
                         Some(scalar_ty),
                         Some(id),
-                        const_ids.iter().copied().map(Operand::IdRef).collect(),
+                        const_ids.iter().copied().map(Operand::IdRef).collect::<Vec<_>>(),
                     ),
                 );
                 id

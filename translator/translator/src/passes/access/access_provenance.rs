@@ -206,12 +206,12 @@ fn unwritten_global_variables(ctx: &Ctx) -> HashSet<Word> {
 fn reemittable_unwritten_global_loads(
     ctx: &Ctx,
     entry_idx: usize,
-) -> HashMap<Word, Instruction> {
+) -> crate::idmap::Defs {
     let unwritten = unwritten_global_variables(ctx);
     if unwritten.is_empty() {
-        return HashMap::default();
+        return Default::default();
     }
-    let mut loads = HashMap::default();
+    let mut loads = crate::idmap::Defs::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             let Some(result) = inst.result_id else {
@@ -319,7 +319,7 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
     if store_markers.is_empty() || load_markers.is_empty() {
         return;
     }
-    let type_defs = combined_type_defs(ctx, &HashMap::default());
+    let type_defs = combined_type_defs(ctx, &Default::default());
 
     let mut access_keys: HashMap<Word, LocalPointerFieldKey> = HashMap::default();
     let mut def_sites: HashMap<Word, (usize, usize)> = HashMap::default();
@@ -903,7 +903,7 @@ pub(in crate::passes) fn recover_inlined_local_dynamic_pointer_fields(
                 .result_id
                 .map(|result| (result, instruction.clone()))
         })
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     for storage in pointer_roots
         .iter()
         .map(|(storage, _)| *storage)
@@ -1336,7 +1336,7 @@ pub(in crate::passes) fn carry_row_overflow(ctx: &mut Ctx, root_type: Word, indi
         let row = i64::from(row);
         let mut op = |ctx: &mut Ctx, op: Op, ty: Word, a: Word, b: Option<Word>| {
             let result = ctx.module.fresh_id();
-            let operands = [Some(a), b].into_iter().flatten().map(Operand::IdRef).collect();
+            let operands = [Some(a), b].into_iter().flatten().map(Operand::IdRef).collect::<Vec<_>>();
             pre.push(Instruction::new(op, Some(ty), Some(result), operands));
             result
         };

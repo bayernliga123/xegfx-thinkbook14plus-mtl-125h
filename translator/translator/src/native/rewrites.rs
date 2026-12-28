@@ -602,7 +602,7 @@ pub(crate) fn construct_composite_atomic_pointer_lvalues_module(module: &mut Mod
     }
     // Composite levels between a pointer type's pointee and `scalar`, following element 0; None if it never gets there.
     fn first_element_depth(
-        types: &HashMap<Word, Instruction>,
+        types: &crate::idmap::Defs,
         mut ty: Word,
         scalar: Word,
     ) -> Option<usize> {
@@ -629,7 +629,7 @@ pub(crate) fn construct_composite_atomic_pointer_lvalues_module(module: &mut Mod
         .types_global_values
         .iter()
         .filter_map(|instruction| Some((instruction.result_id?, instruction.clone())))
-        .collect::<HashMap<_, _>>();
+        .collect::<crate::idmap::Defs>();
     let value_types = module
         .types_global_values
         .iter()
@@ -700,13 +700,14 @@ pub(crate) fn construct_composite_atomic_pointer_lvalues_module(module: &mut Mod
         .as_ref()
         .map(|header| header.bound)
         .unwrap_or(1);
-    let uint32 = types
+    let uint32 = module
+        .types_global_values
         .iter()
-        .filter(|(_, definition)| {
+        .filter(|definition| {
             definition.class.opcode == Op::TypeInt
                 && definition.operands == [Operand::LiteralBit32(32), Operand::LiteralBit32(0)]
         })
-        .map(|(id, _)| *id)
+        .filter_map(|definition| definition.result_id)
         .min();
     let uint32 = uint32.unwrap_or_else(|| {
         let id = next_id;
@@ -790,7 +791,7 @@ pub(crate) fn construct_composite_atomic_pointer_lvalues_module(module: &mut Mod
                         Some(element),
                         std::iter::once(Operand::IdRef(pointer))
                             .chain(std::iter::repeat_n(Operand::IdRef(zero), depth))
-                            .collect(),
+                            .collect::<Vec<_>>(),
                     ));
                     instruction.operands[0] = Operand::IdRef(element);
                 }

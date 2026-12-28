@@ -368,7 +368,7 @@ pub(in crate::passes) fn lower_cross_member_subword_store(ctx: &mut Ctx, entry_i
             }
         }
     }
-    let mut chain_defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut chain_defs: crate::idmap::Defs = Default::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             if matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) {
@@ -971,7 +971,7 @@ pub(in crate::passes) fn lower_cross_member_subword_load(
             }
         }
     }
-    let mut chain_defs: HashMap<Word, Instruction> = HashMap::default();
+    let mut chain_defs: crate::idmap::Defs = Default::default();
     for block in &ctx.module.functions[entry_idx].blocks {
         for inst in &block.instructions {
             if matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) {
@@ -981,7 +981,7 @@ pub(in crate::passes) fn lower_cross_member_subword_load(
             }
         }
     }
-    let types = crate::passes::resources::rewrites::combined_type_defs(ctx, &HashMap::default());
+    let types = crate::passes::resources::rewrites::combined_type_defs(ctx, &Default::default());
     let value_types = crate::passes::resources::rewrites::combined_value_types(ctx, entry_idx);
     let exact_offsets = ctx
         .emit_sidecar

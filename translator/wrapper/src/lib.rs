@@ -331,6 +331,9 @@ fn worker_pool() -> &'static std::sync::Mutex<Vec<PooledWorker>> {
 
 fn run_worker_loop(slot: std::sync::Arc<(std::sync::Mutex<WorkerState>, std::sync::Condvar)>) {
     ON_LARGE_STACK_BYTES.with(|c| c.set(TRANSLATE_STACK_BYTES));
+    let keeping = small_blocks::Keeping::start();
+    // the plugin asks for a shader's reflection right after its translation, and the same worker serves both
+    metal2vulkan::keep_parse_cache(true);
     let (mtx, cv) = &*slot;
     loop {
         let job = {
@@ -369,6 +372,7 @@ fn run_worker_loop(slot: std::sync::Arc<(std::sync::Mutex<WorkerState>, std::syn
             unsafe { (job.invoke)(job.ctx) };
         }));
         reset_thread_state();
+        keeping.trim();
         let status = match outcome {
             Ok(()) => Ok(()),
             Err(p) => Err(format!("the translator panicked: {}", panic_text(&*p))),
@@ -553,6 +557,24 @@ fn translate_one(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     on_large_stack_opt(TRANSLATE_STACK_BYTES, retire, || translate_one_here(ll, st))?
 }
 
+/// The module with its function constants set. The last one is kept for the reflection that follows its translation.
+fn with_constants<'a>(ll: &'a str, values: &[(u32, Vec<u8>)]) -> Result<std::borrow::Cow<'a, str>, String> {
+    use std::borrow::Cow;
+    type Last = Option<(String, Vec<(u32, Vec<u8>)>, String)>;
+    thread_local! { static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) }; }
+    let known = LAST.with(|last| match &*last.borrow() {
+        Some((from, with, text)) if with == values && from == ll => Some(text.clone()),
+        _ => None,
+    });
+    if let Some(text) = known { return Ok(Cow::Owned(text)); }
+    let text = metal2vulkan::specialize_air_function_constants(ll, values).map_err(|e| format!("AIR specialization: {e}"))?;
+    LAST.with(|last| *last.borrow_mut() = match &text {
+        Cow::Owned(text) if ll.len() <= WORKER_RETIRE_INPUT_BYTES => Some((ll.to_owned(), values.to_vec(), text.clone())),
+        _ => None,
+    });
+    Ok(text)
+}
+
 fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     translate_one_retrying_dead_code(ll, st, true)
 }
@@ -567,9 +589,9 @@ fn translate_one_retrying_dead_code(ll: &str, st: Stage, constants_are_final: bo
 fn translate_with_last_resorts(
     ll: &str, constants_are_final: bool, once: impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    let ll = &*metal2vulkan::canonical_text(ll);
     // one parse per distinct text for the whole translation, its retries included
     metal2vulkan::with_parse_cache(|| {
+        let ll = &*metal2vulkan::canonical_text_cached(ll);
         let translate = |ll: &str| translate_with_pointer_retry(ll, &once);
         let all = |ll: &str| metal2vulkan::chosen_pointer_bda_retry(ll, translate(ll), translate);
         let chain = |ll: &str| {
@@ -956,8 +978,7 @@ pub extern "C" fn nvmtl_translate_fc(
     }
     let retire = ll.len() > WORKER_RETIRE_INPUT_BYTES;
     let res = on_large_stack_opt(TRANSLATE_STACK_BYTES, retire, || -> Result<Vec<u8>, String> {
-        let specialized = metal2vulkan::specialize_air_function_constants(ll, &values)
-            .map_err(|e| format!("AIR specialization: {e}"))?;
+        let specialized = with_constants(ll, &values)?;
         // A library may declare `[[visible]]` function references that only a function-constant-disabled
         // path calls. The pre-emit refusal is a TEXT search for `.MTL_VISIBLE_FN_REF`, so it fired on such a
         // module even once the constants had folded the caller away, and every system process that ships one
@@ -1113,8 +1134,7 @@ pub extern "C" fn nvmtl_reflect_fc(
     }
     let retire = ll.len() > WORKER_RETIRE_INPUT_BYTES;
     let refl = match on_large_stack_opt(TRANSLATE_STACK_BYTES, retire, || {
-        let specialized = metal2vulkan::specialize_air_function_constants(ll, &values)
-            .map_err(|e| format!("AIR specialization: {e}"))?;
+        let specialized = with_constants(ll, &values)?;
         metal2vulkan::reflect_sanitized(specialized.as_ref(), st, metal2vulkan::passes::TransformOptions::default())
     }).and_then(|r| r) {
         Ok(r) => r,
@@ -1137,6 +1157,7 @@ pub(crate) fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
 }
 
 mod buffer_addresses;
+mod small_blocks;
 mod storage_offset;
 mod wide_loads;
 #[cfg(test)]

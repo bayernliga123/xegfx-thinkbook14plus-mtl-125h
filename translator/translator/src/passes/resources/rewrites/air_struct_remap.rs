@@ -2,7 +2,7 @@ use super::*;
 use crate::passes::stage_input::layout_ty_size_align;
 
 pub(in crate::passes) fn type_after_spirv_access_operands(
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     operands: &[Operand],
 ) -> Option<Word> {
@@ -39,7 +39,7 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
     var: Word,
     block_ty: Word,
     elem_ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> HashSet<Word> {
     let u0 = ctx.const_uint(0);
     let mut nested_air_ordinal_roots = HashSet::default();
@@ -47,7 +47,7 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
     let mut types = defs.clone();
     for g in &ctx.new_globals {
         if let Some(id) = g.result_id {
-            types.entry(id).or_insert_with(|| g.clone());
+            types.insert_new(id, || g.clone());
         }
     }
 
@@ -169,7 +169,7 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                             }
                         }
                     }
-                    ctx.module.functions[entry_idx].blocks[bi].instructions[ii].operands = operands;
+                    ctx.module.functions[entry_idx].blocks[bi].instructions[ii].operands = operands.into();
                     pointee
                 }
             };
@@ -294,7 +294,7 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
 
 fn remap_indexed_air_struct_access(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     elem_ty: Word,
     indices: &[Operand],
     result_ptr_ty: Option<Word>,
@@ -316,7 +316,7 @@ fn rewrite_flattened_record_array_indices(
     entry_idx: usize,
     var: Word,
     block_ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     let types = combined_type_defs(ctx, defs);
     let value_types = combined_value_types(ctx, entry_idx);
@@ -378,7 +378,7 @@ fn rewrite_flattened_record_array_indices(
 
 fn flattened_record_array_index_plan(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     value_types: &HashMap<Word, Word>,
     var: Word,
     block_ty: Word,
@@ -501,7 +501,7 @@ pub(in crate::passes) fn remap_nested_air_struct_accesses(
     ctx: &mut Ctx,
     entry_idx: usize,
     seeds: &HashSet<Word>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) {
     let types = combined_type_defs(ctx, defs);
     let mut value_types = combined_value_types(ctx, entry_idx);
@@ -573,7 +573,7 @@ pub(in crate::passes) fn remap_nested_air_struct_accesses(
                 };
                 let new_ptr_ty = ctx.ty_ptr(storage, pointee);
                 let inst = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[ii];
-                inst.operands = remapped;
+                inst.operands = remapped.into();
                 inst.result_type = Some(new_ptr_ty);
                 value_types.insert(result_id, new_ptr_ty);
                 processed.insert(result_id);
@@ -587,7 +587,7 @@ pub(in crate::passes) fn remap_nested_air_struct_accesses(
 
 pub(in crate::passes) fn remap_air_struct_access_operands(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     base_pointee: Word,
     op: Op,
     operands: &[Operand],
@@ -623,7 +623,7 @@ pub(in crate::passes) fn remap_air_struct_access_operands(
 
 pub(in crate::passes) fn remap_direct_air_struct_access(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Operand],
     result_ptr_ty: Option<Word>,
@@ -634,7 +634,7 @@ pub(in crate::passes) fn remap_direct_air_struct_access(
 
 pub(in crate::passes) fn resolve_record_member_fallback(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Operand],
     result_ptr_ty: Option<Word>,
@@ -660,7 +660,7 @@ pub(in crate::passes) fn resolve_record_member_fallback(
 
 pub(in crate::passes) fn resolve_record_member_path(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     cur_ty: Word,
     indices: &[Operand],
     target: Word,
@@ -717,7 +717,7 @@ pub(in crate::passes) fn resolve_record_member_path(
 
 pub(in crate::passes) fn remap_collapsed_direct_air_struct_access(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Operand],
     result_ptr_ty: Option<Word>,
@@ -733,14 +733,14 @@ pub(in crate::passes) fn remap_collapsed_direct_air_struct_access(
 
 pub(in crate::passes) fn air_struct_access_path_at_byte_offset(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     byte_offset: u32,
     target: Word,
 ) -> Option<Vec<u32>> {
     fn walk(
         ctx: &Ctx,
-        types: &HashMap<Word, Instruction>,
+        types: &crate::idmap::Defs,
         ty: Word,
         byte_offset: u32,
         target: Word,
@@ -824,7 +824,7 @@ pub(in crate::passes) fn air_struct_access_path_at_byte_offset(
 
 pub(in crate::passes) fn unique_compact_root_member_access(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Operand],
     result_pointee: Word,
@@ -866,7 +866,7 @@ pub(in crate::passes) fn unique_compact_root_member_access(
 
 pub(in crate::passes) fn remap_direct_air_struct_access_to_pointee(
     ctx: &mut Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     root_ty: Word,
     indices: &[Operand],
     result_pointee: Word,
@@ -907,13 +907,13 @@ pub(in crate::passes) fn remap_direct_air_struct_access_to_pointee(
 
 pub(in crate::passes) fn types_match_with_elided_air_padding(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     compact: Word,
     padded: Word,
 ) -> bool {
     fn inner(
         ctx: &Ctx,
-        types: &HashMap<Word, Instruction>,
+        types: &crate::idmap::Defs,
         compact: Word,
         padded: Word,
         seen: &mut HashSet<(Word, Word)>,
@@ -966,7 +966,7 @@ pub(in crate::passes) fn types_match_with_elided_air_padding(
 
 pub(in crate::passes) fn remap_air_struct_member_index(
     ctx: &Ctx,
-    types: &HashMap<Word, Instruction>,
+    types: &crate::idmap::Defs,
     struct_ty: Word,
     index_id: Word,
 ) -> Option<u32> {

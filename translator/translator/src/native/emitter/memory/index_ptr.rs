@@ -197,7 +197,7 @@ impl Emitter {
             id = *target;
         }
         let mut best: Option<(u8, &str)> = None;
-        for (name, (value_id, _)) in &self.values {
+        for (name, (value_id, _)) in self.values.iter() {
             if *value_id != id {
                 continue;
             }
@@ -634,7 +634,7 @@ impl Emitter {
                 Op::CompositeConstruct,
                 Some(result_type),
                 Some(result),
-                lane_ids.into_iter().map(Operand::IdRef).collect(),
+                lane_ids.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
             ));
             return Ok(true);
         }
@@ -767,9 +767,8 @@ impl Emitter {
         if size == 0 || !(byte_offset as u64).is_multiple_of(size) {
             return Ok(false);
         }
-        let root_has_matching_pointee = self.values.iter().any(|(name, (id, value_ty))| {
-            *id == provenance.root
-                && matches!(value_ty, LlType::Ptr(_))
+        let root_has_matching_pointee = self.values.any_named(provenance.root, |name, value_ty| {
+            matches!(value_ty, LlType::Ptr(_))
                 && self
                     .pointer_pointees
                     .get(name)

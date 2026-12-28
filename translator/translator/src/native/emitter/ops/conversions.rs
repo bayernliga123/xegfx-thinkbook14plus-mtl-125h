@@ -408,7 +408,7 @@ impl Emitter {
                     Op::ConstantComposite,
                     Some(result_type),
                     Some(result),
-                    (0..*lanes).map(|_| Operand::IdRef(scalar)).collect(),
+                    (0..*lanes).map(|_| Operand::IdRef(scalar)).collect::<Vec<_>>(),
                 ));
                 Ok(result)
             }
@@ -666,7 +666,7 @@ impl Emitter {
             Op::CompositeConstruct,
             Some(v4i8_ty),
             Some(result),
-            lanes.into_iter().map(Operand::IdRef).collect(),
+            lanes.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         Ok(result)
     }

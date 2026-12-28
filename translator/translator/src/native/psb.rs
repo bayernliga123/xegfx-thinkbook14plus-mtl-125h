@@ -1821,7 +1821,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!converted.is_empty(), "no address was materialized");
         assert!(
-            !converted.contains(&vec![Operand::IdRef(34)]),
+            !converted.contains(&vec![Operand::IdRef(34)].into()),
             "the byte access chain is still converted directly: {converted:?}"
         );
         let base_address = instructions

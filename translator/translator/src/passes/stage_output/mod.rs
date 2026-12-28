@@ -31,7 +31,7 @@ fn fragment_output_type(
     frag: Option<&FragMeta>,
     member_idx: usize,
     ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Word {
     let interface_ty = user_location_output_type(ctx, ty);
     if interface_ty != ty {
@@ -93,7 +93,7 @@ fn int32_render_target_interface_type(
     signed: bool,
     lanes: u32,
     ty: Word,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Option<Word> {
     let (component, actual_lanes) = scalar_or_vector_component(defs, ty)?;
     let def = defs.get(&component)?;
@@ -351,7 +351,7 @@ impl ClipDistanceOutputType {
 
 fn clip_distance_output_type(
     ctx: &mut Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     member_ty: Word,
 ) -> Result<ClipDistanceOutputType, String> {
     if let Some(def) = defs
@@ -446,7 +446,7 @@ pub(in crate::passes) fn rewrite_return(
     stage: &Stage,
     frag: Option<&FragMeta>,
     vert: Option<&VertMeta>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Result<(), String> {
     let mut ret_locs: Vec<(usize, usize, Word)> = Vec::new();
     for (bi, blk) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
@@ -1245,7 +1245,7 @@ mod tests {
     fn scalar_bool_fragment_output_uses_uint_interface_and_select() {
         let mut ctx = Ctx::new(Module::new());
         let bool_ty = ctx.ty_bool();
-        let defs = combined_type_defs(&ctx, &HashMap::default());
+        let defs = combined_type_defs(&ctx, &Default::default());
 
         let output_ty = fragment_output_type(&mut ctx, None, 0, bool_ty, &defs);
         assert_eq!(output_ty, ctx.ty_uint());

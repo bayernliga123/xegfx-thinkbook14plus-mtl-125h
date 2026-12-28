@@ -23,6 +23,11 @@ impl LoopForest {
         self.doms.dominates(dominator, node)
     }
 
+    /// `dominates` for many nodes and one dominator.
+    pub(in crate::native) fn dominated_by<'a>(&'a self, dominator: &'a str) -> impl Fn(&str) -> bool + 'a {
+        self.doms.below(dominator)
+    }
+
     pub(in crate::native) fn record_pass_through(&mut self, name: &str, predecessors: &[String]) {
         self.doms.record_pass_through(name, predecessors);
     }

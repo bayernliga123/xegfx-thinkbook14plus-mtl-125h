@@ -502,7 +502,7 @@ fn lower_wide_i64(
         let id = ctx.module.fresh_id();
         out.push(Instruction::new(
             opcode, Some(result_type), Some(id),
-            ids.iter().copied().map(Operand::IdRef).collect(),
+            ids.iter().copied().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         id
     };

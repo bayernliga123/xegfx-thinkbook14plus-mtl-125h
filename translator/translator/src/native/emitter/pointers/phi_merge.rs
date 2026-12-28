@@ -768,21 +768,14 @@ impl Emitter {
             _ => None,
         }?;
         let result_type = self
-            .module
-            .types_global_values
-            .iter()
-            .chain(instructions.iter())
-            .find(|inst| inst.result_id == Some(id))?
+            .global_of(id)
+            .or_else(|| instructions.iter().find(|inst| inst.result_id == Some(id)))?
             .result_type?;
-        self.module.types_global_values.iter().find_map(|inst| {
-            if inst.class.opcode != Op::TypePointer || inst.result_id != Some(result_type) {
-                return None;
-            }
-            match inst.operands.first() {
-                Some(Operand::StorageClass(storage)) => Some(*storage),
-                _ => None,
-            }
-        })
+        let pointer_type = self.global_of(result_type).filter(|inst| inst.class.opcode == Op::TypePointer)?;
+        match pointer_type.operands.first() {
+            Some(Operand::StorageClass(storage)) => Some(*storage),
+            _ => None,
+        }
     }
 
     pub(in crate::native::emitter) fn emit_pointer_phi_provenance(

@@ -31,11 +31,11 @@ const DEFAULT_WORKGROUP_MEMORY_ELEMENTS: u32 = 512;
 
 const MAX_WORKGROUP_MEMORY_BYTES: u32 = 32768;
 
-fn defs_with_new(ctx: &Ctx, defs: &HashMap<Word, Instruction>) -> HashMap<Word, Instruction> {
+fn defs_with_new(ctx: &Ctx, defs: &crate::idmap::Defs) -> crate::idmap::Defs {
     let mut defs = defs.clone();
     for instruction in &ctx.new_globals {
         if let Some(id) = instruction.result_id {
-            defs.entry(id).or_insert_with(|| instruction.clone());
+            defs.insert_new(id, || instruction.clone());
         }
     }
     defs
@@ -43,7 +43,7 @@ fn defs_with_new(ctx: &Ctx, defs: &HashMap<Word, Instruction>) -> HashMap<Word, 
 
 fn workgroup_array_elements(
     ctx: &Ctx,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     element_ty: Word,
     metal_index: Option<u32>,
     param: Word,
@@ -78,7 +78,7 @@ fn workgroup_array_elements(
 }
 
 pub(in crate::passes) fn fragment_imageblock_projection_type_matches(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     ty: Word,
     format: FragmentImageblockFormat,
 ) -> bool {
@@ -329,7 +329,7 @@ pub(super) fn build_stage_input(
     frag: Option<&FragMeta>,
     vert: Option<&VertMeta>,
     kern: Option<&KernMeta>,
-) -> Result<HashMap<Word, Instruction>, String> {
+) -> Result<crate::idmap::Defs, String> {
     let descriptor_layout = ctx.descriptor_layout;
     let defs = type_defs(&ctx.module);
     let params: Vec<(Word, Word)> = ctx.module.functions[entry_idx]
@@ -1142,7 +1142,7 @@ pub(super) fn build_stage_input(
                     let mut layout_defs = defs.clone();
                     for g in &ctx.new_globals {
                         if let Some(id) = g.result_id {
-                            layout_defs.entry(id).or_insert_with(|| g.clone());
+                            layout_defs.insert_new(id, || g.clone());
                         }
                     }
                     let all_chains_match_struct = buffer_access_chains_match_struct_path(
@@ -1247,7 +1247,7 @@ pub(super) fn build_stage_input(
                     let mut layout_defs = defs.clone();
                     for g in &ctx.new_globals {
                         if let Some(id) = g.result_id {
-                            layout_defs.entry(id).or_insert_with(|| g.clone());
+                            layout_defs.insert_new(id, || g.clone());
                         }
                     }
                     if let Some(elem) = flat_elem {
@@ -2264,13 +2264,13 @@ pub(super) fn build_stage_input(
     let mut all_defs = defs.clone();
     for g in &ctx.new_globals {
         if let Some(id) = g.result_id {
-            all_defs.entry(id).or_insert_with(|| g.clone());
+            all_defs.insert_new(id, || g.clone());
         }
     }
     split_explicit_layout_type_aliases(ctx, &buffer_structs, &mut all_defs);
     for g in &ctx.new_globals {
         if let Some(id) = g.result_id {
-            all_defs.entry(id).or_insert_with(|| g.clone());
+            all_defs.insert_new(id, || g.clone());
         }
     }
     let mut block_decorated: HashSet<Word> = HashSet::default();
@@ -2326,7 +2326,7 @@ pub(super) fn build_stage_input(
     Ok(defs)
 }
 
-fn buffer_typed_alias_element(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+fn buffer_typed_alias_element(defs: &crate::idmap::Defs, ty: Word) -> bool {
     let Some(definition) = defs.get(&ty) else {
         return false;
     };
@@ -2388,7 +2388,7 @@ pub(in crate::passes) fn integer_component_width(ctx: &Ctx, ty: Word) -> Option<
 }
 
 fn tess_coord_prefix_lanes(
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
     param_ty: Word,
     float_ty: Word,
 ) -> Result<Option<u32>, String> {
@@ -2424,7 +2424,7 @@ fn lower_patch_control_point_calls(
     ctx: &mut Ctx,
     entry_idx: usize,
     vert: Option<&VertMeta>,
-    defs: &HashMap<Word, Instruction>,
+    defs: &crate::idmap::Defs,
 ) -> Result<(), String> {
     let Some(tessellation) = vert.and_then(|meta| meta.tessellation.as_ref()) else {
         return Ok(());
@@ -2988,7 +2988,7 @@ impl Ctx {
     fn clone_type_for_record_array_element(
         &mut self,
         ty: Word,
-        defs: &HashMap<Word, Instruction>,
+        defs: &crate::idmap::Defs,
     ) -> Word {
         let mut memo = HashMap::default();
         self.clone_type_for_record_array_element_inner(ty, defs, &mut memo)
@@ -2997,7 +2997,7 @@ impl Ctx {
     fn clone_type_for_record_array_element_inner(
         &mut self,
         ty: Word,
-        defs: &HashMap<Word, Instruction>,
+        defs: &crate::idmap::Defs,
         memo: &mut HashMap<Word, Word>,
     ) -> Word {
         if let Some(&cloned) = memo.get(&ty) {
@@ -3054,7 +3054,7 @@ mod tests {
 
     #[test]
     fn typed_buffer_alias_elements_include_numeric_vectors() {
-        let defs = crate::fxhash::map_from([
+        let defs = crate::idmap::Defs::from_iter([
             (
                 1,
                 Instruction::new(
@@ -3094,7 +3094,7 @@ mod tests {
 
     #[test]
     fn tess_coord_binding_preserves_float3_and_only_truncates_float2() {
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(1, ty(Op::TypeFloat, 1, vec![Operand::LiteralBit32(32)]));
         defs.insert(
             2,
@@ -3128,7 +3128,7 @@ mod tests {
 
     #[test]
     fn fragment_input_needs_flat_only_for_integer_and_double() {
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(
             1,
             ty(
@@ -3173,7 +3173,7 @@ mod tests {
 
     #[test]
     fn type_contains_bool_descends_through_vectors() {
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(1, ty(Op::TypeBool, 1, vec![]));
         defs.insert(2, ty(Op::TypeFloat, 2, vec![Operand::LiteralBit32(32)]));
         defs.insert(
@@ -3201,7 +3201,7 @@ mod tests {
 
     #[test]
     fn layout_types_reachable_from_walks_nested_struct_and_array_members() {
-        let mut defs = HashMap::default();
+        let mut defs = crate::idmap::Defs::default();
         defs.insert(
             1,
             ty(
@@ -3308,7 +3308,7 @@ mod tests {
             .types_global_values
             .iter()
             .filter_map(|inst| inst.result_id.map(|id| (id, inst.clone())))
-            .collect::<HashMap<_, _>>();
+            .collect::<crate::idmap::Defs>();
         let mut ctx = Ctx::new(module);
         split_explicit_layout_type_aliases(&mut ctx, &[(13, 5)], &mut defs);
 
@@ -3403,7 +3403,7 @@ mod tests {
             .types_global_values
             .iter()
             .filter_map(|inst| inst.result_id.map(|id| (id, inst.clone())))
-            .collect::<HashMap<_, _>>();
+            .collect::<crate::idmap::Defs>();
         let mut ctx = Ctx::new(module);
         split_explicit_layout_type_aliases(&mut ctx, &[(5, 2)], &mut defs);
 
@@ -3474,7 +3474,7 @@ mod tests {
             .types_global_values
             .iter()
             .filter_map(|instruction| instruction.result_id.map(|id| (id, instruction.clone())))
-            .collect::<HashMap<_, _>>();
+            .collect::<crate::idmap::Defs>();
         let mut ctx = Ctx::new(module);
 
         split_explicit_layout_type_aliases(&mut ctx, &[(5, 2), (7, 3)], &mut defs);

@@ -13,7 +13,7 @@ pub(in crate::passes) fn bind_kernel_grid_push_constant_once(
     ctx.new_globals.push(type_inst(
         Op::TypeStruct,
         block_ty,
-        (0..crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS).map(|_| Operand::IdRef(uint_ty)).collect(),
+        (0..crate::reflect::KERNEL_DISPATCH_PUSH_CONSTANT_WORDS).map(|_| Operand::IdRef(uint_ty)).collect::<Vec<_>>(),
     ));
     ctx.module.annotations.push(Instruction::new(
         Op::Decorate,
@@ -176,7 +176,7 @@ pub(in crate::passes) fn materialize_kernel_dispatch_field(
             Op::CompositeConstruct,
             Some(vector_ty),
             Some(vector),
-            components.into_iter().map(Operand::IdRef).collect(),
+            components.into_iter().map(Operand::IdRef).collect::<Vec<_>>(),
         ));
         vector
     };

@@ -37,9 +37,9 @@ test generators.
 
 | Tests | Passed | Failed | Ignored |
 |---|---|---|---|
-| Unit tests in `translator` | 3,041 | 0 | 1 |
+| Unit tests in `translator` | 3,046 | 0 | 1 |
 | Tests of `wrapper` | 127 | 0 | 4 |
-| Integration tests in `translator/tests` | 208 | 17 | 0 |
+| Integration tests in `translator/tests` | 210 | 17 | 0 |
 
 The 17 failures are tests that go through sample shaders and need more than the 5 they find here. The other samples
 cannot be published. 19 more tests that expected older output are ported; three of them now run the module on the CPU

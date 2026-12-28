@@ -33,7 +33,7 @@
 
 use super::*;
 
-fn pointee(defs: &HashMap<Word, Instruction>, pointer_ty: Word) -> Option<Word> {
+fn pointee(defs: &crate::idmap::Defs, pointer_ty: Word) -> Option<Word> {
     let def = defs.get(&pointer_ty)?;
     if def.class.opcode != Op::TypePointer {
         return None;
@@ -44,7 +44,7 @@ fn pointee(defs: &HashMap<Word, Instruction>, pointer_ty: Word) -> Option<Word> 
     }
 }
 
-fn storage_class(defs: &HashMap<Word, Instruction>, pointer_ty: Word) -> Option<Operand> {
+fn storage_class(defs: &crate::idmap::Defs, pointer_ty: Word) -> Option<Operand> {
     let def = defs.get(&pointer_ty)?;
     if def.class.opcode != Op::TypePointer {
         return None;
@@ -53,7 +53,7 @@ fn storage_class(defs: &HashMap<Word, Instruction>, pointer_ty: Word) -> Option<
 }
 
 /// The bit width of a scalar type, or None for anything that is not one.
-fn scalar_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
+fn scalar_width(defs: &crate::idmap::Defs, ty: Word) -> Option<u32> {
     let def = defs.get(&ty)?;
     match def.class.opcode {
         Op::TypeInt | Op::TypeFloat => match def.operands.first() {
@@ -64,7 +64,7 @@ fn scalar_width(defs: &HashMap<Word, Instruction>, ty: Word) -> Option<u32> {
     }
 }
 
-fn constant_u32(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u32> {
+fn constant_u32(defs: &crate::idmap::Defs, id: Word) -> Option<u32> {
     let def = defs.get(&id)?;
     if def.class.opcode != Op::Constant {
         return None;
@@ -76,7 +76,7 @@ fn constant_u32(defs: &HashMap<Word, Instruction>, id: Word) -> Option<u32> {
 }
 
 /// The type an index path selects, or None when the path cannot be walked - the validator's to report.
-fn selected_type(defs: &HashMap<Word, Instruction>, mut current: Word, indices: &[Operand]) -> Option<Word> {
+fn selected_type(defs: &crate::idmap::Defs, mut current: Word, indices: &[Operand]) -> Option<Word> {
     for index in indices {
         let Operand::IdRef(index) = index else { return None };
         let def = defs.get(&current)?;
@@ -118,7 +118,7 @@ fn find_or_create_pointer(module: &mut Module, storage: Operand, pointee_ty: Wor
 
 /// Retypes every access chain that is punned only by a same-width scalar; returns how many it retyped.
 pub(super) fn retype_punned_access_chains(module: &mut Module) -> usize {
-    let defs: HashMap<Word, Instruction> = module
+    let defs: crate::idmap::Defs = module
         .types_global_values
         .iter()
         .filter_map(|i| i.result_id.map(|id| (id, i.clone())))
