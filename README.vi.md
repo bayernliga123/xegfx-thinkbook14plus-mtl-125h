@@ -29,16 +29,17 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 
 ### Kết quả test
 
-Đo ngày 2026-12-28 với XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 và NVMTLDriver r105, trong 40 phút đầu sau khi khởi động lại. Dòng ghi "24/12" được đo ngày 2026-12-24 với XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80, chưa đo lại.
+Đo ngày 2026-12-28 với XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 và NVMTLDriver r105, trong 40 phút đầu sau khi khởi động lại. Dòng ghi "24/12" được đo ngày 2026-12-24 với XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80, chưa đo lại. Bản hiện tại là r106, xem [changelog](CHANGELOG.md) (tiếng Anh). r106 đổi driver Metal, bộ dịch và script bật desktop. Dòng nào ghi r106 là đo với r106, khi máy dùng pin.
 
 | Bài test | Kết quả |
 |---|---|
 | Khởi tạo GPU | Cả hai GT chạy với GuC submission. HuC xác thực cho mọi loại tác vụ, proxy GSC và PXP đều báo sẵn sàng. 25 thông điệp MEI mỗi chiều, 0 lần quá hạn. GPU không phải reset lần nào. |
 | Metal | macOS báo `Metal 3` và 6144 MB VRAM động |
-| Cửa sổ chuyển động, màn hình trong 90 Hz | Cửa sổ thường rộng 400 point: 90 fps. Cửa sổ kính: 74 fps ở 400 point, 67 fps ở 1000 point. Đo một lượt. Bản local ngày 27/12 (r103) đạt 88, 67 và 57 fps. |
-| Cửa sổ chuyển động, TV 4K 60 Hz | Cửa sổ thường và cửa sổ kính 1000 point: 60 fps. Cửa sổ mờ 1900 point: 59 fps. Đo một lượt. r103 đạt 60, 59 và 56 fps. |
+| Cửa sổ chuyển động, màn hình trong 90 Hz | Cửa sổ thường rộng 400 point: 90 fps. Cửa sổ kính: 74 fps ở 400 point, 67 fps ở 1000 point. Đo một lượt. Bản local ngày 27/12 (r103) đạt 88, 67 và 57 fps. r106 khi dùng pin, hai lượt: 88 đến 89, 87 và 83 đến 84 fps. |
+| Cửa sổ chuyển động, TV 4K 60 Hz | Cửa sổ thường và cửa sổ kính 1000 point: 60 fps. Cửa sổ mờ 1900 point: 59 fps. Đo một lượt. r103 đạt 60, 59 và 56 fps. r106 khi dùng pin: 56, 55 và 52 fps. |
 | Quét hình không sao chép | 38.371 lần lật khung: 0 lần sao chép, 0 lần quá hạn. HDMI: 1.915 lần lật, không mất khung nào. |
 | GPU chờ surface dùng chung | 166 lần chờ, 53 lần chạm giới hạn 9,4 ms |
+| Tần số màn hình trong (XeGfxIntelFB 0.9.61) | Đổi 90 sang 60 Hz rồi về, hai lần, trên tấm nền của máy: không đen màn, không nháy. Menu chọn tần số trong System Settings không hiện sau khi khởi động lại, xem phần lỗi đã biết. |
 | HDMI | TV Samsung ở 3840x2160, 60 Hz (594 MHz). Rút cáp rồi cắm lại thì có hình trở lại. |
 | Mã hóa phần cứng | 6 bài mã hóa thử (H.264, HEVC và AV1) đủ mọi khung hình. 24/12: đạt 12/12 bài, sau đó hơn 1.300 phiên liên tiếp không lần nào GPU phải reset. |
 | Giải mã phần cứng (24/12) | AV1 đạt 443/443 ca, VP9 1029/1091, H.264 781/792, HEVC 741/751. Bộ giải mã đã thay đổi kể từ đó. Các ca không đạt nằm ở [ghi chú bộ giải mã](video/xevdec/native/README.md). |
@@ -49,23 +50,26 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
 | Test không cần nạp kext | Cả 45 bài đều đạt (`tools/run-host-tests.sh`) |
-| Test bộ dịch shader | 3.041 unit test và 127 test của wrapper đều đạt. Test tích hợp đạt 187 trên 223, xem lỗi đã biết |
+| Test bộ dịch shader | 3.041 unit test và 127 test của wrapper đều đạt. Test tích hợp đạt 208 trên 225, xem lỗi đã biết |
 | Chưa thử | Ngủ/thức với các phiên bản này, USB-C DP, thời lượng pin, HDCP, HDR. NPU không có driver macOS. |
 
 ### Lỗi đã biết
 
 - Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả năm.
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
-- Nếu ứng dụng chép một ảnh đầy đủ vào mip level 0, còn một command buffer khác đã vẽ vào level nhỏ hơn trước đó, driver sẽ tạo lại các level nhỏ và phần đã vẽ bị mất.
-- Nếu command buffer nạp một target đa mẫu được ghi lệnh trước command buffer xóa target đó, target có thể hiện hình rác.
+- Shader có thể đọc giá trị cũ từ target độ sâu 4x. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
+- Menu chọn tần số của màn hình trong không hiện trong System Settings (XeGfxIntelFB 0.9.61).
+- Shader ghi vào một buffer rồi đọc lại qua con trỏ kiểu khác có thể nhận giá trị cũ. Phát hiện ngày 2026-12-29, có ở mọi bản tới nay.
+- Thành phần của packed struct có thể bị đọc sai khi không được căn theo kích thước của chính nó. Phát hiện ngày 2026-12-29: 5 trên 9 kernel thử cho kết quả sai.
 - Kext hiển thị chưa hỗ trợ Display Stream Compression. Tấm nền nào cần nó để đạt tần số cao nhất thì phải chạy ở tần số thấp hơn.
-- 36 trên 223 test tích hợp của bộ dịch shader không đạt. 17 test cần nhiều shader mẫu hơn số có trong repo. 19 test còn lại chờ kết quả khác, tôi chưa kiểm tra là do test đã cũ hay bộ dịch sai. [Chi tiết](translator/FORK.md#tests).
+- Shader ghi vào texture chọn lúc chạy từ argument buffer (`args[i].tex.write()`) bị từ chối: pipeline không được tạo.
+- 17 trên 225 test tích hợp của bộ dịch shader không đạt vì cần shader mẫu không công bố được. [Chi tiết](translator/FORK.md#tests).
 
 ### 90 Hz trên màn hình trong
 
 EDID của tấm nền ghi 60 Hz trước, 90 Hz sau, và firmware bật màn hình ở 60 Hz. Trên máy này, một driver EFI nhỏ chuyển firmware sang timing 90 Hz trước khi macOS khởi động. Driver đó vá GOP của Intel trong bộ nhớ và chỉ hợp với tấm nền này, nên không nằm trong repo. Các thành phần ở đây không cần tới nó. Không có nó thì màn hình chạy ở 60 Hz.
 
-XeGfxIntelFB 0.9.61 cũng đọc các tần số trong EDID của tấm nền và chuyển được giữa chúng. Kext chỉ hiện tần số đang chạy cho tới khi một lần thử được xác nhận: `debug.xeintelfb_panel_hz` thử một tần số trong 8 giây, `debug.xeintelfb_panel_keep=1` lưu tần số đó cho tấm nền. Phần mã này đã đạt các test không cần nạp kext nhưng chưa chạy trên tấm nền thật.
+XeGfxIntelFB 0.9.61 cũng đọc các tần số trong EDID của tấm nền và chuyển được giữa chúng. Kext chỉ hiện tần số đang chạy cho tới khi một lần thử được xác nhận: `debug.xeintelfb_panel_hz` thử một tần số trong 8 giây, `debug.xeintelfb_panel_keep=1` lưu tần số đó cho tấm nền. Ngày 2026-12-28, tấm nền của máy đã được đổi từ 90 sang 60 Hz rồi về theo cách này, hai lần, không đen màn và không nháy. Menu chọn tần số trong System Settings chưa hiện, vì kext đọc danh sách chế độ trước khi driver màn hình được mở.
 
 ## Thiết lập BIOS và SREP (`NJCN67WW`)
 
@@ -97,7 +101,7 @@ Các giá trị NVRAM khác đáng lưu ý:
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.27` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | `0.1` (bản local `r105`) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | `0.1` (bản local `r106`) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |

@@ -27,16 +27,17 @@ HDMI audio, laptop speakers and the internal digital microphone (DMIC) worked to
 
 ### Test results
 
-Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 and NVMTLDriver r105, in the first 40 minutes after a restart. Rows marked "24 Dec" were measured on 2026-12-24 with XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 and NVMTLDriver r80 and were not repeated.
+Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 and NVMTLDriver r105, in the first 40 minutes after a restart. Rows marked "24 Dec" were measured on 2026-12-24 with XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 and NVMTLDriver r80 and were not repeated. The current version is r106, see the [changelog](CHANGELOG.md). It changes the Metal driver, the translator and the desktop start script. Rows that name r106 were measured with it, on battery.
 
 | Test | Result |
 |---|---|
 | GPU bring-up | Both GTs run with GuC submission. HuC authenticates for all workloads, the GSC proxy is ready and PXP reports ready. 25 MEI messages each way, 0 timeouts. No GPU reset. |
 | Metal | macOS reports `Metal 3` and 6144 MB of dynamic VRAM |
-| Animated window, internal panel at 90 Hz | Plain window, 400 points wide: 90 fps. Glass window: 74 fps at 400 points, 67 fps at 1000 points. One run. A local build from 27 December (r103) gave 88, 67 and 57 fps. |
-| Animated window, TV at 4K 60 Hz | Plain and glass windows, 1000 points: 60 fps. Blurred window, 1900 points: 59 fps. One run. r103 gave 60, 59 and 56 fps. |
+| Animated window, internal panel at 90 Hz | Plain window, 400 points wide: 90 fps. Glass window: 74 fps at 400 points, 67 fps at 1000 points. One run. A local build from 27 December (r103) gave 88, 67 and 57 fps. r106 on battery, two runs: 88 to 89, 87 and 83 to 84 fps. |
+| Animated window, TV at 4K 60 Hz | Plain and glass windows, 1000 points: 60 fps. Blurred window, 1900 points: 59 fps. One run. r103 gave 60, 59 and 56 fps. r106 on battery: 56, 55 and 52 fps. |
 | Zero-copy scanout | 38,371 flips: 0 copies, 0 scanout timeouts. HDMI: 1,915 flips, 0 dropped. |
 | GPU waits on shared surfaces | 166 waits, 53 of them ended at the limit of 9.4 ms |
+| Panel refresh rate (XeGfxIntelFB 0.9.61) | 90 to 60 Hz and back, twice, on the laptop panel: no black screen, no flicker. The rate menu in System Settings does not appear after a restart, see known problems. |
 | HDMI | Samsung TV at 3840x2160, 60 Hz (594 MHz). The picture came back after the cable was unplugged and plugged in again. |
 | Hardware encode | 6 test encodes (H.264, HEVC and AV1) gave every frame. 24 Dec: 12 of 12 tests, then more than 1,300 sessions in a row without a GPU reset. |
 | Hardware decode (24 Dec) | AV1 443 of 443 cases, VP9 1029 of 1091, H.264 781 of 792, HEVC 741 of 751. The decoder changed since then. See the [decoder notes](video/xevdec/native/README.md) for the cases that did not pass. |
@@ -47,23 +48,26 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
 | Host tests | All 45 pass (`tools/run-host-tests.sh`) |
-| Shader translator tests | 3,041 unit tests and 127 wrapper tests pass. 187 of 223 integration tests pass, see known problems |
+| Shader translator tests | 3,041 unit tests and 127 wrapper tests pass. 208 of 225 integration tests pass, see known problems |
 | Not tested | Sleep and wake with these versions, USB-C DP, battery life, HDCP, HDR. The NPU has no macOS driver. |
 
 ### Known problems
 
 - The laptop had five kernel panics between 2026-12-24 and 2026-12-27. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all five.
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
-- If an app copies a full image into mip level 0 and another command buffer has drawn into a smaller level before, the driver fills the smaller levels again and the drawing is lost.
-- If a command buffer that loads a multisampled target is encoded before the one that clears it, the target can show garbage.
+- A shader can read old values from a 4x depth target. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
+- The rate menu for the built-in panel does not appear in System Settings (XeGfxIntelFB 0.9.61).
+- A shader that writes a buffer and then reads it through a pointer of another type can get the old value. Found on 2026-12-29, in all versions so far.
+- Members of a packed struct can be read wrongly when they are not aligned to their own size. Found on 2026-12-29: 5 of 9 test kernels were wrong.
 - The display kext does not support Display Stream Compression. A panel that needs it for its highest refresh rate has to run at a lower one.
-- 36 of the shader translator's 223 integration tests fail. 17 of them need more sample shaders than this repository contains. The other 19 expect different output, and I have not checked yet whether these tests are outdated or the translator is wrong. [Details](translator/FORK.md#tests).
+- A shader that writes a texture picked at run time from an argument buffer (`args[i].tex.write()`) is refused: the pipeline is not created.
+- 17 of the shader translator's 225 integration tests fail because they need sample shaders that cannot be published. [Details](translator/FORK.md#tests).
 
 ### 90 Hz on the internal panel
 
 The panel's EDID lists 60 Hz first and 90 Hz second, and the firmware starts the panel at 60 Hz. On this laptop a small EFI driver switches the firmware to the 90 Hz timing before macOS starts. It patches Intel's GOP driver in memory and fits only this panel, so it is not in this repository. Nothing here needs it. Without it the panel runs at 60 Hz.
 
-XeGfxIntelFB 0.9.61 also reads the refresh rates from the panel's EDID and can switch between them. It offers only the running rate until a trial was confirmed: `debug.xeintelfb_panel_hz` tries a rate for 8 seconds and `debug.xeintelfb_panel_keep=1` stores it for that panel. This code has passed host tests but has not run on a real panel yet.
+XeGfxIntelFB 0.9.61 also reads the refresh rates from the panel's EDID and can switch between them. It offers only the running rate until a trial was confirmed: `debug.xeintelfb_panel_hz` tries a rate for 8 seconds and `debug.xeintelfb_panel_keep=1` stores it for that panel. On 2026-12-28 the laptop panel was switched from 90 to 60 Hz and back twice this way, with no black screen and no flicker. The rate menu in System Settings does not appear yet, because the kext reads the list of modes before the display driver is open.
 
 ## BIOS and SREP settings (`NJCN67WW`)
 
@@ -95,7 +99,7 @@ Other observed NVRAM values worth noting:
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.27` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | `0.1` (local `r105`) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | `0.1` (local `r106`) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/` | `libxevdec.dylib`, `XeVEnc.bundle` | `1.0.0` | local Vulkan Video decode/encode; bitstream parser from Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Mesa ANV + libdrm patches | local | Mesa `bffd919`, libdrm `b97cbde` |

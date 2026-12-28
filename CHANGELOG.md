@@ -1,5 +1,41 @@
 # Changelog
 
+## ThinkBook r106 — NVMTLDriver r106
+
+Installed on the laptop on 2026-12-28. This entry covers everything since r105. The kexts are those of r105.
+
+### NVMTLDriver r106
+
+Two drawing faults are repaired. Both showed only when command buffers ran in another order than they were encoded.
+
+- Multisampled, depth and stencil targets could show wrong colors or zeros.
+- Smaller levels of a texture could show a shrunk copy of level 0 instead of what was drawn into them.
+
+New test programs in `tools/metal/` cover these cases: `first_load.m`, `msaa_order.m`, `mip_fill.m`, `mip_keep.m`, `depth_order.m`, `upload_order.m` and `order_fuzz.m`.
+
+### Translator
+
+- A shader that writes a texture through a handle it computes from an argument buffer is now refused, because the driver has nothing to write through. Before, it got a pipeline that wrote nowhere.
+- 19 outdated integration tests are ported to the current output. 3,041 unit tests and 127 wrapper tests pass. 208 of 225 integration tests pass. The other 17 need sample shaders that cannot be published.
+
+### Desktop start script (`config/desktop-on.sh`)
+
+- It now finishes when you run it from Terminal, although restarting WindowServer closes Terminal.
+- It waits 15 seconds more for a slow WindowServer, so a slow start no longer counts as a hang.
+- When the crash-loop guard has seen a loop, it keeps trying until acceleration is off.
+
+### Built-in panel
+
+XeGfxIntelFB is unchanged (0.9.61). On 2026-12-28 its refresh rate switch ran on the real panel: 90 to 60 Hz and back, twice, with no black screen and no flicker. The rate menu in System Settings did not appear after a restart. The kext reads the list of modes before the display driver is open, gets an empty list and offers only the running rate.
+
+### Measured with r106
+
+All on battery, 2026-12-28.
+
+- Internal panel at 90 Hz, two runs: 88 to 89 fps in a plain window, 87 fps in a glass window of 400 points and 83 to 84 fps in one of 1000 points.
+- TV at 4K 60 Hz, one run: 56 fps in a plain window, 55 fps in a glass window and 52 fps in a blurred one. r105 gave 60, 60 and 59 fps on the charger.
+- The laptop slept and woke once without a problem. No GPU reset.
+
 ## ThinkBook r105 — XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27, NVMTLDriver r105
 
 Installed on the laptop on 2026-12-28. This entry covers everything since r84. The [README](README.md#test-results) says what was measured on this version.
