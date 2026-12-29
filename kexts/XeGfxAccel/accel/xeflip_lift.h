@@ -98,4 +98,20 @@ static inline int xf_lift_frame(struct xf_lift *l, unsigned long long nowNs, uns
     }
     return l->mhz != before;
 }
+
+/* The minimum clock of the P-cores for a display that misses refreshes because of the CPU. MeteorLakeTopo sets it by
+ * itself only for two flips in a row at the panel's rate; video at 60 on 90 Hz and films never have them, their frames
+ * are drawn at a low clock and part of them come a refresh late. Same rules as above, one state per display; without the
+ * floor the cores are taken to run at half of it (measured: 1.1 to 1.8 GHz against 3), and any step up asks for it. cpuUs:
+ * what this frame took of the CPU, from the refresh WindowServer started at to its present, plus a copy by the CPU. Returns 1
+ * while the display wants the floor; a caret or a clock after a video (XF_LIFT_MOTION_NS and more apart) does not. */
+#define XF_LIFT_MOTION_NS 50000000ull
+static inline int xf_cpu_lift_frame(struct xf_lift *l, unsigned long long nowNs, unsigned long long cpuUs, int missed,
+                                    unsigned int frameUs, int floorMhz)
+{
+    const unsigned long long last = l->lastNs;
+    (void)xf_lift_frame(l, nowNs, cpuUs > 1000000ull ? 1000000u : (unsigned)cpuUs, missed, frameUs,
+                        floorMhz > 0 ? floorMhz / 2 : 0, floorMhz);
+    return l->mhz != 0 && nowNs - last < XF_LIFT_MOTION_NS;
+}
 #endif /* XEFLIP_LIFT_H */

@@ -61,6 +61,7 @@ struct XfForeignOwner {
     uint32_t writeCount;
     uint32_t readCount;
     uint32_t timeoutHits;
+    uint32_t writesDone; /* write holds released since the owner came from 0 to 1 */
 };
 
 struct XfForeignSlot {
@@ -103,6 +104,7 @@ struct XfForeignSurfTable {
     uint64_t lastExpireSweepNs;
     uint32_t activeTotal;
     uint32_t activeWaiters;
+    uint32_t ticketWaiters; /* waiters that want to hear of every released write, not only of the last */
     uint8_t  sidHint[64];
 };
 
@@ -118,6 +120,7 @@ static inline void xfForeignZeroOwner(struct XfForeignOwner *ow)
     ow->writeCount = 0u;
     ow->readCount = 0u;
     ow->timeoutHits = 0u;
+    ow->writesDone = 0u;
 }
 
 static inline void xfForeignZeroSlot(struct XfForeignSlot *sl)
@@ -189,6 +192,7 @@ static inline void xfForeignInit(struct XfForeignSurfTable *t)
     t->lastExpireSweepNs = 0ull;
     t->activeTotal = 0u;
     t->activeWaiters = 0u;
+    t->ticketWaiters = 0u;
 }
 
 static inline int xfForeignSameActor(uint64_t tokA, uint64_t taskA,
@@ -619,6 +623,7 @@ static inline int xfForeignMarkPendingAtLoggedEx(struct XfForeignSurfTable *t, u
             sl->owners[ownerLru].writeCount = isReadOnly ? 0u : 1u;
             sl->owners[ownerLru].readCount = isReadOnly ? 1u : 0u;
             sl->owners[ownerLru].timeoutHits = 0u;
+            sl->owners[ownerLru].writesDone = 0u;
             sl->owners[ownerLru].seq = sl->seq;
             sl->owners[ownerLru].oldestHoldNs = nowNs;
             sl->owners[ownerLru].lastProgressNs = nowNs;
@@ -787,13 +792,16 @@ static inline int xfForeignMarkReadyAtEx(struct XfForeignSurfTable *t, uint32_t 
                             if (ow->writeCount == 0u)
                                 return 0; /* Never allow WRITE release to consume a READ_ONLY hold */
                             ow->writeCount--;
+                            ow->writesDone++;
+                            wakeNeeded = t->ticketWaiters > 0u;
                         }
                         ow->count--;
                         if (ow->count == 0u) {
                             xfForeignZeroOwner(ow);
                             wakeNeeded = 1;
                         } else {
-                            if (nowNs > ow->lastProgressNs)
+                            /* a released read is no sign that the writes of this owner move on */
+                            if ((!isReadOnly || ow->writeCount == 0u) && nowNs > ow->lastProgressNs)
                                 ow->lastProgressNs = nowNs;
                             if (prevWrite > 0u && ow->writeCount == 0u)
                                 wakeNeeded = 1;
@@ -1297,6 +1305,101 @@ static inline uint32_t xfForeignPurgeOwner(struct XfForeignSurfTable *t, uint64_
         }
     }
     return purged;
+}
+
+/*
+ * The owner's process or connection is gone, its GPU work may not be: it was submitted and runs on (measured: the draw of
+ * a process that exits right after "scheduled" lands later). Its read holds go, its write holds stay. Nobody will send
+ * their MARK_READY any more, so they end by age (xfForeignOwnerStale: staleNs after the last mark or release).
+ */
+static inline uint32_t xfForeignOwnerGone(struct XfForeignSurfTable *t, uint64_t ownerToken)
+{
+    uint32_t i, o, dropped = 0u;
+    if (!t || ownerToken == 0ull)
+        return 0u;
+    for (i = t->purgedCount; i > 0u; --i)
+        if (t->purged[i - 1u].token == ownerToken)
+            t->purged[i - 1u] = t->purged[--t->purgedCount];
+    for (i = 0u; i < XF_FOREIGN_SLOTS && t->activeTotal; i++) {
+        struct XfForeignSlot *sl = &t->slots[i];
+        if (t->slotSid[i] == 0u || sl->total == 0u)
+            continue;
+        for (o = 0u; o < XF_FOREIGN_MAX_OWNERS; o++) {
+            struct XfForeignOwner *ow = &sl->owners[o];
+            const uint32_t r = ow->readCount;
+            if (ow->token != ownerToken || ow->count == 0u)
+                continue;
+            ow->taskKey = 0ull; /* the address of its task may belong to another process before these holds end */
+            if (r == 0u)
+                continue;
+            ow->readCount = 0u;
+            ow->count -= r;
+            sl->total -= r;
+            t->activeTotal -= r;
+            dropped += r;
+            if (ow->count == 0u)
+                xfForeignZeroOwner(ow);
+        }
+        if (sl->total == 0u)
+            xfForeignFreeSlot(t, i);
+    }
+    return dropped;
+}
+
+/*
+ * Tickets: a wait for the writes that are pending NOW. A surface that is drawn again and again (video, a compositor) may
+ * never be without a pending write, so "until nobody writes" could wait for ever; a ticket names one owner and how many
+ * of its writes have to be released. It is over when they are, or when that owner's entry has ended in any other way
+ * (drained, expired, evicted, slot reused). An owner that goes on marking and releases a write now and then is alive for
+ * as long as it likes, so the waiter also stops after XF_FOREIGN_TICKET_CAP_NS and takes the picture as it is.
+ */
+#define XF_FOREIGN_TICKET_CAP_NS 2000000000ull
+struct XfForeignTicket {
+    uint64_t token;
+    uint64_t holdNs;
+    uint32_t gen;
+    uint32_t until;
+    uint16_t slot;
+    uint16_t owner;
+};
+#define XF_FOREIGN_MAX_TICKETS 32u
+
+/* Returns the number of tickets, or XF_FOREIGN_MAX_TICKETS + 1 when they do not fit. */
+static inline uint32_t xfForeignTicketsTake(const struct XfForeignSurfTable *t, const uint32_t *sids, uint32_t count,
+                                            uint64_t selfToken, uint64_t selfTaskKey, struct XfForeignTicket *out)
+{
+    uint32_t k, o, n = 0u;
+    if (!t || !sids || !out) return 0u;
+    for (k = 0u; k < count; k++) {
+        const int i = xfForeignFindSlot(t, sids[k]);
+        if (i < 0) continue;
+        for (o = 0u; o < XF_FOREIGN_MAX_OWNERS; o++) {
+            const struct XfForeignOwner *ow = &t->slots[i].owners[o];
+            if (!xfForeignOwnerBlocks(ow, selfToken, selfTaskKey, 1)) continue;
+            if (n == XF_FOREIGN_MAX_TICKETS) return n + 1u;
+            out[n].token = ow->token;
+            out[n].holdNs = ow->oldestHoldNs;
+            out[n].gen = t->slots[i].slotGen;
+            out[n].until = ow->writesDone + ow->writeCount;
+            out[n].slot = (uint16_t)i;
+            out[n].owner = (uint16_t)o;
+            n++;
+        }
+    }
+    return n;
+}
+
+static inline int xfForeignTicketsDone(const struct XfForeignSurfTable *t, const struct XfForeignTicket *tk, uint32_t n)
+{
+    uint32_t k;
+    for (k = 0u; k < n; k++) {
+        const struct XfForeignSlot *sl = &t->slots[tk[k].slot];
+        const struct XfForeignOwner *ow = &sl->owners[tk[k].owner];
+        if (sl->slotGen == tk[k].gen && ow->count > 0u && ow->token == tk[k].token && ow->oldestHoldNs == tk[k].holdNs &&
+            (int32_t)(ow->writesDone - tk[k].until) < 0)
+            return 0;
+    }
+    return 1;
 }
 
 /* ---------------- XfWsDirtyTable (64-slot Selector 1 dirty rect + 64-bit row-band table) ---------------- */

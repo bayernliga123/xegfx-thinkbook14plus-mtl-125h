@@ -360,12 +360,25 @@ static inline int xfAheadSurfaces(const struct XfAhead *a)
     return d;
 }
 
-/* WindowServer was drawing (the present came less than a refresh after the last latch) and a refresh went by without a
- * new frame. Half a refresh of tolerance: latches are whole refreshes apart. */
+/* Did this frame reach the display a refresh late? Two cases:
+ *   - WindowServer was drawing (the present came less than a refresh after the last latch) and a refresh went by without
+ *     a new frame. Half a refresh of tolerance: latches are whole refreshes apart.
+ *   - the picture changes less often than the display refreshes (60 fps on 90 Hz: gaps of one and two refreshes; films):
+ *     nothing was in front of this frame, so the first refresh after its present was its own. On its way for longer than
+ *     one refresh = that one was missed. Slower than 20 pictures a second is no motion (a caret, a clock): not counted. */
+#define XF_MOTION_GAP_US 50000ull
 static inline int xfMissedVblank(uint64_t sinceLatchUs, uint64_t latchToLatchUs, uint32_t frameUs)
 {
     const uint64_t T = (uint64_t)xfPipeClampFrameUs(frameUs, 11111u);
-    return (sinceLatchUs < T && 2ull * latchToLatchUs > 3ull * T) ? 1 : 0;
+    if (sinceLatchUs < T)
+        return 2ull * latchToLatchUs > 3ull * T ? 1 : 0;
+    return (sinceLatchUs < XF_MOTION_GAP_US && latchToLatchUs > sinceLatchUs + T + T / 16ull) ? 1 : 0;
+}
+
+/* The CPU part of a frame: WindowServer starts a frame at a refresh, so the time since the last latch counts from the last refresh before it. */
+static inline uint64_t xfCpuPartUs(uint64_t sinceLatchUs, uint32_t frameUs)
+{
+    return sinceLatchUs % xfPipeClampFrameUs(frameUs, 11111u);
 }
 
 /*

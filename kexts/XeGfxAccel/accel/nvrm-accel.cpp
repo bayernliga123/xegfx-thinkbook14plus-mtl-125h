@@ -135,6 +135,7 @@ static void hdmiShutdown(void);
 static uint64_t nvXeFlipBusyNs(void);
 static bool nvXeScaleHasSid(uint32_t sid);
 static int gNvGpuUtilPct = 0;
+static int gGvaCodec = 1;   // debug.nvaccel_gva
 static SInt64 gNvGpuBusyNs = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_gpu_util_pct, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvGpuUtilPct, 0,
            "smoothed GPU utilization percent (0..100) published into PerformanceStatistics");
@@ -171,7 +172,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.28", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.32", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -1645,8 +1646,17 @@ public:
         svc->setProperty("IOGVAXDecode", kOSBooleanTrue);
     }
 
+    // AppleGVA loads /Library/GPUBundles/<IODVDBundleName>.bundle into every program that asks VideoToolbox for a codec while
+    // an accelerator carries IOGVACodec. Our bundle registers the GPU encoder and decoders there: programs that never load the
+    // Metal driver (the AirPlay sender) had only Apple's software encoder, 200 to 450 ms per 1080p frame instead of 3.
+    void publishGvaCodec(bool on) {
+        if (on) { setProperty("IODVDBundleName", "XeVADriver"); setProperty("IOGVACodec", "XeVA"); }
+        else { removeProperty("IOGVACodec"); removeProperty("IODVDBundleName"); }
+    }
+
     void publishVideoCapabilities() {
         setAvdPropertiesOn(this);
+        publishGvaCodec(gGvaCodec != 0);
         if (!fAvdService) {
             IOService *avd = OSTypeAlloc(IOService);
             if (avd) {
@@ -2795,7 +2805,8 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
     }
 #ifdef NMX_XEGFX
     if (head == 3) __asm__ __volatile__("sfence" ::: "memory");
-    if (hdmiStart) OSAddAtomic64((SInt64)nvXeUs(hdmiStart), &gHdmiCopyUs);
+    const uint64_t hdmiCopyUs = hdmiStart ? nvXeUs(hdmiStart) : 0;
+    if (hdmiStart) OSAddAtomic64((SInt64)hdmiCopyUs, &gHdmiCopyUs);
     if (hdmiCopyHold.sid != 0u) {
         const bool copyClean = nvSurfVerifyReadyGen(hdmiCopySid, hdmiReadyGen);
         hdmiCopyHold.release();
@@ -2820,8 +2831,9 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
             const uint32_t us = nvXeHeadFrameUs(3u);
             const bool missed = lastAbs && xfMissedVblank(nvXeUsBetween(lastAbs, subAbs), nvXeUsBetween(lastAbs, nowAbs), us);
             if (missed) OSAddAtomic64(1, &gHdmiMissed);
+            const uint64_t beforeAbs = lastAbs ? lastAbs : subAbs;
             lastAbs = nowAbs;
-            nvXeLiftFrame(1u, gpuWaitUs, missed, us);
+            nvXeLiftFrame(1u, gpuWaitUs, xfCpuPartUs(nvXeUsBetween(beforeAbs, subAbs), us) + hdmiCopyUs, missed, us);
         } else {
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
@@ -2901,6 +2913,20 @@ static void nvApplyAutoIop(void)
     a->release();
     ALOG("iop: autoarm -- capabilities published, transaction hooks OPEN (boot-arg nvaccel_autoarm=1)");
 }
+
+#ifdef NMX_XEGFX
+static int nvaccel_gva_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gGvaCodec;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    gGvaCodec = v != 0;
+    if (NVAccel *a = NVAccel::retainLive()) { a->publishGvaCodec(gGvaCodec != 0); a->release(); }
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_gva, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nvaccel_gva_sysctl, "I",
+            "1 = VideoToolbox finds the GPU video codecs in every program (IOGVACodec, XeVADriver.bundle), 0 = only in programs that use Metal");
+#endif
 
 static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -3562,6 +3588,9 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nmxaccel_headless);
 #endif
     sysctl_register_oid(&sysctl__debug_nvaccelfb);
+#ifdef NMX_XEGFX
+    sysctl_register_oid(&sysctl__debug_nvaccel_gva);
+#endif
 #ifndef NMX_ACCEL
     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
 #endif
