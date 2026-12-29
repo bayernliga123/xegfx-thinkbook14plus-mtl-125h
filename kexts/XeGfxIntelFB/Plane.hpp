@@ -1,5 +1,6 @@
 #pragma once
 #include "HdmiMode.hpp"
+#include "DirectScan.hpp"
 
 // Pipe B, double-buffered linear XRGB8888 plane (Slot 0 = 0x30000000, Slot 1 = 0x32000000).
 // GGTT 64 MiB reservation [0x30000000, 0x34000000) belongs to XeGfx 0.0.53 stage 7.
@@ -184,7 +185,13 @@ struct Plane {
                        const volatile bool *abortFlag = nullptr, bool *writtenOut = nullptr) {
         if (writtenOut) *writtenOut = false;
         if (slot > 1u) return false;
-        const unsigned target = (slot == 1u) ? kExternalSlot1 : kExternalSlot0;
+        return flipToAddress((slot == 1u) ? kExternalSlot1 : kExternalSlot0, frameMs, waitLatch, abortFlag, writtenOut);
+    }
+
+    static bool flipToAddress(unsigned target, unsigned frameMs, bool waitLatch,
+                              const volatile bool *abortFlag = nullptr, bool *writtenOut = nullptr) {
+        if (writtenOut) *writtenOut = false;
+        if (!ownScanout(target)) return false;
         if ((xr(0x71008) & 0xc0000000u) != 0xc0000000u) return false;
         if (!(xr(0x71180) & 0x80000000u)) return false;
         const unsigned cur = xr(0x7119c);
@@ -214,8 +221,7 @@ struct Plane {
             xw(0x7119c, 0u);
             if (!frames(curFrameMs)) return false;
             if (xr(0x71180) & 0x80000000u) return false;
-            const unsigned curLive = xr(0x711ac) & ~0xfffu;
-            if (curLive == kExternalSlot0 || curLive == kExternalSlot1) return false;
+            if (ownScanout(xr(0x711ac))) return false;
         }
         bool ok = true;
         while (count) {

@@ -174,6 +174,7 @@ struct SinkCaps {
         return (luminanceQ24(maxCode) * minCode * minCode * 100 + div / 2) / div;
     }
     bool hasHdmi = false;
+    bool hasHdmiVsdb = false; // HDMI Licensing OUI 00-0C-03, and the display knows vendor InfoFrames.
     bool scdc = false;
     uint32_t maxTmdsKhz = 300000u;
     bool hasBasicAudio = false;
@@ -397,9 +398,21 @@ static inline uint8_t matchCtaVic(const ModeTiming &m) {
     return 0u;
 }
 
+static inline uint8_t matchHdmiVic(const ModeTiming &m) {
+    // HDMI 1.4b extended resolutions: only UHD 24 and 30 have fractional variants.
+    switch (matchCtaVic(m)) {
+    case 93: return 3u;
+    case 94: return 2u;
+    case 95: return 1u;
+    case 98: return m.pclkKhz == 297000u ? 4u : 0u;
+    default: return 0u;
+    }
+}
+
 static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
     SinkCaps caps = {};
     uint32_t hfMaxKhz = 0u;
+    bool forum = false, video = false;
     unsigned validBlocks = 0u;
     if (!validEdid(e, len, &validBlocks)) return caps;
     for (unsigned i = 0; i < 8; ++i) {
@@ -442,7 +455,7 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
             const uint8_t *p = ext + i;
             if ((tag == 3u && cnt >= 6u && p[0] == 0xd8u && p[1] == 0x5du && p[2] == 0xc4u) || (tag == 7u && cnt >= 7u && p[0] == 0x79u)) {
                 // HDMI Forum: a vendor block or the data block 0x79 (HDMI 2.1), the same fields after three bytes (Linux 115fcf5899f7)
-                caps.hasHdmi = true;
+                caps.hasHdmi = forum = true;
                 if (cnt >= 7u) caps.dc420 |= p[6] & 7u;
                 if (p[5] & 0x80u) caps.scdc = true;
                 if (p[4]) hfMaxKhz = (uint32_t)p[4] * 5000u;
@@ -481,6 +494,9 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
                 const uint8_t *pay = ext + i;
                 if (cnt >= 3u && pay[0] == 0x03u && pay[1] == 0x0cu && pay[2] == 0x00u) {
                     caps.hasHdmi = true;
+                    // Linux drm_parse_hdmi_vsdb_video: from HDMI 1.4 on, told by HDMI_Video_present or the Forum block.
+                    if (cnt >= 8u && (pay[7] & 0x20u)) video = true;
+                    caps.hasHdmiVsdb = true;
                     if (cnt >= 7u && pay[6]) {
                         caps.maxTmdsKhz = (uint32_t)pay[6] * 5000u;
                     }
@@ -489,6 +505,7 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
             i += cnt;
         }
     }
+    caps.hasHdmiVsdb = caps.hasHdmiVsdb && (forum || video);
     if (hfMaxKhz) caps.maxTmdsKhz = hfMaxKhz; // Forum limit supersedes legacy VSDB in either order.
     return caps;
 }
@@ -547,7 +564,7 @@ static inline bool standardTimingLookup(uint16_t w, uint16_t h, uint8_t hz, Mode
 static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
                                       ModeTiming *out, unsigned maxModes,
                                       unsigned *defaultIdxOut = nullptr,
-                                      SinkCaps *capsOut = nullptr) {
+                                      SinkCaps *capsOut = nullptr, uint32_t sourceLimitKhz = kMaxPclkKhz) {
     if (defaultIdxOut) *defaultIdxOut = 0u;
     if (capsOut) *capsOut = {};
     if (!out || !maxModes) return 0u;
@@ -556,7 +573,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
 
     const SinkCaps caps = parseSinkCaps(e, len);
     if (capsOut) *capsOut = caps;
-    const uint32_t maxAllowedPclkKhz = caps.linkLimitKhz();
+    const uint32_t maxAllowedPclkKhz = sourceLimitKhz < caps.linkLimitKhz() ? sourceLimitKhz : caps.linkLimitKhz();
 
     unsigned count = 0u;
     // 1. Base EDID Detailed Timing Descriptors (bytes 54..125, 4 slots)
@@ -569,7 +586,8 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
     // 2. CTA-861 Extension block(s): DTDs first, then SVD VICs
     for (unsigned b = 1u; b < validBlocks; ++b) {
         const uint8_t *ext = e + b * 128u;
-        if (ext[0] != 0x02u || ext[1] < 3u) continue;
+        // CTA-861: DTDs start in revision 1, the Data Block Collection in revision 3.
+        if (ext[0] != 0x02u || !ext[1]) continue;
         const unsigned dtdOff = ext[2];
         if (dtdOff < 4u || dtdOff > 127u) continue;
         for (unsigned off = dtdOff; off + 18u <= 127u; off += 18u) {
@@ -577,6 +595,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
             if (parseDtd(ext + off, m))
                 addModeUnique(out, count, maxModes, m, true, maxAllowedPclkKhz);
         }
+        if (ext[1] < 3u) continue;
         for (unsigned i = 4u; i < dtdOff;) {
             const unsigned tag = ext[i] >> 5;
             const unsigned cnt = ext[i] & 31u;
@@ -625,7 +644,8 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
     if ((est1 & 0x20u) && standardTimingLookup(640, 480, 60, m))   addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
 
     // No HDMI block and nothing that a single link carries: the display's own timing after all, better than no picture.
-    if (!count && !caps.hasHdmi && parseDtd(e + 54u, m)) addModeUnique(out, count, maxModes, m, true, 300000u);
+    if (!count && !caps.hasHdmi && parseDtd(e + 54u, m))
+        addModeUnique(out, count, maxModes, m, true, sourceLimitKhz < 300000u ? sourceLimitKhz : 300000u);
     if (!count) return 0u;
 
     // Pick startup default: prefer first DTD if >= 50 Hz; else highest-pixel >= 50 Hz mode; else index 0.

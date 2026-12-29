@@ -101,6 +101,8 @@ template<class T> auto budget(const T &w, int) -> decltype(w.relinks) { return w
 template<class T> int budget(const T &, ...) { return -1; }
 template<class T> auto pulse(T &w, uint64_t t, int) -> decltype(w.pulse(t), void()) { w.pulse(t); }
 template<class T> void pulse(T &, uint64_t, ...) {}
+template<class T> auto started(T &w, uint64_t t, int) -> decltype(w.relinkStarted(t), void()) { w.relinkStarted(t); }
+template<class T> void started(T &, uint64_t, ...) {}
 // 0.9.59: the settings are written again while the signal runs.
 template<class T> auto wantsRewrite(const T &w, int) -> decltype(w.rewrite) { return w.rewrite; }
 template<class T> bool wantsRewrite(const T &, ...) { return false; }
@@ -198,8 +200,11 @@ struct Sim {
         access();
         if (scdcActive && high()) write(false);
     }
+    bool chargeRelink = false;
     bool train() {
         if (!write(true)) return false;
+        if (chargeRelink) started(watch,uptime(),0);
+        chargeRelink = false;
         if (!failures) return true;
         --failures;
         cleanup();
@@ -269,6 +274,7 @@ struct Sim {
     void switchMode(bool automatic) {
         if (!connected()) return;
         relink = automatic;
+        chargeRelink = relink;
         if (relink) {
             if (lock()) fail(6);
             if (now-attempts[0] < 60000) fail(4);
@@ -339,6 +345,7 @@ struct Sim {
             schedule(Finish,600);
             break;
         case Finish:
+            chargeRelink = false;
             signal = ok;
             if (!ok) cleanup();
             else if (!rollback) mode = target;

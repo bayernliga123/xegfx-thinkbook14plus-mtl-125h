@@ -161,6 +161,8 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
 
     HdmiB::PresentGate fGate;
     uint32_t fVblMmio = 0u;
+    int fDirect = -1;                 // surface of gDirect chosen by the present in flight; owned by that present
+    uint32_t fDirectPending = 0u;     // address of the last direct flip
     volatile uint32_t fOnlineAtomic = 0u;
     volatile bool fAbortFlip = false;
     volatile bool fStopping = false;
@@ -640,9 +642,20 @@ public:
         IOLockUnlock(fStateLock);
     }
 
-    bool beginModeSwitchDrain() {
+    // relink: WindowServer hears nothing and never sends a frame twice. The one in flight still reaches the display, the next one waits.
+    bool beginModeSwitchDrain(bool relink = false) {
         if (!fPresentLock) return true;
         IOLockLock(fPresentLock);
+        fGate.relinking = relink;
+        for (unsigned i = 0; i < 120u && relink && fGate.inFlight > 0u; ++i) {
+            uint64_t dl = 0;
+            clock_interval_to_deadline(5, kMillisecondScale, &dl);
+            IOLockSleepDeadline(fPresentLock, (event_t)&fDrainEvent, dl, THREAD_UNINT);
+        }
+        if (relink && fGate.inFlight > 0u) {   // the caller gives up and cancels, the frame goes on
+            IOLockUnlock(fPresentLock);
+            return false;
+        }
         fAbortFlip = true;
         fGate.modeSwitching = true;
         ++fGate.generation;
@@ -662,7 +675,7 @@ public:
     void cancelModeSwitch(bool audioReady) {
         IOLockLock(fPresentLock);
         fAbortFlip = false;
-        fGate.modeSwitching = false;
+        fGate.modeSwitching = fGate.relinking = false;
         IOLockUnlock(fPresentLock);
         fVblNeedResync = true;
         setAudioReady(audioReady);
@@ -1234,6 +1247,15 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
         if (r->flags & NVRM_SCANOUT_FLAG_BACKBUFFER) {
             if (!gRegs) return kIOReturnNotReady;
             IOLockLock(fPresentLock);
+            // A refused frame is lost: the display would show the one before it until something changes on that screen. Every way out
+            // of a relink ends this (markOnline, cancelModeSwitch, offline); 3 s are more than two link starts take.
+            // While the output goes away under a surface of WindowServer, a refusal would let it draw into the picture still shown.
+            for (unsigned i = 0; i < 600u && !fStopping &&
+                 (fGate.relinking || ((!fGate.online || fGate.modeSwitching) && HdmiB::gDirect.onScreen())); ++i) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(5, kMillisecondScale, &dl);
+                IOLockSleepDeadline(fPresentLock, (event_t)&fDrainEvent, dl, THREAD_UNINT);
+            }
             if (!fGate.canAcquireNow()) {
                 IOLockUnlock(fPresentLock);
                 return kIOReturnNotReady;
@@ -1242,6 +1264,7 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
             const unsigned liveReg = xr(0x711acu) & ~0xfffu;
             if (liveReg == HdmiB::kExternalSlot0) liveSlot = 0u;
             else if (liveReg == HdmiB::kExternalSlot1) liveSlot = 1u;
+            else if (liveReg == fDirectPending) liveSlot = HdmiB::kDirectSlot;
 
             uint32_t backSlot = 0u;
             uint64_t cookie = 0u;
@@ -1249,6 +1272,7 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
                 IOLockUnlock(fPresentLock);
                 return kIOReturnNotReady;
             }
+            fDirect = -1;
             IOLockUnlock(fPresentLock);
 
             IOLockLock(fStateLock);
@@ -1299,6 +1323,38 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
         return kIOReturnSuccess;
     }
 
+    // The holder of a back buffer offers WindowServer's surface (handle: its IOMemoryDescriptor). Success: the commit shows
+    // that surface instead of the back buffer. Any failure: the caller copies into the back buffer as before.
+    // Without a handle: no new frame came, but WindowServer may draw into the surface on the screen from now on. Its picture goes
+    // into the back buffer, which the commit then shows. kIOReturnNotFound: no surface of WindowServer is on the screen.
+    if (fn && fn->isEqualTo(NVRM_VRAM_FN_HDMI_DIRECT)) {
+        NVRMVramRequest *r = (NVRMVramRequest *)p1;
+        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+        IOLockLock(fPresentLock);
+        const bool held = gRegs && fGate.holds(r->allocationCookie);
+        IOLockUnlock(fPresentLock);
+        if (!held) return kIOReturnAborted;
+        if (!r->handle) {
+            const HdmiB::DirectScan::Buf *front = HdmiB::gDirect.front();
+            if (!front || !r->kva || front->map->getLength() < r->actualSize) return kIOReturnNotFound;
+            IOMemoryMap *back = fSlotMap[r->allocationCookie & 1u];
+            if (!back || (void *)back->getVirtualAddress() != r->kva || back->getLength() < r->actualSize ||
+                r->actualSize != (uint64_t)HdmiB::modeStride(fActiveMode.hActive) * fActiveMode.vActive) return kIOReturnBadArgument;
+            memcpy(r->kva, (const void *)front->map->getVirtualAddress(), r->actualSize);   // the commit writes it back
+            return kIOReturnSuccess;
+        }
+        // the plane as it is programmed: linear XRGB8888 of exactly this size and stride
+        if (!r->width || !r->height || !r->pitch || (r->pitch & 63u) ||
+            r->width != fActiveMode.hActive || r->height != fActiveMode.vActive ||
+            xr(0x71180u) != HdmiB::Plane::xrgb8888 || xr(0x71190u) != (((r->height - 1u) << 16) | (r->width - 1u)) ||
+            (xr(0x71188u) & 0xfffu) * 64u != r->pitch ||
+            (uint64_t)r->pitch * r->height > HdmiB::kExternalSlotBytes) return kIOReturnUnsupported;
+        uint64_t busy = 0;
+        nanoseconds_to_absolutetime(HdmiB::DirectScan::kBusyNs, &busy);
+        fDirect = HdmiB::gDirect.prepare((IOMemoryDescriptor *)r->handle, r->pitch * r->height, mach_absolute_time(), busy);
+        return fDirect >= 0 ? kIOReturnSuccess : kIOReturnNoSpace;
+    }
+
     if (fn && fn->isEqualTo(NVRM_VRAM_FN_HDMI_FLIP)) {
         NVRMVramRequest *r = (NVRMVramRequest *)p1;
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
@@ -1324,7 +1380,8 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
             IOMemoryMap *smap = nullptr;
             IOLockLock(fStateLock);
             const uint64_t fns = HdmiB::modeFrameNs(fActiveMode);
-            IOMemoryMap *candMap = (targetSlot < 2u) ? fSlotMap[targetSlot] : nullptr;
+            const HdmiB::DirectScan::Buf *direct = fDirect >= 0 ? &HdmiB::gDirect.b[fDirect] : nullptr;
+            IOMemoryMap *candMap = direct ? direct->map : (targetSlot < 2u) ? fSlotMap[targetSlot] : nullptr;
             const uint32_t pitch = HdmiB::modeStride(fActiveMode.hActive);
             const uint64_t fbytes = (uint64_t)pitch * (uint64_t)fActiveMode.vActive;
             if (candMap && candMap->getVirtualAddress() && fbytes && candMap->getLength() >= fbytes) {
@@ -1342,10 +1399,17 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
             } else {
                 XifbCache::flushRange(flushKva, (size_t)flushBytes);
                 smap->release();
-                const bool flipOk = HdmiB::Plane::flipTo(targetSlot, frameMs, !noWaitLatch, &fAbortFlip, &flipIssued);
+                const uint32_t target = direct ? direct->base : targetSlot == 1u ? HdmiB::kExternalSlot1 : HdmiB::kExternalSlot0;
+                if (direct) { targetSlot = HdmiB::kDirectSlot; fDirectPending = target; }
+                const bool flipOk = HdmiB::Plane::flipToAddress(target, frameMs, !noWaitLatch, &fAbortFlip, &flipIssued);
                 // No-wait flips did NOT wait for SURFLIVE -> leave latched=false so pendingFlip reconciles on next acquire.
                 // Unissued flips (flipIssued==false before 0x7119c write) MUST NOT latch pendingFlip.
                 latched = flipIssued && (!noWaitLatch) && flipOk;
+                if (latched) {
+                    uint64_t keep = 0;
+                    nanoseconds_to_absolutetime(HdmiB::DirectScan::kKeepNs, &keep);
+                    HdmiB::gDirect.dropOld(mach_absolute_time(), keep);
+                }
                 if (!flipOk) ret = fAbortFlip ? kIOReturnAborted : (flipIssued ? kIOReturnTimeout : kIOReturnNotReady);
             }
         } else if (!abortOnly) {

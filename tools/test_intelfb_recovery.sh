@@ -37,15 +37,18 @@ static void evidence() {
     assert(!w.sample(4200,{}) && !w.rewrite && !w.bad);
     assert(!w.sample(5200,zero) && w.rewrite);
     assert(w.sample(6200,zero) && !w.rewrite);
+    w.relinkStarted(6200);
     w.linkUp(7400,false);
     w.pulse(7400);
     assert(!w.sample(7600,unlocked) && !w.bad);
     assert(!w.sample(w.due,unlocked));
     assert(w.sample(w.due,unlocked));
+    w.relinkStarted(9200);
     w.linkUp(11000,false);
     assert(!w.sample(w.due,good));
     assert(!w.sample(w.due,unlocked));
     assert(w.sample(w.due,unlocked));
+    w.relinkStarted(16000);
     w.linkUp(17000,false);
     // A good read clears the failure streak but not the rolling minute.
     assert(!w.sample(w.due,good));
@@ -61,7 +64,7 @@ static void persistent() {
             if (t<w.due) continue;
             bool lost=w.sample(t,{true,uint8_t(silent ? 3 : 0),0,0});
             if (w.rewrite) ++writes;
-            if (lost) { ++modesets; w.linkUp(t+1200,false); }
+            if (lost) { ++modesets; w.relinkStarted(t); w.linkUp(t+1200,false); }
         }
         if (silent) assert(modesets==1 && writes==1);   // the settings again, then one restart, then peace
         else assert(modesets==3 && writes>3);

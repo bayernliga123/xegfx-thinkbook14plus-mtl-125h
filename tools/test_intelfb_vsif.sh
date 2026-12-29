@@ -1,0 +1,124 @@
+#!/bin/bash
+# Run the DIP programming block separately so 4096 timings can be checked despite the 32 MiB slot limit.
+set -euo pipefail
+FB=${1:-$(cd "$(dirname "$0")/.." && pwd)/kexts/XeGfxIntelFB}
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+sed -n '/const uint32_t dipBase =/,/stDip = true;/p' "$FB/LinkEngine.hpp" > "$T/dip.inc"
+cat > "$T/t.cpp" <<'CPP'
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <cstdint>
+static std::map<unsigned,unsigned> regs;
+static unsigned writes;
+static unsigned xr(unsigned r) { return regs[r]; }
+static void xw(unsigned r, unsigned v) {
+    if (r != 0x61200) assert(!(xr(0x61200) & 0x1100));
+    regs[r] = v;
+    ++writes;
+}
+static void IOSleep(unsigned) {}
+static void IODelay(unsigned) {}
+#include "PipeB.hpp"
+using namespace HdmiB;
+static bool program(const ModeTiming &m, const SinkCaps *audioCaps) {
+    bool stDip = false;
+    unsigned hdrExitLeft = 0, failedStep = 0;
+    auto tearDown = [](bool) {};
+    auto saveSdr = [](uint32_t) { return true; };
+    const unsigned savedDipCtl = xr(0x61200);
+#include "dip.inc"
+    return stDip && !failedStep;
+}
+static bool checksum(unsigned reg) {
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 32; ++i) sum += xr(reg + (i & ~3u)) >> (8 * (i % 4));
+    return !sum;
+}
+static SinkCaps sink(bool legacy) {
+    uint8_t e[256] = {};
+    memset(e + 1, 255, 6);
+    e[126] = 1;
+    const uint8_t ext[] = {2,3, uint8_t(legacy ? 17 : 11),0, 0x66,0xd8,0x5d,0xc4,1,120,128,
+                           0x65,0x03,0x0c,0,0x10,0};
+    memcpy(e+128, ext, ext[2]);
+    for (unsigned i = 0; i < 127; ++i) { e[127] -= e[i]; e[255] -= e[128+i]; }
+    auto caps = parseSinkCaps(e, sizeof(e));
+    assert(caps.hasHdmi && caps.scdc);
+    return caps;
+}
+int main() {
+    int bad = 0;
+    for (unsigned rev = 0; rev <= 3; ++rev) {
+        uint8_t e[256] = {};
+        memset(e + 1, 255, 6);
+        e[126] = 1;
+        // A 1080p60 DTD after bytes that would advertise 720p60 and HDMI in a revision 3 collection.
+        const uint8_t ext[] = {2, uint8_t(rev), 12, 0, 0x41, 4, 0x65, 3, 12, 0, 0x10, 0,
+                               0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 88, 44, 0x45, 0, 0, 0, 0, 0, 0, 0x1e};
+        memcpy(e + 128, ext, sizeof(ext));
+        for (unsigned i = 0; i < 127; ++i) { e[127] -= e[i]; e[255] -= e[128+i]; }
+        ModeTiming modes[2];
+        SinkCaps caps;
+        const unsigned count = parseEdidModes(e, sizeof(e), modes, 2, nullptr, &caps);
+        if (count != (rev == 0 ? 0u : rev < 3 ? 1u : 2u)) {
+            printf("FAIL revision %u: %u timings\n", rev, count);
+            ++bad;
+            continue;
+        }
+        assert(!rev || matchCtaVic(modes[0]) == 16);
+        assert(caps.hasHdmi == (rev == 3));
+        assert(rev < 3 || matchCtaVic(modes[1]) == 4);
+    }
+    if (!bad) puts("PASS CTA revision gating for DTDs and data blocks");
+    struct Case { unsigned cta, hdmi; bool fractional = false; };
+    const Case cases[] = {{93,3},{94,2},{95,1},{16,0},{98,4},{93,3,true},{95,1,true},
+                          {98,0,true},{94,0,true},{96,0},{97,0},{100,0},{101,0},{102,0}};
+    for (bool legacy : {true,false}) {
+        auto caps = sink(legacy);
+        for (auto c : cases) {
+            ModeTiming m;
+            assert(ctaVicTiming(c.cta,m));
+            if (c.fractional) m.pclkKhz = 296703;
+            const unsigned vendor = legacy ? c.hdmi : 0;
+            const unsigned avi = vendor || (c.fractional && c.cta == 94) ? 0 : c.cta;
+            writes = 0;
+            assert(program(m, &caps));
+            bool ok = xr(0x61200) == (vendor ? 0x1100 : 0x1000) && writes == (vendor ? 18 : 10) &&
+                      xr(0x61220) == 0x000d0282 && xr(0x61224) >> 24 == 0x88 &&
+                      xr(0x61228) == avi && checksum(0x61220);
+            if (vendor) {
+                ok &= xr(0x61260) == 0x00050181 && xr(0x61264) >> 8 == 0x000c03 &&
+                      xr(0x61268) == (0x20 | vendor << 8) && checksum(0x61260);
+                for (unsigned r = 0x6126c; r < 0x61280; r += 4) ok &= !xr(r);
+            }
+            if (!c.fractional) assert(matchCtaVic(m) == c.cta);
+            if (!ok) {
+                printf("FAIL CTA %u %u kHz: AVI %u, DIP %#x\n", c.cta, m.pclkKhz, xr(0x61228), xr(0x61200));
+                ++bad;
+            }
+        }
+    }
+    // One licensing block, no Forum block: vendor packet only when byte 8 says HDMI_Video_present, else VIC 95 as before.
+    for (unsigned present : {0u, 0x20u}) {
+        uint8_t e[256] = {};
+        memset(e + 1, 255, 6);
+        e[126] = 1;
+        const uint8_t ext[] = {2,3,13,0, 0x68,0x03,0x0c,0,0x10,0,0,60,uint8_t(present)};
+        memcpy(e+128, ext, sizeof(ext));
+        for (unsigned i = 0; i < 127; ++i) { e[127] -= e[i]; e[255] -= e[128+i]; }
+        const auto caps = parseSinkCaps(e, sizeof(e));
+        ModeTiming m;
+        assert(caps.hasHdmi && ctaVicTiming(95,m) && program(m, &caps));
+        if (xr(0x61200) != (present ? 0x1100 : 0x1000) || xr(0x61228) != (present ? 0 : 95)) {
+            printf("FAIL video present %#x: AVI %u, DIP %#x\n", present, xr(0x61228), xr(0x61200));
+            ++bad;
+        }
+    }
+    if (!bad) puts("PASS 30 HDMI packet cases");
+    return bad != 0;
+}
+CPP
+clang++ -std=c++17 -Wall -Wno-unused -fsanitize=address,undefined -fno-sanitize-recover=all -I"$FB" "$T/t.cpp" -o "$T/t"
+"$T/t"

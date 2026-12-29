@@ -33,7 +33,7 @@ static Result sink(bool answers, bool heals, bool reportsLock, bool takes = fals
 #endif
     for (uint64_t ms = 0; ms < 120000; ms += 100) { if (ms == 20000) cfg = 0; h.poll(true); black += cfg != 3;
 #ifdef WATCH
-        if (ms >= w.due && w.sample(ms, SinkSample{answers, cfg, uint8_t(cfg & 1), uint8_t(reportsLock && cfg == 3 ? 15 : 0)})) { ++n; if (heals) cfg = 3; w.linkUp(ms, false); }
+        if (ms >= w.due && w.sample(ms, SinkSample{answers, cfg, uint8_t(cfg & 1), uint8_t(reportsLock && cfg == 3 ? 15 : 0)})) { ++n; if (heals) cfg = 3; w.relinkStarted(ms); w.linkUp(ms, false); }
         else if (takes && wants(w, 0)) cfg = 3;
 #endif
     } return {black / 10.0, n}; }
@@ -64,13 +64,13 @@ int main() { int bad = 0;
     // loses the link every 15 s, eight times, without a pulse; then stays: the picture must be back, and it must not blink for ever
     { SinkWatch v; v.linkUp(1000000, true); uint8_t cfg = 3; int again = 0, lostTimes = 0; uint64_t up = 1000000, back = 0;
       for (uint64_t t = 1000000; t < 2200000; t += 100) { if (cfg == 3 && lostTimes < 8 && t - up >= 15000) { cfg = 0; ++lostTimes; back = 0; }
-        if (t >= v.due && v.sample(t, SinkSample{true, cfg, uint8_t(cfg & 1), uint8_t(cfg == 3 ? 15 : 0)})) { ++again; cfg = 3; up = t; back = t; v.linkUp(t, false); } }
+        if (t >= v.due && v.sample(t, SinkSample{true, cfg, uint8_t(cfg & 1), uint8_t(cfg == 3 ? 15 : 0)})) { ++again; cfg = 3; up = t; back = t; v.relinkStarted(t); v.linkUp(t, false); } }
       const bool ok = cfg == 3 && lostTimes >= 5; printf("%s one that loses the link again and again: %d losses, %d relinks, picture %s after 20 minutes\n", ok ? "PASS" : "FAIL", lostTimes, again, cfg == 3 ? "there" : "GONE"); bad |= !ok; (void)back; }
-    { SinkWatch v; v.linkUp(1000000, true); int hour = 0; for (uint64_t t = 1000000; t < 4600000; t += 100) if (t >= v.due && v.sample(t, SinkSample{true, 0, 0, 0})) { ++hour; v.linkUp(t, false); }
+    { SinkWatch v; v.linkUp(1000000, true); int hour = 0; for (uint64_t t = 1000000; t < 4600000; t += 100) if (t >= v.due && v.sample(t, SinkSample{true, 0, 0, 0})) { ++hour; v.relinkStarted(t); v.linkUp(t, false); }
       printf("%s one that never had the settings since the plug: %d relinks in an hour\n", hour <= 3 ? "PASS" : "FAIL", hour); bad |= hour > 3; }
-    SinkWatch w; w.linkUp(0, true); int silly = 0; for (uint64_t t = 0; t < 600000; t += 100) if (t >= w.due) silly += w.sample(t, SinkSample{true, 3, 0, 0});
+    SinkWatch w; w.linkUp(0, true); int silly = 0; for (uint64_t t = 0; t < 600000; t += 100) if (t >= w.due && w.sample(t, SinkSample{true, 3, 0, 0})) { ++silly; w.relinkStarted(t); }
     SinkWatch p; p.linkUp(0, true); p.sample(2000, SinkSample{true, 3, 1, 15}); p.pulse(4000);
-    SinkWatch k; k.linkUp(1000000, true); int early = 0, dark = 0; for (uint64_t t = 1000000; t < 1600000; t += 100) if (t >= k.due && k.sample(t, SinkSample{true, 3, 0, 0})) { (t < 1008000 ? early : dark)++; k.linkUp(t, false); }
+    SinkWatch k; k.linkUp(1000000, true); int early = 0, dark = 0; for (uint64_t t = 1000000; t < 1600000; t += 100) if (t >= k.due && k.sample(t, SinkSample{true, 3, 0, 0})) { (t < 1008000 ? early : dark)++; k.relinkStarted(t); k.linkUp(t, false); }
     SinkWatch q; q.linkUp(1000000, true); int fine = 0; for (uint64_t t = 1000000; t < 1600000; t += 100) if (t >= q.due) fine += q.sample(t, SinkSample{true, 3, uint8_t(t > 1005000), uint8_t(t > 1005000 ? 15 : 0)});
     printf("%s a display that never saw the signal since the plug: %d relinks; one that needs 5 s to find it: %d\n", !early && dark == 1 && !fine ? "PASS" : "FAIL", early + dark, fine); bad |= early || dark != 1 || fine;
     printf("%s settings right, status never reported: %d relinks; a pulse asks at once: %d ms\n", silly <= 1 && p.due == 4200 ? "PASS" : "FAIL", silly, int(p.due - 4000)); bad |= silly > 1 || p.due != 4200;

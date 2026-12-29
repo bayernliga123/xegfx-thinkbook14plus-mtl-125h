@@ -99,7 +99,7 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.62", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.66", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -115,6 +115,28 @@ static void xw(uint32_t o, uint32_t v) { gRegs[o / 4] = v; }
 #include "HdmiHdcp.hpp"
 #include "HdmiB.hpp"
 #include "PipeB.hpp"
+static bool xifbHdmiRequested(IOPCIDevice *pci, IOByteCount length)
+{
+    int arg = -1;
+    bool supplied = PE_parse_boot_argn("xeintelfb_hdmi", &arg, sizeof arg);
+    bool on = false;
+    const char *why;
+    if (pci->configRead16(kIOPCIConfigVendorID) != 0x8086 || pci->configRead16(kIOPCIConfigDeviceID) != 0x7d55)
+        why = "unsupported GPU";
+    else if (supplied && arg == 0)
+        why = "xeintelfb_hdmi=0";
+    else if (arg != 1 && (pci->configRead16(kIOPCIConfigSubSystemVendorID) != 0x17aa ||
+                         pci->configRead16(kIOPCIConfigSubSystemID) != 0x384c))
+        why = "subsystem requires xeintelfb_hdmi=1";
+    else if (!gRegs || length < 0xc5124)
+        why = "MMIO unavailable";
+    else {      // an output that the firmware lit, or an invalid CDCLK, is refused at every link start: it can be gone after a sleep
+        on = true;
+        why = arg == 1 ? "xeintelfb_hdmi=1" : "default subsystem";
+    }
+    XIFBLOG("HDMI %s: %s", on ? "on" : "off", why);
+    return on;
+}
 static bool xifbHdrEnabled() {
 #ifndef XIFB_HDR
     return false;   // XeGfxAccel 0.9.27 cannot draw HDR frames, so no boot argument may offer HDR; the host tests define XIFB_HDR
@@ -1305,6 +1327,8 @@ public:
         IOService *gpu = static_cast<IOService *>(a);
         if (!gpu || gpu != getProvider() || !fR || !fMmio || fMmio->getLength() < 0x1000000u)
             return kIOReturnNotReady;
+        if (getProperty("XIFBHDMIRequested") != kOSBooleanTrue)
+            return kIOReturnNotReady;
         // Require confirmed 64 MiB GGTT reservation from XeGfx 0.0.53 Stage 7 before binding PTEs.
         OSObject *gProp = gpu->copyProperty("XIFBHDMIGGTTSize");
         OSNumber *gNum = OSDynamicCast(OSNumber, gProp);
@@ -1496,10 +1520,7 @@ public:
                         XIFBLOG("EDID %d B, maker %02x%02x product %02x%02x, %ux%u mm", fEdidLen, fEdid[8], fEdid[9], fEdid[11],
                                 fEdid[10], fEdid[21] * 10, fEdid[22] * 10);
                     else { fEdidLen = 0; XIFBLOG("EDID: AUX A read failed, the display stays unnamed"); }
-                    if (gRegs && m->getLength() >= 0xc5124 &&
-                        pci->configRead16(kIOPCIConfigVendorID) == 0x8086 && pci->configRead16(kIOPCIConfigDeviceID) == 0x7d55 &&
-                        pci->configRead16(kIOPCIConfigSubSystemVendorID) == 0x17aa && pci->configRead16(kIOPCIConfigSubSystemID) == 0x384c &&
-                        !(xr(0x64100) & (1u<<31))) {
+                    if (xifbHdmiRequested(pci, m->getLength())) {
                         uint32_t bootB[] = {
                             xr(HdmiB::power), xr(HdmiB::fuse), xr(0x70008), xr(0x60400),
                             xr(0x64100), xr(0x46144), xr(0x64104), xr(0x64108), xr(0x641e0)
@@ -1508,9 +1529,10 @@ public:
                         setProperty("XIFBHDMIRequested", kOSBooleanTrue);
                         uint8_t sink[HdmiB::kMaxEdidBytes] = {};
                         unsigned edidLen = 0u;
-                        if (!fGmbusLock) fGmbusLock = IOLockAlloc();
+                        const bool lit = xr(0x64100) & (1u<<31);
+                        if (!lit && !fGmbusLock) fGmbusLock = IOLockAlloc();
                         HdmiB::Result result = HdmiB::Busy;
-                        if (fGmbusLock) {
+                        if (!lit && fGmbusLock) {
                             IOLockLock(fGmbusLock);
                             result = HdmiB::readEdid(sink, sizeof(sink), edidLen);
                             IOLockUnlock(fGmbusLock);

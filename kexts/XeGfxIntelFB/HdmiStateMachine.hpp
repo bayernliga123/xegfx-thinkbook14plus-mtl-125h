@@ -30,6 +30,7 @@ struct HotplugStateMachine {
     static constexpr uint8_t kDisconnectDebounce = 2u;  // 2 consecutive HPD-low ticks (~200 ms)
     static constexpr uint8_t kUnhealthyDebounce = 3u;   // 3 bad readings in a row (~300 ms): most of those registers belong to the panel
     static constexpr uint8_t kStallThreshold = 4u;      // 4 consecutive stalled FRMCOUNT_B ticks (~400 ms)
+    static constexpr uint16_t kFastEdidTicks = 300u;   // 30 s on the 100 ms monitor poll
 
     LinkState state = LinkState::Disconnected;
     uint8_t hpdHighStreak = 0u;
@@ -37,6 +38,8 @@ struct HotplugStateMachine {
     uint8_t stallStreak = 0u;
     uint8_t unhealthyStreak = 0u;
     uint8_t retryCooldown = 0u;
+    uint8_t edidRetryTicks = 0u;
+    uint16_t fastEdidLeft = kFastEdidTicks;
     uint8_t failedAttempts = 0u;
     uint32_t lastFrameCount = 0u;
     bool hasLastFrame = false;
@@ -56,6 +59,7 @@ struct HotplugStateMachine {
         StateAction act;
         act.doTearDown = act.releaseBootWells = act.notifyDisconnect = true;
         state = LinkState::Disconnected;
+        onPlugPulse();
         resetCounters();
         return act;
     }
@@ -66,6 +70,9 @@ struct HotplugStateMachine {
         if (state == LinkState::Sleeping || state == LinkState::ModeSwitching)
             return act;
 
+        // Count monitor polls across failed attempts: resetting on each debounce would keep a silent TV fast forever.
+        if (!hpdHigh) onPlugPulse();
+        else if (fastEdidLeft) --fastEdidLeft;
         if (displayPowerOff) {
             if (hpdHighAtDpmsOff) {
                 if (!hpdHigh) {
@@ -145,6 +152,7 @@ struct HotplugStateMachine {
     // Immediate boot-time connect (no debounce delay needed when HPD is already high at Stage 7).
     StateAction onBootProbe(bool hpdHigh) {
         StateAction act;
+        onPlugPulse();
         if (state == LinkState::Disconnected && hpdHigh) {
             state = LinkState::DebouncingConnect;
             hpdHighStreak = kConnectDebounce;
@@ -153,15 +161,37 @@ struct HotplugStateMachine {
         return act;
     }
 
+    // Unanswered EDID only: 1, 2, 4, 8, then 10 seconds on the 100 ms monitor poll.
+    void onEdidRead(bool answered) {
+        if (answered) {
+            if (edidRetryTicks) failedAttempts = 0u;
+            edidRetryTicks = 0u;
+        }
+        else if (!edidRetryTicks) edidRetryTicks = 10u;
+        else edidRetryTicks = edidRetryTicks < 50u ? 2u * edidRetryTicks : 100u;
+    }
+
+    // A display that has just started says so on the plug pin, often for less than one poll: ask it now, not at the end of the pause.
+    void onPlugPulse() {
+        fastEdidLeft = kFastEdidTicks;
+        if (edidRetryTicks) failedAttempts = edidRetryTicks = retryCooldown = 0u;
+    }
+
     void onBringUpResult(bool ok, uint32_t initialFrameCount) {
         resetCounters();
         if (ok) {
             state = LinkState::Connected;
             lastFrameCount = initialFrameCount;
             hasLastFrame = true;
-            failedAttempts = retryCooldown = 0u;
+            failedAttempts = edidRetryTicks = retryCooldown = 0u;
         } else {
             state = LinkState::Disconnected;
+            // Keep growing the EDID delay in parallel so a silent sink is already at 10 s after the fast phase.
+            if (edidRetryTicks && !fastEdidLeft) {
+                // The poll ending the cooldown is also the first high sample.
+                retryCooldown = edidRetryTicks - (kConnectDebounce - 1u);
+                return;
+            }
             // A display that is starting refuses once or twice: try again at once, five times. After that it is asleep or the
             // cable is bad: a pause of 0.4 s, then of 1 s. Three polls with the plug pin high are needed each time.
             if (failedAttempts < 8u) ++failedAttempts;
@@ -181,13 +211,14 @@ struct HotplugStateMachine {
         }
         state = LinkState::Sleeping;
         resetCounters();
-        failedAttempts = retryCooldown = 0u;
+        failedAttempts = edidRetryTicks = retryCooldown = 0u;
         return act;
     }
 
     StateAction onPowerOn() {
         StateAction act;
         if (state != LinkState::Sleeping) return act;
+        onPlugPulse();
         displayPowerOff = false;
         hpdHighAtDpmsOff = false;
         state = LinkState::Disconnected;
@@ -211,7 +242,7 @@ struct HotplugStateMachine {
         }
         state = LinkState::Disconnected;
         resetCounters();
-        failedAttempts = retryCooldown = 0u;
+        failedAttempts = edidRetryTicks = retryCooldown = 0u;
         return act;
     }
 
@@ -224,7 +255,10 @@ struct HotplugStateMachine {
         displayPowerOff = false;
         hpdHighAtDpmsOff = false;
         hpdLowStreak = 0u;
-        if (wasDpmsOff && state == LinkState::Disconnected) retryCooldown = 0u;
+        if (wasDpmsOff) {
+            onPlugPulse();
+            if (state == LinkState::Disconnected) retryCooldown = 0u;
+        }
         return act;
     }
 };
@@ -232,10 +266,14 @@ struct HotplugStateMachine {
 // Pure double-buffer present gate (tested under ASan/UBSan alongside fault injection).
 // Enforces at most 1 outstanding present, unique monotonic cookie, atomic commit claim
 // (preventing concurrent commit/abort races on the same cookie), and strict pending-flip latch reconciliation.
+// Slots: 0 and 1 are the two buffers, 2 is an unknown address, kDirectSlot the surface of WindowServer flipped to last.
+static constexpr uint32_t kDirectSlot = 3u;
+
 struct PresentGate {
     bool online = false;
     bool stopping = false;
     bool modeSwitching = false;
+    bool relinking = false;   // the same mode once more, and macOS is not told: a frame that comes now waits (nvScanoutInfo)
     bool slotsReady = false;
     bool pendingFlip = false;
     bool committing = false;
@@ -248,15 +286,15 @@ struct PresentGate {
     uint64_t activeGen = 0u;
 
     bool canAcquireNow() const {
-        return online && !stopping && !modeSwitching && slotsReady && inFlight == 0u && !committing;
+        return online && !stopping && !modeSwitching && !relinking && slotsReady && inFlight == 0u && !committing;
     }
 
     bool beginPresent(uint32_t liveSlot, uint32_t &outSlot, uint64_t &outCookie) {
         if (!canAcquireNow()) return false;
         // If a previous flip (timed-out or no-wait) is still pending, require hardware SURFLIVE to match it first.
         if (pendingFlip) {
-            if (liveSlot > 1u || liveSlot != pendingSlot) return false;
-            frontSlot = pendingSlot;
+            if (liveSlot == 2u || liveSlot != pendingSlot) return false;
+            if (liveSlot <= 1u) frontSlot = liveSlot;
             pendingFlip = false;
         } else if (liveSlot <= 1u) {
             frontSlot = liveSlot;
@@ -269,6 +307,12 @@ struct PresentGate {
         outSlot = backSlot;
         outCookie = activeCookie;
         return true;
+    }
+
+    // The present that holds cookie may still map a surface: nothing drains or switches underneath it.
+    bool holds(uint64_t cookie) const {
+        return inFlight == 1u && !committing && cookie != 0u && cookie == activeCookie &&
+               online && !stopping && !modeSwitching && slotsReady && activeGen == generation;
     }
 
     // Atomically claims completion ownership for activeCookie (only one thread may win commit or abort).
@@ -289,11 +333,11 @@ struct PresentGate {
     void finishCompletion(bool flipIssued, bool latched, uint32_t targetSlot) {
         if (flipIssued && activeGen == generation) {
             if (latched) {
-                frontSlot = targetSlot & 1u;
+                if (targetSlot <= 1u) frontSlot = targetSlot;
                 pendingFlip = false;
             } else {
                 pendingFlip = true;
-                pendingSlot = targetSlot & 1u;
+                pendingSlot = targetSlot;
             }
         }
         committing = false;
@@ -303,6 +347,7 @@ struct PresentGate {
 
     void bumpGenerationOffline() {
         online = false;
+        relinking = false;
         slotsReady = false;
         pendingFlip = false;
         ++generation;
@@ -311,6 +356,7 @@ struct PresentGate {
     void markOnline() {
         frontSlot = 0u;
         pendingFlip = false;
+        relinking = false;
         slotsReady = true;
         online = true;
         ++generation;

@@ -10,13 +10,25 @@ constexpr uint32_t clockB = 0x641e0u, refRequest = 1u << 29, refAck = 1u << 28;
 constexpr uint32_t freqB = 0x64130u, pclkB = 0x641e0u;
 constexpr uint32_t dipCtlB = 0x61200u, dipAviDataB = 0x61220u;
 constexpr uint32_t dipDrmDataB = 0x61440u, dipDrmEnable = 1u << 28;
+constexpr uint32_t dipVsDataB = 0x61260u, dipVsEnable = 1u << 8;
 constexpr uint32_t dipAviEnable = 1u << 12;
 constexpr uint32_t dipEnableMask =
     (1u << 28) | (1u << 23) | (1u << 20) | (1u << 16) | (1u << 12) | (1u << 8) | (1u << 4) | (1u << 0);
 
 // Meteor Lake Display 14 HDMI Audio registers & bitmasks (verified against i915 intel_audio_regs.h & intel_audio.c).
 constexpr uint32_t audTsCdclkM = 0x65ea0u, audTsCdclkMEn = 1u << 31, audTsCdclkN = 0x65ea4u;
-constexpr uint32_t audTsCdclkMVal = 60u, audTsCdclkNVal = 768u; // CDCLK 307200 * 60 / 24000 = 768
+constexpr uint32_t audTsCdclkMVal = 60u;
+constexpr uint32_t cdclkCtl = 0x46000u;
+static inline unsigned cdclkKhz(uint32_t cdclkValue) {
+    // i915 intel_cdclk.c, MTL rates (also EdpStart.hpp): CDCLK_CTL encodes nearest half MHz minus two.
+    constexpr unsigned rates[] = {172800, 192000, 307200, 480000, 556800, 652800};
+    for (unsigned khz : rates)
+        if ((cdclkValue & 0x7ffu) == (khz - 750u) / 500u) return khz;
+    return 0u;
+}
+static inline unsigned pixelLimitKhz(unsigned cdclk) {
+    return 2u * cdclk; // i915 intel_cdclk.c: two pixels per CDCLK cycle on MTL.
+}
 constexpr uint32_t audFreqCntrl = 0x65900u, audFreqGen12 = 0x8010u; // AUD_FREQ_8T | PULLCLKS(0) | BCLK_96M
 constexpr uint32_t audPinBufCtl = 0x48414u, audPinBufEnable = 1u << 31;
 constexpr uint32_t audPinEldCpVld = 0x650c0u;
@@ -116,8 +128,8 @@ static inline uint32_t transDdiFuncValue(const ModeTiming &m, bool hdmiMode = fa
     return v;
 }
 
-static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false) {
-    const uint8_t vic = matchCtaVic(m);
+static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false, bool vendorVic = false) {
+    const uint8_t vic = vendorVic ? 0u : matchCtaVic(m);
     uint8_t picAspect = 0u;
     if ((uint32_t)m.hActive * 9u == (uint32_t)m.vActive * 16u) picAspect = 2u;
     else if ((uint32_t)m.hActive * 3u == (uint32_t)m.vActive * 4u) picAspect = 1u;
@@ -145,6 +157,15 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
     out[3] = (uint32_t)pb[11] | ((uint32_t)pb[12] << 8) | ((uint32_t)pb[13] << 16) | ((uint32_t)pb[14] << 24);
     out[4] = (uint32_t)pb[15] | ((uint32_t)pb[16] << 8);
     out[5] = out[6] = out[7] = 0u;
+}
+
+static inline void buildVendorInfoFrame(uint8_t hdmiVic, uint32_t out[8]) {
+    // HDMI 1.4b extended resolution. As for AVI, DW0's high byte is reserved for ECC.
+    const uint8_t checksum = (uint8_t)(0u - (0x81u + 1u + 5u + 0x03u + 0x0cu + 0x20u + hdmiVic));
+    out[0] = 0x00050181u;
+    out[1] = 0x000c0300u | checksum;
+    out[2] = 0x20u | ((uint32_t)hdmiVic << 8);
+    out[3] = out[4] = out[5] = out[6] = out[7] = 0u;
 }
 
 // Type 0x87, version 1, length 26, ECC hole, checksum and an all-zero SDR payload.
@@ -221,20 +242,22 @@ static unsigned activePlane() {
 }
 
 // Pipe A eDP 90 Hz invariant: never disturb internal panel power, transcoder, DDI, or CDCLK.
-static bool panelBadReg(uint32_t &regOut, uint32_t &gotOut) {
+static bool panelBadReg(uint32_t &regOut, uint32_t &gotOut, unsigned expectedKhz = 0u) {
     uint32_t v;
     if ((v = xr(power)) != expectedPower)     { regOut = power;    gotOut = v; return true; }
     if ((v = xr(0x70008u)) != 0xc0000000u)    { regOut = 0x70008u; gotOut = v; return true; }
-    if ((v = xr(0x60400u)) != 0x8a010006u)    { regOut = 0x60400u; gotOut = v; return true; }
+    // On, port A, DP SST. Lanes, colour depth and sync polarity (the low bits) belong to the panel that is built in.
+    if (((v = xr(0x60400u)) >> 24) != 0x8au)  { regOut = 0x60400u; gotOut = v; return true; }
     if (((v = xr(0x640e0u)) & ~3u) != 0xf0008400u) { regOut = 0x640e0u; gotOut = v; return true; }
-    if ((v = xr(0x46000u)) != 0x380264u)      { regOut = 0x46000u; gotOut = v; return true; }
+    const unsigned khz = cdclkKhz(v = xr(cdclkCtl));
+    if (!khz || (expectedKhz && khz != expectedKhz)) { regOut = cdclkCtl; gotOut = v; return true; }
     if ((v = xr(0x45504u)) != 0u)             { regOut = 0x45504u; gotOut = v; return true; }
     return false;
 }
 
-static bool panelOK() {
+static bool panelOK(unsigned expectedKhz = 0u) {
     uint32_t r = 0u, g = 0u;
-    return !panelBadReg(r, g);
+    return !panelBadReg(r, g, expectedKhz);
 }
 
 static bool pmIdle() {

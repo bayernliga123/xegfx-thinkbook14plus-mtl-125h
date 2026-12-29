@@ -24,6 +24,7 @@ namespace HdmiB { using ::xr; using ::xw; using ::power; using ::fuse; using ::w
 #include "PowerB.hpp"
 using HdmiB::Wells;
 constexpr uint32_t kExternalSlot0 = 0x10000000u, kExternalSlot1 = 0x14000000u;
+static bool ownScanout(uint32_t v) { v &= ~0xfffu; return v == kExternalSlot0 || v == kExternalSlot1; }
 struct LinkEngine { unsigned hdrExitLeft = 0; int savedAudio = 0; bool stAudioDirty = false, stages = false; uint32_t savedTimers[2]; struct { uint32_t curFrameMs; } plane;
     bool hasActiveStages() const { return stages; } bool tearDown(bool) { return false; } };
 struct Surface { bool pinned = true; bool release(bool keep) { pinned = keep; return !keep; } };

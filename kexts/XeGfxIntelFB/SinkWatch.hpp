@@ -20,13 +20,14 @@ struct SinkWatch {
     uint64_t due = 0u, last[kMaxRelinks] = {};      // last: when the link was brought up again, newest first
     bool sawScrambler = false, sawLock = false;     // some displays never report these: only a loss counts
     uint64_t plugged = 0u;
-    bool probed = false, triedDark = false, sawGood = false;
+    bool probed = false, triedDark = false, pendingDark = false, sawGood = false;
     bool rewrite = false;                           // set by sample(): write 0x20 again, the link stays up
     uint8_t bad = 0u, relinks = 0u;                 // relinks: since the last good reading
 
     void linkUp(uint64_t now, bool newPlug) {
         due = now + kFirstMs;
         bad = 0u;
+        pendingDark = false;
         if (!newPlug) return;
         sawScrambler = sawLock = sawGood = probed = false;
         if (now - last[0] > kRestMs) triedDark = false;
@@ -46,8 +47,18 @@ struct SinkWatch {
     }
     void pulse(uint64_t now) { renew(now); if (due > now + kPulseMs) due = now + kPulseMs; }
 
+    // A confirmation read must not advance timers or count a second sample.
+    // Only an already qualified dark restart may treat silent status as loss.
+    bool lostLink(const SinkSample &s, bool dark) const {
+        if (!s.ok) return false;
+        const bool scrambler = s.scrambler & 1u, lock = (s.flags & 0xfu) == 0xfu;
+        return (s.config & 3u) != 3u || (!lock && (sawLock || (sawScrambler && !scrambler) ||
+               (dark && !triedDark && !sawScrambler && !scrambler)));
+    }
+
     // true: bring the link up again. A failed read proves nothing: a display in standby does not answer.
     bool sample(uint64_t now, const SinkSample &s) {
+        pendingDark = false;
         due = now + kPeriodMs;
         rewrite = false;
         // No answer: asleep or starting. Ask again soon; a bad reading from before the silence says nothing about the display after it.
@@ -57,10 +68,11 @@ struct SinkWatch {
         if (set && last[0] && now - last[0] < kFirstMs) { bad = 0u; due = last[0] + kFirstMs; return false; }
         // It has the settings but never saw clock, lock or scrambling since the plug: "no signal" until a second mode set (LG on
         // Meteor Lake, mail-archive.com/desktop-bugs@lists.ubuntu.com/msg835767). Tried once, it may just not report them; first the settings again, which nobody sees.
-        const bool silent = !sawScrambler && !sawLock && !scrambler && !(s.flags & 0xfu) && now - plugged >= kDarkMs;
+        const bool silent = !sawScrambler && !sawLock && !scrambler && !lock && now - plugged >= kDarkMs;
         if (set && silent && !probed) { probed = rewrite = true; due = now + kAgainMs; return false; }
         const bool dark = silent && !triedDark;
-        const bool lost = dark || !set || (sawScrambler && !scrambler) || (sawLock && !lock);
+        // HDMI 2.0 SCDC 0x40: full lock overrides missing scrambler status, never a wrong 0x20 configuration.
+        const bool lost = lostLink(s, dark);
         sawScrambler |= scrambler;
         sawLock |= lock;
         if (!lost) {
@@ -71,16 +83,24 @@ struct SinkWatch {
         rewrite = !set;
         if (++bad < 2u) { due = now + kAgainMs; return false; }
         bad = 0u;
-        if (dark) triedDark = true;
-        if (relinks >= kMaxRelinks && !sawGood) return false;   // never in order since the plug: it sleeps or reports nonsense
+        // A late first answer can already be dark. Keep the timed limit below,
+        // but don't wait for a good reading that needs this one restart.
+        if (relinks >= kMaxRelinks && !sawGood && !(set && dark)) return false;
         const uint64_t next = allowed();
         if (now < next) { if (next < due) due = next; return false; }
-        if (relinks < 255u) ++relinks;
-        for (unsigned i = kMaxRelinks - 1u; i; --i) last[i] = last[i - 1u];
-        last[0] = now;
+        pendingDark = dark;
         rewrite = false;
         due = now + kFirstMs;   // the new link sets it again; without one (switch refused) look soon
         return true;
+    }
+
+    // A sample requests a restart. Only an actual link start spends the budget.
+    void relinkStarted(uint64_t now) {
+        if (pendingDark) triedDark = true;
+        pendingDark = false;
+        if (relinks < 255u) ++relinks;
+        for (unsigned i = kMaxRelinks - 1u; i; --i) last[i] = last[i - 1u];
+        last[0] = now;
     }
 };
 

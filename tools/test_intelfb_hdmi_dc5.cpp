@@ -432,6 +432,8 @@ static void IOSleep(unsigned) {
 #include "../kexts/XeGfxIntelFB/HdmiStateMachine.hpp"
 #include "../kexts/XeGfxIntelFB/HdmiHdcp.hpp"
 #include "../kexts/XeGfxIntelFB/HdmiB.hpp"
+// DirectScan.hpp only has to compile here; it is tested by in/acc/tests/direct_pair.sh
+#include "direct_stubs.h"
 #include "../kexts/XeGfxIntelFB/LinkEngine.hpp"
 
 using namespace HdmiB;
