@@ -67,6 +67,11 @@ jobs:
           git clone --depth 1 --branch 615.78.08 https://github.com/NVIDIA/open-gpu-kernel-modules.git \
             "$ogkm" 2>&1 | tee "$XEGFX_OUT/logs/ogkm.log"
           echo "OGKM=$ogkm" >> "$GITHUB_ENV"
+      - name: Install Rust
+        if: matrix.part == 'translator'
+        run: |
+          [ -x "$HOME/.cargo/bin/cargo" ] || curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain stable 2>&1 | tee "$XEGFX_OUT/logs/rustup.log"
       - name: Select SDK
         env:
           PART: ${{ matrix.part }}
