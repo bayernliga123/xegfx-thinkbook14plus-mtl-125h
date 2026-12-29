@@ -1,5 +1,63 @@
 # Changelog
 
+## ThinkBook r109 — XeGfxIntelFB 0.9.66, XeGfxAccel 0.9.32, NVMTLDriver r109, XeVADriver
+
+Installed on the laptop on 2026-12-30. This entry covers everything since r107, including r108 from 2026-12-29. XeGfx and XeGfxAGDC are unchanged.
+
+### Drawing into shared surfaces
+
+- Safari canvases and other Core Graphics drawings could miss their last strokes, lose their text or stay empty. Core Graphics draws with the GPU and lets the program read the picture as soon as the driver calls the work "scheduled". Our driver said so at submission. For these calls it now waits until the GPU has finished.
+- 103 of 105 canvas tests in WebKit pass with r109. With r108 it was 67. WebKit's own software drawing fails the other two as well, because the test expects a wrong value there.
+- 34 of 34 tests that draw into a shared surface with Core Graphics pass. With r108 it was 4 of 29.
+- Not repaired: a program that draws into a shared surface with Metal itself, and lets another program read it without waiting for the GPU, can still show the old picture. Test: `tools/metal/shared_surface.m`.
+
+### Video
+
+- Hardware video no longer depends on a list of app names. Programs that are not from Apple use our decoder and encoder in their own process. Apple's programs decode in the system's decoder service, as before, and now get our encoder too. This was tested with our own programs and AirPlay, not with every app.
+- AirPlay to a TV stopped at the first picture, because macOS encoded in software. macOS looks for GPU codecs in a bundle that the graphics driver names. `video/xevadriver/` is that bundle, and XeGfxAccel names it (`IOGVACodec`, `IODVDBundleName`). Two sessions with a Samsung TV: macOS dropped 9 to 16 pictures a second in the first one, because its send queue was full. The second reached 51 pictures a second without drops.
+- HEVC with Dolby Vision and B pictures could stop after a few pictures. The decoder now hands out the pictures it holds when no more data comes.
+- Videos of odd sizes such as 853x479 keep their size. With r108, the H.264 decoder and the HEVC encoder made 854x480 of them.
+- The encoder opens the GPU again after it was lost, checks sizes and data rates, and refuses HEVC 4:2:2, which it cannot encode. The Mesa patch brings 14 commits for its video encoder, among them repairs from upstream.
+
+### XeGfxIntelFB 0.9.66
+
+- When the HDMI link is set up again, the picture that arrives at that moment is shown afterwards. Before, the TV kept the old one until something changed. Tested on a model of the hardware only.
+- An HDMI output that the firmware had switched on could block HDMI until the next restart.
+- `xeintelfb_hdmi=1` tries HDMI on other laptops with the GPU `8086:7D55`. Nobody has tested this. The port must be DDI B, and XeGfx reserves the memory for the second display only on this ThinkBook.
+- The display clock is read from the hardware, and a TV that does not answer at once is asked again for 30 seconds.
+
+### XeGfxAccel 0.9.32
+
+- On battery, frames that are late because of the CPU now ask for the minimum CPU clock, also when the video is slower than the display. With the panel at 90 Hz, a 60 fps video in WebKit dropped 15 frames instead of 60 (five pairs of runs). The clock is set by `MeteorLakeTopo`, which is not published here.
+- Not repaired: with the panel at 60 Hz, or at the start of a video, Safari still drops frames on battery. Chrome does not.
+- `debug.nvaccel_lock_wait=1` lets a CPU lock on a surface wait for the GPU in the kernel. It is off and was never tried.
+
+### NVMTLDriver r109
+
+- A shader can write textures that it picks at run time from an argument buffer (`args[i].tex.write()`). Before, the pipeline was refused. Up to 8,192 textures per app can be written this way. Test: `tools/metal/write_chosen.m`, 48 of 48.
+- Core Image kernels with a sampler and a value work, samplers accept an infinite `lodMaxClamp`, and OpenGL logic operations such as XOR are drawn.
+- Reading outside a texture with a transparent border gives alpha 1 for formats without alpha, such as R8 and RG8.
+- Programs compile less at their first draw: no variant for a threadgroup size that nobody runs, and kernels with built-in sampler states are kept in the shader store.
+
+### Translator
+
+- Textures and samplers in arrays of structs inside an argument buffer translate, at constant and computed places.
+- Kernels with an argument such as `threadgroup Struct *g [[threadgroup(0)]]` were refused or read the wrong row. All versions from r100 to r107 had this fault.
+- Members of packed structs, and arrays or vectors inside an array of structs, are read and written at the right place. Test: `tools/metal/packed.m`, 64 of 64.
+- A vertex shader of Firefox lost 2 of its 17 texture reads. A texture that cannot be found is now an error, not a read of zero.
+- 3,119 unit tests and 134 wrapper tests pass, and 222 of 239 integration tests. The others need sample shaders that cannot be published.
+
+### Building
+
+- A fresh clone could not build XeGfx. Two links in `shim/fbsd` pointed into a folder of our laptop, and the build script keeps links that exist. The links are gone from the repository, and `harness/score.py` makes them for your sources.
+
+### Known faults, repaired in the next version
+
+- The core kext gives a TLB flush the number of the one before it. When a flush times out, its late answer can end the next flush too early, and memory may be used again while the GPU still reaches it. Linux takes a new number each time. This laptop logged one timeout on 2026-12-30. FreeBSD's `xa_alloc_cyclic` has the same fault.
+- `wake_up` in the core kext wakes one waiting thread instead of all. FreeBSD's version has the same fault.
+- Three threads that lock the same GPU buffers in a circle wait for each other for ever. FreeBSD's `ww_mutex` finds circles of two threads only.
+- A shader that reads a 16-bit `unorm` value and turns it into an integer in one expression, `uint(unpack_unorm2x16_to_float(p).x * 65535.0f)`, keeps only the low 8 bits. A rule in Mesa's optimiser takes the wrong width. The repair is tested and comes with the next version.
+
 ## ThinkBook r107 — XeGfxIntelFB 0.9.62, XeGfxAccel 0.9.28, NVMTLDriver r107
 
 Installed on the laptop on 2026-12-29. This entry covers everything since r106. XeGfx and XeGfxAGDC are unchanged.
