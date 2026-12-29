@@ -167,7 +167,7 @@ pub(crate) fn validate_chosen_texture_heap(ll: &str, unavailable: bool) -> Resul
     {
         let canonical = super::canonical_air_text(ll);
         let mut required = None;
-        let _ = plan_texture_pointers(&canonical, &mut required);
+        let _ = plan_texture_pointers(&canonical, &mut required, false);
         if let Some(binding) = required {
             return Err(crate::missing_heap_binding(binding));
         }
@@ -178,14 +178,25 @@ pub(crate) fn validate_chosen_texture_heap(ll: &str, unavailable: bool) -> Resul
 /// Lower choices of whole textures at their image operations. For integer copies of
 /// bound arguments the existing pointer rewrite can also recover the original textures.
 pub(crate) fn choose_texture_pointers(san_ll: &str) -> Cow<'_, str> {
-    let pointers = plan_texture_pointers(san_ll, &mut None);
+    let pointers = plan_texture_pointers(san_ll, &mut None, false);
     match operations::lower_bound_handles(&pointers) {
         Cow::Owned(lowered) => Cow::Owned(lowered),
         Cow::Borrowed(_) => pointers,
     }
 }
 
-fn plan_texture_pointers<'a>(san_ll: &'a str, required: &mut Option<u32>) -> Cow<'a, str> {
+pub(crate) fn retry_device_texture_choices(ll: &str) -> Option<String> {
+    if !ll.contains("load i64, ptr addrspace(1) ") || !crate::reflect::bindless_fixed_fields_on() {
+        return None;
+    }
+    let canonical = super::canonical_air_text(ll);
+    match plan_texture_pointers(&canonical, &mut None, true) {
+        Cow::Owned(text) => Some(text),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+fn plan_texture_pointers<'a>(san_ll: &'a str, required: &mut Option<u32>, device_words: bool) -> Cow<'a, str> {
     let addresses = san_ll.contains(" = ptrtoint ptr addrspace(1) ") && san_ll.contains(" = inttoptr i64 %");
     let choices = (san_ll.contains(" = phi ") || san_ll.contains(" = select i1 "))
         && san_ll.contains(" @air.")
@@ -202,7 +213,7 @@ fn plan_texture_pointers<'a>(san_ll: &'a str, required: &mut Option<u32>) -> Cow
         if line.starts_with("define ") {
             start = end;
         } else if line.trim_end() == "}" {
-            texture_choices(&lines, start..end, &mut edits, types.as_ref(), required);
+            texture_choices(&lines, start..end, &mut edits, types.as_ref(), required, device_words);
         }
     }
     if edits.is_empty() {
@@ -217,6 +228,7 @@ fn texture_choices(
     edits: &mut HashMap<usize, String>,
     types: Option<&super::byte_locals::Types>,
     required: &mut Option<u32>,
+    device_words: bool,
 ) {
     let mut defs: HashMap<&str, (usize, &str)> = HashMap::new();
     let mut textures: HashSet<&str> = HashSet::new();
@@ -238,7 +250,7 @@ fn texture_choices(
     // Convert integer copies of bound arguments before merging the operation edits.
     let mut nodes: HashMap<&str, String> = HashMap::new();
     if let Some(types) = types {
-        operations.lower(lines, body.clone(), &defs, types, edits, required);
+        operations.lower(lines, body.clone(), &defs, types, edits, required, device_words);
     }
     for name in textures {
         if operations.nodes.contains_key(name) {
@@ -261,6 +273,15 @@ fn texture_choices(
         previous.push_str(&text);
     }
     replace_nodes(lines, body.clone(), &defs, edits, nodes);
+    // Non-phi instructions must follow the entire phi group, including other choices.
+    for (mut at, cast) in operations.casts {
+        for i in at + 1..body.end {
+            if lines[i].trim().is_empty() { continue }
+            if !definition(lines[i]).is_some_and(|(_, rhs)| rhs.starts_with("phi ")) { break }
+            at = i;
+        }
+        edits.entry(at).or_insert_with(|| lines[at].to_owned()).push_str(&cast);
+    }
     for (before, after) in operations.splits {
         for i in body.clone().filter(|&i| lines[i].contains(" = phi ")) {
             let line = edits.get(&i).map_or(lines[i], String::as_str);

@@ -1481,7 +1481,8 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     let pixel_asm = disassemble(&pixel_spv).expect("disassemble pixel");
     assert!(pixel_asm.contains("OpImageFetch"), "{pixel_asm}");
     assert!(pixel_asm.contains("OpIAdd"), "{pixel_asm}");
-    assert!(pixel_asm.contains("OpLogicalAnd"), "{pixel_asm}");
+    // Outside, the fetch itself must give the zero of the format: a constant would lose the alpha of R8.
+    assert!(!pixel_asm.contains("OpLogicalAnd"), "{pixel_asm}");
     assert!(!pixel_asm.contains("OpSampledImage"), "{pixel_asm}");
     assert!(!pixel_asm.contains("OpImageSample"), "{pixel_asm}");
     assert_eq!(
@@ -1549,7 +1550,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     )
     .expect("transparent border specialization");
     let border_asm = disassemble(&border_spv).expect("disassemble border mode");
-    assert!(border_asm.contains("OpLogicalAnd"), "{border_asm}");
+    assert!(!border_asm.contains("OpLogicalAnd"), "{border_asm}");
     assert!(!border_asm.contains("OpSampledImage"), "{border_asm}");
     tools::spirv_val_bytes(&border_spv, &tmp).expect("border-mode spirv-val");
 
@@ -1613,7 +1614,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     .expect("mixed clamp_to_zero + clamp_to_border opaque_white");
     let mixed_asm = disassemble(&mixed_spv).expect("disassemble mixed border mode");
     assert!(mixed_asm.contains("OpConstantComposite"), "{mixed_asm}");
-    assert!(mixed_asm.contains("OpConstantNull"), "{mixed_asm}");
+    assert!(mixed_asm.contains("OpLogicalAnd"), "{mixed_asm}");
     tools::spirv_val_bytes(&mixed_spv, &tmp).expect("mixed border-mode spirv-val");
 }
 
@@ -8295,7 +8296,7 @@ declare void @air.write_texture_2d_array.i16.v4f16(ptr addrspace(1), <2 x i16>, 
     assert!(asm.contains("OpVectorTimesScalar"), "{asm}");
     assert_eq!(asm.matches("OpFOrdEqual").count(), 4, "{asm}");
     assert!(asm.contains("OpFAdd"), "{asm}");
-    assert!(asm.contains("OpLogicalAnd"), "{asm}");
+    assert!(!asm.contains("OpLogicalAnd"), "{asm}");
     assert!(!asm.contains("OpSampledImage"), "{asm}");
     assert!(!asm.contains("OpImageSample"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -8360,7 +8361,7 @@ declare void @air.write_texture_2d.i16.u.v4i16(ptr addrspace(1), <2 x i16>, <4 x
 }
 
 #[test]
-fn native_kernel_pixel_sampler_zero_address_guards_fetch_result() {
+fn native_kernel_pixel_sampler_zero_address_fetches_outside_the_image() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -8400,8 +8401,7 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpImageFetch"), "{asm}");
     assert!(asm.contains("OpImageQuerySizeLod"), "{asm}");
-    assert!(asm.contains("OpLogicalAnd"), "{asm}");
-    assert!(asm.contains("OpConstantNull"), "{asm}");
+    assert!(!asm.contains("OpLogicalAnd"), "{asm}");
     assert_eq!(asm.matches("OpTypeInt 32 1").count(), 1, "{asm}");
     assert!(!asm.contains("OpSampledImage"), "{asm}");
     assert!(!asm.contains("OpImageSample"), "{asm}");
@@ -9601,7 +9601,9 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
     // the store goes through the bindless storage heap: binding 2 of the heap set, indexed by the masked handle
     assert!(plain_asm.contains("Binding 2\n") || plain_asm.contains("Binding 2 "), "{plain_asm}");
     assert!(plain_asm.contains("OpImageWrite"), "{plain_asm}");
-    assert!(!plain_asm.contains("OpSelect"), "no redirect without the plugin's reservation:\n{plain_asm}");
+    assert!(plain_asm.contains("OpUGreaterThanEqual"), "{plain_asm}");
+    // (An OpIEqual may stand there: the null test of the buffer address.)
+    assert!(!plain_asm.contains("OpLogicalOr"), "slot zero already is the dummy:\n{plain_asm}");
     let typed = crate::translate_sanitized_native_with_options(
         ll,
         Stage::Kernel,
@@ -9610,7 +9612,8 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
     )
     .expect("translate with typed dummies");
     let typed_asm = disassemble(&typed).expect("disassemble");
-    // slot == 0 -> the 2D-array dummy's slot (reflect::BINDLESS_DUMMY_SLOT_2D_ARRAY = 2), else the handle's slot
+    // Both null and out-of-range handles use the reserved 2D-array dummy.
+    assert!(typed_asm.contains("OpLogicalOr"), "{typed_asm}");
     assert!(typed_asm.contains("OpIEqual"), "{typed_asm}");
     assert_eq!(typed_asm.matches("OpSelect").count(), 1, "{typed_asm}");
     let select_line = typed_asm.lines().find(|l| l.contains("OpSelect")).unwrap();

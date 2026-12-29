@@ -202,6 +202,8 @@ pub const BINDLESS_STORAGE_BINDING: u32 = 2;
 pub const BINDLESS_UTEXEL_BINDING: u32 = 3;
 pub const BINDLESS_STEXEL_BINDING: u32 = 4;
 pub const BINDLESS_HEAP_SLOTS: u32 = 131072;
+/// Storage images and both texel buffer bindings expose only the first part of the heap.
+pub const BINDLESS_STORAGE_TEXEL_SLOTS: u32 = 8192;
 /// Heap slots the plugin reserves for typed dummies when it tells the translator so (cap bit 8): a null resource id
 /// is redirected to the dummy of the image dimensionality the shader declares (passes/resources/dummy_slots.rs).
 pub const BINDLESS_DUMMY_SLOT_2D: u32 = 1;

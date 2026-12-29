@@ -12,9 +12,10 @@ use embedded::{
     body_uses_texture_intrinsic, detect_embedded_arguments, detect_embedded_samplers,
     detect_embedded_textures, unsurfaced_embedded_resources, ArgumentBuffers,
 };
+pub(crate) use embedded::ArrayPath;
 pub use embedded::{
     embedded_synthetic_sampler_index, embedded_synthetic_texture_index, EmbeddedArgument,
-    EmbeddedSampler, EmbeddedTexture,
+    EmbeddedArrays, EmbeddedSampler, EmbeddedTexture,
 };
 pub(crate) use function_constants::function_constants_without_a_supplied_value;
 pub use function_constants::{parse_function_constants, FunctionConstant};
@@ -147,6 +148,7 @@ pub struct FragMeta {
     pub color_input_type_names: HashMap<u32, String>,
     pub embedded_textures: Vec<EmbeddedTexture>,
     pub embedded_samplers: Vec<EmbeddedSampler>,
+    pub embedded_arrays: EmbeddedArrays,
     pub embedded_arguments: Vec<EmbeddedArgument>,
     pub unsurfaced_embedded_resources: Vec<String>,
 }
@@ -340,6 +342,7 @@ pub struct VertMeta {
     pub declared_descriptor_counts: HashMap<u32, u32>,
     pub embedded_textures: Vec<EmbeddedTexture>,
     pub embedded_samplers: Vec<EmbeddedSampler>,
+    pub embedded_arrays: EmbeddedArrays,
     pub embedded_arguments: Vec<EmbeddedArgument>,
     pub unsurfaced_embedded_resources: Vec<String>,
     pub tessellation: Option<TessellationMeta>,
@@ -469,6 +472,7 @@ pub struct KernMeta {
     pub stage_input_type_names: HashMap<u32, String>,
     pub embedded_textures: Vec<EmbeddedTexture>,
     pub embedded_samplers: Vec<EmbeddedSampler>,
+    pub embedded_arrays: EmbeddedArrays,
     pub embedded_arguments: Vec<EmbeddedArgument>,
     pub unsurfaced_embedded_resources: Vec<String>,
 }
@@ -823,8 +827,9 @@ fn parse_air_kernel_meta_with_nodes(
     }
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
     let uses_texture = body_uses_texture_intrinsic(ll);
+    let mut embedded_arrays = EmbeddedArrays::default();
     let embedded_textures = if uses_texture {
-        detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations)
+        detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations, &mut embedded_arrays)
     } else {
         vec![]
     };
@@ -837,7 +842,7 @@ fn parse_air_kernel_meta_with_nodes(
         })
         .collect::<Vec<_>>();
     let embedded_samplers = if uses_texture {
-        detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
+        detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations, &mut embedded_arrays)
     } else {
         vec![]
     };
@@ -886,6 +891,7 @@ fn parse_air_kernel_meta_with_nodes(
         stage_input_type_names,
         embedded_textures,
         embedded_samplers,
+        embedded_arrays,
         embedded_arguments,
         unsurfaced_embedded_resources: unsurfaced,
     })
@@ -2365,6 +2371,7 @@ fn parse_air_fragment_meta_with_nodes(
         .collect::<Vec<_>>();
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
     let uses_texture = body_uses_texture_intrinsic(ll);
+    let mut embedded_arrays = EmbeddedArrays::default();
     Some(FragMeta {
         input_type_names,
         roles,
@@ -2398,15 +2405,16 @@ fn parse_air_fragment_meta_with_nodes(
         declared_descriptor_counts,
         color_input_type_names,
         embedded_textures: if uses_texture {
-            detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations)
+            detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations, &mut embedded_arrays)
         } else {
             Vec::new()
         },
         embedded_samplers: if uses_texture {
-            detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
+            detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations, &mut embedded_arrays)
         } else {
             Vec::new()
         },
+        embedded_arrays,
         embedded_arguments: detect_embedded_arguments(nodes, &argument_buffers),
         unsurfaced_embedded_resources: unsurfaced_embedded_resources(nodes, &argument_buffers),
     })
@@ -2711,6 +2719,7 @@ fn parse_air_vertex_meta_with_nodes(
         .collect::<Vec<_>>();
     let argument_buffers = ArgumentBuffers::new(indirect_buffer_struct_refs);
     let uses_texture = body_uses_texture_intrinsic(ll);
+    let mut embedded_arrays = EmbeddedArrays::default();
     Some(VertMeta {
         roles,
         unmodelled_input_params,
@@ -2735,15 +2744,16 @@ fn parse_air_vertex_meta_with_nodes(
         texture_type_names,
         declared_descriptor_counts,
         embedded_textures: if uses_texture {
-            detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations)
+            detect_embedded_textures(nodes, &argument_buffers, &top_level_texture_locations, &mut embedded_arrays)
         } else {
             Vec::new()
         },
         embedded_samplers: if uses_texture {
-            detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations)
+            detect_embedded_samplers(nodes, &argument_buffers, &top_level_sampler_locations, &mut embedded_arrays)
         } else {
             Vec::new()
         },
+        embedded_arrays,
         embedded_arguments: detect_embedded_arguments(nodes, &argument_buffers),
         unsurfaced_embedded_resources: unsurfaced_embedded_resources(nodes, &argument_buffers),
         undecoded_patch_shape,

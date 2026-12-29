@@ -50,7 +50,7 @@ mod bit_reverse;
 use bit_reverse::lower_bit_reversal;
 mod chosen_sampler;
 mod chosen_texture;
-pub(crate) use chosen_texture::validate_chosen_texture_heap;
+pub(crate) use chosen_texture::{retry_device_texture_choices, validate_chosen_texture_heap};
 mod sampler_memory;
 mod stored_handles;
 mod sampler_table;
@@ -203,7 +203,7 @@ pub(crate) use lex::{
     matching_paren, split_instruction_operands, split_top_level, split_top_level_whitespace,
     strip_comment,
 };
-pub(crate) use local_field_forward::local_names;
+pub(crate) use local_field_forward::{forward_local_pointer_fields, local_names};
 pub(crate) use parse::{
     dyld_imports, parse_return_type as parse_llvm_return_type,
     parse_type_prefix as parse_llvm_type_prefix,

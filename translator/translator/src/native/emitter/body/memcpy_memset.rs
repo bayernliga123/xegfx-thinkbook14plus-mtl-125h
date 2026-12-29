@@ -2628,7 +2628,10 @@ impl Emitter {
         if len == 0 {
             return Ok(true);
         }
-        if self.can_emit_whole_copy_memory(dst_pointee, src_pointee, dst_storage, src_storage)? {
+        // `a.rows = b.rows` copies less than the record that both addresses name: only its first members.
+        let size = self.raw_type_size_align(src_pointee)?.0;
+        let covered = len >= size || matches!(src_pointee, LlType::Vector(_, 3)) && len >= size / 4 * 3;
+        if covered && self.can_emit_whole_copy_memory(dst_pointee, src_pointee, dst_storage, src_storage)? {
             self.emit_copy_memory(dst, src, dst_storage, dst_pointee, instructions)?;
             return Ok(true);
         }

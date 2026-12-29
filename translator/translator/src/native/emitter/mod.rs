@@ -222,7 +222,7 @@ pub(super) struct Emitter {
     phi_result_instructions: Vec<Instruction>,
     /// Slot phis of argument-buffer texture phis, completed after the body.
     argument_texture_phis: Vec<ArgumentTexturePhi>,
-    /// Values that reach a texture operand through phi and select (`texture_merge_values`).
+    /// Values that reach a texture operand through phi and select (`handle_merge_values`).
     argument_texture_names: HashSet<String>,
     /// Where each TIR result of the current function is defined (block, instruction).
     tir_inst_sites: HashMap<String, (usize, usize)>,

@@ -454,6 +454,17 @@ impl Emitter {
             }
         } else {
             for arg in &call.args {
+                // A raw field address has no SSA id. argument_buffer_sampler_arg_id resolves it at emission.
+                if let (LlValue::Local(name), LlType::Ptr(2)) = (&arg.value, &arg.ty) {
+                    if !self.values.contains_key(name)
+                        && super::super::functions::is_air_texture_operation(&call.callee)
+                        && self.raw_offsets.get(name).is_some_and(|raw| {
+                            raw.device_addr_base.is_none() && self.ir.nested_sampler_roots.contains(&raw.root)
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let _ = self.value_id_in(&arg.value, &arg.ty, instructions)?;
             }
         }
@@ -472,14 +483,27 @@ impl Emitter {
         let (LlValue::Local(name), LlType::Ptr(2)) = (&arg.value, &arg.ty) else {
             return Ok(None);
         };
-        // Only in the retry of a module that failed (crate::with_argument_buffer_samplers) or with NVMTL_ARGBUF_SAMPLERS=1:
-        // on by default it took over sampler operands three app modules already translated another way (measured on a 12,446-shader corpus).
-        if !crate::reflect::bindless_fixed_fields_on() || !argbuf_samplers_on() {
-            return Ok(None);
-        }
         let Some(raw) = self.raw_offsets.get(name).cloned() else {
             return Ok(None);
         };
+        // AIR can pass the address of the sampler field directly, without a pointer load.
+        let nested = self.ir.nested_sampler_roots.contains(&raw.root) && raw.device_addr_base.is_none();
+        if !nested && (!crate::reflect::bindless_fixed_fields_on() || !argbuf_samplers_on()) {
+            return Ok(None);
+        }
+        if nested && raw.dyn_terms.is_empty() && raw.const_off >= 0 {
+            if let Some(&(root, _)) = self.values.get(&raw.root) {
+                let id = self.fresh();
+                self.emit_sidecar.buffer_pointer_field_loads.push(
+                    crate::emit_sidecar::BufferPointerFieldLoad {
+                        id,
+                        root,
+                        byte_offset: raw.const_off as u64,
+                    },
+                );
+                return Ok(Some(id));
+            }
+        }
         let low = self.emit_raw_word_load_for_access(&raw, 0, Some(8), instructions)?;
         let mask = self.const_uint(crate::reflect::BINDLESS_SAMPLER_SLOTS - 1)?;
         let u32_ty = self.type_id(&LlType::Int(32))?;

@@ -20,6 +20,7 @@ type Defs<'a> = HashMap<&'a str, (usize, &'a str)>;
 pub(super) struct Rewrites<'a> {
     pub nodes: HashMap<&'a str, String>,
     pub splits: HashMap<String, String>,
+    pub casts: std::collections::BTreeMap<usize, String>,
 }
 
 impl<'a> Rewrites<'a> {
@@ -31,6 +32,7 @@ impl<'a> Rewrites<'a> {
         types: &Types,
         edits: &mut HashMap<usize, String>,
         required: &mut Option<u32>,
+        device_words: bool,
     ) {
         let Some(args) = lines[body.start].split_once('@').and_then(|(_, s)| call_arguments(s)) else {
             return;
@@ -50,6 +52,7 @@ impl<'a> Rewrites<'a> {
             .filter_map(|s| s.strip_prefix("%xsmp.")?.parse::<usize>().ok())
             .max()
             .unwrap_or(0);
+        let mut retained = HashSet::new();
         for i in body.skip(1) {
             let line = lines[i].trim_end();
             if let Some(label) = block_label_id(line) {
@@ -89,9 +92,25 @@ impl<'a> Rewrites<'a> {
             {
                 continue;
             }
-            let Some((code, join)) = plan.emit(line, call, &params, types, effects, &mut next) else {
+            // After a storage-class mismatch, preserve the device load on its own edge.
+            // Share one inttoptr so a read after a write uses the same storage image.
+            let device = device_words && plan.heap.len() == 1 && plan.leaves.iter().all(|leaf|
+                params.contains_key(leaf) || defs[leaf].1.starts_with("load i64, ptr addrspace(1) "));
+            let device = device.then(|| (plan.heap[0], format!("%xtex.op.device.{}", defs[root].0)));
+            let branch = effects || device.is_some() && callee.starts_with("air.read_");
+            let Some((code, join)) = plan.emit(line, call, &params, types, branch, &mut next, device.as_ref()) else {
                 continue;
             };
+            if let Some((k, handle)) = device {
+                let leaf = plan.leaves[k];
+                retained.insert(leaf);
+                if let std::collections::btree_map::Entry::Vacant(cast) = self.casts.entry(defs[root].0) {
+                    let mut words = vec!["0".to_owned(); plan.leaves.len()];
+                    words[k] = leaf.to_owned();
+                    let Some(word) = plan.project("word", "i64", &words) else { continue };
+                    cast.insert(format!("  {handle} = inttoptr i64 {word} to ptr addrspace(1)\n"));
+                }
+            }
             // Only a mixed write or atomic needs storage for its argument-buffer arm.
             if !plan.heap.is_empty() && effects && !callee.starts_with("air.fence_texture") {
                 let binding = if callee.contains("texture_buffer") {
@@ -115,6 +134,8 @@ impl<'a> Rewrites<'a> {
                 }
             }
         }
+        // A load may also belong to a different plan in this function.
+        for leaf in retained { self.nodes.remove(leaf); }
     }
 }
 
@@ -417,11 +438,13 @@ impl<'a, 'd> Plan<'a, 'd> {
         types: &Types,
         effects: bool,
         next: &mut usize,
+        device: Option<&(usize, String)>,
     ) -> Option<(String, Option<String>)> {
         let mut loads = Vec::new();
         for k in 0..self.leaves.len() {
             let leaf = self.leaves[k];
-            loads.push(if !self.addresses && params.contains_key(leaf) { None } else { Some(self.load(leaf, params)?) });
+            let direct = device.is_some_and(|(index, _)| *index == k) || !self.addresses && params.contains_key(leaf);
+            loads.push(if direct { None } else { Some(self.load(leaf, params)?) });
         }
         // Only collapse candidates that share the same descriptor array.
         if let [Some(first), rest @ ..] = loads.as_slice() {
@@ -448,7 +471,8 @@ impl<'a, 'd> Plan<'a, 'd> {
         for (k, load) in loads.into_iter().enumerate() {
             let texture = match load {
                 Some(load) => self.texture(k, load, types, &mut code)?,
-                None => self.leaves[k].to_owned(),
+                None => device.filter(|(index, _)| *index == k)
+                    .map_or_else(|| self.leaves[k].to_owned(), |(_, handle)| handle.clone()),
             };
             textures.push((k, texture));
         }

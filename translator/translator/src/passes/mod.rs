@@ -144,8 +144,8 @@ pub struct TransformOptions {
     pub no_rasterization_rate_maps: bool,
     /// The device has no 16x8 half tiles: products of half matrices use shuffles like the others.
     pub no_cooperative_matrices: bool,
-    /// The driver's heap set has only the sampled images and the samplers (bindings 0 and 1): a module that writes a
-    /// texture, or reads a texel buffer, through a handle it computes is refused instead of naming a missing binding.
+    /// Refuse computed handles that require storage images or storage texel buffers.
+    /// A computed read of a texel buffer still requires the driver's uniform texel heap.
     pub no_bindless_storage: bool,
     /// The plugin reserved heap slots 1..5 for typed dummies: a null resource id reads the dummy of the declared
     /// image dimensionality instead of slot 0 (reflect::BINDLESS_DUMMY_SLOT_*).
@@ -1658,7 +1658,7 @@ mod resource_phi_fold;
 mod resources;
 mod spirv_cfg;
 mod stage_input;
-pub(crate) use stage_input::record_textures;
+pub(crate) use stage_input::record_resources;
 mod stage_output;
 mod type_singletons;
 mod value_queries;

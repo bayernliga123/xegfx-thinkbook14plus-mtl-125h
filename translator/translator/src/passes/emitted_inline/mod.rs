@@ -1231,6 +1231,9 @@ fn inline_one_call(
                 .filter(|fact| callee_params.contains(&fact.root))
                 .map(|fact| fact.id),
         )
+        .chain(ctx.emit_sidecar.buffer_pointer_heap_loads.iter()
+            .filter(|fact| fact.nested && callee_params.contains(&fact.root))
+            .map(|fact| fact.id))
         .collect::<HashSet<_>>();
     for placeholder in pointer_placeholders {
         let Some(mut cloned) = ctx

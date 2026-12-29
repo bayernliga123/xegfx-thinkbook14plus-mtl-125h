@@ -1,6 +1,6 @@
 use metal2vulkan::meta::parse_air_kernel_meta;
 use metal2vulkan::passes::Stage;
-use metal2vulkan::{disassemble, translate_sanitized_native};
+use metal2vulkan::{disassemble, translate_sanitized_native, translate_sanitized_native_reflected};
 use std::path::PathBuf;
 
 fn tmp() -> PathBuf {
@@ -255,13 +255,23 @@ fn a_wrapped_texture_keeps_the_dimension_its_type_name_names() {
 }
 
 #[test]
-fn an_arrayed_wrapper_still_refuses() {
-    let error = translate_sanitized_native(WRAPPED_ARRAY, Stage::Fragment, &tmp())
-        .expect_err("one of several declared textures must not be the only one bound");
-    assert!(
-        error.contains("air.sample_texture_2d") && error.contains("unresolved argument-buffer texture handle"),
-        "the refusal names the call whose texture is not bound: {error}"
-    );
+fn an_arrayed_wrapper_binds_the_element_it_reads() {
+    let first = "%args, i64 0, i32 0, i32 0, i32 0, i32 0";
+    assert!(WRAPPED_ARRAY.contains(first));
+    for (element, offset) in [(0, 0), (1, 8)] {
+        let source = WRAPPED_ARRAY.replace(first, &format!("%args, i64 0, i32 0, i32 {element}, i32 0, i32 0"));
+        let (spv, reflection) =
+            translate_sanitized_native_reflected(&source, Stage::Fragment, &tmp(), Default::default())
+                .expect("translate");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(asm.contains("OpImageSample"), "the wrapped texture is sampled:\n{asm}");
+        let offsets: Vec<_> = reflection
+            .bindings
+            .iter()
+            .filter_map(|binding| binding.embedded_source.as_ref().map(|source| source.field_offset))
+            .collect();
+        assert_eq!(offsets, [offset], "element {element} is bound from its own slot");
+    }
 }
 
 #[test]

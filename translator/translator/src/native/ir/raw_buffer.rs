@@ -322,8 +322,8 @@ impl LlModule {
         }
     }
 
-    /// Entry buffers declared to hold scalars but indexed as `[N x record]` down to a member. A
-    /// typed access chain drops an index there, so they are read as words.
+    /// Entry buffers declared to hold numbers but indexed as `[N x record]` down to a member, or as rows of vectors or
+    /// tables. A typed access chain drops or misreads an index there, so they are read as words.
     fn record_views_of_scalar_buffers(
         &self,
         kern: Option<&meta::KernMeta>,
@@ -348,11 +348,31 @@ impl LlModule {
                 let declared = meta::primitive_air_type_from_name(
                     kern.buffer_type_name(index as u32)?,
                 );
-                (gep.indices.len() > 2
-                    && starts_at_zero(gep)
-                    && matches!(declared, Some(AirType::Scalar(_)))
-                    && matches!(self.resolve_known_type(&gep.source_ty), LlType::Array(elem, _)
-                        if matches!(&*elem, LlType::Struct(fields) if fields.len() > 1)))
+                let LlType::Array(elem, _) = self.resolve_known_type(&gep.source_ty) else {
+                    return None;
+                };
+                let whole_paths = gep.indices.len() > 2 && starts_at_zero(gep);
+                match declared? {
+                    AirType::Scalar(_) => whole_paths
+                        && match &*elem {
+                            LlType::Struct(fields) => fields.len() > 1,
+                            // `uint (*d)[3][4]`: the size tells it from a reference to one table
+                            LlType::Array(..) => {
+                                let mut leaf = &*elem;
+                                while let LlType::Array(inner, _) = leaf {
+                                    leaf = inner;
+                                }
+                                self.native_memcpy_type_size_align(leaf).map(|(size, _)| size)
+                                    == kern.buffer_type_size(index as u32).map(u64::from)
+                            }
+                            _ => false,
+                        },
+                    // `uint2 (*d)[4]`: the column number of `d[row][column]` would pick a lane of the vector
+                    AirType::Vec { .. } => {
+                        matches!(&*elem, LlType::Vector(..)) && gep.indices.len() == 2 && !starts_at_zero(gep)
+                    }
+                    _ => false,
+                }
                 .then(|| (f.name.clone(), base.clone()))
             })
             .collect()

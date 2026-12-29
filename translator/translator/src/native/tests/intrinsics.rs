@@ -1032,6 +1032,20 @@ fn an_optional_function_table_is_refused_only_when_it_is_read() {
     assert!(err.contains("unlinked Metal visible function table"), "{err}");
 }
 
+// RealityKit's vertex shaders fetch by hand through a table, from an address in a constant buffer, when a constant says so.
+#[test]
+fn an_optional_table_beside_device_addresses_is_refused_only_when_it_is_read() {
+    let translate = |values: &[(u32, Vec<u8>)]| {
+        let ll = include_str!("fixtures/optional_vertex_fetch_table.ll");
+        let ll = crate::specialize_air_function_constants(ll, values).expect("specialize");
+        crate::translate_sanitized_native(&ll, crate::passes::Stage::Vertex, std::path::Path::new(""))
+    };
+    translate(&[]).expect("the constant is not set");
+    translate(&[(0, vec![0])]).expect("the table is switched off");
+    let err = translate(&[(0, vec![1])]).expect_err("the pipeline links no functions");
+    assert!(err.contains("isible function table"), "{err}");
+}
+
 #[test]
 fn native_fcmp_ord_and_uno_lower_to_is_nan() {
     // World of Warcraft's vertex shaders test a float2 with `fcmp ord` before feeding `air.all`.

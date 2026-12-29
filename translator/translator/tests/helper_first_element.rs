@@ -2,7 +2,7 @@
 //! record. Newer LLVM hands over the array itself, without a step to `records[0]`. The helper's `p->m3` must then still be
 //! member 3 of the first record: it became record 3 of the array.
 //! The same step is missing in `g->m3` of a kernel's argument `threadgroup S1 *g`, which becomes an array of records: such
-//! kernels were refused. In rows, `threadgroup uint (*g)[4]`, `g[1][0]` was read as `g[0][1]`.
+//! kernels were refused. `constant uint2 (*k)[4]` and `(*k)[3][4]` were refused too. In rows, `threadgroup uint (*g)[4]`, `g[1][0]` was read as `g[0][1]`.
 use metal2vulkan::passes::Stage;
 use metal2vulkan::{disassemble, translate_sanitized_native};
 
@@ -38,6 +38,7 @@ kernels! {
     the_first_and_the_second_record "q2" [3417, 3480, 1804, 2061];
     the_first_record_and_one_chosen_at_run_time "q3" [3417, 3480, 1804, 2061];
     a_record_that_is_the_first_member_of_the_array_s_records "q4" [3417, 1913, 107, 108];
+    a_helper_whose_record_opens_with_an_array "q5" [304, 110, 107, 102];
     the_first_record_of_a_threadgroup_argument "t1" [103, 106, 7, 206];
     a_helper_that_gets_a_threadgroup_argument "t2" [410, 110, 410, 117];
     a_helper_that_gets_rows_of_a_threadgroup_argument "t3" [615, 18, 115, 206];

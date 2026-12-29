@@ -65,15 +65,47 @@ pub fn embedded_synthetic_sampler_index(sampler_locations: &[u32]) -> u32 {
     sampler_locations.iter().copied().max().map_or(0, |m| m + 1)
 }
 
-fn expressible_embedded_sampler(member: &ArgumentMember, node: &str) -> bool {
-    if member.in_array_wrapper {
-        return false;
+/// A template has no descriptor until a load identifies a concrete place.
+#[derive(Clone, Debug, Default)]
+pub struct EmbeddedArrays {
+    pub(crate) textures: Vec<(ArrayPath, EmbeddedTexture)>,
+    pub(crate) samplers: Vec<(ArrayPath, EmbeddedSampler)>,
+}
+
+impl EmbeddedArrays {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.textures.is_empty() && self.samplers.is_empty()
     }
-    if member.array_len != 0 {
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArrayPath(Vec<(u32, u32)>);
+
+impl ArrayPath {
+    pub(crate) fn matches(&self, at: u64, base: u32, record_size: Option<&u32>) -> bool {
+        let field = match record_size {
+            Some(&size) if size > base => at % u64::from(size),
+            _ => at,
+        };
+        let Some(mut delta) = field.checked_sub(u64::from(base)) else { return false };
+        // Remove outer elements first. Padding and sibling fields leave a nonzero remainder.
+        for &(stride, count) in &self.0 {
+            let stride = u64::from(stride);
+            if stride == 0 || delta / stride >= u64::from(count) {
+                return false;
+            }
+            delta %= stride;
+        }
+        delta == 0
+    }
+}
+
+fn expressible_embedded_sampler(member: &ArgumentMember, node: &str) -> bool {
+    if member.array_len != 0 && member.arrays.0.is_empty() {
         return false;
     }
     if let Some(name) = arg_type_name(node) {
-        if name != "sampler" {
+        if name != "sampler" && (member.arrays.0.is_empty() || member.repeats_a_handle_by_location(node).is_none()) {
             return false;
         }
     }
@@ -84,6 +116,7 @@ pub(super) fn detect_embedded_samplers(
     nodes: &HashMap<u32, String>,
     argument_buffers: &ArgumentBuffers,
     top_level_sampler_locations: &[u32],
+    arrays: &mut EmbeddedArrays,
 ) -> Vec<EmbeddedSampler> {
     let mut out = vec![];
     let mut next_s = embedded_synthetic_sampler_index(top_level_sampler_locations);
@@ -95,14 +128,20 @@ pub(super) fn detect_embedded_samplers(
             if !expressible_embedded_sampler(&member, node) {
                 continue;
             }
-            out.push(EmbeddedSampler {
+            let sampler = EmbeddedSampler {
                 buffer_param_index,
                 buffer_index,
                 field_offset: member.field_offset,
                 field_ordinal: member.field_ordinal,
                 argument_index: member.argument_index(node),
                 synthetic_sampler_index: next_s,
-            });
+            };
+            if !member.arrays.0.is_empty() {
+                let count = member.repeats_a_handle_by_location(node).unwrap_or(1).max(member.array_len);
+                arrays.samplers.push((member.handle_path(count), sampler));
+                continue;
+            }
+            out.push(sampler);
             next_s += 1;
         }
     }
@@ -120,6 +159,7 @@ pub(super) fn detect_embedded_textures(
     nodes: &HashMap<u32, String>,
     argument_buffers: &ArgumentBuffers,
     top_level_texture_locations: &[u32],
+    arrays: &mut EmbeddedArrays,
 ) -> Vec<EmbeddedTexture> {
     let mut out = vec![];
     let mut next_k = embedded_synthetic_texture_index(top_level_texture_locations);
@@ -131,7 +171,7 @@ pub(super) fn detect_embedded_textures(
             let Some(shape) = expressible_embedded_texture(&member, tex_node) else {
                 continue;
             };
-            out.push(EmbeddedTexture {
+            let texture = EmbeddedTexture {
                 buffer_param_index,
                 buffer_index,
                 field_offset: member.field_offset,
@@ -144,7 +184,13 @@ pub(super) fn detect_embedded_textures(
                 storage_format: shape.storage_format,
                 array_length: shape.array_length,
                 synthetic_texture_index: next_k,
-            });
+            };
+            if !member.arrays.0.is_empty() {
+                let path = member.handle_path(shape.array_length.unwrap_or(1));
+                arrays.textures.push((path, EmbeddedTexture { array_length: None, ..texture }));
+                continue;
+            }
+            out.push(texture);
             // a written array takes a slot for each element; a read one goes through the heap
             next_k += shape.array_length.filter(|_| shape.storage_format.is_some()).unwrap_or(1).max(1);
         }
@@ -156,9 +202,6 @@ fn expressible_embedded_texture(
     member: &ArgumentMember,
     node: &str,
 ) -> Option<super::TextureShape> {
-    if member.in_array_wrapper {
-        return None;
-    }
     let strs = role_strings(node);
     if !strs.iter().any(|s| s == "texture")
         || !strs
@@ -284,18 +327,25 @@ pub(super) fn unsurfaced_embedded_resources(
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ArgumentMember {
     field_ordinal: u32,
     field_offset: u32,
     node_ref: u32,
     argument_base: u32,
     depth: u32,
-    in_array_wrapper: bool,
+    arrays: ArrayPath,
     array_len: u32,
 }
 
 impl ArgumentMember {
+    fn handle_path(mut self, count: u32) -> ArrayPath {
+        if count != 1 {
+            self.arrays.0.push((HANDLE_BYTES, count));
+        }
+        self.arrays
+    }
+
     fn argument_index(&self, node: &str) -> u32 {
         self.argument_base
             .saturating_add(super::location_index(node, self.field_ordinal))
@@ -323,7 +373,7 @@ struct Nesting {
     field_offset: u32,
     argument_base: u32,
     depth: u32,
-    in_array_wrapper: bool,
+    array: Option<(u32, u32)>,
 }
 
 fn embedded_argument_members(nodes: &HashMap<u32, String>, sref: u32) -> Vec<ArgumentMember> {
@@ -354,7 +404,7 @@ fn embedded_argument_members(nodes: &HashMap<u32, String>, sref: u32) -> Vec<Arg
                 field_offset,
                 argument_base,
                 depth: enclosing.depth + 1,
-                in_array_wrapper: enclosing.in_array_wrapper || member.array_len != 0,
+                array: (member.array_len != 0).then_some((member.size, member.array_len)),
             }, fields));
         } else if let Some(node_ref) = member.argument_node {
             out.push(ArgumentMember {
@@ -363,7 +413,7 @@ fn embedded_argument_members(nodes: &HashMap<u32, String>, sref: u32) -> Vec<Arg
                 node_ref,
                 argument_base: enclosing.argument_base,
                 depth: enclosing.depth,
-                in_array_wrapper: enclosing.in_array_wrapper,
+                arrays: ArrayPath(stack.iter().filter_map(|(_, scope, _)| scope.array).collect()),
                 array_len: member.array_len,
             });
         }
@@ -416,7 +466,7 @@ mod tests {
         );
 
         let textures =
-            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(4, 0, 10)]), &[]);
+            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(4, 0, 10)]), &[], &mut EmbeddedArrays::default());
         assert_eq!(textures.len(), 2);
         assert_eq!(textures[0].buffer_param_index, 4);
         assert_eq!(textures[0].field_offset, 0);
@@ -445,7 +495,7 @@ mod tests {
         );
 
         let textures =
-            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(1, 16, 10)]), &[]);
+            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(1, 16, 10)]), &[], &mut EmbeddedArrays::default());
         assert_eq!(textures.len(), 1);
         assert_eq!(textures[0].argument_index, 4);
         assert_eq!(textures[0].array_length, Some(2));
@@ -466,7 +516,7 @@ mod tests {
         );
 
         let textures =
-            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(5, 1, 10)]), &[]);
+            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(5, 1, 10)]), &[], &mut EmbeddedArrays::default());
         assert_eq!(textures.len(), 1);
         assert_eq!(textures[0].array_length, Some(32));
         assert_eq!(textures[0].argument_index, 0);
@@ -562,7 +612,7 @@ mod tests {
             ),
         ]);
         let textures =
-            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(0, 0, 10)]), &[]);
+            detect_embedded_textures(&nodes, &ArgumentBuffers::new(vec![(0, 0, 10)]), &[], &mut EmbeddedArrays::default());
         assert_eq!(
             textures
                 .iter()
@@ -573,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn an_arrayed_wrapper_is_refused_rather_than_bound_at_element_zero() {
+    fn an_arrayed_wrapper_defers_binding_until_a_load_matches_its_stride() {
         let nodes = crate::fxhash::map_from([
             (
                 10_u32,
@@ -589,15 +639,13 @@ mod tests {
             ),
         ]);
         let buffers = ArgumentBuffers::new(vec![(0, 0, 10)]);
-        assert_eq!(detect_embedded_textures(&nodes, &buffers, &[]), vec![]);
-        assert_eq!(
-            unsurfaced_embedded_resources(&nodes, &buffers),
-            vec![
-                "argument buffer parameter 0 holds an air.texture at byte offset 0 inside a nested \
-                 struct member"
-                    .to_string()
-            ],
-        );
+        let mut arrays = EmbeddedArrays::default();
+        assert!(detect_embedded_textures(&nodes, &buffers, &[], &mut arrays).is_empty());
+        assert!(unsurfaced_embedded_resources(&nodes, &buffers).is_empty());
+        let (path, tex) = &arrays.textures[0];
+        assert!(path.matches(384, tex.field_offset, None));
+        assert!(!path.matches(392, tex.field_offset, None));
+        assert!(!path.matches(432, tex.field_offset, None));
     }
 
     #[test]
@@ -660,7 +708,7 @@ mod tests {
         ]);
         let buffers = ArgumentBuffers::new(vec![(0, 0, 10)]);
         assert!(unsurfaced_embedded_resources(&nodes, &buffers).is_empty());
-        let textures = detect_embedded_textures(&nodes, &buffers, &[]);
+        let textures = detect_embedded_textures(&nodes, &buffers, &[], &mut EmbeddedArrays::default());
         assert_eq!(textures.len(), 1);
         assert_eq!(textures[0].field_ordinal, 2);
         assert_eq!(textures[0].field_offset, 24);
@@ -693,11 +741,12 @@ mod tests {
         ]);
         let declared = vec![(0_u32, 7_u32, 10_u32), (1, 2, 11)];
         let forward =
-            detect_embedded_textures(&nodes, &ArgumentBuffers::new(declared.clone()), &[]);
+            detect_embedded_textures(&nodes, &ArgumentBuffers::new(declared.clone()), &[], &mut EmbeddedArrays::default());
         let reversed = detect_embedded_textures(
             &nodes,
             &ArgumentBuffers::new(declared.into_iter().rev().collect()),
             &[],
+            &mut EmbeddedArrays::default(),
         );
         assert_eq!(forward, reversed);
         assert_eq!(

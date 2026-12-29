@@ -2,6 +2,13 @@ use crate::fxhash::{HashMap, HashSet};
 use spirv::Word;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordResources {
+    pub(crate) textures: Vec<crate::meta::EmbeddedTexture>,
+    pub(crate) samplers: Vec<crate::meta::EmbeddedSampler>,
+    pub(crate) nested_start: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EmitSidecar {
     pub(crate) all_device_buffers_raw: bool,
     pub(crate) construct_cross_binding_addresses: bool,
@@ -24,7 +31,7 @@ pub(crate) struct EmitSidecar {
     pub(crate) buffer_access_offsets: Vec<BufferAccessOffset>,
     pub(crate) buffer_access_affine_offsets: Vec<BufferAccessAffineOffset>,
     pub(crate) buffer_root_source_types: HashMap<Word, Word>,
-    pub(crate) record_textures: Vec<crate::meta::EmbeddedTexture>,
+    pub(crate) record_resources: RecordResources,
     pub(crate) buffer_pointer_field_loads: Vec<BufferPointerFieldLoad>,
     pub(crate) buffer_pointer_dynamic_field_loads: Vec<BufferPointerDynamicFieldLoad>,
     pub(crate) buffer_pointer_heap_loads: Vec<BufferPointerHeapLoad>,
@@ -149,6 +156,7 @@ pub(crate) struct BdaPointerAddress {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BufferPointerHeapLoad {
+    pub(crate) nested: bool,
     pub(crate) id: Word,
     pub(crate) root: Word,
     pub(crate) byte_offset: u64,
@@ -512,6 +520,19 @@ impl EmitSidecar {
             })
             .collect::<Vec<_>>();
         self.buffer_pointer_dynamic_field_loads.extend(clones);
+        // A strided handle can have only a heap fact. Clone its slot with the helper body.
+        let clones = self.buffer_pointer_heap_loads.iter()
+            .filter(|fact| fact.nested)
+            .filter_map(|fact| {
+                Some(BufferPointerHeapLoad {
+                    id: *remap.get(&fact.id)?,
+                    root: remap.get(&fact.root).copied().unwrap_or(fact.root),
+                    slot: *remap.get(&fact.slot)?,
+                    ..*fact
+                })
+            })
+            .collect::<Vec<_>>();
+        self.buffer_pointer_heap_loads.extend(clones);
         let clones = self
             .local_pointer_field_loads
             .iter()
@@ -866,7 +887,7 @@ mod tests {
                 terms: vec![(25, 48)],
             }],
             buffer_root_source_types: crate::fxhash::map_from([(18, 19)]),
-            record_textures: vec![],
+            record_resources: Default::default(),
             buffer_pointer_field_loads: vec![BufferPointerFieldLoad {
                 id: 11,
                 root: 12,
@@ -879,6 +900,7 @@ mod tests {
                 index: 15,
             }],
             buffer_pointer_heap_loads: vec![BufferPointerHeapLoad {
+                nested: false,
                 id: 60,
                 root: 61,
                 byte_offset: 0,

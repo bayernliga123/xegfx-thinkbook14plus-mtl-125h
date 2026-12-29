@@ -697,16 +697,22 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
     crate::air_intrinsics::air_image_intrinsic(callee) && !callee.starts_with("air.get_null_texture")
 }
 
-/// The `ptr addrspace(1)` values that reach a texture operand through `phi` and `select`, in the body as it is
+/// Pointer values that reach a texture or sampler operand through `phi` and `select`, in the body as it is
 /// emitted: restructuring the control flow adds phis that the module-wide set of texture pointers does not name.
-fn texture_merge_values(tir: &crate::native::tir::TirFunction, textures: &HashSet<String>) -> HashSet<String> {
-    let mut out = textures.clone();
+fn handle_merge_values(
+    tir: &crate::native::tir::TirFunction,
+    pointers: &HashSet<String>,
+    ty: LlType,
+) -> HashSet<String> {
+    let mut out = pointers.clone();
     let insts = || tir.blocks.iter().flat_map(|block| &block.insts);
     for call in insts().filter_map(|inst| inst.call().as_ref()) {
         if is_air_texture_operation(&call.callee) {
             for argument in &call.args {
-                if let (LlValue::Local(name), LlType::Ptr(1)) = (&argument.value, &argument.ty) {
-                    out.insert(name.clone());
+                if argument.ty == ty {
+                    if let LlValue::Local(name) = &argument.value {
+                        out.insert(name.clone());
+                    }
                 }
             }
         }
@@ -720,11 +726,13 @@ fn texture_merge_values(tir: &crate::native::tir::TirFunction, textures: &HashSe
             }
             // the result type of a phi or select is on its operands
             let mut sources = Vec::new();
-            if let Some((LlType::Ptr(1), incoming)) = &inst.phi_incoming() {
-                sources.extend(incoming.iter().map(|(value, _)| value.clone()));
+            if let Some((phi_ty, incoming)) = inst.phi_incoming() {
+                if *phi_ty == ty {
+                    sources.extend(incoming.iter().map(|(value, _)| value.clone()));
+                }
             }
             if let Some((when_true, when_false)) = inst.select_arms().as_deref() {
-                if matches!(when_true.ty, LlType::Ptr(1)) {
+                if when_true.ty == ty {
                     sources.extend([when_true.value.clone(), when_false.value.clone()]);
                 }
             }
@@ -2174,7 +2182,10 @@ impl Emitter {
             &self.pointer_pointees,
             &self.local_alloca_pointees,
         );
-        self.argument_texture_names = texture_merge_values(&tir, &self.opaque_resource_pointers);
+        self.argument_texture_names = handle_merge_values(&tir, &self.opaque_resource_pointers, LlType::Ptr(1));
+        if !self.ir.nested_sampler_roots.is_empty() {
+            self.opaque_sampler_pointers = handle_merge_values(&tir, &self.opaque_sampler_pointers, LlType::Ptr(2));
+        }
         for block in &body_blocks {
             let id = self.fresh();
             self.block_labels.insert(block.name.clone(), id);

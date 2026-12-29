@@ -77,7 +77,8 @@ impl LlModule {
                             let key = (f.name.clone(), voter);
                             let member = gep.indices.len() > 1
                                 && matches!(self.resolve_known_type(&gep.source_ty), LlType::Struct(_) | LlType::PackedStruct(_));
-                            if member && typed_by_access.remove(&key.1) {
+                            let opens_with = |have| self.opens_with(&gep.source_ty, have);
+                            if member && (typed_by_access.remove(&key.1) || self.ptr_pointees.get(&key).is_some_and(opens_with)) {
                                 self.ptr_pointees.insert(key, gep.source_ty.clone());
                             } else if self.gep_source_should_override(&key, &gep.source_ty) {
                                 self.metadata_pointee_params.remove(&key);
@@ -273,6 +274,27 @@ impl LlModule {
                 }
             }
         }
+    }
+
+    /// `first` is the first member of `ty`, or the first of that. `p->m0[1]` is `getelementptr [2 x i8], ptr %p, 0, 1`, which
+    /// says less of `p` than a step over the whole record.
+    fn opens_with(&self, ty: &LlType, first: &LlType) -> bool {
+        let first = self.resolve_known_type(first);
+        if !matches!(first, LlType::Array(..) | LlType::Struct(_) | LlType::PackedStruct(_)) {
+            return false;
+        }
+        let mut ty = &self.resolve_known_type(ty);
+        while let LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(..) = ty {
+            ty = match ty {
+                LlType::Array(elem, _) => elem,
+                LlType::Struct(fields) | LlType::PackedStruct(fields) if !fields.is_empty() => &fields[0],
+                _ => return false,
+            };
+            if *ty == first {
+                return true;
+            }
+        }
+        false
     }
 
     pub(in crate::native) fn gep_source_should_override(
