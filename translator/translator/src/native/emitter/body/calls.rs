@@ -627,7 +627,7 @@ impl Emitter {
                 }
                 continue;
             }
-            if let Some(id) = self.decayed_global_call_arg_id(
+            if let Some(id) = self.decayed_call_arg_id(
                 &call.callee,
                 index,
                 &param_name,
@@ -795,7 +795,9 @@ impl Emitter {
         Ok(types_compatible(&arg_ty, &param_ty))
     }
 
-    pub(in crate::native::emitter) fn decayed_global_call_arg_id(
+    /// The argument of a parameter that points at the first element of the variable handed over, `f(records)` for `f(S1 *p)`:
+    /// without its own step to that element, `p->m3` in the helper would be read as `records[3]`.
+    pub(in crate::native::emitter) fn decayed_call_arg_id(
         &mut self,
         callee: &str,
         param_index: usize,
@@ -804,7 +806,7 @@ impl Emitter {
         arg: &TypedValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<Word>, String> {
-        let LlValue::Global(global_name) = &arg.value else {
+        let (LlValue::Global(name) | LlValue::Local(name)) = &arg.value else {
             return Ok(None);
         };
         let LlType::Ptr(param_addrspace) = self.resolve_type(param_ty)? else {
@@ -820,25 +822,39 @@ impl Emitter {
         else {
             return Ok(None);
         };
-        let Some(global_pointee) = self.pointer_pointees.get(global_name).cloned() else {
+        let Some(pointee) = self.pointer_pointees.get(name).cloned() else {
             return Ok(None);
         };
         let expected = self.resolve_type(&expected)?;
-        let global_pointee = self.resolve_type(&global_pointee)?;
-        let Some(decay_indices) = decayed_global_call_arg_indices(&global_pointee, &expected)
-        else {
+        let pointee = self.resolve_type(&pointee)?;
+        let Some(decay_indices) = decayed_call_arg_indices(&pointee, &expected) else {
             return Ok(None);
         };
-        let base = self.value_id(&arg.value, &arg.ty)?;
-        let storage = if arg_addrspace == 3 {
-            StorageClass::Workgroup
-        } else {
-            StorageClass::Private
+        let storage = match &arg.value {
+            LlValue::Local(_) => {
+                // a chosen, raw or unknown pointer has no memory of this type to step into
+                let plain = self.values.contains_key(name)
+                    && !self.raw_offsets.contains_key(name)
+                    && !self.unmodeled_pointers.contains(name)
+                    && !self.selected_pointers.contains_key(name)
+                    && !self.selected_access_trees.contains_key(name)
+                    && !self.selected_load_pointers.contains_key(name)
+                    && !self.dynamic_pointer_tables.contains_key(name);
+                let storage = self.pointer_storage.get(name).copied();
+                match storage {
+                    Some(storage @ (StorageClass::Function | StorageClass::Private | StorageClass::Workgroup))
+                        if plain && !is_scalar_storage_type(&expected) => storage,
+                    _ => return Ok(None),
+                }
+            }
+            _ if arg_addrspace == 3 => StorageClass::Workgroup,
+            _ => StorageClass::Private,
         };
+        let base = self.value_id(&arg.value, &arg.ty)?;
         if self
             .flat_scalar_reinterpret_globals
-            .contains_key(global_name)
-            && matches!(&global_pointee, LlType::Array(elem, _) if types_compatible(elem, &expected))
+            .contains_key(name)
+            && matches!(&pointee, LlType::Array(elem, _) if types_compatible(elem, &expected))
         {
             let ptr_ty = self.ptr_type_id(storage, &expected)?;
             let zero = self.const_int(32, 0)?;
@@ -1133,28 +1149,19 @@ impl Emitter {
     }
 }
 
-fn decayed_global_call_arg_indices(
-    global_pointee: &LlType,
-    expected: &LlType,
-) -> Option<Vec<TypedValue>> {
-    let zero = TypedValue {
-        ty: LlType::Int(32),
-        value: LlValue::Int(0),
-    };
-    match global_pointee {
-        LlType::Array(elem, _) if types_compatible(elem, expected) => Some(vec![zero]),
-        LlType::Struct(fields) => {
-            let first = fields.first()?;
-            if types_compatible(first, expected) {
-                Some(vec![zero])
-            } else if matches!(first, LlType::Array(elem, _) if types_compatible(elem, expected)) {
-                Some(vec![zero.clone(), zero])
-            } else {
-                None
-            }
-        }
-        _ => None,
+/// Zeros that lead from a variable to its first part of the wanted type: an array and its first element, or a record and its
+/// first member, start at the same address.
+fn decayed_call_arg_indices(pointee: &LlType, expected: &LlType) -> Option<Vec<TypedValue>> {
+    let (mut at, mut zeros) = (pointee, Vec::new());
+    while !types_compatible(at, expected) {
+        at = match at {
+            LlType::Array(elem, _) => elem,
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.first()?,
+            _ => return None,
+        };
+        zeros.push(TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) });
     }
+    (!zeros.is_empty()).then_some(zeros)
 }
 
 fn agreeing_constant_call_cursors(ir: &LlModule) -> HashSet<(String, usize)> {

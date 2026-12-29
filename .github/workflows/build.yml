@@ -1,0 +1,157 @@
+# Build each component on a clean Intel Mac. Keep the diagnostics only.
+name: build
+on:
+  push:
+    branches: [ci]
+    paths: [".github/workflows/build.yml", "build/**", "translator/**", "plugin/**", "kexts/**", "shim/**", "tools/**", "harness/**", "xkpi/**", "config/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  XEGFX_OUT: ${{ github.workspace }}/out/ci
+  OUTROOT: ${{ github.workspace }}/out/ci/kexts
+jobs:
+  build:
+    name: ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: translator
+            os: macos-26-intel
+            script: build/build_xlate.sh
+            args: --locked
+            binary: xlate/libnvmtl_translate.dylib
+          - part: plugin
+            os: macos-26-intel
+            script: build/build_plugin.sh
+            release: "1"
+            binary: plugin/NVMTLDriver
+          - part: display
+            os: macos-15-intel
+            script: build/build_xegfxintelfb.sh
+            binary: kexts/XeGfxIntelFB/XeGfxIntelFB.kext/Contents/MacOS/XeGfxIntelFB
+          - part: accelerator
+            os: macos-26-intel
+            script: build/build_xegfxaccel.sh
+            binary: kexts/XeGfxAccel/26/XeGfxAccel.kext/Contents/MacOS/XeGfxAccel
+          - part: agdc
+            os: macos-26-intel
+            script: build/build_xegfxagdc.sh
+            binary: kexts/XeGfxAGDC/XeGfxAGDC.kext/Contents/MacOS/XeGfxAGDC
+          - part: host-tests
+            os: macos-26-intel
+            script: tools/run-host-tests.sh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: mkdir -p "$XEGFX_OUT/logs"
+      - name: Fetch Vulkan headers
+        if: matrix.part == 'plugin'
+        run: |
+          git clone --depth 1 --branch v1.4.328 https://github.com/KhronosGroup/Vulkan-Headers.git \
+            "$XEGFX_OUT/deps/Vulkan-Headers" 2>&1 | tee "$XEGFX_OUT/logs/vulkan-headers.log"
+      - name: Fetch NVIDIA headers
+        if: matrix.part == 'accelerator'
+        run: |
+          ogkm="$XEGFX_OUT/deps/open-gpu-kernel-modules"
+          git clone --depth 1 --branch 615.78.08 https://github.com/NVIDIA/open-gpu-kernel-modules.git \
+            "$ogkm" 2>&1 | tee "$XEGFX_OUT/logs/ogkm.log"
+          echo "OGKM=$ogkm" >> "$GITHUB_ENV"
+      - name: Select SDK
+        env:
+          PART: ${{ matrix.part }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          {
+            if [ "$PART" = display ]; then
+              export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+            fi
+            xcodebuild -version
+            sdk=$(xcrun --sdk macosx --show-sdk-path)
+            echo "$sdk"
+            if [ "$PART" = display ]; then
+              test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" = 15
+            fi
+            if [[ "$BINARY" == *.kext/* ]]; then
+              headers="$sdk/System/Library/Frameworks/Kernel.framework/Headers"
+              test -f "$headers/IOKit/IOService.h" || { echo "Missing Kernel.framework headers in $sdk"; exit 1; }
+            fi
+            echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
+          } 2>&1 | tee "$XEGFX_OUT/logs/sdk.log"
+      - name: Build
+        env:
+          CARGO_TERM_COLOR: never
+          RUSTUP_TOOLCHAIN: stable
+          NVGFX_REF_PKGROOT: ""
+          XEGFX_DEPS: ${{ github.workspace }}/out/ci/deps
+          XEGFX_HOST_TESTS_REPO_ONLY: "1"
+          RELEASE: ${{ matrix.release }}
+        run: bash "${{ matrix.script }}" ${{ matrix.args }} 2>&1 | tee "$XEGFX_OUT/logs/build.log"
+      - name: Report binary
+        if: ${{ always() && matrix.binary != '' }}
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          binary="$XEGFX_OUT/$BINARY"
+          printf '### %s\n\n' "${binary##*/}" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "$binary" ]; then
+            echo 'No linked binary. See the build logs.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          kext=0
+          case "$BINARY" in *.kext/*) kext=1 ;; esac
+          imports="$XEGFX_OUT/logs/undefined.log"
+          nm -m -u "$binary" > "$imports"
+          {
+            printf 'Size: %s bytes\n\n```text\n' "$(stat -f %z "$binary")"
+            dwarfdump --uuid "$binary"
+            echo 'Unexpected undefined symbols:'
+            awk -v kext="$kext" '
+              (!kext && /\(dynamically looked up\)/) ||
+              (kext && /[[:space:]]_(__asan_|__ubsan_|__tsan_|_Unwind_|__cxa_throw([[:space:]]|$)|vk[A-Z])/) { print; found=1 }
+              END { if (!found) print "(none detected)" }
+            ' "$imports"
+            echo '```'
+            if [ "$kext" = 1 ]; then
+              if ! kmutil libraries -p "${binary%/Contents/MacOS/*}" --undef-symbols > "$XEGFX_OUT/logs/kext-libraries.log" 2>&1; then
+                printf '\nKernel library lookup returned an error on this runner.\n'
+              fi
+              printf '\nKernel library lookup for undefined symbols\n\n```text\n'
+              cat "$XEGFX_OUT/logs/kext-libraries.log"
+              printf '```\n'
+              printf '\n<details><summary>Kernel imports</summary>\n\n```text\n'
+              cat "$imports"
+              printf '```\n\n</details>\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report host tests
+        if: ${{ always() && matrix.part == 'host-tests' }}
+        run: |
+          summary=out/host-tests/summary.txt
+          if [ -s "$summary" ]; then
+            { echo '```text'; cat "$summary"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: build-${{ matrix.part }}-logs
+          path: |
+            out/ci/logs/*.log
+            out/ci/xlate/cargo.log
+            out/ci/plugin/NVMTLDriver.err
+            out/ci/kexts/XeGfxAccel/26/*.err
+            out/ci/kexts/XeGfxAGDC/*.err
+            out/host-tests/*.txt
+          if-no-files-found: ignore
+          retention-days: 14

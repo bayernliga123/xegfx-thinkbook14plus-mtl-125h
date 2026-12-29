@@ -27,7 +27,8 @@ jobs:
       matrix:
         include:
           - { name: library, what: "--lib" }
-          - { name: programs, what: "--test *" }
+          # the skipped ones look through metal2vulkan's own collection of shaders, which is not part of this repository
+          - { name: programs, what: "--no-fail-fast --test * -- --skip public_fixture --skip no_fixture_leaves --skip a_decorated_buffer_never --skip every_declared_image_capability --skip group_arithmetic_capability --skip variable_pointers_is_not_declared" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6

@@ -1,5 +1,4 @@
 use super::*;
-use crate::passes::stage_input::array_type;
 
 pub(in crate::passes) fn split_explicit_layout_type_aliases(
     ctx: &mut Ctx,
@@ -447,6 +446,11 @@ pub(in crate::passes) fn layout_types_reachable_from(
 pub(in crate::passes) fn build_workgroup_air_type(ctx: &mut Ctx, ty: &AirType) -> Word {
     match ty {
         AirType::Scalar(scalar) => ctx.ty_air_scalar(*scalar),
+        // a buffer has such a vector as single bytes, the shader's own memory has it as the shader does
+        AirType::Vec { scalar: AirScalar::UChar | AirScalar::Bool, lanes } => {
+            let byte = ctx.ty_int8();
+            ctx.get_or_create(Op::TypeVector, None, vec![Operand::IdRef(byte), Operand::LiteralBit32(*lanes)])
+        }
         AirType::Vec { scalar, lanes } => ctx.ty_air_vec(*scalar, *lanes),
         AirType::PackedVec { scalar, lanes } => {
             let elem = ctx.ty_air_scalar(*scalar);
@@ -477,20 +481,6 @@ pub(in crate::passes) fn build_workgroup_air_type(ctx: &mut Ctx, ty: &AirType) -
             build_workgroup_air_type(ctx, &crate::meta::storage_air_type_for_size(*size))
         }
     }
-}
-
-pub(in crate::passes) fn is_raw_workgroup_array(
-    defs: &crate::idmap::Defs,
-    ty: Word,
-) -> bool {
-    let Some((elem, _len)) = array_type(defs, ty) else {
-        return false;
-    };
-    defs.get(&elem).is_some_and(|inst| {
-        inst.class.opcode == Op::TypeInt
-            && inst.operands.first() == Some(&Operand::LiteralBit32(32))
-            && inst.operands.get(1) == Some(&Operand::LiteralBit32(0))
-    })
 }
 
 pub(in crate::passes) fn fresh_array_type(ctx: &mut Ctx, elem: Word, len: u32) -> Word {

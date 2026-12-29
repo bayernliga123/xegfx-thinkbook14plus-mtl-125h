@@ -37,6 +37,9 @@ impl LlModule {
             if size != u64::from(declared_size) {
                 continue;
             }
+            if *ty == LlType::Ptr(3) && self.steps_over_rows(&key, size) {
+                continue;
+            }
             if !self.ptr_pointees.contains_key(&key) {
                 self.ptr_pointees.insert(key.clone(), pointee);
                 self.metadata_pointee_sizes
@@ -44,6 +47,41 @@ impl LlModule {
                 self.metadata_pointee_params.insert(key);
             }
         }
+    }
+
+    /// `threadgroup Pair (*g)[4]`: the metadata names the record of `size` bytes and leaves its rows out. The steps over `g`,
+    /// here or in a helper that gets it, tell.
+    fn steps_over_rows(&self, param: &(String, String), size: u64) -> bool {
+        let is_row = |ty: &LlType| {
+            let mut record = &self.resolve_known_type(ty);
+            while let LlType::Array(elem, _) = record {
+                record = elem;
+            }
+            matches!(ty, LlType::Array(..))
+                && matches!(record, LlType::Struct(_) | LlType::PackedStruct(_))
+                && crate::layout::type_size_align_in(record, &self.types, self.air_data_layout.as_ref(), 0)
+                    .is_some_and(|(have, _)| have == size)
+        };
+        let edges = self.raw_param_call_edges();
+        let mut params = vec![param.clone()];
+        let mut at = 0;
+        while at < params.len() {
+            let (func, name) = params[at].clone();
+            at += 1;
+            let steps = self.functions.iter().filter(|f| f.name == func).flat_map(|f| f.carrier_insts());
+            if steps.filter_map(|inst| inst.gep().as_deref().cloned())
+                .any(|gep| matches!(&gep.base.value, LlValue::Local(base) if *base == name) && is_row(&gep.source_ty))
+            {
+                return true;
+            }
+            for edge in edges.iter().filter(|edge| edge.caller_func == func && edge.caller_param == name) {
+                let callee = (edge.callee_func.clone(), edge.callee_param.clone());
+                if !params.contains(&callee) {
+                    params.push(callee);
+                }
+            }
+        }
+        false
     }
 
     pub(in crate::native) fn infer_metadata_primitive_buffer_pointees(

@@ -137,9 +137,9 @@ Each component builds against external upstream repositories that are fetched se
 1. **External prerequisites** (default paths match upstream `WTLIntelGfx`):
    - `~/src/xe-src`: FreeBSD `drm-kmod`, FreeBSD headers, Linux headers, and `linux-firmware` (`mtl_guc_70.bin`, `mtl_huc_gsc.bin`, `mtl_gsc_1.bin`, `LICENSE.i915`). See `docs/` and `harness/score.py`.
    - `OGKM` (`open-gpu-kernel-modules` `615.78.08`): required by `build/kext_flags.sh` for `XeGfxAccel`.
-   - `~/src/deps/Vulkan-Headers`: Khronos Vulkan headers for `NVMTLDriver.bundle`, `xevdec`, and `xevenc`.
+   - Khronos `Vulkan-Headers` `v1.4.328`: headers for `NVMTLDriver.bundle`, `xevdec`, and `xevenc`. The plugin looks under `$XEGFX_DEPS/Vulkan-Headers` (`XEGFX_DEPS` defaults to `~/src/deps`).
    - `Lilu` DEBUG kext and `MacKernelSDK`: required for `kexts/NMTrust/build_nmtrust.sh`.
-   - Rust stable (`>= 1.87`): required for `build/build_xlate.sh`.
+   - Rust stable (`>= 1.87`): required for `build/build_xlate.sh`. Set `NVGFX_REF_PKGROOT` to the extracted reference package for the export comparison, or set it to an empty string to build without that package.
    - LLVM's `llvm-objcopy`: required for six of the host tests. Set `OBJCOPY` if it is not found.
    - Mesa (`bffd919`) and libdrm (`b97cbde`): apply `userland/patches-fork/libdrm-xegfx-fork.patch` and `userland/patches-fork/mesa-anv-xegfx-fork.patch`, then run `userland/patches-fork/setup-mesa-anv.sh` (see `userland/BUILD.md`).
 
@@ -149,10 +149,13 @@ Each component builds against external upstream repositories that are fetched se
 # Core kext (XeGfx 0.0.67)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
-# Display, AGDC, and Accelerator kexts
+# Display kext (a macOS 15 SDK with Kernel.framework headers)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfxintelfb.sh
+
+# AGDC and Accelerator kexts (a macOS 26 SDK with Kernel.framework headers)
 bash build/build_xegfxagdc.sh
-bash build/build_xegfxaccel_xeflip.sh
+bash build/build_xegfxaccel.sh
+# The xeflip build variant is also available via build/build_xegfxaccel_xeflip.sh.
 
 # Metal plugin and AIR -> SPIR-V translator (the plugin needs the macOS 26 SDK)
 RELEASE=1 bash build/build_plugin.sh
@@ -168,6 +171,8 @@ bash video/xevdec/build_xevdec.sh
 # Host tests, no GPU and no sudo needed
 bash tools/run-host-tests.sh
 ```
+
+The [build workflow](.github/workflows/build.yml) runs the host suite with `XEGFX_HOST_TESTS_REPO_ONLY=1`. It reports tests that need `~/src/xe-src` as skipped. All six tests that use `llvm-objcopy` need that tree, so this mode needs only the host compiler and Python 3.
 
 `build_xevdec.sh` builds the decoder in `video/xevdec/native/` and does not need FFmpeg. `XEV_NATIVE=0` links the older FFmpeg-based decoder instead.
 

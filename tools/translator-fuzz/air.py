@@ -66,6 +66,9 @@ def opt(src, out, level):
     bad = re.search(r'llvm\.vector\.reduce|llvm\.experimental\.vector|llvm\.masked|atomic|llvm\.memset_pattern|llvm\.x86', s)
     if bad: return 'unfair:' + bad.group(0)
     if re.search(r'^@[^=]+= (?![^\n]*addrspace\([23]\))[^\n]*\b(global|constant)\b', s, flags=re.M): return 'unfair:global'
+    # a shrunk case may lose the address spaces of its buffers: no Metal compiler writes that
+    k = re.search(r'^define [^\n]*@k\(([^\n]*)\)', s, flags=re.M)
+    if k and k[1].count('ptr ') != k[1].count('addrspace('): return 'unfair:address space'
     md = ['', '!air.kernel = !{!900}', '!air.version = !{!901}', '!air.language_version = !{!902}', '!900 = !{ptr @k, !903, !904}', '!901 = !{i32 2, i32 8, i32 0}',
           '!902 = !{!"Metal", i32 4, i32 0, i32 0}', '!903 = !{}', '!904 = !{!905, !906, !907, !908}']
     own = {int(m[1]): (m[5], int(m[2]), int(m[3]), int(m[4]), m[6]) for m in re.finditer(r'^; KSIG (\d) (\d) (\d+) (\d+) (\w+) (\w+)$', ll, flags=re.M)}

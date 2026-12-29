@@ -16,7 +16,7 @@ clang -fobjc-arc -O1 -dynamiclib -mmacosx-version-min=26.0 source_hook.m -framew
 ls api/*.m language/mslconf.m generated/*.m run_shaders.m | xargs -P "$J" -I{} bash -c 'build {}'
 ls "$O"/bin/* | grep -v -e run_shaders -e dSYM | xargs -P "$J" -I{} bash -c 'one {}'
 # sets that differ once more, with a fence after every texture write
-fenced() { n=$1; MSL_FENCE=1 go 120 "$O/bin/$n" > "$O/log/$n.fenced" 2>&1; }; export -f fenced
+fenced() { n=$1; MSL_FENCE=1 go 60 "$O/bin/$n" > "$O/log/$n.fenced" 2>&1; }; export -f fenced
 for f in generated/*.m; do n=$(basename "$f" .m); grep -q '^DONE .* 0 bad' "$O/log/$n.txt" || echo "$n"; done | xargs -P "$J" -I{} bash -c 'fenced {}'
 for d in shaders/*/; do n=$(basename "$d"); mkdir -p "$O/shaders/$n"; go 300 "$O/bin/run_shaders" "$O/shaders/$n" "$d"*.metal > "$O/log/shaders-$n.txt" 2>&1; python3 -B check_shaders.py "$O/shaders/$n" "$d" >> "$O/log/shaders-$n.txt"; done
 L=$O/log; {

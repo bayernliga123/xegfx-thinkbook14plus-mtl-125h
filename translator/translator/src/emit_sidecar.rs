@@ -18,6 +18,8 @@ pub(crate) struct EmitSidecar {
     pub(crate) packed_structs: HashSet<Word>,
     pub(crate) air_struct_layout_mappings: Vec<AirStructLayoutMapping>,
     pub(crate) flat_raw_buffer_params: HashSet<u32>,
+    /// Threadgroup arguments that the body reads as one run of words or bytes, not as an array of what they point at.
+    pub(crate) flat_workgroup_params: HashSet<u32>,
     pub(crate) buffer_address_words: Vec<BufferAddressWord>,
     pub(crate) buffer_access_offsets: Vec<BufferAccessOffset>,
     pub(crate) buffer_access_affine_offsets: Vec<BufferAccessAffineOffset>,
@@ -846,6 +848,7 @@ mod tests {
                 status: AirStructLayoutMappingStatus::MappedNatural,
             }],
             flat_raw_buffer_params: crate::fxhash::set_from([2]),
+            flat_workgroup_params: HashSet::default(),
             buffer_address_words: vec![BufferAddressWord {
                 id: 10,
                 param_index: 2,

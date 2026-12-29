@@ -1241,10 +1241,10 @@ impl Emitter {
                         .concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)
                         .is_some();
                 if self.is_raw_buffer_param(name) {
+                    if addrspace == 3 && !concrete_workgroup_raw_param && self.ir.entry_functions.contains(&f.name) {
+                        self.emit_sidecar.flat_workgroup_params.insert(param_index as u32);
+                    }
                     let pointee = if let Some(bytes) = self.byte_param_type(&f.name, name, addrspace) {
-                        if addrspace == 3 && self.ir.entry_functions.contains(&f.name) {
-                            self.emit_sidecar.flat_raw_buffer_params.insert(param_index as u32);
-                        }
                         bytes
                     } else if addrspace == 3 {
                         self.concrete_vector_workgroup_raw_param_pointee(&f.name, param_index, name)

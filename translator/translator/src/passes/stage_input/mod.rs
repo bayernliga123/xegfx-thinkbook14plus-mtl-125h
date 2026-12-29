@@ -250,7 +250,8 @@ pub(in crate::passes) enum ParamBinding {
         index_var: Word,
         dispatch_var: Option<Word>,
     },
-    WorkgroupMemory { var: Word },
+    /// `array_of_pointee`: the variable is an array of what the parameter points at, not a view of its words.
+    WorkgroupMemory { var: Word, array_of_pointee: bool },
     Value { val: Word },
     ZeroValue { val: Word },
     ZeroPointer { var: Word },
@@ -1067,23 +1068,26 @@ pub(super) fn build_stage_input(
                 Some(KernRole::Buffer(index)) => Some(*index),
                 _ => None,
             });
-            let byte_workgroup = ctx.emit_sidecar.flat_raw_buffer_params.contains(&idx)
-                && array_type(&defs, pointee)
-                    .is_some_and(|(elem, _)| type_int_width(&defs, elem) == Some(8));
             // The body counts words: a record type here would make a word number a record number.
-            let raw = (byte_workgroup || is_raw_workgroup_array(&defs, pointee))
+            let raw = ctx.emit_sidecar.flat_workgroup_params.contains(&idx)
                 .then(|| array_type(&defs, pointee))
                 .flatten();
+            let byte_workgroup = raw.is_some_and(|(elem, _)| type_int_width(&defs, elem) == Some(8));
             let (element_ty, default_elements) = match (raw, layout_ty) {
                 (Some((elem, _)), Some(layout_ty)) if !byte_workgroup => {
                     let (size, _) = layout_ty_size_align(ctx, layout_ty, &defs_with_new(ctx, &defs));
                     (elem, size.saturating_mul(DEFAULT_WORKGROUP_MEMORY_ELEMENTS).clamp(4, MAX_WORKGROUP_MEMORY_BYTES) / 4)
                 }
                 (Some((elem, len)), _) => (elem, len),
-                (None, _) => (
-                    layout_ty.unwrap_or(pointee),
-                    DEFAULT_WORKGROUP_MEMORY_ELEMENTS,
-                ),
+                (None, Some(record)) => {
+                    // the metadata names the record of `threadgroup Pair (*g)[4]` and leaves its rows out
+                    let rows: Vec<_> = std::iter::successors(array_type(&defs, pointee), |(row, _)| array_type(&defs, *row))
+                        .map(|(_, len)| len)
+                        .collect();
+                    let element_ty = rows.iter().rev().fold(record, |ty, len| fresh_array_type(ctx, ty, *len));
+                    (element_ty, DEFAULT_WORKGROUP_MEMORY_ELEMENTS)
+                }
+                (None, None) => (pointee, DEFAULT_WORKGROUP_MEMORY_ELEMENTS),
             };
             let elements = workgroup_array_elements(
                 ctx,
@@ -1106,7 +1110,7 @@ pub(super) fn build_stage_input(
                 Some(var),
                 vec![Operand::StorageClass(StorageClass::Workgroup)],
             ));
-            bindings.push((*pid, ParamBinding::WorkgroupMemory { var }));
+            bindings.push((*pid, ParamBinding::WorkgroupMemory { var, array_of_pointee: raw.is_none() }));
         } else if role_is("buffer") {
             let pointee = ptr_pointee(&defs, *pty)
                 .ok_or_else(|| format!("buffer param {pid} type {pty} is not a pointer"))?;

@@ -15,7 +15,7 @@ jobs:
   run:
     name: run on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -57,9 +57,11 @@ jobs:
           - { name: older, os: macos-15, flags: "-mmacosx-version-min=14.0" }
     steps:
       - uses: actions/checkout@v7
+      # both Macs record the same sources under the same names: one of them is enough
       - uses: actions/download-artifact@v8
         with:
-          name: sources-macos-26
+          pattern: sources-*
+          merge-multiple: true
           path: msl
       - run: |
           xcrun -sdk macosx metal --version || sudo xcodebuild -downloadComponent MetalToolchain

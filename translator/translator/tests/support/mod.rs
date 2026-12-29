@@ -98,11 +98,15 @@ pub fn run(
         match global[ty][0] {
             "OpTypeVector" => List(vec![undef(global, global[ty][1]); global[ty][2].parse().unwrap()]),
             "OpTypeStruct" => List(global[ty][1..].iter().map(|m| undef(global, m)).collect()),
+            "OpTypeArray" => List(vec![undef(global, global[ty][1]); constant(global, global[ty][2]).int() as usize]),
             _ => Undef,
         }
     }
     let mut values: HashMap<&str, Val> = HashMap::new();
-    let mut memory: HashMap<String, Val> = HashMap::new();
+    let mut memory: HashMap<String, Val> = global.iter()
+        .filter(|(_, w)| w[0] == "OpVariable" && w[2] == "Workgroup")
+        .map(|(id, w)| (id.to_string(), undef(&global, global[w[1]][2])))
+        .collect();
     let mut stores = Vec::new();
     let (mut at, mut from) = (entry.expect("an entry block"), "");
     'block: loop {
@@ -133,7 +137,11 @@ pub fn run(
                     continue 'block;
                 }
                 "OpReturn" => return stores,
-                "OpVariable" => Pointer(result.unwrap().to_string(), vec![]),
+                "OpVariable" => {
+                    let var = result.unwrap().to_string();
+                    memory.insert(var.clone(), undef(&global, global[w[1]][2]));
+                    Pointer(var, vec![])
+                }
                 "OpAccessChain" | "OpInBoundsAccessChain" => {
                     let Pointer(var, mut path) = v(2) else { panic!("a chain on a value") };
                     path.extend((3..w.len()).map(int));
@@ -147,6 +155,7 @@ pub fn run(
                             input(&kind.expect("a decorated input")).part(&path)
                         }
                         Some("PushConstant") => Int(0),
+                        Some("Workgroup") => memory[&var].part(&path),
                         Some(_) => read(number(&var, "DescriptorSet").unwrap(), number(&var, "Binding").unwrap(), &path),
                         None => memory.get(&var).cloned().unwrap_or(Undef).part(&path),
                     }
@@ -156,8 +165,12 @@ pub fn run(
                     match number(&var, "Binding").or_else(|| number(&var, "Location")) {
                         Some(place) => stores.push((place, path, v(2))),
                         None => {
-                            assert!(path.is_empty(), "a store to a part of a local variable");
-                            memory.insert(var, v(2));
+                            let mut dest = memory.get_mut(&var).expect("a local variable");
+                            for index in path {
+                                let List(fields) = dest else { panic!("a store into a scalar") };
+                                dest = &mut fields[index as usize];
+                            }
+                            *dest = v(2);
                         }
                     }
                     continue;
@@ -178,11 +191,17 @@ pub fn run(
                     let all = [v(2).list(), v(3).list()].concat();
                     List(indices(4).iter().map(|&i| all.get(i as usize).cloned().unwrap_or(Undef)).collect())
                 }
-                "OpIAdd" => Int(int(2).wrapping_add(int(3)) & mask(w[1])),
+                "OpCopyObject" => v(2),
+                "OpExtInst" if w[3] == "UMin" => Int(int(4).min(int(5))),
+                "OpIAdd" => match (v(2), v(3)) {
+                    (Named(a), Named(b)) => Named(format!("{a} + {b}")),
+                    (a, b) => Int(a.int().wrapping_add(b.int()) & mask(w[1])),
+                },
                 "OpISub" => Int(int(2).wrapping_sub(int(3)) & mask(w[1])),
                 "OpIMul" => Int(int(2).wrapping_mul(int(3)) & mask(w[1])),
                 "OpBitwiseAnd" => Int(int(2) & int(3)),
                 "OpBitwiseOr" => Int(int(2) | int(3)),
+                "OpBitwiseXor" => Int(int(2) ^ int(3)),
                 "OpShiftLeftLogical" | "OpShiftRightLogical" => {
                     assert!(int(3) < 32 && mask(w[1]) == u64::from(u32::MAX), "a shift by {} has no defined value", int(3));
                     Int(if w[0] == "OpShiftLeftLogical" { int(2) << int(3) & mask(w[1]) } else { int(2) >> int(3) })
@@ -190,13 +209,20 @@ pub fn run(
                 "OpBitFieldUExtract" => Int(int(2) >> int(3) & ((1 << int(4)) - 1)),
                 "OpUConvert" => Int(int(2) & mask(w[1])),
                 "OpBitcast" if is_float(w[1]) => Float(f32::from_bits(int(2) as u32)),
+                "OpBitcast" if global[w[1]][0] == "OpTypeInt" => v(2),
                 "OpConvertUToF" => Float(int(2) as f32),
                 "OpFAdd" => lanes(&|a, b| a + b),
                 "OpFMul" => lanes(&|a, b| a * b),
                 "OpFDiv" => lanes(&|a, b| a / b),
                 "OpFOrdGreaterThanEqual" => Bool(v(2).float() >= v(3).float()),
+                "OpINotEqual" => Bool(int(2) != int(3)),
                 "OpIEqual" => Bool(int(2) == int(3)),
                 "OpSelect" => if v(2) == Bool(true) { v(3) } else { v(4) },
+                "OpImageQuerySizeLod" => {
+                    let Named(image) = v(2) else { panic!("expected a named texture") };
+                    assert_eq!(int(3), 0);
+                    List(vec![Named(format!("{image} width")), Named(format!("{image} height"))])
+                }
                 "OpSampledImage" => List(vec![v(2), v(3)]),
                 "OpImageSampleImplicitLod" => {
                     let (List(pair), at) = (v(2), v(3)) else { panic!("no image and sampler") };
