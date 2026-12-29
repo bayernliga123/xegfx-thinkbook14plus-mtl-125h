@@ -1684,6 +1684,7 @@ impl Emitter {
                 Some(byte_ptr),
                 operands,
             ));
+            self.note_record_step(byte_ptr, provenance.root, &provenance.source_ty, &indices)?;
             let loaded = self.fresh();
             instructions.push(Self::inst(
                 Op::Load,

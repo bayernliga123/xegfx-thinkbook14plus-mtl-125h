@@ -856,7 +856,8 @@ fn finalize_descriptor_indexing(ctx: &mut Ctx) {
                         {
                             marked.insert(result);
                         }
-                        Op::CopyObject | Op::Image if marked.contains(&first) => {
+                        // the pointer an image atomic works on: without the mark every thread uses the texture of the first
+                        Op::CopyObject | Op::Image | Op::ImageTexelPointer if marked.contains(&first) => {
                             marked.insert(result);
                         }
                         _ => {}

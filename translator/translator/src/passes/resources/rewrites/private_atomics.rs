@@ -882,7 +882,8 @@ pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
                             ty,
                             member,
                             types,
-                            crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
+                            crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref())
+                                .with_packed(&ctx.emit_sidecar.packed_structs),
                         )?;
                         offset = offset.checked_add(member_offset)?;
                         ty = member_ty;
@@ -905,7 +906,8 @@ pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
                 let (size, align) = crate::layout::spirv_size_align(
                     elem,
                     types,
-                    crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
+                    crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref())
+                                .with_packed(&ctx.emit_sidecar.packed_structs),
                 );
                 offset = offset
                     .checked_add(const_u32(types, *index)?.checked_mul(round_up(size, align))?)?;
@@ -919,7 +921,8 @@ pub(in crate::passes) fn access_path_byte_offset_and_leaf_type(
                 let (size, _) = crate::layout::spirv_size_align(
                     elem,
                     types,
-                    crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
+                    crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref())
+                                .with_packed(&ctx.emit_sidecar.packed_structs),
                 );
                 offset = offset.checked_add(const_u32(types, *index)?.checked_mul(size)?)?;
                 ty = elem;

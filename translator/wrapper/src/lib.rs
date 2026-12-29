@@ -1159,6 +1159,7 @@ pub(crate) fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
 mod buffer_addresses;
 mod small_blocks;
 mod storage_offset;
+mod exact_words;
 mod wide_loads;
 #[cfg(test)]
 mod chosen_pointer_tests;

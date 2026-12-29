@@ -1,7 +1,7 @@
 use super::*;
 
 mod calls;
-mod core_inst;
+pub(in crate::native::emitter) mod core_inst;
 mod gep_provenance;
 mod local_access;
 mod memcpy_memset;

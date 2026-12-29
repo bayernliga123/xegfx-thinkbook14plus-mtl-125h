@@ -322,8 +322,8 @@ impl LlModule {
         }
     }
 
-    /// Entry buffers declared to hold scalars but indexed as `[N x record]` down to a member. A
-    /// typed access chain drops an index there, so they are read as words.
+    /// Entry buffers declared to hold numbers but indexed as `[N x record]` down to a member, or as rows of vectors or
+    /// tables. A typed access chain drops or misreads an index there, so they are read as words.
     fn record_views_of_scalar_buffers(
         &self,
         kern: Option<&meta::KernMeta>,
@@ -348,11 +348,31 @@ impl LlModule {
                 let declared = meta::primitive_air_type_from_name(
                     kern.buffer_type_name(index as u32)?,
                 );
-                (gep.indices.len() > 2
-                    && starts_at_zero(gep)
-                    && matches!(declared, Some(AirType::Scalar(_)))
-                    && matches!(self.resolve_known_type(&gep.source_ty), LlType::Array(elem, _)
-                        if matches!(&*elem, LlType::Struct(fields) if fields.len() > 1)))
+                let LlType::Array(elem, _) = self.resolve_known_type(&gep.source_ty) else {
+                    return None;
+                };
+                let whole_paths = gep.indices.len() > 2 && starts_at_zero(gep);
+                match declared? {
+                    AirType::Scalar(_) => whole_paths
+                        && match &*elem {
+                            LlType::Struct(fields) => fields.len() > 1,
+                            // `uint (*d)[3][4]`: the size tells it from a reference to one table
+                            LlType::Array(..) => {
+                                let mut leaf = &*elem;
+                                while let LlType::Array(inner, _) = leaf {
+                                    leaf = inner;
+                                }
+                                self.native_memcpy_type_size_align(leaf).map(|(size, _)| size)
+                                    == kern.buffer_type_size(index as u32).map(u64::from)
+                            }
+                            _ => false,
+                        },
+                    // `uint2 (*d)[4]`: the column number of `d[row][column]` would pick a lane of the vector
+                    AirType::Vec { .. } => {
+                        matches!(&*elem, LlType::Vector(..)) && gep.indices.len() == 2 && !starts_at_zero(gep)
+                    }
+                    _ => false,
+                }
                 .then(|| (f.name.clone(), base.clone()))
             })
             .collect()
@@ -802,7 +822,17 @@ impl LlModule {
                     while let Some((_, base)) = defs.get(name.as_str()).and_then(|def| def.identity_ptr_bitcast()) {
                         name = base.to_string();
                     }
-                    let (Some(&stride), Some(root)) = (steps.get(name.as_str()), roots.get(&name)) else { continue };
+                    let Some(root) = roots.get(&name) else { continue };
+                    // `*(device uchar *)b = x` beside `b->m`: the store is of another width than the member at its place.
+                    let place = match defs.get(name.as_str()).and_then(|def| def.gep().as_deref()) {
+                        Some(gep) => gep.indices.get(1..).and_then(|path| self.member_type(&gep.source_ty, path)),
+                        None => self.ptr_pointees.get(&(f.name.clone(), name.clone())).cloned(),
+                    };
+                    if place.is_some_and(|place| self.is_struct_or_array_buffer_source(&place)) {
+                        byte_reinterpret_roots.insert(root.clone());
+                        continue;
+                    }
+                    let Some(&stride) = steps.get(name.as_str()) else { continue };
                     if matches!(value.ty, LlType::Int(_) | LlType::Float | LlType::Half | LlType::BFloat | LlType::Vector(..))
                         && self.native_memcpy_type_size_align(&value.ty).is_some_and(|(width, _)| width != stride)
                     {
@@ -852,6 +882,18 @@ impl LlModule {
                         .insert((f.name.clone(), param.clone()));
                 }
             }
+            let number_steps: Vec<(String, LlType)> = f
+                .carrier_insts()
+                .filter_map(|inst| {
+                    let gep = inst.gep();
+                    let gep = gep.as_deref()?;
+                    let ([step], LlValue::Local(base)) = (gep.indices.as_slice(), &gep.base.value) else { return None };
+                    let ty = self.resolve_known_type(&gep.source_ty);
+                    (step.value != LlValue::Int(0)
+                        && matches!(ty, LlType::Int(8 | 16 | 32 | 64) | LlType::Half | LlType::Float))
+                    .then(|| Some((roots.get(base)?.clone(), ty)))?
+                })
+                .collect();
             for (param, seen) in sources {
                 if seen.contains(&LlType::Int(8)) {
                     self.byte_addressed_raw_params
@@ -866,6 +908,25 @@ impl LlModule {
                         .any(|ty| self.is_struct_or_array_buffer_source(ty))
                 {
                     self.raw_buffer_params.insert((f.name.clone(), param));
+                    continue;
+                }
+                // Stepped through in numbers, and the metadata names a record that does not begin with them: `typed_buffer_gep`
+                // cannot turn the steps into members (byte 23 of { half3 v[6]; .. } lies in none).
+                let key = (f.name.clone(), param.clone());
+                let first = self
+                    .ptr_pointees
+                    .get(&key)
+                    .filter(|_| self.metadata_pointee_params.contains(&key))
+                    .and_then(|record| match self.resolve_known_type(record) {
+                        LlType::Struct(fields) | LlType::PackedStruct(fields) => Some(self.resolve_known_type(fields.first()?)),
+                        _ => None,
+                    });
+                if first.is_some_and(|first| {
+                    number_steps.iter().filter(|(root, _)| *root == param).any(|(_, ty)| {
+                        first != *ty && !matches!(&first, LlType::Array(elem, _) if self.resolve_known_type(elem) == *ty)
+                    })
+                }) {
+                    self.raw_buffer_params.insert(key);
                     continue;
                 }
                 let non_wrapper_sources = seen

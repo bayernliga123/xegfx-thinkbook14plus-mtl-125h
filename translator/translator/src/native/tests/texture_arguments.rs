@@ -239,3 +239,448 @@ fn a_texture_chosen_among_four_reads_its_own_size() {
     let size = find(&m, Op::ImageQuerySizeLod);
     assert_eq!(fetch.operands[0], size.operands[0], "both use the chosen texture");
 }
+
+pub(super) fn record_translation(
+    air: &str,
+    no_bindless_storage: bool,
+) -> Result<(Module, crate::reflect::ShaderReflection), String> {
+    let (ll, _) = crate::tools::sanitize_ll_text_with_datalayout(air);
+    let options = crate::passes::TransformOptions { no_bindless_storage, ..Default::default() };
+    let (bytes, reflected) = crate::translate_sanitized_native_reflected(
+        &ll, Stage::Kernel, std::path::Path::new(""), options,
+    )?;
+    let standalone = crate::reflect_sanitized(&ll, Stage::Kernel, options)?;
+    let sources = |r: &crate::reflect::ShaderReflection| {
+        r.bindings.iter().filter_map(|b| Some((b.metal_index, b.descriptor, b.embedded_source?))).collect::<Vec<_>>()
+    };
+    assert_eq!(sources(&standalone), sources(&reflected));
+    Ok((load_bytes(bytes).unwrap(), reflected))
+}
+
+fn record_source(r: &crate::reflect::ShaderReflection, index: u32, buffer: u32, offset: u32, binding: u32, count: u32) {
+    use crate::reflect::{DescriptorLocation, ResourceKind};
+    let b = r.binding_at(ResourceKind::EmbeddedArgBufferTexture, index).unwrap();
+    let src = b.embedded_source.unwrap();
+    assert_eq!((src.buffer_index, src.field_offset, src.argument_index), (buffer, offset, 0));
+    assert_eq!(b.descriptor, Some(DescriptorLocation { set: 0, binding, count }));
+    assert_eq!(b.texture_shape.unwrap().writable, binding >= 480);
+}
+
+/// An atomic on a texture that differs per thread: the pointer the atomic works on carries the mark, not only the
+/// descriptor. Without it the GPU took the texture of the first thread for the whole group.
+#[test]
+fn an_atomic_on_a_texture_chosen_per_thread_is_marked() {
+    let m = translate(include_str!("../../../tests/fixtures/texture_arguments/atomic-array.ll"), Stage::Kernel);
+    let pointers: Vec<Word> = m
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter(|inst| inst.class.opcode == Op::ImageTexelPointer)
+        .filter_map(|inst| inst.result_id)
+        .collect();
+    assert_eq!(pointers.len(), 1);
+    assert!(m.annotations.iter().any(|inst| {
+        inst.operands == [Operand::IdRef(pointers[0]), Operand::Decoration(Decoration::NonUniform)]
+    }));
+}
+
+/// Every texture index is a binding of its own in the driver's layout, so only the heap reaches element `i` of a bound
+/// array when `i` is known at run time. Arrays of texture buffers were left out: every thread read one element.
+#[test]
+fn a_bound_array_of_texture_buffers_goes_through_the_heap() {
+    let (m, _) = record_translation(include_str!("../../../tests/fixtures/texture_arguments/buffer-array.ll"), false).unwrap();
+    let decorated = |id: Word, what: &[Operand]| {
+        m.annotations.iter().any(|inst| inst.operands[0] == Operand::IdRef(id) && inst.operands[1..] == *what)
+    };
+    let body: Vec<&Instruction> =
+        m.functions.iter().flat_map(|function| &function.blocks).flat_map(|block| &block.instructions).collect();
+    let def = |operand: &Operand| {
+        let Operand::IdRef(id) = operand else { panic!("{operand:?}") };
+        *body.iter().find(|inst| inst.result_id == Some(*id)).unwrap()
+    };
+    let mut seen = Vec::new();
+    for inst in &body {
+        if !matches!(inst.class.opcode, Op::ImageFetch | Op::ImageQuerySize) {
+            continue;
+        }
+        let image = def(&inst.operands[0]);
+        let chain = def(&image.operands[0]);
+        let Operand::IdRef(root) = chain.operands[0] else { panic!("{chain:?}") };
+        assert!(decorated(root, &[Operand::Decoration(Decoration::DescriptorSet), Operand::LiteralBit32(2)]));
+        assert!(decorated(root, &[Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(3)]));
+        assert!(decorated(image.result_id.unwrap(), &[Operand::Decoration(Decoration::NonUniform)]));
+        seen.push(inst.class.opcode);
+    }
+    assert!(seen.contains(&Op::ImageFetch) && seen.contains(&Op::ImageQuerySize), "{seen:?}");
+}
+
+/// The helper gets one element of a local array of structs with textures. Beside a third texture its reads had found no
+/// image and answered zero without an error.
+#[test]
+fn a_helper_reads_the_textures_of_a_local_struct() {
+    let m = translate(include_str!("../../../tests/fixtures/texture_arguments/helper-element.ll"), Stage::Kernel);
+    let count = |op| m.all_inst_iter().filter(|inst| inst.class.opcode == op).count();
+    assert_eq!((count(Op::ImageFetch), count(Op::ImageRead)), (2, 1));
+}
+
+/// Both calls to pick must read the sampled and storage fields, including those copied by memcpy.
+#[test]
+fn a_copied_struct_with_textures_is_never_read_as_zero() {
+    let air = include_str!("../../../tests/fixtures/texture_arguments/struct-copy.ll");
+    let (ll, _) = crate::tools::sanitize_ll_text_with_datalayout(air);
+    let (bytes, reflection) = crate::translate_sanitized_native_reflected(
+        &ll, Stage::Kernel, std::path::Path::new(""), Default::default(),
+    ).unwrap();
+    let module = load_bytes(bytes).unwrap();
+    let count = |op| module.all_inst_iter().filter(|inst| inst.class.opcode == op).count();
+    assert_eq!((count(Op::ImageFetch), count(Op::ImageRead)), (2, 2));
+    assert!(!reflection.bindings.iter().any(|b| b.kind == crate::reflect::ResourceKind::TextureArray));
+    assert!(crate::spirv_module::descriptor_bindings_in_set(&module, crate::reflect::BINDLESS_HEAP_SET)
+        .contains(&crate::reflect::BINDLESS_HEAP_BINDING));
+}
+
+#[test]
+fn texture_records_fixed() {
+    use crate::meta::TextureDimension::{Buffer, D2, D3};
+    let buffer = include_str!("../../../tests/fixtures/texture_records/write_buffer.ll").replace("i64 %n,", "i64 5,");
+    for (air, offset, dim, arrayed) in [
+        (include_str!("../../../tests/fixtures/texture_records/writeConst.ll"), 8, D2, false),
+        (include_str!("../../../tests/fixtures/texture_records/writeConstUint.ll"), 16, D2, false),
+        (include_str!("../../../tests/fixtures/texture_records/rwConst.ll"), 8, D2, false),
+        (include_str!("../../../tests/fixtures/texture_records/write3d.ll"), 8, D3, false),
+        (include_str!("../../../tests/fixtures/texture_records/writeLayer.ll"), 8, D2, true),
+        (buffer.as_str(), 40, Buffer, false),
+    ] {
+        for off in [false, true] {
+            let (m, r) = record_translation(air, off).unwrap();
+            record_source(&r, 0, 0, 0, 480, 1);
+            record_source(&r, 1, 0, offset, 481, 1);
+            let shape = r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 1).unwrap().texture_shape.unwrap();
+            assert_eq!((shape.dimension, shape.arrayed), (dim, arrayed));
+            assert!(!crate::spirv_module::descriptor_bindings_in_set(&m, 2).contains(&2));
+            let image = &find(&m, Op::ImageWrite).operands[0];
+            let var = &def(&m, image, Op::Load)[0];
+            decorated(&m, var, Decoration::DescriptorSet, 0);
+            decorated(&m, var, Decoration::Binding, 481);
+            if air.contains("@air.read_texture") {
+                assert_eq!(&find(&m, Op::ImageRead).operands[0], image);
+            }
+        }
+    }
+}
+
+#[test]
+fn texture_records_multiple() {
+    for (air, buffer, first, last) in [
+        (include_str!("../../../tests/fixtures/texture_records/writeHelper.ll"), 0, 1, 16),
+        (include_str!("../../../tests/fixtures/texture_records/copyBetween.ll"), 1, 2, 24),
+    ] {
+        for off in [false, true] {
+            let (m, r) = record_translation(air, off).unwrap();
+            let writes = m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageWrite).collect::<Vec<_>>();
+            assert_eq!(writes.len(), 2);
+            for (i, offset) in [8, last].into_iter().enumerate() {
+                let index = first + i as u32;
+                record_source(&r, index, buffer, offset, 480 + index, 1);
+                let var = &def(&m, &writes[i].operands[0], Op::Load)[0];
+                decorated(&m, var, Decoration::Binding, 480 + index);
+            }
+            let heap = crate::spirv_module::descriptor_bindings_in_set(&m, 2);
+            assert_eq!(heap.contains(&0), buffer == 1);
+            assert!(!heap.contains(&2));
+        }
+    }
+}
+
+#[test]
+fn texture_records_member() {
+    for off in [false, true] {
+        let (m, r) = record_translation(include_str!("../../../tests/fixtures/texture_records/writeMember.ll"), off).unwrap();
+        record_source(&r, 0, 0, 0, 480, 4);
+        record_source(&r, 4, 0, 40, 484, 4);
+        let ptr = &def(&m, &find(&m, Op::ImageWrite).operands[0], Op::Load)[0];
+        let chain = def(&m, ptr, Op::AccessChain);
+        decorated(&m, &chain[0], Decoration::Binding, 480);
+        // Storage arrays share binding 480. The second range starts at 4 and the member is 2.
+        if m.all_inst_iter().any(|i| i.class.opcode == Op::IAdd && i.result_id.map(Operand::IdRef).as_ref() == Some(&chain[1])) {
+            let sum = def(&m, &chain[1], Op::IAdd);
+            constant(&m, &sum[0], 4);
+            constant(&m, &sum[1], 2);
+        } else {
+            constant(&m, &chain[1], 6);
+        }
+    }
+}
+
+#[test]
+fn texture_records_reads() {
+    // sampleConst.ll needs the sampler steps of the full entry point: see the wrapper
+    for air in [include_str!("../../../tests/fixtures/texture_records/readConst.ll")] {
+        for off in [false, true] {
+            let (m, r) = record_translation(air, off).unwrap();
+            record_source(&r, 0, 0, 0, 32, 1);
+            assert!(r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 1).is_none());
+            assert!(crate::spirv_module::descriptor_bindings_in_set(&m, 2).contains(&0));
+        }
+    }
+}
+
+#[test]
+fn texture_records_dynamic() {
+    for (air, binding) in [
+        (include_str!("../../../tests/fixtures/texture_records/writeUniform.ll"), 2),
+        (include_str!("../../../tests/fixtures/texture_records/writeVarying.ll"), 2),
+        (include_str!("../../../tests/fixtures/texture_records/write_buffer.ll"), 4),
+    ] {
+        let (m, r) = record_translation(air, false).unwrap();
+        record_source(&r, 0, 0, 0, 480, 1);
+        assert!(r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 1).is_none());
+        let ptr = &def(&m, &find(&m, Op::ImageWrite).operands[0], Op::Load)[0];
+        let var = &def(&m, ptr, Op::AccessChain)[0];
+        decorated(&m, var, Decoration::DescriptorSet, 2);
+        decorated(&m, var, Decoration::Binding, binding);
+        assert_eq!(record_translation(air, true).unwrap_err(), crate::missing_heap_binding(binding));
+    }
+}
+
+fn check_record_pointer(m: &Module, pointer: &Operand, set: u32, binding: u32) {
+    let var = if set == 2 { &def(m, pointer, Op::AccessChain)[0] } else { pointer };
+    def(m, var, Op::Variable);
+    decorated(m, var, Decoration::DescriptorSet, set);
+    decorated(m, var, Decoration::Binding, binding);
+}
+
+#[test]
+fn texture_records_nested_helpers() {
+    use crate::reflect::ResourceKind::EmbeddedArgBufferTexture;
+    let air = include_str!("../../../tests/fixtures/texture_records/nestedWrite.ll");
+    // The helper sees a Group pointer. Its caller supplies the outer displacement.
+    let fixed = air.replace("i64 %index)", "i64 2)");
+    for off in [false, true] {
+        let (m, r) = record_translation(&fixed, off).unwrap();
+        let fields = r.bindings.iter().filter(|b| b.kind == EmbeddedArgBufferTexture).collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2);
+        for (index, offset) in [(0, 104), (1, 152)] {
+            let b = r.binding_at(EmbeddedArgBufferTexture, index).unwrap();
+            let src = b.embedded_source.unwrap();
+            assert_eq!((src.buffer_index, src.field_ordinal, src.argument_index), (1, 1, 6));
+            assert_eq!(src.field_offset, offset);
+            assert_eq!(b.descriptor, Some(crate::reflect::DescriptorLocation {
+                set: 0, binding: 480 + index, count: 1,
+            }));
+        }
+        let writes = m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageWrite).collect::<Vec<_>>();
+        assert_eq!(writes.len(), 3);
+        for (write, binding) in writes.iter().zip([481, 480, 481]) {
+            check_record_pointer(&m, &def(&m, &write.operands[0], Op::Load)[0], 0, binding);
+        }
+    }
+    let (m, r) = record_translation(air, false).unwrap();
+    assert_eq!(r.bindings.iter().filter(|b| b.kind == EmbeddedArgBufferTexture).count(), 1);
+    assert_eq!(r.binding_at(EmbeddedArgBufferTexture, 0).unwrap().embedded_source.unwrap().field_offset, 104);
+    let write = find(&m, Op::ImageWrite);
+    check_record_pointer(&m, &def(&m, &write.operands[0], Op::Load)[0], 2, 2);
+    assert_eq!(record_translation(air, true).unwrap_err(), crate::missing_heap_binding(2));
+}
+
+#[test]
+fn texture_records_nested_reads() {
+    use crate::reflect::ResourceKind::EmbeddedArgBufferTexture;
+    let air = include_str!("../../../tests/fixtures/texture_records/nestedRead.ll");
+    let fixed = air.replace("i64 %index,", "i64 1,");
+    for (source, set, binding) in [(air, 2, 0), (fixed.as_str(), 0, 32)] {
+        let (m, r) = record_translation(source, true).unwrap();
+        if set == 0 {
+            record_source(&r, 0, 1, 16, 32, 1);
+        }
+        assert_eq!(r.bindings.iter().filter(|b| b.kind == EmbeddedArgBufferTexture).count(), usize::from(set == 0));
+        for op in [Op::ImageFetch, Op::ImageQuerySizeLod, Op::ImageQueryLevels] {
+            let image = &find(&m, op).operands[0];
+            check_record_pointer(&m, &def(&m, image, Op::Load)[0], set, binding);
+        }
+    }
+}
+
+#[test]
+fn texture_records_nested_samplers() {
+    use crate::reflect::ResourceKind::{EmbeddedArgBufferSampler, EmbeddedArgBufferTexture};
+    let air = include_str!("../../../tests/fixtures/texture_records/nestedSample.ll");
+    let direct = air.replace("  %s = load ptr addrspace(2), ptr addrspace(2) %sp, align 8\n", "")
+        .replace("ptr addrspace(2) %s,", "ptr addrspace(2) %sp,");
+    for source in [air, direct.as_str()] {
+        let fixed = source.replace("i64 %index,", "i64 2,");
+        for (text, set) in [(source, 2), (fixed.as_str(), 0)] {
+            let (m, r) = record_translation(text, true).unwrap();
+            for (kind, offset, binding) in [(EmbeddedArgBufferTexture, 48, 32), (EmbeddedArgBufferSampler, 56, 160)] {
+                let field = r.binding_at(kind, 0);
+                if set == 2 {
+                    assert!(field.is_none());
+                } else {
+                    let b = field.unwrap();
+                    assert_eq!(b.embedded_source.unwrap().field_offset, offset);
+                    assert_eq!(b.descriptor.unwrap().binding, binding);
+                }
+            }
+            for op in [Op::ImageSampleExplicitLod, Op::ImageGather] {
+                let pair = def(&m, &find(&m, op).operands[0], Op::SampledImage);
+                for (i, value) in pair.iter().enumerate() {
+                    let binding = if set == 2 { i as u32 } else { [32, 160][i] };
+                    check_record_pointer(&m, &def(&m, value, Op::Load)[0], set, binding);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn texture_records_nested_atomics() {
+    let air = include_str!("../../../tests/fixtures/texture_records/nestedAtomic.ll");
+    let fixed = air.replace("i64 %index,", "i64 2,");
+    for (text, set, binding) in [(air, 2, 2), (fixed.as_str(), 0, 480)] {
+        let (m, r) = record_translation(text, set == 0).unwrap();
+        if set == 0 {
+            record_source(&r, 0, 1, 32, 480, 1);
+        } else {
+            assert!(r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 0).is_none());
+        }
+        let pointer = def(&m, &find(&m, Op::AtomicIAdd).operands[0], Op::ImageTexelPointer);
+        check_record_pointer(&m, &pointer[0], set, binding);
+    }
+    assert_eq!(record_translation(air, true).unwrap_err(), crate::missing_heap_binding(2));
+}
+
+#[test]
+fn texture_records_nested_texels() {
+    let read = include_str!("../../../tests/fixtures/texture_records/nestedTexel.ll");
+    let write = include_str!("../../../tests/fixtures/texture_records/nestedTexelWrite.ll");
+    for (text, op, binding) in [(read, Op::ImageFetch, 3), (write, Op::ImageWrite, 4)] {
+        let (m, r) = record_translation(text, binding == 3).unwrap();
+        assert!(r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 0).is_none());
+        check_record_pointer(&m, &def(&m, &find(&m, op).operands[0], Op::Load)[0], 2, binding);
+    }
+    assert_eq!(record_translation(write, true).unwrap_err(), crate::missing_heap_binding(4));
+}
+
+#[test]
+fn texture_records_nested_choices() {
+    let air = include_str!("../../../tests/fixtures/texture_records/nestedChoices.ll");
+    let (m, r) = record_translation(air, true).unwrap();
+    assert!(r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 0).is_none());
+    let img = &find(&m, Op::ImageQuerySizeLod).operands[0];
+    check_record_pointer(&m, &def(&m, img, Op::Load)[0], 2, 0);
+}
+
+#[test]
+fn short_heap_bindings_redirect_out_of_range_slots() {
+    for (air, op, binding) in [
+        (include_str!("../../../tests/fixtures/texture_records/writeVarying.ll"), Op::ImageWrite, 2),
+        (include_str!("../../../tests/fixtures/texture_records/nestedAtomic.ll"), Op::ImageTexelPointer, 2),
+        (include_str!("../../../tests/fixtures/texture_records/nestedTexel.ll"), Op::ImageFetch, 3),
+        (include_str!("../../../tests/fixtures/texture_records/nestedTexelWrite.ll"), Op::ImageWrite, 4),
+    ] {
+        let m = translate(air, Stage::Kernel);
+        let image = &find(&m, op).operands[0];
+        let ptr = if op == Op::ImageTexelPointer { image } else { &def(&m, image, Op::Load)[0] };
+        check_record_pointer(&m, ptr, 2, binding);
+        let safe = def(&m, &def(&m, ptr, Op::AccessChain)[1], Op::Select);
+        let test = def(&m, &safe[0], Op::UGreaterThanEqual);
+        assert_eq!(test[0], safe[2]);
+        constant(&m, &test[1], crate::reflect::BINDLESS_STORAGE_TEXEL_SLOTS);
+        constant(&m, &safe[1], 0);
+    }
+}
+
+#[test]
+fn sampled_heap_has_no_slot_compare() {
+    let m = translate(include_str!("../../../tests/fixtures/texture_records/nestedRead.ll"), Stage::Kernel);
+    let ptr = &def(&m, &find(&m, Op::ImageFetch).operands[0], Op::Load)[0];
+    check_record_pointer(&m, ptr, 2, 0);
+    def(&m, &def(&m, ptr, Op::AccessChain)[1], Op::BitwiseAnd);
+    assert!(!m.all_inst_iter().any(|i| i.class.opcode == Op::UGreaterThanEqual));
+}
+
+fn image_accesses(air: &str, fetches: usize, reads: usize, writes: usize) -> Module {
+    let m = translate(air, Stage::Kernel);
+    let count = |op| m.all_inst_iter().filter(|i| i.class.opcode == op).count();
+    assert_eq!((count(Op::ImageFetch), count(Op::ImageRead), count(Op::ImageWrite)),
+        (fetches, reads, writes), "{}", m.disassemble());
+    m
+}
+
+#[test]
+fn copied_null_texture_skips_the_write() {
+    let air = include_str!("../../../tests/fixtures/texture_arguments/t02.ll");
+    let lowered = crate::texture_slots::rewrite_indirect(air).unwrap();
+    assert!(lowered.contains(&format!("store i64 {},", crate::reflect::TEXTURE_ARGUMENT_COUNT)));
+    assert!(!lowered.contains("%view.ptr."));
+    let m = image_accesses(air, 0, 1, 2);
+    for inst in m.all_inst_iter().filter(|i| matches!(i.class.opcode, Op::ImageWrite | Op::ImageRead)) {
+        check_record_pointer(&m, &def(&m, &inst.operands[0], Op::Load)[0], 0, 482);
+    }
+    let guard = def(&m, &find(&m, Op::BranchConditional).operands[0], Op::IEqual);
+    assert_eq!(def(&m, &guard[1], Op::Constant), &[Operand::LiteralBit64(2)]);
+}
+
+#[test]
+fn local_texture_references_follow_reassignments() {
+    let air = include_str!("../../../tests/fixtures/texture_arguments/t06.ll");
+    let lowered = crate::texture_slots::rewrite_indirect(air).unwrap();
+    assert!(lowered.contains("store i64 0, ptr %p0"));
+    assert!(lowered.contains("store i64 1, ptr %p0"));
+    assert!(lowered.contains("ptr %view.objects, i64 0, i64 %view.object."));
+    assert!(!lowered.contains("store ptr %"));
+    let m = image_accesses(air, 4, 0, 0);
+    for fetch in m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageFetch) {
+        check_record_pointer(&m, &def(&m, &fetch.operands[0], Op::Load)[0], 2, 0);
+    }
+}
+
+#[test]
+fn texture_and_buffer_fields_keep_separate_sources() {
+    let air = include_str!("../../../tests/fixtures/texture_arguments/t07.ll");
+    let lowered = crate::texture_slots::rewrite_indirect(air).unwrap();
+    assert!(!lowered.contains("store ptr addrspace(1)"));
+    assert!(lowered.contains("getelementptr inbounds i32, ptr addrspace(1) %spec.select,"));
+    assert!(lowered.contains("getelementptr inbounds i32, ptr addrspace(1) %b,"));
+    let m = image_accesses(air, 3, 0, 0);
+    find(&m, Op::BitwiseXor);
+    assert!(crate::spirv_module::descriptor_bindings_in_set(&m, 0).contains(&2));
+    for fetch in m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageFetch) {
+        check_record_pointer(&m, &def(&m, &fetch.operands[0], Op::Load)[0], 2, 0);
+    }
+}
+
+#[test]
+fn device_and_bound_texture_share_the_read_write_choice() {
+    let air = include_str!("../../../tests/fixtures/texture_arguments/x10.ll");
+    let lowered = crate::native::retry_device_texture_choices(air).unwrap();
+    assert_eq!(lowered.matches(" = load i64, ptr addrspace(1) ").count(), 1);
+    assert_eq!(lowered.matches(" = inttoptr i64 ").count(), 1);
+    assert!(lowered.contains(" = phi i64 [ %2, %cond.false ], [ 0, %entry ]"));
+    assert!(!lowered.contains(" = phi ptr addrspace(1)"));
+    for op in ["write_texture", "fence_texture", "read_texture"] {
+        let callee = format!("@air.{op}");
+        let calls: Vec<_> = lowered.lines().filter(|line| line.contains("call ") && line.contains(&callee)).collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("%xtex.op.device."));
+        assert!(calls[1].contains("%w.coerce"));
+    }
+    let extra_phi = air.replace("  %mul = mul", "  %extra = phi i32 [ 1, %cond.false ], [ 0, %entry ]\n  %mul = mul");
+    let extra = crate::native::retry_device_texture_choices(&extra_phi).unwrap();
+    assert!(extra.find("%extra = phi").unwrap() < extra.find(" = inttoptr").unwrap());
+    let m = image_accesses(air, 0, 2, 2);
+    for op in [Op::ImageRead, Op::ImageWrite] {
+        let mut heap = 0;
+        for inst in m.all_inst_iter().filter(|i| i.class.opcode == op) {
+            let ptr = &def(&m, &inst.operands[0], Op::Load)[0];
+            if m.all_inst_iter().any(|i| i.class.opcode == Op::AccessChain && i.result_id.map(Operand::IdRef).as_ref() == Some(ptr)) {
+                check_record_pointer(&m, ptr, 2, 2);
+                heap += 1;
+            } else {
+                check_record_pointer(&m, ptr, 0, 482);
+            }
+        }
+        assert_eq!(heap, 1);
+    }
+}

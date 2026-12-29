@@ -435,7 +435,7 @@ impl Emitter {
             at.const_off = at.const_off.checked_add(extra_byte as i64)
                 .ok_or("native emitter: device byte load offset overflow")?;
             let byte = self.fresh();
-            self.emit_device_addr_load(byte, &LlType::Int(8), &at, instructions)?;
+            self.emit_device_addr_load(byte, &LlType::Int(8), &at, None, instructions)?;
             return Ok(byte);
         }
         let byte_ptr = self.raw_byte_pointer(raw, extra_byte, instructions)?;

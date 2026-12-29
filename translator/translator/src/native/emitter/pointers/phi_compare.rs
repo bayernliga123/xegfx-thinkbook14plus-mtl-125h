@@ -212,6 +212,7 @@ impl Emitter {
                 Some(result),
                 operands,
             ));
+            self.note_record_step(result, provenance.root, &provenance.source_ty, &provenance.indices)?;
             self.record_pointer_meta(name.clone(), meta.clone());
             self.gep_provenance.insert(name.clone(), provenance.clone());
             return Ok(());
@@ -280,7 +281,7 @@ impl Emitter {
         incoming: &[(LlValue, String)],
         result_ty: &LlType,
     ) -> Result<bool, String> {
-        if !matches!(result_ty, LlType::Ptr(1)) || !self.argument_texture_names.contains(name) {
+        if !self.is_argument_handle(name, result_ty) {
             return Ok(false);
         }
         let mut known = false;
@@ -307,7 +308,7 @@ impl Emitter {
         let id = self.result_id(name, result_ty)?;
         self.emit_sidecar
             .device_handle_heap_loads
-            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: false });
+            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: *result_ty == LlType::Ptr(2) });
         self.pointer_storage.insert(name.to_string(), StorageClass::Private);
         self.argument_texture_phis.push(ArgumentTexturePhi {
             block,
@@ -672,6 +673,7 @@ impl Emitter {
             ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
         }
         instructions.push(Self::inst(op, Some(ptr_ty), Some(result), ops));
+        self.note_record_step(result, provenance.root, &provenance.source_ty, &provenance.indices)?;
         Ok(result)
     }
 

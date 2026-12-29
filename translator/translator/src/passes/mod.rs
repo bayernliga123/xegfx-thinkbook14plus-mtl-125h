@@ -144,8 +144,8 @@ pub struct TransformOptions {
     pub no_rasterization_rate_maps: bool,
     /// The device has no 16x8 half tiles: products of half matrices use shuffles like the others.
     pub no_cooperative_matrices: bool,
-    /// The driver's heap set has only the sampled images and the samplers (bindings 0 and 1): a module that writes a
-    /// texture, or reads a texel buffer, through a handle it computes is refused instead of naming a missing binding.
+    /// Refuse computed handles that require storage images or storage texel buffers.
+    /// A computed read of a texel buffer still requires the driver's uniform texel heap.
     pub no_bindless_storage: bool,
     /// The plugin reserved heap slots 1..5 for typed dummies: a null resource id reads the dummy of the declared
     /// image dimensionality instead of slot 0 (reflect::BINDLESS_DUMMY_SLOT_*).
@@ -467,6 +467,8 @@ struct Ctx {
     no_rasterization_rate_maps: bool,
     no_cooperative_matrices: bool,
     typed_dummy_slots: bool,
+    /// The driver's heap set has texel buffer views (binding 3): an element of a bound `array<texture_buffer, N>` can go through it.
+    texel_heap: bool,
     vertex_amplification_count: u32,
     kernel_stage_in: KernelStageIn,
     runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
@@ -571,6 +573,7 @@ impl Ctx {
             no_rasterization_rate_maps: options.no_rasterization_rate_maps,
             no_cooperative_matrices: options.no_cooperative_matrices,
             typed_dummy_slots: options.typed_dummy_slots,
+            texel_heap: !options.no_bindless_storage,
             vertex_amplification_count: options.vertex_amplification_count,
             kernel_stage_in: options.kernel_stage_in,
             runtime_sampler_states: options.runtime_sampler_states,
@@ -850,7 +853,7 @@ fn type_inst(op: Op, result: Word, operands: impl Into<Operands>) -> Instruction
     Instruction::new(op, None, Some(result), operands)
 }
 
-fn find_entry_index(module: &Module, entry_name: Option<&str>) -> Option<usize> {
+pub(crate) fn find_entry_index(module: &Module, entry_name: Option<&str>) -> Option<usize> {
     if let Some(name) = entry_name {
         let mut id_for_name = None;
         for inst in &module.debug_names {
@@ -1655,6 +1658,7 @@ mod resource_phi_fold;
 mod resources;
 mod spirv_cfg;
 mod stage_input;
+pub(crate) use stage_input::record_resources;
 mod stage_output;
 mod type_singletons;
 mod value_queries;
@@ -1685,6 +1689,7 @@ use access::{
     rewrite_dynamic_struct_index_wide_word_reinterpret, rewrite_exact_raw_byte_block_memory,
     rewrite_flat_scalar_ptr_access_through_vector_array, rewrite_raw_byte_pointer_direct_loads,
     rewrite_raw_byte_pointer_wide_loads, rewrite_raw_byte_pointer_wide_stores,
+    rewrite_record_step_access_chains,
     rewrite_reinterpret_scalar_loads, rewrite_scalar_pointer_arithmetic_access_chains,
     rewrite_scalar_slot_array_overindex, rewrite_strided_descent_access_chains,
     rewrite_thread_local_aggregate_prefix_stores, split_workgroup_ptr_access_chain_descent,
@@ -2990,6 +2995,7 @@ pub(crate) fn transform_with_options_and_sidecar(
     let mut entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "no entry function with a body found".to_string())?;
     debug_phase!("cleanup start");
+    rewrite_record_step_access_chains(&mut ctx);
     compose_chained_access_chains(&mut ctx, entry_idx);
     prune_unreferenced_functions(&mut ctx, entry_idx);
     entry_idx = find_entry_index(&ctx.module, entry_name)

@@ -402,7 +402,15 @@ pub(in crate::passes) fn value_is_pointer(ctx: &Ctx, value: Word) -> bool {
         .unwrap_or(false)
 }
 
-fn absent_texture_operand_is_certain(ctx: &Ctx) -> Result<(), String> {
+fn absent_texture_operand_is_certain(ctx: &Ctx, img: Word) -> Result<(), String> {
+    // The emitter's stand-in for a pointer it could not follow is not an absent texture: a handle read from memory.
+    let stand_in = |id: Word| ctx.emit_sidecar.placeholder_pointers.iter().any(|&(placeholder, _)| placeholder == id)
+        || ctx.emit_sidecar.local_pointer_field_loads.iter().any(|fact| fact.id == id);
+    let from_memory = |id: Word| value_inst(ctx, id).is_some_and(|inst| matches!(inst.class.opcode, Op::Load | Op::Phi | Op::Select | Op::CompositeExtract));
+    if texture_operand_is_private_pointer(ctx, img) && (stand_in(img) || from_memory(img)) && !operand_is_variant_absent_texture(ctx, img) {
+        let name = ctx.emit_sidecar.placeholder_pointers.iter().find(|(id, _)| *id == img).map_or("", |(_, name)| name);
+        return Err(format!("texture operand is a handle from memory that was not followed to its texture: {name} {}", describe_value(ctx, img)));
+    }
     match ctx.unsurfaced_embedded_resources.first() {
         None => Ok(()),
         Some(declared) => Err(format!(
@@ -413,17 +421,18 @@ fn absent_texture_operand_is_certain(ctx: &Ctx) -> Result<(), String> {
     }
 }
 
-pub(in crate::passes) fn lower_absent_texture_write(ctx: &Ctx) -> Result<Vec<Instruction>, String> {
-    absent_texture_operand_is_certain(ctx)?;
+pub(in crate::passes) fn lower_absent_texture_write(ctx: &Ctx, img: Word) -> Result<Vec<Instruction>, String> {
+    absent_texture_operand_is_certain(ctx, img)?;
     Ok(vec![])
 }
 
 pub(in crate::passes) fn lower_null_texture_result(
     ctx: &mut Ctx,
+    img: Word,
     res: Word,
     rty: Word,
 ) -> Result<Vec<Instruction>, String> {
-    absent_texture_operand_is_certain(ctx)?;
+    absent_texture_operand_is_certain(ctx, img)?;
     let rdef = type_def_of(ctx, rty);
     let is_struct = rdef
         .as_ref()

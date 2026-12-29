@@ -1,6 +1,8 @@
 //! `(c ? ta[i] : ta[j])` of a texture array reaches the body as a select of two element pointers of the array argument,
 //! which has no SPIR-V form. Choosing the index instead is the same program, and dynamic indexing exists.
 
+mod operations;
+
 use super::air_text::{call_arguments, last_token};
 use super::lex::{split_instruction_operands, split_top_level};
 use std::borrow::Cow;
@@ -158,21 +160,60 @@ fn rewrite_function<'a>(lines: &[&'a str], out: &mut String) -> bool {
     true
 }
 
-/// `c ? ta : tb` of whole textures: LLVM copies the texture object as an integer, so the choice is one between
-/// `ptrtoint`s of the two arguments and the call reads its texture from an `inttoptr`. A bound texture has no address; the
-/// same choice between the pointers has a SPIR-V form.
+// Run the same planner before the option-independent text cache erases the choice.
+pub(crate) fn validate_chosen_texture_heap(ll: &str, unavailable: bool) -> Result<(), String> {
+    if unavailable && (ll.contains("@air.write_") || ll.contains("@air.atomic_"))
+        && (ll.contains(" = phi ") || ll.contains(" = select "))
+    {
+        let canonical = super::canonical_air_text(ll);
+        let mut required = None;
+        let _ = plan_texture_pointers(&canonical, &mut required, false);
+        if let Some(binding) = required {
+            return Err(crate::missing_heap_binding(binding));
+        }
+    }
+    Ok(())
+}
+
+/// Lower choices of whole textures at their image operations. For integer copies of
+/// bound arguments the existing pointer rewrite can also recover the original textures.
 pub(crate) fn choose_texture_pointers(san_ll: &str) -> Cow<'_, str> {
-    if !san_ll.contains(" = ptrtoint ptr addrspace(1) ") || !san_ll.contains(" = inttoptr i64 %") {
+    let pointers = plan_texture_pointers(san_ll, &mut None, false);
+    match operations::lower_bound_handles(&pointers) {
+        Cow::Owned(lowered) => Cow::Owned(lowered),
+        Cow::Borrowed(_) => pointers,
+    }
+}
+
+pub(crate) fn retry_device_texture_choices(ll: &str) -> Option<String> {
+    if !ll.contains("load i64, ptr addrspace(1) ") || !crate::reflect::bindless_fixed_fields_on() {
+        return None;
+    }
+    let canonical = super::canonical_air_text(ll);
+    match plan_texture_pointers(&canonical, &mut None, true) {
+        Cow::Owned(text) => Some(text),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+fn plan_texture_pointers<'a>(san_ll: &'a str, required: &mut Option<u32>, device_words: bool) -> Cow<'a, str> {
+    let addresses = san_ll.contains(" = ptrtoint ptr addrspace(1) ") && san_ll.contains(" = inttoptr i64 %");
+    let choices = (san_ll.contains(" = phi ") || san_ll.contains(" = select i1 "))
+        && san_ll.contains(" @air.")
+        && san_ll.contains("ptr addrspace(1)")
+        && !san_ll.contains("xtex.op.");
+    if !addresses && !choices {
         return Cow::Borrowed(san_ll);
     }
     let lines: Vec<&str> = san_ll.split_inclusive('\n').collect();
     let mut edits: HashMap<usize, String> = HashMap::new();
+    let types = choices.then(|| super::byte_locals::Types::new(san_ll, None)).flatten();
     let mut start = 0;
     for (end, line) in lines.iter().enumerate() {
         if line.starts_with("define ") {
             start = end;
         } else if line.trim_end() == "}" {
-            texture_choices(&lines, start..end, &mut edits);
+            texture_choices(&lines, start..end, &mut edits, types.as_ref(), required, device_words);
         }
     }
     if edits.is_empty() {
@@ -181,7 +222,14 @@ pub(crate) fn choose_texture_pointers(san_ll: &str) -> Cow<'_, str> {
     Cow::Owned(lines.iter().enumerate().map(|(i, line)| edits.get(&i).map_or(*line, String::as_str)).collect())
 }
 
-fn texture_choices(lines: &[&str], body: std::ops::Range<usize>, edits: &mut HashMap<usize, String>) {
+fn texture_choices(
+    lines: &[&str],
+    body: std::ops::Range<usize>,
+    edits: &mut HashMap<usize, String>,
+    types: Option<&super::byte_locals::Types>,
+    required: &mut Option<u32>,
+    device_words: bool,
+) {
     let mut defs: HashMap<&str, (usize, &str)> = HashMap::new();
     let mut textures: HashSet<&str> = HashSet::new();
     for i in body.clone() {
@@ -195,9 +243,19 @@ fn texture_choices(lines: &[&str], body: std::ops::Range<usize>, edits: &mut Has
             textures.extend(arguments.into_iter().filter(|arg| arg.trim().starts_with("ptr addrspace(1)")).map(last_token));
         }
     }
-    // the choices under the textures, each with its pointer form
+    if textures.is_empty() {
+        return;
+    }
+    let mut operations = operations::Rewrites::default();
+    // Convert integer copies of bound arguments before merging the operation edits.
     let mut nodes: HashMap<&str, String> = HashMap::new();
+    if let Some(types) = types {
+        operations.lower(lines, body.clone(), &defs, types, edits, required, device_words);
+    }
     for name in textures {
+        if operations.nodes.contains_key(name) {
+            continue;
+        }
         let Some(&(at, rhs)) = defs.get(name) else { continue };
         let Some(value) = rhs.strip_prefix("inttoptr i64 ").and_then(|rest| rest.split_once(" to ptr addrspace(1)")) else {
             continue;
@@ -207,28 +265,69 @@ fn texture_choices(lines: &[&str], body: std::ops::Range<usize>, edits: &mut Has
         nodes = under;
         edits.insert(at, format!("  {name} = bitcast ptr addrspace(1) {pointer} to ptr addrspace(1)\n"));
     }
-    if nodes.is_empty() {
-        return;
+    for (name, text) in operations.nodes {
+        let previous = nodes.entry(name).or_default();
+        if !previous.is_empty() && !text.is_empty() {
+            previous.push('\n');
+        }
+        previous.push_str(&text);
     }
-    // an integer choice that something else reads stays beside its pointer form
-    let reads = |line: &str, name: &str| {
-        line.split([' ', ',', '(', ')', '[', ']', '\n']).filter(|token| *token == name).count()
-            > usize::from(definition(line).is_some_and(|(result, _)| result == name))
-    };
-    let node_lines: HashSet<usize> = nodes.keys().map(|node| defs[node].0).collect();
-    let mut live: HashSet<&str> = HashSet::new();
-    let mut work: Vec<usize> = body.filter(|i| !node_lines.contains(i) && !edits.contains_key(i)).collect();
-    while let Some(i) = work.pop() {
-        for &node in nodes.keys() {
-            if !live.contains(node) && reads(lines[i], node) {
-                live.insert(node);
-                work.push(defs[node].0);
+    replace_nodes(lines, body.clone(), &defs, edits, nodes);
+    // Non-phi instructions must follow the entire phi group, including other choices.
+    for (mut at, cast) in operations.casts {
+        for i in at + 1..body.end {
+            if lines[i].trim().is_empty() { continue }
+            if !definition(lines[i]).is_some_and(|(_, rhs)| rhs.starts_with("phi ")) { break }
+            at = i;
+        }
+        edits.entry(at).or_insert_with(|| lines[at].to_owned()).push_str(&cast);
+    }
+    for (before, after) in operations.splits {
+        for i in body.clone().filter(|&i| lines[i].contains(" = phi ")) {
+            let line = edits.get(&i).map_or(lines[i], String::as_str);
+            let updated: String = line.split_inclusive('\n')
+                .map(|line| super::relabel_phi_preds(line, Some(&before), &after))
+                .collect();
+            if updated != line {
+                edits.insert(i, updated);
             }
         }
     }
-    for (node, text) in nodes {
+}
+
+fn replace_nodes<'a>(
+    lines: &[&'a str],
+    body: std::ops::Range<usize>,
+    defs: &HashMap<&str, (usize, &str)>,
+    edits: &mut HashMap<usize, String>,
+    nodes: HashMap<&'a str, String>,
+) {
+    if nodes.is_empty() {
+        return;
+    }
+    // Keep original definitions still used outside the rewritten calls, including shared GEPs.
+    let node_lines: HashSet<usize> = nodes.keys().map(|node| defs[node].0).collect();
+    let mut live = HashSet::new();
+    let mut work: Vec<_> = body.clone().filter(|i| !node_lines.contains(i)).collect();
+    while let Some(i) = work.pop() {
+        let line = edits.get(&i).map_or(lines[i], String::as_str);
+        for name in super::byte_locals::names(line) {
+            if let Some((&node, _)) = nodes.get_key_value(name) {
+                if live.insert(node) {
+                    work.push(defs[node].0);
+                }
+            }
+        }
+    }
+    for (node, mut text) in nodes {
         let (at, _) = defs[node];
-        edits.insert(at, if live.contains(node) { format!("{}\n{text}\n", lines[at].trim_end_matches('\n')) } else { text + "\n" });
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        if live.contains(node) {
+            text.insert_str(0, lines[at]);
+        }
+        edits.insert(at, text);
     }
 }
 

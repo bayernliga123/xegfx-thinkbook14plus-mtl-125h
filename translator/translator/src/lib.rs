@@ -23,6 +23,8 @@ pub mod linked_functions;
 pub mod mesh_lower;
 pub mod meta;
 pub mod native;
+#[path = "native/texture_slots.rs"]
+mod texture_slots;
 pub mod passes;
 mod passthrough;
 pub mod reflect;
@@ -299,12 +301,42 @@ fn is_runtime_storage_image_binding(binding: &reflect::ResourceBinding, metal_in
             ) && binding.access == Some(reflect::ResourceAccess::Storage))
 }
 
+// Metadata describes record zero. For standalone reflection ask the emitter for the
+// same folded offsets that the interface pass sees, without finishing the shader.
+fn reflected_record_resources(ll: &str, meta: &StageMeta) -> Result<emit_sidecar::RecordResources, String> {
+    let (textures, samplers, arrays, sizes, layouts) = if let Some(m) = &meta.kern {
+        (&m.embedded_textures, &m.embedded_samplers, &m.embedded_arrays, &m.buffer_type_sizes, &m.buffer_layouts)
+    } else if let Some(m) = &meta.frag {
+        (&m.embedded_textures, &m.embedded_samplers, &m.embedded_arrays, &m.buffer_type_sizes, &m.buffer_layouts)
+    } else if let Some(m) = &meta.vert {
+        (&m.embedded_textures, &m.embedded_samplers, &m.embedded_arrays, &m.buffer_type_sizes, &m.buffer_layouts)
+    } else {
+        return Ok(Default::default());
+    };
+    if arrays.is_empty()
+        && !textures.iter().any(|t| t.storage_format.is_some() || !reflect::bindless_fixed_fields_on()) {
+        return Ok(Default::default());
+    }
+    let name = meta.entry_name.as_deref();
+    let Ok(emitted) = native::emit_vulkan_spirv_pre_lowered_with_sidecar(
+        ll, meta.kern.as_ref(), name, Some(layouts),
+    ) else {
+        // As for the address table, retain the metadata answer if emission fails.
+        return Ok(Default::default());
+    };
+    let Some(entry) = passes::find_entry_index(&emitted.module, name) else {
+        return Ok(Default::default());
+    };
+    passes::record_resources(&emitted.module.functions[entry], &emitted.sidecar, textures, samplers, arrays, sizes)
+}
+
 fn build_reflection(
     stage: passes::Stage,
     frag: Option<&meta::FragMeta>,
     vert: Option<&meta::VertMeta>,
     kern: Option<&meta::KernMeta>,
     entry_name: Option<&str>,
+    record_resources: &emit_sidecar::RecordResources,
     options: &passes::TransformOptions,
 ) -> Result<reflect::ShaderReflection, String> {
     if let Some(dispatch) = options.kernel_dispatch {
@@ -326,6 +358,7 @@ fn build_reflection(
             options.kernel_local_size,
         ),
     };
+    reflect::append_embedded_resources(&mut reflection.bindings, &record_resources.textures, &record_resources.samplers, &[]);
     if matches!(stage, passes::Stage::Kernel) {
         reflection.kernel_dispatch = Some(
             options
@@ -493,6 +526,7 @@ pub fn translate_sanitized_native_owned_with_options(
     options: passes::TransformOptions,
 ) -> Result<Vec<u8>, String> {
     let datalayout = layout::AirDataLayout::from_ir(&san_ll)?;
+    native::validate_chosen_texture_heap(&san_ll, options.no_bindless_storage)?;
     let lowered = native::lower_air_text_owned(san_ll);
     translate_sanitized_native_pre_lowered_with_layout(&lowered, stage, tmp, options, datalayout)
 }
@@ -507,6 +541,7 @@ fn translate_sanitized_native_with_options_and_layout(
     if env_vars::retry_debug() {
         eprintln!("[retry-debug] translate: AIR pre-lowering start");
     }
+    native::validate_chosen_texture_heap(san_ll, options.no_bindless_storage)?;
     let lowered = lower_air_text_if_enabled(san_ll);
     let san_ll = lowered.as_ref();
     if env_vars::retry_debug() {
@@ -724,6 +759,7 @@ pub fn reflect_sanitized(
         stage_meta.vert.as_ref(),
         stage_meta.kern.as_ref(),
         stage_meta.entry_name.as_deref(),
+        &reflected_record_resources(san_ll, &stage_meta)?,
         &options,
     )?;
     validate_reflected_runtime_storage_images(&reflection, &options)?;
@@ -796,6 +832,7 @@ pub fn float_storage_image_indices(san_ll: &str, stage: passes::Stage) -> Vec<us
         stage_meta.vert.as_ref(),
         stage_meta.kern.as_ref(),
         stage_meta.entry_name.as_deref(),
+        &reflected_record_resources(san_ll, &stage_meta).unwrap_or_default(),
         &options,
     ) else {
         return Vec::new();
@@ -856,25 +893,13 @@ fn translate_sanitized_native_reflected_with_layout(
     options: passes::TransformOptions,
     datalayout: Option<layout::AirDataLayout>,
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
+    native::validate_chosen_texture_heap(san_ll, options.no_bindless_storage)?;
     let lowered = lower_air_text_if_enabled(san_ll);
     let san_ll = lowered.as_ref();
     reject_unsupported_metal_linked_functions(san_ll)?;
     let stage_meta = parse_stage_meta(san_ll, stage);
     let options = options_for_air(san_ll, options)?;
     passes::validate_kernel_dispatch_options(stage, options)?;
-    let mut reflection = build_reflection(
-        stage,
-        stage_meta.frag.as_ref(),
-        stage_meta.vert.as_ref(),
-        stage_meta.kern.as_ref(),
-        stage_meta.entry_name.as_deref(),
-        &options,
-    )?;
-    validate_reflected_runtime_storage_images(&reflection, &options)?;
-    reflection.function_constants = meta::parse_function_constants(san_ll);
-    reflection.refine_buffer_access_from_entry(san_ll);
-    reflection.add_static_samplers(san_ll)?;
-    reflection.validate_descriptor_abi()?;
     let finished = translate_sanitized_with_meta_prevalidated_carrier(
         san_ll,
         stage,
@@ -886,6 +911,20 @@ fn translate_sanitized_native_reflected_with_layout(
         options,
         datalayout,
     )?;
+    let mut reflection = build_reflection(
+        stage,
+        stage_meta.frag.as_ref(),
+        stage_meta.vert.as_ref(),
+        stage_meta.kern.as_ref(),
+        stage_meta.entry_name.as_deref(),
+        &finished.record_resources,
+        &options,
+    )?;
+    validate_reflected_runtime_storage_images(&reflection, &options)?;
+    reflection.function_constants = meta::parse_function_constants(san_ll);
+    reflection.refine_buffer_access_from_entry(san_ll);
+    reflection.add_static_samplers(san_ll)?;
+    reflection.validate_descriptor_abi()?;
     reflection.report_ray_instance_user_id_table(finished.ray_instance_user_id_table_binding)?;
     reflection.reconcile_buffer_address_table(&finished.module);
     reflection.fragment_sample_positions =
@@ -927,6 +966,7 @@ pub fn translate_native_no_retry_with_options(
     stage: passes::Stage,
     options: passes::TransformOptions,
 ) -> Result<Vec<u8>, String> {
+    native::validate_chosen_texture_heap(san_ll, options.no_bindless_storage)?;
     let lowered = lower_air_text_if_enabled(san_ll);
     reject_unsupported_metal_linked_functions(&lowered)?;
     let stage_meta = parse_stage_meta(&lowered, stage);
@@ -985,6 +1025,7 @@ fn needs_the_caller(error: &str) -> bool {
     [
         "unsupported Metal visible function reference", ".MTL_UNRESOLVED_VISIBLE_FN",
         "no write survived folding", "the module has no MTL_FC_INIT global",
+        "of the driver's heap (set ",
     ].iter().any(|msg| primary.contains(*msg))
 }
 
@@ -1309,13 +1350,62 @@ fn local_table_bda_retry<T>(
         .map_err(|bda_err| format!("{last_err}; with local pointer-table BDA: {bda_err}"))
 }
 
+/// A helper that reads a texture through a pointer into its caller's memory does not show which texture that is: only
+/// the caller stored it. Such a module, or one with a lost pointer, is translated again with its helpers inlined. See also `native/stored_handles.rs`.
+fn texture_memory_retry<T>(
+    san_ll: &str,
+    options: &passes::TransformOptions,
+    translate: impl Fn(&str, bool) -> Result<T, String>,
+    routed: impl Fn(&T) -> bool,
+) -> Result<T, String> {
+    let attempt = |ll: &str| {
+        let first = translate(ll, false);
+        let lost = ["was not followed to its texture", "has no unique reaching store", "an unmodeled pointer placeholder"];
+        if first.as_ref().is_err_and(|error| !needs_the_caller(error) && lost.iter().any(|msg| error.contains(msg))) {
+            if let Some(Ok(done)) = native::inline_all_internal_calls_for_retry(ll).map(|inlined| translate(&inlined, false)) {
+                return Ok(done);
+            }
+        }
+        first
+    };
+    let first = attempt(san_ll);
+    if first.as_ref().is_err_and(|error| error.contains("store cannot write symbolic buffer address placeholder")) {
+        if let Some(Ok(done)) = native::store_numbers_as_pointers(san_ll).map(|ll| attempt(&ll)) {
+            return Ok(done);
+        }
+    }
+    let refusals = [
+        "has no unique reaching store", "needs distinct access paths", "was not followed to its texture",
+        "store cannot write symbolic buffer address placeholder", "index can reach any element",
+        "an unmodeled pointer placeholder",
+    ];
+    if first.as_ref().is_err_and(|e| !needs_the_caller(e) && refusals.iter().any(|s| e.contains(s)))
+        && !options.no_bindless_storage
+        && !matches!(std::env::var("NVMTL_NO_BINDLESS_ALL").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+    {
+        for rewrite in [texture_slots::rewrite, texture_slots::rewrite_indirect] {
+            if let Some(done) = rewrite(san_ll).and_then(|ll| translate(&ll, true).ok()).filter(&routed) {
+                return Ok(done);
+            }
+        }
+    }
+    if !options.no_bindless_storage && first.as_ref().is_err_and(|e|
+        !needs_the_caller(e) && e.contains("pointer merge storage mismatch"))
+    {
+        if let Some(Ok(done)) = native::retry_device_texture_choices(san_ll).map(|ll| translate(&ll, false)) {
+            return Ok(done);
+        }
+    }
+    first
+}
+
 pub fn translate_native_no_retry_constructed_with_options(
     san_ll: &str,
     stage: passes::Stage,
     options: passes::TransformOptions,
 ) -> Result<Vec<u8>, String> {
     let _scope = ParseScope::enter();
-    large_trees_retry(|| loose_walks_retry(|| {
+    texture_memory_retry(san_ll, &options, |san_ll, _| large_trees_retry(|| loose_walks_retry(|| {
         let first = translate_native_no_retry_constructed_once(san_ll, stage, options);
         let after_inline = ray_query_inline_retry(san_ll, first, |inlined| {
             translate_native_no_retry_constructed_once(inlined, stage, options)
@@ -1349,7 +1439,7 @@ pub fn translate_native_no_retry_constructed_with_options(
         let first = helper_table_retry(lowered.as_ref(), first, again);
         let first = padded_copies_retry(lowered.as_ref(), first, again);
         sampler_memory_retry(lowered.as_ref(), first, again)
-    }))
+    })), |bytes| load_owned_module(bytes).is_ok_and(|m| texture_slots::routed(&m, options.descriptor_layout)))
 }
 
 /// Everything besides the text that decides how an attempt ends.
@@ -1429,6 +1519,7 @@ fn translate_native_no_retry_constructed_afresh(
     stage: passes::Stage,
     options: passes::TransformOptions,
 ) -> Result<Vec<u8>, String> {
+    native::validate_chosen_texture_heap(san_ll, options.no_bindless_storage)?;
     let lowered = lower_air_text_if_enabled(san_ll);
     let san_ll = lowered.as_ref();
     reject_unsupported_metal_linked_functions(san_ll)?;
@@ -1580,6 +1671,7 @@ struct FinishedModule {
     placeholder_descriptor_bindings: Vec<u32>,
     ray_instance_user_id_table_binding: Option<u32>,
     fragment_sample_positions: bool,
+    record_resources: emit_sidecar::RecordResources,
 }
 
 impl FinishedModule {
@@ -1588,6 +1680,7 @@ impl FinishedModule {
         placeholder_descriptor_bindings: Vec<u32>,
         ray_instance_user_id_table_binding: Option<u32>,
         fragment_sample_positions: bool,
+        record_resources: emit_sidecar::RecordResources,
     ) -> Self {
         let bytes = assemble_finished_module(&module);
         Self {
@@ -1596,6 +1689,7 @@ impl FinishedModule {
             placeholder_descriptor_bindings,
             ray_instance_user_id_table_binding,
             fragment_sample_positions,
+            record_resources,
         }
     }
 }
@@ -1678,6 +1772,14 @@ fn finish_assemble_count() -> usize {
     FINISH_ASSEMBLE_COUNT.with(std::cell::Cell::get)
 }
 
+fn missing_heap_binding(binding: u32) -> String {
+    format!(
+        "the texture written, or the texture buffer read, through a computed argument-buffer handle needs binding \
+         {binding} of the driver's heap (set {}), which this driver does not have",
+        reflect::BINDLESS_HEAP_SET
+    )
+}
+
 fn finish_module(
     mut emitted: emit_sidecar::EmittedSpirv,
     stage: passes::Stage,
@@ -1729,6 +1831,7 @@ fn finish_module(
     )?;
     native::close_inlined_bda_pointer_tables_module(&mut out);
     b78_tcg::apply_air_access_aligns(&mut out, &sidecar.air_access_aligns);
+    b78_tcg::mark_unproven_words(&mut out, &sidecar.unproven_words);
     let preserved_pointer_facts = sidecar
         .local_pointer_field_stores
         .iter()
@@ -1793,13 +1896,11 @@ fn finish_module(
     )?;
     if options.no_bindless_storage {
         let heap = spirv_module::descriptor_bindings_in_set(&out, reflect::BINDLESS_HEAP_SET);
-        if let Some(binding) = heap.iter().filter(|binding| **binding >= reflect::BINDLESS_STORAGE_BINDING).min() {
-            return Err(format!(
-                "the texture written, or the texture buffer read, through a computed argument-buffer handle needs binding \
-                 {binding} of the driver's heap (set {}), which this driver does not have",
-                reflect::BINDLESS_HEAP_SET
-            )
-            .into());
+        // Binding 3 between the storage heaps is for read-only texel buffers.
+        for binding in [reflect::BINDLESS_STORAGE_BINDING, reflect::BINDLESS_STEXEL_BINDING] {
+            if heap.contains(&binding) {
+                return Err(missing_heap_binding(binding).into());
+            }
         }
     }
     let declared = spirv_module::descriptor_bindings_in_set(&out, options.descriptor_layout.set);
@@ -1816,6 +1917,7 @@ fn finish_module(
         placeholder_descriptor_bindings,
         ray_instance_user_id_table_binding,
         fragment_sample_positions,
+        sidecar.record_resources,
     );
     if retry_debug {
         eprintln!("[retry-debug] finish: assembly complete");
@@ -1969,25 +2071,33 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
     datalayout: Option<layout::AirDataLayout>,
 ) -> Result<FinishedModule, String> {
     let _scope = ParseScope::enter();
-    let translate = |candidate: &str| {
-        translate_sanitized_with_meta_prevalidated_carrier_once(
-            candidate, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
-        )
-    };
-    large_trees_retry(|| loose_walks_retry(|| {
-        let first = translate(san_ll);
-        if first.as_ref().is_err_and(|error| needs_the_caller(error)) {
-            return first;
-        }
-        let first = local_table_bda_retry(san_ll, kern, entry_name, first, &translate);
-        let first = indexed_merge_retry(san_ll, first, &translate);
-        let first = wider_memory_retry(san_ll, first, &translate);
-        let first = chosen_local_retry(san_ll, first, &translate);
-        let first = byte_locals_retry(san_ll, first, &translate);
-        let first = helper_table_retry(san_ll, first, &translate);
-        let first = padded_copies_retry(san_ll, first, &translate);
-        sampler_memory_retry(san_ll, first, &translate)
-    }))
+    texture_memory_retry(san_ll, &options, |san_ll, views| {
+        // Only construction sees the additional parameters. Reflection retains the caller's metadata.
+        let fresh = views.then(|| parse_stage_meta(san_ll, stage));
+        let (frag, vert, kern) = match &fresh {
+            Some(m) => (m.frag.as_ref(), m.vert.as_ref(), m.kern.as_ref()),
+            None => (frag, vert, kern),
+        };
+        let translate = |candidate: &str| {
+            translate_sanitized_with_meta_prevalidated_carrier_once(
+                candidate, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
+            )
+        };
+        large_trees_retry(|| loose_walks_retry(|| {
+            let first = translate(san_ll);
+            if first.as_ref().is_err_and(|error| needs_the_caller(error)) {
+                return first;
+            }
+            let first = local_table_bda_retry(san_ll, kern, entry_name, first, &translate);
+            let first = indexed_merge_retry(san_ll, first, &translate);
+            let first = wider_memory_retry(san_ll, first, &translate);
+            let first = chosen_local_retry(san_ll, first, &translate);
+            let first = byte_locals_retry(san_ll, first, &translate);
+            let first = helper_table_retry(san_ll, first, &translate);
+            let first = padded_copies_retry(san_ll, first, &translate);
+            sampler_memory_retry(san_ll, first, &translate)
+        }))
+    }, |done| texture_slots::routed(&done.module, options.descriptor_layout))
 }
 
 /// A descriptor's words have no float pointer; an address has one.

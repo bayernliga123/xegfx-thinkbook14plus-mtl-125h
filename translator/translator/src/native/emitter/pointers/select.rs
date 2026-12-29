@@ -88,8 +88,7 @@ impl Emitter {
             ));
         }
         let cond_id = self.value_id_in(&cond.value, &cond.ty, instructions)?;
-        if matches!(result_ty, LlType::Ptr(1))
-            && self.argument_texture_names.contains(&name)
+        if self.is_argument_handle(&name, &result_ty)
             && self.try_emit_argument_texture_select(
                 &name,
                 &result_ty,
@@ -397,6 +396,7 @@ impl Emitter {
                     operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
                 }
                 instructions.push(Self::inst(op, Some(result_type), Some(result), operands));
+                self.note_record_step(result, provenance.root, &provenance.source_ty, &provenance.indices)?;
                 self.record_pointer_meta(name.clone(), meta.clone());
                 self.gep_provenance.insert(name, provenance.clone());
                 return Ok(());
@@ -470,7 +470,15 @@ impl Emitter {
         ty(a).is_some() && ty(a) == ty(b)
     }
 
-    /// The heap slot word of an argument-buffer texture handle, `Some(None)` for null, None for anything else.
+    pub(super) fn is_argument_handle(&self, name: &str, ty: &LlType) -> bool {
+        match ty {
+            LlType::Ptr(1) => self.argument_texture_names.contains(name),
+            LlType::Ptr(2) => !self.ir.nested_sampler_roots.is_empty() && self.opaque_sampler_pointers.contains(name),
+            _ => false,
+        }
+    }
+
+    /// The heap slot word of an argument-buffer handle, `Some(None)` for null, None for anything else.
     pub(in crate::native::emitter) fn argument_texture_slot(&self, value: &LlValue) -> Option<Option<Word>> {
         if matches!(value, LlValue::Zero | LlValue::Undef) {
             return Some(None);
@@ -489,7 +497,7 @@ impl Emitter {
                 facts
                     .device_handle_heap_loads
                     .iter()
-                    .find(|fact| fact.id == id && !fact.sampler)
+                    .find(|fact| fact.id == id && fact.sampler == self.opaque_sampler_pointers.contains(local))
                     .map(|fact| fact.slot)
             })
             .map(Some)
@@ -532,7 +540,7 @@ impl Emitter {
         let id = self.result_id(name, result_ty)?;
         self.emit_sidecar
             .device_handle_heap_loads
-            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: false });
+            .push(crate::emit_sidecar::DeviceHandleHeapLoad { id, slot, sampler: *result_ty == LlType::Ptr(2) });
         self.pointer_storage.insert(name.to_string(), StorageClass::Private);
         Ok(true)
     }

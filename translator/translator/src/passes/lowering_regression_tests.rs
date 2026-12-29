@@ -6953,30 +6953,40 @@ fn texture_handle_stored_on_one_path_queries_real_image_not_zero() {
     }
 }
 
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
 #[test]
-fn texture_handle_stored_differently_on_two_paths_is_refused() {
+fn texture_handle_queries_the_texture_stored_on_each_path() {
+    use support::Val::{Int, List, Named};
     let ll = include_str!("../../tests/fixtures/local_pointer_fields/texture_handle_one_path.ll");
     let two_handles = ll.replace(
         "skip:\n  br label %join",
         "skip:\n  store ptr addrspace(1) %tex1, ptr %slot, align 8\n  br label %join",
     );
-    assert_ne!(two_handles, ll, "fixture must contain the skip block");
-    let tmp = std::env::temp_dir().join(format!(
-        "m2v_texture_handle_two_paths_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&tmp);
-    let result = crate::translate_sanitized_native_reflected(
-        &two_handles,
-        crate::passes::Stage::Kernel,
-        &tmp,
-        crate::passes::TransformOptions::default(),
-    );
-    let _ = std::fs::remove_dir_all(&tmp);
-    assert!(
-        result.is_err(),
-        "two different texture handles stored on two paths must be refused"
-    );
+    assert_ne!(two_handles, ll);
+    // The original second branch bypasses the query on skip. Also observe the slot after either store.
+    let both = two_handles.replace("br i1 %cond, label %use, label %done", "br label %use");
+    for (source, always) in [(&two_handles, false), (&both, true)] {
+        let (module, _) = translate_texture_fixture(source, "texture_handle_two_paths");
+        let asm = module.disassemble();
+        for (i, texture) in [(0, 1), (1, 0)] {
+            let stores = support::run(&asm, &|input| {
+                assert_eq!(input, "BuiltIn GlobalInvocationId");
+                List(vec![Int(i), Int(0), Int(0)])
+            }, &|set, binding, path| match (set, binding) {
+                (0, 640) => Int(1000 + path[1] - 64),
+                (2, 0) => Named(format!("texture {}", path[0] - 1000)),
+                other => panic!("unexpected descriptor {other:?}"),
+            });
+            if always || i != 0 {
+                let [(0, _, value)] = &stores[..] else { panic!("{stores:?}\n{asm}") };
+                assert_eq!(value, &Named(format!("texture {texture} width + texture 1 width")), "{asm}");
+            } else {
+                assert!(stores.is_empty(), "{asm}");
+            }
+        }
+    }
 }
 
 #[test]

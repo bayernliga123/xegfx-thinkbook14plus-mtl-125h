@@ -250,7 +250,8 @@ pub(in crate::passes) enum ParamBinding {
         index_var: Word,
         dispatch_var: Option<Word>,
     },
-    WorkgroupMemory { var: Word },
+    /// `array_of_pointee`: the variable is an array of what the parameter points at, not a view of its words.
+    WorkgroupMemory { var: Word, array_of_pointee: bool },
     Value { val: Word },
     ZeroValue { val: Word },
     ZeroPointer { var: Word },
@@ -818,7 +819,7 @@ pub(super) fn build_stage_input(
             if let Some(base) = storage_base {
                 ctx.storage_array_base.insert(var, base);
             }
-            if !wtex_dims.contains_key(pid) && dim != Dim::DimBuffer {
+            if !wtex_dims.contains_key(pid) && (dim != Dim::DimBuffer || ctx.texel_heap) {
                 // the per-draw table holds slots for texture indices 0..128; an array_ref's length is unknown
                 // (its count is that ceiling), so it reaches the indices left from its base
                 if let Some(base) = metal_texture_index.filter(|base| *base < 128) {
@@ -1067,23 +1068,26 @@ pub(super) fn build_stage_input(
                 Some(KernRole::Buffer(index)) => Some(*index),
                 _ => None,
             });
-            let byte_workgroup = ctx.emit_sidecar.flat_raw_buffer_params.contains(&idx)
-                && array_type(&defs, pointee)
-                    .is_some_and(|(elem, _)| type_int_width(&defs, elem) == Some(8));
             // The body counts words: a record type here would make a word number a record number.
-            let raw = (byte_workgroup || is_raw_workgroup_array(&defs, pointee))
+            let raw = ctx.emit_sidecar.flat_workgroup_params.contains(&idx)
                 .then(|| array_type(&defs, pointee))
                 .flatten();
+            let byte_workgroup = raw.is_some_and(|(elem, _)| type_int_width(&defs, elem) == Some(8));
             let (element_ty, default_elements) = match (raw, layout_ty) {
                 (Some((elem, _)), Some(layout_ty)) if !byte_workgroup => {
                     let (size, _) = layout_ty_size_align(ctx, layout_ty, &defs_with_new(ctx, &defs));
                     (elem, size.saturating_mul(DEFAULT_WORKGROUP_MEMORY_ELEMENTS).clamp(4, MAX_WORKGROUP_MEMORY_BYTES) / 4)
                 }
                 (Some((elem, len)), _) => (elem, len),
-                (None, _) => (
-                    layout_ty.unwrap_or(pointee),
-                    DEFAULT_WORKGROUP_MEMORY_ELEMENTS,
-                ),
+                (None, Some(record)) => {
+                    // the metadata names the record of `threadgroup Pair (*g)[4]` and leaves its rows out
+                    let rows: Vec<_> = std::iter::successors(array_type(&defs, pointee), |(row, _)| array_type(&defs, *row))
+                        .map(|(_, len)| len)
+                        .collect();
+                    let element_ty = rows.iter().rev().fold(record, |ty, len| fresh_array_type(ctx, ty, *len));
+                    (element_ty, DEFAULT_WORKGROUP_MEMORY_ELEMENTS)
+                }
+                (None, None) => (pointee, DEFAULT_WORKGROUP_MEMORY_ELEMENTS),
             };
             let elements = workgroup_array_elements(
                 ctx,
@@ -1106,7 +1110,7 @@ pub(super) fn build_stage_input(
                 Some(var),
                 vec![Operand::StorageClass(StorageClass::Workgroup)],
             ));
-            bindings.push((*pid, ParamBinding::WorkgroupMemory { var }));
+            bindings.push((*pid, ParamBinding::WorkgroupMemory { var, array_of_pointee: raw.is_none() }));
         } else if role_is("buffer") {
             let pointee = ptr_pointee(&defs, *pty)
                 .ok_or_else(|| format!("buffer param {pid} type {pty} is not a pointer"))?;
@@ -1147,6 +1151,7 @@ pub(super) fn build_stage_input(
                     }
                     let all_chains_match_struct = buffer_access_chains_match_struct_path(
                         &layout_defs,
+                        &ctx.emit_sidecar.record_steps,
                         &ctx.module.functions[entry_idx],
                         *pid,
                         st,
@@ -1154,6 +1159,7 @@ pub(super) fn build_stage_input(
                     let has_struct_chain = all_chains_match_struct
                         || buffer_has_struct_path_access_chain(
                             &layout_defs,
+                            &ctx.emit_sidecar.record_steps,
                             &ctx.module.functions[entry_idx],
                             *pid,
                             st,
@@ -1197,6 +1203,7 @@ pub(super) fn build_stage_input(
             } else if is_struct
                 && struct_buffer_needs_record_array(
                     &defs,
+                    &ctx.emit_sidecar.record_steps,
                     &ctx.module.functions[entry_idx],
                     *pid,
                     pointee,
@@ -1273,6 +1280,7 @@ pub(super) fn build_stage_input(
                         )
                     } else if buffer_access_chains_match_struct_path(
                         &layout_defs,
+                        &ctx.emit_sidecar.record_steps,
                         &ctx.module.functions[entry_idx],
                         *pid,
                         st,
@@ -1292,6 +1300,7 @@ pub(super) fn build_stage_input(
                         )
                         && struct_buffer_needs_record_array(
                             &layout_defs,
+                            &ctx.emit_sidecar.record_steps,
                             &ctx.module.functions[entry_idx],
                             *pid,
                             st,
@@ -2281,20 +2290,17 @@ pub(super) fn build_stage_input(
         ctx.interface_buffer_var(*var);
     }
 
-    let embedded_textures = match stage {
-        Stage::Fragment => frag.map(|meta| (&meta.embedded_textures, &meta.buffer_type_sizes)),
-        Stage::Vertex => vert.map(|meta| (&meta.embedded_textures, &meta.buffer_type_sizes)),
-        Stage::Kernel => kern.map(|meta| (&meta.embedded_textures, &meta.buffer_type_sizes)),
+    let resources = match stage {
+        Stage::Fragment => frag.map(|m| (&m.embedded_textures, &m.embedded_samplers, &m.embedded_arrays, &m.buffer_type_sizes)),
+        Stage::Vertex => vert.map(|m| (&m.embedded_textures, &m.embedded_samplers, &m.embedded_arrays, &m.buffer_type_sizes)),
+        Stage::Kernel => kern.map(|m| (&m.embedded_textures, &m.embedded_samplers, &m.embedded_arrays, &m.buffer_type_sizes)),
     };
-    if let Some((textures, sizes)) = embedded_textures {
-        register_embedded_textures(ctx, entry_idx, textures, sizes)?;
+    if let Some((textures, samplers, arrays, sizes)) = resources {
+        let extra = record_resources(&ctx.module.functions[entry_idx], &ctx.emit_sidecar, textures, samplers, arrays, sizes)?;
+        register_embedded_textures(ctx, entry_idx, textures, arrays, sizes, &extra)?;
+        register_embedded_samplers(ctx, entry_idx, samplers, &extra.samplers)?;
+        ctx.emit_sidecar.record_resources = extra;
     }
-    let embedded_samplers = match stage {
-        Stage::Fragment => frag.map(|meta| meta.embedded_samplers.as_slice()),
-        Stage::Vertex => vert.map(|meta| meta.embedded_samplers.as_slice()),
-        Stage::Kernel => kern.map(|meta| meta.embedded_samplers.as_slice()),
-    };
-    register_embedded_samplers(ctx, entry_idx, embedded_samplers)?;
     // constexpr samplers take the first free sampler binding, so the argument-buffer ones must hold theirs
     handle_static_sampler(ctx)?;
     include_existing_private_globals(ctx);
@@ -2567,19 +2573,17 @@ fn lower_patch_control_point_calls(
 fn register_embedded_samplers(
     ctx: &mut Ctx,
     entry_idx: usize,
-    embedded: Option<&[crate::meta::EmbeddedSampler]>,
+    embedded: &[crate::meta::EmbeddedSampler],
+    extra: &[crate::meta::EmbeddedSampler],
 ) -> Result<(), String> {
     let descriptor_layout = ctx.descriptor_layout;
-    let Some(embedded) = embedded else {
-        return Ok(());
-    };
-    if embedded.is_empty() {
+    if embedded.is_empty() && extra.is_empty() {
         return Ok(());
     }
     let sty = ctx.ty_sampler();
     let mut loads: Vec<Instruction> = vec![];
     let mut replacements = Vec::new();
-    for samp in embedded.iter().copied() {
+    for &samp in embedded.iter().chain(extra) {
         let Some(buffer_root) = ctx.module.functions[entry_idx]
             .parameters
             .get(samp.buffer_param_index as usize)
@@ -2761,20 +2765,117 @@ fn route_computed_address_handles(ctx: &mut Ctx, buffer_roots: &[Word]) {
     }
 }
 
+// The sidecar has already folded chained GEPs and inlined helper arguments into byte offsets.
+// Reserve one range per referenced (field, record), independent of load order and record number.
+pub(crate) fn record_resources(
+    entry: &Function,
+    facts: &crate::emit_sidecar::EmitSidecar,
+    embedded: &[crate::meta::EmbeddedTexture],
+    samplers: &[crate::meta::EmbeddedSampler],
+    arrays: &crate::meta::EmbeddedArrays,
+    buffer_sizes: &HashMap<u32, u32>,
+) -> Result<crate::emit_sidecar::RecordResources, String> {
+    let mut extra = Vec::new();
+    let mut next = embedded.iter().map(|tex| {
+        let count = tex.array_length.filter(|_| tex.storage_format.is_some()).unwrap_or(1);
+        tex.synthetic_texture_index.saturating_add(count.max(1))
+    }).max().unwrap_or(0);
+    for &tex in embedded {
+        if tex.storage_format.is_none() && crate::reflect::bindless_fixed_fields_on() {
+            continue;
+        }
+        let Some(root) = entry.parameters.get(tex.buffer_param_index as usize).and_then(|p| p.result_id) else {
+            continue;
+        };
+        let Some(&size) = buffer_sizes.get(&tex.buffer_param_index) else {
+            continue;
+        };
+        let stride = u64::from(size);
+        let start = u64::from(tex.field_offset);
+        let count = tex.array_length.unwrap_or(1);
+        let end = start + u64::from(count) * 8;
+        if count == 0 || stride < end {
+            continue;
+        }
+        let mut records = std::collections::BTreeSet::new();
+        for load in &facts.buffer_pointer_field_loads {
+            if load.root != root || load.byte_offset < stride {
+                continue;
+            }
+            let field = load.byte_offset % stride;
+            if (start..end).contains(&field) && (field - start) % 8 == 0 {
+                records.insert(load.byte_offset - field + start);
+            }
+        }
+        for offset in records {
+            let field_offset = u32::try_from(offset).map_err(|_| "argument-buffer texture offset exceeds u32")?;
+            extra.push(crate::meta::EmbeddedTexture {
+                field_offset,
+                synthetic_texture_index: next,
+                ..tex
+            });
+            next = next.checked_add(count).filter(|&n| n <= crate::reflect::TEXTURE_ARGUMENT_COUNT)
+                .ok_or("argument-buffer texture records exceed the descriptor ABI band")?;
+        }
+    }
+    let nested_start = extra.len();
+    let offsets = |param: u32, base: u32, path: &crate::meta::ArrayPath| {
+        let root = entry.parameters.get(param as usize).and_then(|p| p.result_id);
+        facts.buffer_pointer_field_loads.iter()
+            .filter(|f| Some(f.root) == root && path.matches(f.byte_offset, base, buffer_sizes.get(&param)))
+            .map(|f| u32::try_from(f.byte_offset).map_err(|_| "argument-buffer field offset exceeds u32"))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+    };
+    for (path, tex) in &arrays.textures {
+        next = next.max(tex.synthetic_texture_index);
+        for field_offset in offsets(tex.buffer_param_index, tex.field_offset, path)? {
+            if next >= crate::reflect::TEXTURE_ARGUMENT_COUNT {
+                return Err("argument-buffer texture records exceed the descriptor ABI band".into());
+            }
+            extra.push(crate::meta::EmbeddedTexture {
+                field_offset,
+                synthetic_texture_index: next,
+                ..*tex
+            });
+            next += 1;
+        }
+    }
+    let mut extra_samplers = Vec::new();
+    let mut next = samplers.last().map_or(0, |s| s.synthetic_sampler_index + 1);
+    for (path, sampler) in &arrays.samplers {
+        next = next.max(sampler.synthetic_sampler_index);
+        for field_offset in offsets(sampler.buffer_param_index, sampler.field_offset, path)? {
+            embedded_sampler_resource_binding(crate::reflect::DEFAULT_DESCRIPTOR_LAYOUT, next)?;
+            extra_samplers.push(crate::meta::EmbeddedSampler {
+                field_offset,
+                synthetic_sampler_index: next,
+                ..*sampler
+            });
+            next += 1;
+        }
+    }
+    Ok(crate::emit_sidecar::RecordResources { textures: extra, samplers: extra_samplers, nested_start })
+}
+
 fn register_embedded_textures(
     ctx: &mut Ctx,
     entry_idx: usize,
     embedded: &[crate::meta::EmbeddedTexture],
+    arrays: &crate::meta::EmbeddedArrays,
     buffer_sizes: &HashMap<u32, u32>,
+    extra: &crate::emit_sidecar::RecordResources,
 ) -> Result<(), String> {
     let descriptor_layout = ctx.descriptor_layout;
-    if embedded.is_empty() {
+    if embedded.is_empty() && arrays.textures.is_empty() {
         return Ok(());
     }
     let mut loads: Vec<Instruction> = vec![];
     let mut replacements = Vec::new();
-    let mut buffer_roots = Vec::new();
-    for tex in embedded.iter().copied() {
+    let mut buffer_roots: Vec<_> = arrays.textures.iter().filter_map(|(_, tex)| {
+        ctx.module.functions[entry_idx].parameters.get(tex.buffer_param_index as usize)?.result_id
+    }).collect();
+    for (index, &tex) in embedded.iter().chain(&extra.textures).enumerate() {
+        let nested = index >= embedded.len() + extra.nested_start;
         if tex.array_length == Some(0) {
             continue;
         }
@@ -2799,7 +2900,7 @@ fn register_embedded_textures(
         } else {
             (ctx.ty_image_ms(tex.dim, tex.arrayed, tex.comp, tex.multisampled), None)
         };
-        if crate::reflect::bindless_fixed_fields_on()
+        if !nested && crate::reflect::bindless_fixed_fields_on()
             && tex.storage_format.is_none()
         {
             let off = u64::from(tex.field_offset);
@@ -2905,7 +3006,7 @@ fn register_embedded_textures(
             }
             continue;
         }
-        if tex.storage_format.is_none() {
+        if !nested && tex.storage_format.is_none() {
             let heap_facts: Vec<crate::emit_sidecar::BufferPointerHeapLoad> = ctx
                 .emit_sidecar
                 .buffer_pointer_heap_loads
@@ -3022,6 +3123,9 @@ impl Ctx {
                 memo.insert(ty, cloned);
                 if let Some(offsets) = self.air_struct_offsets.get(&ty).cloned() {
                     self.air_struct_offsets.insert(cloned, offsets);
+                }
+                if self.emit_sidecar.packed_structs.contains(&ty) {
+                    self.emit_sidecar.packed_structs.insert(cloned);
                 }
                 self.new_globals
                     .push(type_inst(Op::TypeStruct, cloned, members));

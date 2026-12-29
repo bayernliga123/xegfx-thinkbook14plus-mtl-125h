@@ -222,7 +222,7 @@ pub(super) struct Emitter {
     phi_result_instructions: Vec<Instruction>,
     /// Slot phis of argument-buffer texture phis, completed after the body.
     argument_texture_phis: Vec<ArgumentTexturePhi>,
-    /// Values that reach a texture operand through phi and select (`texture_merge_values`).
+    /// Values that reach a texture operand through phi and select (`handle_merge_values`).
     argument_texture_names: HashSet<String>,
     /// Where each TIR result of the current function is defined (block, instruction).
     tir_inst_sites: HashMap<String, (usize, usize)>,
@@ -255,8 +255,8 @@ pub(super) struct Emitter {
     bda_device_pointers: bool,
     constant_space_load: bool,
     nonwritable_psb_wrappers: HashMap<LlType, Word>,
-    null_bda_load_helpers: HashMap<(LlType, bool), Word>,
-    null_bda_multi_load_helpers: HashMap<Vec<(LlType, bool)>, (Word, Word)>,
+    null_bda_load_helpers: HashMap<(LlType, bool, u32), Word>,
+    null_bda_multi_load_helpers: HashMap<Vec<(LlType, bool, u32)>, (Word, Word)>,
     known_nonnull_bda_bases: HashSet<Word>,
     block_nonnull_bda_bases: HashSet<Word>,
     used_device_address: bool,
@@ -716,6 +716,7 @@ impl Emitter {
             .collect();
         let mut inferred = HashMap::default();
         let mut ambiguous = HashSet::default();
+        let mut elements: Vec<((String, usize), LlType)> = Vec::new();
         for function in functions {
             let local_pointees = self.local_call_arg_pointees(function)?;
             for inst in function.carrier_insts() {
@@ -734,6 +735,18 @@ impl Emitter {
                         continue;
                     }
                     let Some(pointee) = self.call_arg_pointee(&arg.value, &local_pointees) else {
+                        let step = match &arg.value {
+                            LlValue::Gep(gep) => Some((**gep).clone()),
+                            LlValue::Local(name) => function
+                                .carrier_insts()
+                                .find(|inst| inst.result.as_ref() == Some(name))
+                                .and_then(|inst| inst.gep().as_deref().cloned()),
+                            _ => None,
+                        };
+                        if let Some(step) = step {
+                            let element = gep_pointee(&self.resolve_type(&step.source_ty)?, &step.indices)?;
+                            elements.push(((callee.name.clone(), index), element));
+                        }
                         continue;
                     };
                     let callee_param = &callee.params[index].0;
@@ -759,6 +772,15 @@ impl Emitter {
                     } else {
                         inferred.insert(key, pointee);
                     }
+                }
+            }
+        }
+        // `f(l)` in one call and `f(&l[i])` in another: the parameter points at an element, whichever of the functions
+        // is emitted first (`validate_call_args` meets the calls one by one)
+        for (key, element) in elements {
+            if let Some(LlType::Array(row, _)) = inferred.get(&key) {
+                if types_compatible(&self.resolve_type(row)?, &self.resolve_type(&element)?) {
+                    inferred.insert(key, element);
                 }
             }
         }

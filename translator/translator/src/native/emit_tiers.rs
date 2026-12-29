@@ -298,16 +298,22 @@ fn emit_lowered_air_text(
         writable.propagate_raw_buffer_params();
     }
     if requires_device_addresses {
-        if let Some(error) = parsed
-            .functions
-            .iter()
-            .flat_map(|function| function.carrier_insts())
-            .filter_map(|inst| inst.value_call_error().as_deref())
-            .find(|error| error.contains("unsupported indirect call through function pointer"))
-        {
-            return Err(crate::emit_sidecar::EmissionFailure::from_error(
-                error.to_string(),
-            ));
+        let refusal = |module: &LlModule| {
+            module
+                .functions
+                .iter()
+                .flat_map(|function| function.carrier_insts())
+                .filter_map(|inst| inst.value_call_error().as_deref())
+                .find(|error| error.contains("unsupported indirect call through function pointer"))
+                .map(str::to_owned)
+        };
+        if refusal(&parsed).is_some() {
+            // only what the emitter would emit counts: a function constant may have switched the call off
+            let mut live = parsed.clone();
+            live.fold_for_emission();
+            if let Some(error) = refusal(&live) {
+                return Err(crate::emit_sidecar::EmissionFailure::from_error(error));
+            }
         }
     }
     if requires_device_addresses {

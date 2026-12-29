@@ -1857,6 +1857,16 @@ impl Emitter {
                 return Ok(());
             }
             if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+                if self.emit_physical_scalar_access(
+                    ptr_name,
+                    &raw,
+                    &object.ty,
+                    LocalAccess::Store(&object),
+                    align,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
                 if matches!(object.ty, LlType::Ptr(_)) {
                     if let LlValue::Local(obj_name) = &object.value {
                         if self.direct_param_indices.contains_key(obj_name) {
@@ -2620,17 +2630,32 @@ impl Emitter {
                 return Ok(());
             }
             if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+                if self.emit_physical_scalar_access(
+                    ptr_name,
+                    &raw,
+                    &result_ty,
+                    LocalAccess::Load(result),
+                    load.align,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
                 // A sampler an argument buffer holds is its gpuResourceID, whose low word is the sampler-heap slot, whether
                 // the buffer is reached through a device address or bound directly (Blender binds its 17-sampler argument
                 // buffer directly; refusing it left the pipeline unbuilt and crashed Blender). Textures keep the
                 // device-address requirement: a directly bound buffer's texture fields have their own bindings.
-                let sampler_field = matches!(result_ty, LlType::Ptr(2)) && self.opaque_sampler_pointers.contains(&name)
-                    && crate::argument_buffer_samplers_on();
-                if (raw.device_addr_base.is_some() || sampler_field)
-                    && crate::reflect::bindless_fixed_fields_on()
-                    && ((matches!(result_ty, LlType::Ptr(1))
-                        && self.opaque_resource_pointers.contains(&name))
-                        || sampler_field)
+                let sampler_operand = matches!(result_ty, LlType::Ptr(2))
+                    && self.opaque_sampler_pointers.contains(&name);
+                // A computed address can lose its constant field offset in a select or phi.
+                // The sampler operand still identifies the right heap and slot mask.
+                let nested_sampler = sampler_operand && self.ir.nested_sampler_roots.contains(&raw.root)
+                    && raw.device_addr_base.is_none();
+                let sampler_field = sampler_operand && !nested_sampler && crate::argument_buffer_samplers_on();
+                let device_texture = raw.device_addr_base.is_some()
+                    && matches!(result_ty, LlType::Ptr(1))
+                    && self.opaque_resource_pointers.contains(&name);
+                if (nested_sampler && !raw.dyn_terms.is_empty())
+                    || (crate::reflect::bindless_fixed_fields_on() && (sampler_field || device_texture))
                 {
                     let sampler = matches!(result_ty, LlType::Ptr(2));
                     let low =
@@ -2670,7 +2695,7 @@ impl Emitter {
                     );
                     return Ok(());
                 }
-                if self.bda_device_pointers && !self.opaque_resource_pointers.contains(&name) {
+                if self.bda_device_pointers && !nested_sampler && !self.opaque_resource_pointers.contains(&name) {
                     if let LlType::Ptr(1 | 2) = result_ty {
                         let addr = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
                         self.emit_raw_load(addr, &LlType::Int(64), &raw, load.align, instructions)?;
@@ -2717,15 +2742,19 @@ impl Emitter {
                                     byte_offset: raw.const_off as u64,
                                 },
                             );
-                            if crate::reflect::bindless_fixed_fields_on() {
+                            if nested_sampler || crate::reflect::bindless_fixed_fields_on() {
                                 if let Ok(low) = self.emit_raw_word_load_for_access(
                                     &raw,
                                     0,
                                     load.align,
                                     instructions,
                                 ) {
-                                    let mask =
-                                        self.const_uint(crate::reflect::BINDLESS_HEAP_SLOTS - 1)?;
+                                    let slots = if nested_sampler {
+                                        crate::reflect::BINDLESS_SAMPLER_SLOTS
+                                    } else {
+                                        crate::reflect::BINDLESS_HEAP_SLOTS
+                                    };
+                                    let mask = self.const_uint(slots - 1)?;
                                     let u32_ty = self.type_id(&LlType::Int(32))?;
                                     let slot = self.fresh();
                                     instructions.push(Self::inst(
@@ -2736,6 +2765,7 @@ impl Emitter {
                                     ));
                                     self.emit_sidecar.buffer_pointer_heap_loads.push(
                                         crate::emit_sidecar::BufferPointerHeapLoad {
+                                            nested: false,
                                             id: result,
                                             root,
                                             byte_offset: raw.const_off as u64,
@@ -2764,6 +2794,7 @@ impl Emitter {
                             ));
                             self.emit_sidecar.buffer_pointer_heap_loads.push(
                                 crate::emit_sidecar::BufferPointerHeapLoad {
+                                    nested: self.ir.has_embedded_arrays,
                                     id: result,
                                     root,
                                     byte_offset: raw.const_off as u64,
@@ -3196,7 +3227,7 @@ fn b78_air_access_hint(ptr: &LlType, align: Option<u64>, value: &LlType) -> Opti
     })
 }
 
-fn b78_store_bytes(ty: &LlType) -> Option<u32> {
+pub(in crate::native::emitter) fn b78_store_bytes(ty: &LlType) -> Option<u32> {
     match ty {
         LlType::Int(w) if *w >= 8 && w % 8 == 0 => Some(w / 8),
         LlType::Float => Some(4),

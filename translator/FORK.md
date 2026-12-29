@@ -28,6 +28,8 @@ The upstream commit this copy started from is not recorded here; add it when it 
 - Ray queries: directly bound acceleration structures, winding, untagged queries, intersection and visible function tables.
 - Mesh, tessellation and fragment stages: the remaining mesh outputs, narrow control point fields, `[[stencil]]`,
   `[[barycentric_coord]]` and `raster_order_group`. Compute functions take every `stage_in` attribute format.
+- Structs that hold textures or samplers, also in arrays inside an argument buffer; helper functions that get a pointer to
+  a record beginning with an array; `threadgroup` arguments that point to structs.
 - Translation of large modules does less repeated work: parsed modules are shared and no retry runs twice on the same text.
 
 The sample shaders under `tests/fixtures` that came with these changes were written for this project or made by its own
@@ -37,9 +39,9 @@ test generators.
 
 | Tests | Passed | Failed | Ignored |
 |---|---|---|---|
-| Unit tests in `translator` | 3,046 | 0 | 1 |
-| Tests of `wrapper` | 128 | 0 | 4 |
-| Integration tests in `translator/tests` | 210 | 17 | 0 |
+| Unit tests in `translator` | 3,119 | 0 | 1 |
+| Tests of `wrapper` | 134 | 0 | 4 |
+| Integration tests in `translator/tests` | 222 | 17 | 0 |
 
 The 17 failures are tests that go through sample shaders and need more than the 5 they find here. The other samples
 cannot be published. 19 more tests that expected older output are ported; three of them now run the module on the CPU

@@ -180,21 +180,25 @@ fn value_result_type(ctx: &Ctx, func: &Function, value: Word) -> Option<Word> {
 
 pub(in crate::passes) fn access_chain_matches_direct_struct_path(
     defs: &crate::idmap::Defs,
+    record_steps: &HashSet<Word>,
     struct_ty: Word,
-    indices: &[Operand],
-    result_ptr_ty: Option<Word>,
+    chain: &Instruction,
 ) -> bool {
-    let Some(result_ptr_ty) = result_ptr_ty else {
+    if chain.result_id.is_some_and(|id| record_steps.contains(&id)) {
+        return false;
+    }
+    let Some(result_ptr_ty) = chain.result_type else {
         return false;
     };
     let Some(result_pointee) = ptr_pointee(defs, result_ptr_ty) else {
         return false;
     };
-    type_after_access_indices(defs, struct_ty, indices) == Some(result_pointee)
+    type_after_access_indices(defs, struct_ty, &chain.operands[1..]) == Some(result_pointee)
 }
 
 pub(in crate::passes) fn struct_buffer_needs_record_array(
     defs: &crate::idmap::Defs,
+    record_steps: &HashSet<Word>,
     func: &Function,
     pid: Word,
     struct_ty: Word,
@@ -209,9 +213,9 @@ pub(in crate::passes) fn struct_buffer_needs_record_array(
                 |operand| matches!(operand, Operand::IdRef(id) if aliases.contains(id)),
             ) && !access_chain_matches_direct_struct_path(
                 defs,
+                record_steps,
                 struct_ty,
-                &inst.operands[1..],
-                inst.result_type,
+                inst,
             ) {
                 return true;
             }
@@ -250,6 +254,7 @@ pub(in crate::passes) fn buffer_has_multi_index_access_chains(func: &Function, p
 
 pub(in crate::passes) fn buffer_access_chains_match_struct_path(
     defs: &crate::idmap::Defs,
+    record_steps: &HashSet<Word>,
     func: &Function,
     pid: Word,
     struct_ty: Word,
@@ -264,9 +269,9 @@ pub(in crate::passes) fn buffer_access_chains_match_struct_path(
                 |operand| matches!(operand, Operand::IdRef(id) if aliases.contains(id)),
             ) && !access_chain_matches_direct_struct_path(
                 defs,
+                record_steps,
                 struct_ty,
-                &inst.operands[1..],
-                inst.result_type,
+                inst,
             ) {
                 return false;
             }
@@ -277,6 +282,7 @@ pub(in crate::passes) fn buffer_access_chains_match_struct_path(
 
 pub(in crate::passes) fn buffer_has_struct_path_access_chain(
     defs: &crate::idmap::Defs,
+    record_steps: &HashSet<Word>,
     func: &Function,
     pid: Word,
     struct_ty: Word,
@@ -291,9 +297,9 @@ pub(in crate::passes) fn buffer_has_struct_path_access_chain(
                 |operand| matches!(operand, Operand::IdRef(id) if aliases.contains(id)),
             ) && access_chain_matches_direct_struct_path(
                 defs,
+                record_steps,
                 struct_ty,
-                &inst.operands[1..],
-                inst.result_type,
+                inst,
             )
         })
     })

@@ -187,7 +187,6 @@ pub(in crate::passes) fn build_fetch_coord(
 
 pub(in crate::passes) struct PixelFetchCoord {
     pub(in crate::passes) coord: Word,
-    pub(in crate::passes) in_bounds_zero: Option<Word>,
     pub(in crate::passes) in_bounds_border: Option<(Word, crate::reflect::SamplerBorderColor)>,
 }
 
@@ -278,21 +277,6 @@ pub(in crate::passes) fn apply_pixel_fetch_border_v4(
         ));
         value = guarded;
     }
-    if let Some(in_bounds) = fetch.in_bounds_zero {
-        let zero = const_null_of(ctx, vec4_ty);
-        let guarded = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::Select,
-            Some(vec4_ty),
-            Some(guarded),
-            vec![
-                Operand::IdRef(in_bounds),
-                Operand::IdRef(value),
-                Operand::IdRef(zero),
-            ],
-        ));
-        value = guarded;
-    }
     Ok(value)
 }
 
@@ -316,21 +300,6 @@ pub(in crate::passes) fn apply_pixel_fetch_border_component(
                 Operand::IdRef(in_bounds),
                 Operand::IdRef(value),
                 Operand::IdRef(border),
-            ],
-        ));
-        value = guarded;
-    }
-    if let Some(in_bounds) = fetch.in_bounds_zero {
-        let zero = const_null_of(ctx, scalar_ty);
-        let guarded = ctx.module.fresh_id();
-        out.push(Instruction::new(
-            Op::Select,
-            Some(scalar_ty),
-            Some(guarded),
-            vec![
-                Operand::IdRef(in_bounds),
-                Operand::IdRef(value),
-                Operand::IdRef(zero),
             ],
         ));
         value = guarded;
@@ -663,7 +632,6 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
     let sint = ctx.ty_sint();
     let bool_ty = ctx.ty_bool();
     let mut comps = Vec::new();
-    let mut in_bounds_zero = None;
     let mut in_bounds_border = None;
     for (idx, converted) in signed_components.iter().copied().enumerate() {
         let zero = ctx.const_int_of(sint, 0);
@@ -719,10 +687,15 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
                 Operand::IdRef(nonnegative),
             ],
         ));
+        let border = sampler_state.spatial_clamps_to_border(idx);
+        let zero_outside = border == Some(crate::reflect::SamplerBorderColor::TransparentBlack);
         let addressed = match sampler_state
             .spatial_address_mode(idx)
             .ok_or("pixel sampler address dimension is missing")?
         {
+            // Outside, Metal reads (0,0,0,0), or (0,0,0,1) when the format has no alpha. The shader does not know the
+            // format; a fetch outside the image gives just that, so the texel address stays as it is.
+            _ if zero_outside => converted,
             crate::reflect::SamplerAddressMode::ClampToZero
             | crate::reflect::SamplerAddressMode::ClampToEdge
             | crate::reflect::SamplerAddressMode::ClampToBorder => clamped,
@@ -810,24 +783,17 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
             vec![Operand::IdRef(addressed)],
         ));
         comps.push(Operand::IdRef(fetch_comp));
-        if let Some(border_color) = sampler_state.spatial_clamps_to_border(idx) {
+        if let Some(border_color) = border.filter(|_| !zero_outside) {
             let not_below_zero = logical_not(ctx, below_zero, out);
             let not_above_max = logical_not(ctx, above_max, out);
             let component_in_bounds = logical_and(ctx, not_below_zero, not_above_max, out);
-            if border_color == crate::reflect::SamplerBorderColor::TransparentBlack {
-                in_bounds_zero = Some(match in_bounds_zero {
-                    Some(existing) => logical_and(ctx, existing, component_in_bounds, out),
-                    None => component_in_bounds,
-                });
-            } else {
-                in_bounds_border = Some(match in_bounds_border {
-                    Some((existing, existing_color)) => (
-                        logical_and(ctx, existing, component_in_bounds, out),
-                        existing_color,
-                    ),
-                    None => (component_in_bounds, border_color),
-                });
-            }
+            in_bounds_border = Some(match in_bounds_border {
+                Some((existing, existing_color)) => (
+                    logical_and(ctx, existing, component_in_bounds, out),
+                    existing_color,
+                ),
+                None => (component_in_bounds, border_color),
+            });
         }
     }
     if arrayed {
@@ -868,7 +834,6 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
         };
         return Ok(PixelFetchCoord {
             coord,
-            in_bounds_zero,
             in_bounds_border,
         });
     }
@@ -881,7 +846,6 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
     ));
     Ok(PixelFetchCoord {
         coord: combined,
-        in_bounds_zero,
         in_bounds_border,
     })
 }

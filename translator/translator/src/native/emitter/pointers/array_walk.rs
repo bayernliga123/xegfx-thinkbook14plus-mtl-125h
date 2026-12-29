@@ -175,6 +175,36 @@ impl Emitter {
         }))
     }
 
+    /// What `root` was declared to point at; `source_ty` itself if any name of it says so.
+    pub(in crate::native::emitter) fn declared_pointee(&self, root: Word, source_ty: &LlType) -> Option<LlType> {
+        let mut declared = None;
+        let mut look = |name: &str| {
+            let Some(Ok(pointee)) = self.pointer_pointees.get(name).map(|ty| self.resolve_type(ty)) else {
+                return false;
+            };
+            let agrees = types_compatible(&pointee, source_ty);
+            if agrees || declared.is_none() {
+                declared = Some(pointee);
+            }
+            agrees
+        };
+        if !self.global_values.iter().any(|(name, (id, _))| *id == root && look(name)) {
+            self.values.any_named(root, |name, _| look(name));
+        }
+        declared
+    }
+
+    /// Whether `root` is declared as an array of `source_ty`: the first index of a walk over that type is then an element
+    /// number and part of the path, no step over the whole of what `root` names.
+    pub(in crate::native::emitter) fn starts_at_array_element(&self, root: Word, source_ty: &LlType) -> bool {
+        match self.declared_pointee(root, source_ty) {
+            Some(LlType::Array(element, _)) => {
+                self.resolve_type(&element).is_ok_and(|element| types_compatible(&element, source_ty))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the one index of `provenance` is an element number of an array variable.
     pub(in crate::native::emitter) fn indexes_array_elements(&self, provenance: &GepProvenance) -> bool {
         provenance.indices.len() == 1

@@ -852,9 +852,7 @@ attributes #1 = { convergent nounwind memory(argmem: write) }
     let _ = std::fs::remove_dir_all(tmp);
 }
 
-#[test]
-fn native_embedded_argument_buffer_field_survives_nested_helper_inlining() {
-    let ll = r#"
+const NESTED_WRITE_HELPER: &str = r#"
 %Args = type <{ %"struct.metal::texture2d", %"struct.metal::texture2d" }>
 %"struct.metal::texture2d" = type { ptr addrspace(1) }
 
@@ -895,6 +893,10 @@ attributes #3 = { convergent nounwind memory(argmem: write) }
 !6 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"other"}
 !7 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"coord"}
 "#;
+
+#[test]
+fn native_embedded_argument_buffer_field_survives_nested_helper_inlining() {
+    let ll = NESTED_WRITE_HELPER;
     let tmp = std::env::temp_dir().join(format!(
         "metal2vulkan_native_embedded_nested_write_texture_{}",
         std::process::id()
@@ -1479,7 +1481,8 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     let pixel_asm = disassemble(&pixel_spv).expect("disassemble pixel");
     assert!(pixel_asm.contains("OpImageFetch"), "{pixel_asm}");
     assert!(pixel_asm.contains("OpIAdd"), "{pixel_asm}");
-    assert!(pixel_asm.contains("OpLogicalAnd"), "{pixel_asm}");
+    // Outside, the fetch itself must give the zero of the format: a constant would lose the alpha of R8.
+    assert!(!pixel_asm.contains("OpLogicalAnd"), "{pixel_asm}");
     assert!(!pixel_asm.contains("OpSampledImage"), "{pixel_asm}");
     assert!(!pixel_asm.contains("OpImageSample"), "{pixel_asm}");
     assert_eq!(
@@ -1547,7 +1550,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     )
     .expect("transparent border specialization");
     let border_asm = disassemble(&border_spv).expect("disassemble border mode");
-    assert!(border_asm.contains("OpLogicalAnd"), "{border_asm}");
+    assert!(!border_asm.contains("OpLogicalAnd"), "{border_asm}");
     assert!(!border_asm.contains("OpSampledImage"), "{border_asm}");
     tools::spirv_val_bytes(&border_spv, &tmp).expect("border-mode spirv-val");
 
@@ -1611,7 +1614,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     .expect("mixed clamp_to_zero + clamp_to_border opaque_white");
     let mixed_asm = disassemble(&mixed_spv).expect("disassemble mixed border mode");
     assert!(mixed_asm.contains("OpConstantComposite"), "{mixed_asm}");
-    assert!(mixed_asm.contains("OpConstantNull"), "{mixed_asm}");
+    assert!(mixed_asm.contains("OpLogicalAnd"), "{mixed_asm}");
     tools::spirv_val_bytes(&mixed_spv, &tmp).expect("mixed border-mode spirv-val");
 }
 
@@ -8293,7 +8296,7 @@ declare void @air.write_texture_2d_array.i16.v4f16(ptr addrspace(1), <2 x i16>, 
     assert!(asm.contains("OpVectorTimesScalar"), "{asm}");
     assert_eq!(asm.matches("OpFOrdEqual").count(), 4, "{asm}");
     assert!(asm.contains("OpFAdd"), "{asm}");
-    assert!(asm.contains("OpLogicalAnd"), "{asm}");
+    assert!(!asm.contains("OpLogicalAnd"), "{asm}");
     assert!(!asm.contains("OpSampledImage"), "{asm}");
     assert!(!asm.contains("OpImageSample"), "{asm}");
     if std::process::Command::new("spirv-val")
@@ -8358,7 +8361,7 @@ declare void @air.write_texture_2d.i16.u.v4i16(ptr addrspace(1), <2 x i16>, <4 x
 }
 
 #[test]
-fn native_kernel_pixel_sampler_zero_address_guards_fetch_result() {
+fn native_kernel_pixel_sampler_zero_address_fetches_outside_the_image() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
 
@@ -8398,8 +8401,7 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
     let asm = disassemble(&spv).expect("disassemble");
     assert!(asm.contains("OpImageFetch"), "{asm}");
     assert!(asm.contains("OpImageQuerySizeLod"), "{asm}");
-    assert!(asm.contains("OpLogicalAnd"), "{asm}");
-    assert!(asm.contains("OpConstantNull"), "{asm}");
+    assert!(!asm.contains("OpLogicalAnd"), "{asm}");
     assert_eq!(asm.matches("OpTypeInt 32 1").count(), 1, "{asm}");
     assert!(!asm.contains("OpSampledImage"), "{asm}");
     assert!(!asm.contains("OpImageSample"), "{asm}");
@@ -9599,7 +9601,9 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
     // the store goes through the bindless storage heap: binding 2 of the heap set, indexed by the masked handle
     assert!(plain_asm.contains("Binding 2\n") || plain_asm.contains("Binding 2 "), "{plain_asm}");
     assert!(plain_asm.contains("OpImageWrite"), "{plain_asm}");
-    assert!(!plain_asm.contains("OpSelect"), "no redirect without the plugin's reservation:\n{plain_asm}");
+    assert!(plain_asm.contains("OpUGreaterThanEqual"), "{plain_asm}");
+    // (An OpIEqual may stand there: the null test of the buffer address.)
+    assert!(!plain_asm.contains("OpLogicalOr"), "slot zero already is the dummy:\n{plain_asm}");
     let typed = crate::translate_sanitized_native_with_options(
         ll,
         Stage::Kernel,
@@ -9608,7 +9612,8 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
     )
     .expect("translate with typed dummies");
     let typed_asm = disassemble(&typed).expect("disassemble");
-    // slot == 0 -> the 2D-array dummy's slot (reflect::BINDLESS_DUMMY_SLOT_2D_ARRAY = 2), else the handle's slot
+    // Both null and out-of-range handles use the reserved 2D-array dummy.
+    assert!(typed_asm.contains("OpLogicalOr"), "{typed_asm}");
     assert!(typed_asm.contains("OpIEqual"), "{typed_asm}");
     assert_eq!(typed_asm.matches("OpSelect").count(), 1, "{typed_asm}");
     let select_line = typed_asm.lines().find(|l| l.contains("OpSelect")).unwrap();
@@ -9658,9 +9663,13 @@ fn texture_module(ll: &str) -> crate::spirv_module::Module {
 }
 
 fn translate_checked(ll: &str) -> Vec<u8> {
+    translate_stage_checked(ll, Stage::Kernel)
+}
+
+fn translate_stage_checked(ll: &str, stage: Stage) -> Vec<u8> {
     let tmp = std::env::temp_dir().join(format!("metal2vulkan_texture_kernel_{}_{}", std::process::id(), ll.len()));
     let _ = std::fs::create_dir_all(&tmp);
-    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
+    let spv = crate::translate_sanitized_native(ll, stage, &tmp).expect("translate");
     if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
@@ -10101,4 +10110,414 @@ fn a_written_texture_answers_for_its_levels() {
     // one query for the width, four in the search for the number of levels, all through one run of views
     assert_eq!(asm.matches("OpImageQuerySize ").count(), 5, "{asm}");
     assert_eq!(asm.matches("nvmtl.levels").count(), 1, "{asm}");
+}
+
+const MIXED_MEMBER: &str = r#"  %masked = and i32 %x, 3
+  %member_index = zext i32 %masked to i64
+  %field = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i64 %member_index
+  %raw = bitcast ptr addrspace(2) %field to ptr addrspace(2)
+  %member = load i64, ptr addrspace(2) %raw, align 8
+"#;
+
+const MIXED_ARRAY: &str = r#"  %wide = zext i32 %x to i64
+  %base = bitcast ptr %table to ptr
+  %slot = getelementptr inbounds [8 x %"struct.metal::texture2d"], ptr %base, i64 0, i64 %wide
+  %slotbits = bitcast ptr %slot to ptr
+  %element = load i64, ptr %slotbits, align 8
+"#;
+
+const MIXED_READ: &str = r#"  %r = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) nocapture readonly %chosen, <2 x i32> zeroinitializer, i32 0)
+  %v = extractvalue { <4 x float>, i8 } %r, 0
+  store <4 x float> %v, ptr addrspace(1) %out, align 16"#;
+
+fn mixed_kernel(choice: &str, op: &str, declaration: &str) -> String {
+    format!(
+        r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Args = type {{ [4 x %"struct.metal::texture2d"] }}
+%"struct.metal::texture2d" = type {{ ptr addrspace(1) }}
+
+define void @k(ptr addrspace(2) %a, ptr readonly byval([8 x ptr addrspace(1)]) %table, ptr addrspace(1) %single, ptr addrspace(1) %out, i32 %x) {{
+entry:
+  %cond = icmp ult i32 %x, 8
+{choice}
+{op}
+  ret void
+}}
+
+{declaration}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !6, !7}}
+!3 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !8, !"air.arg_type_name", !"Args", !"air.arg_name", !"a"}}
+!4 = !{{i32 1, !"air.texture", !"air.location_index", i32 0, i32 8, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 8>", !"air.arg_name", !"table"}}
+!5 = !{{i32 2, !"air.texture", !"air.location_index", i32 8, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"single"}}
+!6 = !{{i32 3, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!7 = !{{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}}
+!8 = !{{i32 0, i32 8, i32 4, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !9}}
+!9 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+"#
+    )
+}
+
+fn check_mixed_reads(choice: &str, count: usize) -> String {
+    let ll = mixed_kernel(
+        choice,
+        MIXED_READ,
+        "declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32)",
+    );
+    let asm = disassemble(&translate_checked(&ll)).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageFetch ").count(), count, "{asm}");
+    let text = crate::native::chosen_texture::choose_texture_pointers(&ll);
+    if count == 1 {
+        assert!(matches!(text, std::borrow::Cow::Borrowed(_)), "{text}");
+    }
+    text.into_owned()
+}
+
+#[test]
+fn argument_buffer_texture_choices_keep_one_fetch() {
+    check_mixed_reads(
+        r#"  %idx = and i32 %x, 3
+  %p = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i32 %idx, i32 0
+  %q = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i32 1, i32 0
+  %rptr = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i32 2, i32 0
+  %h0 = load ptr addrspace(1), ptr addrspace(2) %p, align 8
+  %h1 = load ptr addrspace(1), ptr addrspace(2) %q, align 8
+  %h2 = load ptr addrspace(1), ptr addrspace(2) %rptr, align 8
+  %pair = select i1 %cond, ptr addrspace(1) %h0, ptr addrspace(1) %h1
+  %take_pair = icmp ne i32 %x, 9
+  %chosen = select i1 %take_pair, ptr addrspace(1) %pair, ptr addrspace(1) %h2"#,
+        1,
+    );
+}
+
+#[test]
+fn bound_texture_array_choices_keep_one_fetch() {
+    check_mixed_reads(
+        r#"  %idx = and i32 %x, 7
+  %base = bitcast ptr %table to ptr
+  %p = getelementptr inbounds [8 x ptr addrspace(1)], ptr %base, i64 0, i32 %idx
+  %q = getelementptr inbounds [8 x ptr addrspace(1)], ptr %table, i64 0, i32 1
+  %h0 = load ptr addrspace(1), ptr %p, align 8
+  %h1 = load ptr addrspace(1), ptr %q, align 8
+  %chosen = select i1 %cond, ptr addrspace(1) %h0, ptr addrspace(1) %h1"#,
+        1,
+    );
+}
+
+#[test]
+fn mixed_texture_phi_avoids_indexing_an_image() {
+    let text = check_mixed_reads(
+        &format!(
+            r#"  br i1 %cond, label %bound, label %embedded
+bound:
+{MIXED_ARRAY}  br label %join
+embedded:
+{MIXED_MEMBER}  br label %join
+join:
+  %handle = phi i64 [ %element, %bound ], [ %member, %embedded ]
+  %chosen = inttoptr i64 %handle to ptr addrspace(1)"#
+        ),
+        2,
+    );
+    assert!(text.contains("phi i64 [ %wide, %bound ], [ 0, %embedded ]"), "{text}");
+    assert!(text.contains("phi i64 [ 0, %bound ], [ %member_index, %embedded ]"), "{text}");
+    assert!(!text.contains("inttoptr"), "{text}");
+}
+
+#[test]
+fn mixed_texture_phi_avoids_storage_mismatch() {
+    let text = check_mixed_reads(
+        &format!(
+            r#"  br i1 %cond, label %embedded, label %join
+embedded:
+{MIXED_MEMBER}  %from_args = inttoptr i64 %member to ptr addrspace(1)
+  br label %join
+join:
+  %chosen = phi ptr addrspace(1) [ %from_args, %embedded ], [ %single, %entry ]"#
+        ),
+        2,
+    );
+    assert!(!text.contains("phi ptr"), "{text}");
+    assert!(text.contains("phi i32 [ 0, %embedded ], [ 1, %entry ]"), "{text}");
+}
+
+#[test]
+fn mixed_texture_select_queries_both_bindings() {
+    let ll = mixed_kernel(
+        &format!(
+            r#"{MIXED_MEMBER}  %bits = ptrtoint ptr addrspace(1) %single to i64
+  %handle = select i1 %cond, i64 %bits, i64 %member
+  %chosen = inttoptr i64 %handle to ptr addrspace(1)"#
+        ),
+        "  %levels = call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) %chosen)\n  store i32 %levels, ptr addrspace(1) %out, align 4",
+        "declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))",
+    );
+    let asm = disassemble(&translate_checked(&ll)).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageQueryLevels ").count(), 2, "{asm}");
+    let text = crate::native::chosen_texture::choose_texture_pointers(&ll);
+    assert!(text.contains("%levels = select i1 "), "{text}");
+    assert!(!text.contains("ptrtoint"), "{text}");
+}
+
+#[test]
+fn mixed_texture_folds_argument_buffers_into_one_fetch() {
+    let text = check_mixed_reads(
+        &format!(
+            r#"{MIXED_MEMBER}  %other = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i64 2
+  %second = load i64, ptr addrspace(2) %other, align 8
+  %bits = ptrtoint ptr addrspace(1) %single to i64
+  %pair = select i1 %cond, i64 %bits, i64 %member
+  %take_pair = icmp ne i32 %x, 9
+  %handle = select i1 %take_pair, i64 %pair, i64 %second
+  %chosen = inttoptr i64 %handle to ptr addrspace(1)"#
+        ),
+        2,
+    );
+    // The bound texture was leaf zero and must still win on tag zero.
+    assert!(text.lines().any(|l| l.contains("icmp eq i32 %xtex.op.") && l.ends_with(", 0")), "{text}");
+}
+
+#[test]
+fn mixed_texture_switch_keeps_three_candidates() {
+    let text = check_mixed_reads(
+        &format!(
+            r#"{MIXED_MEMBER}  %bits = ptrtoint ptr addrspace(1) %single to i64
+  %pair = select i1 %cond, i64 %member, i64 %bits
+  switch i32 %x, label %join [ i32 1, label %array
+                               i32 2, label %one ]
+array:
+{MIXED_ARRAY}  br label %join
+one:
+  br label %join
+join:
+  %handle = phi i64 [ %pair, %entry ], [ %element, %array ], [ %bits, %one ]
+  %chosen = inttoptr i64 %handle to ptr addrspace(1)"#
+        ),
+        3,
+    );
+    assert!(text.contains("select i1 %cond, i64 %member_index, i64 0"), "{text}");
+    assert!(!text.contains("phi i64 [ %pair,"), "{text}");
+}
+
+#[test]
+fn mixed_texture_masks_unselected_index() {
+    // For x >= 8 the unchosen bound-array index is out of range.
+    let text = check_mixed_reads(
+        &format!(
+            r#"{MIXED_ARRAY}{MIXED_MEMBER}  %handle = select i1 %cond, i64 %element, i64 %member
+  %chosen = inttoptr i64 %handle to ptr addrspace(1)"#
+        ),
+        2,
+    );
+    let safe = text.lines().find_map(|line| {
+        line.trim().strip_suffix(" = select i1 %cond, i64 %wide, i64 0")
+    }).expect("mask out-of-range index");
+    let accesses: Vec<_> = text.lines().filter(|l| l.contains("getelementptr") && l.contains("[8 x")).collect();
+    assert_eq!(accesses.len(), 1, "{text}");
+    assert!(accesses[0].contains(&format!("i64 {safe},")), "{text}");
+}
+
+#[test]
+fn mixed_texture_sample_keeps_implicit_lod_outside_branches() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Args = type { %"struct.metal::texture2d" }
+%"struct.metal::texture2d" = type { ptr addrspace(1) }
+
+define <4 x float> @frag(<2 x float> %coord, ptr addrspace(2) %a, ptr addrspace(1) %single, ptr addrspace(2) %s) {
+entry:
+  %x = extractelement <2 x float> %coord, i32 0
+  %cond = fcmp ogt float %x, 0.000000e+00
+  %field = getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i32 0
+  %member = load ptr addrspace(1), ptr addrspace(2) %field, align 8
+  %chosen = select i1 %cond, ptr addrspace(1) %member, ptr addrspace(1) %single
+  %r = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %chosen, ptr addrspace(2) %s, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %color = extractvalue { <4 x float>, i8 } %r, 0
+  ret <4 x float> %color
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6, !7}
+!4 = !{i32 0, !"air.fragment_input", !"generated(coord)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"coord"}
+!5 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !8, !"air.arg_type_name", !"Args", !"air.arg_name", !"a"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"single"}
+!7 = !{i32 3, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!8 = !{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !9}
+!9 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+"#;
+    let asm = disassemble(&translate_stage_checked(ll, Stage::Fragment)).expect("disassemble");
+    assert_eq!(asm.matches("= OpImageSampleImplicitLod ").count(), 2, "{asm}");
+    assert!(!asm.contains("OpBranchConditional"), "{asm}");
+}
+
+#[test]
+fn mixed_texture_write_only_hits_chosen_binding() {
+    let ll = mixed_kernel(
+        &format!(
+            r#"{MIXED_MEMBER}  %from_args = inttoptr i64 %member to ptr addrspace(1)
+  %chosen = select i1 %cond, ptr addrspace(1) %from_args, ptr addrspace(1) %single"#
+        ),
+        r#"  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %chosen, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 0, i32 2)
+  br label %exit
+exit:
+  %after = phi i32 [ %x, %entry ]
+  store i32 %after, ptr addrspace(1) %out, align 4"#,
+        "declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)",
+    )
+    .replace("air.sample", "air.write")
+    .replace("float, sample", "float, write");
+    let text = crate::native::chosen_texture::choose_texture_pointers(&ll);
+    assert!(!text.contains("[ %x, %entry ]"), "{text}");
+    let asm = disassemble(&translate_checked(&ll)).expect("disassemble");
+    assert!(asm.contains("OpBranchConditional"), "{asm}");
+    assert_eq!(asm.matches("OpImageWrite").count(), 2, "{asm}");
+    assert_eq!(asm.split("OpLabel").filter(|b| b.contains("OpImageWrite")).count(), 2, "{asm}");
+}
+
+#[test]
+fn mixed_texture_atomic_joins_only_the_chosen_result() {
+    let ll = UNSIGNED_TEXTURE_ATOMIC_LL
+        .replace("%image) {", "%image, ptr addrspace(1) %other) {")
+        .replace("!2 = !{!3, !4}", "!2 = !{!3, !4, !5}")
+        .replace(
+            "  %old = call",
+            "  %x = extractelement <2 x i16> %coord, i32 0\n  %b = icmp eq i16 %x, 0\n  %chosen = select i1 %b, ptr addrspace(1) %image, ptr addrspace(1) %other\n  %old = call",
+        )
+        .replace("%image, <2 x i16> %coord", "%chosen, <2 x i16> %coord")
+        + r#"!5 = !{i32 2, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<uint, read_write>", !"air.arg_name", !"other"}
+"#;
+    let text = crate::native::chosen_texture::choose_texture_pointers(&ll);
+    assert!(text.contains("%old = phi <4 x i32>"), "{text}");
+    let asm = disassemble(&translate_checked(&ll)).expect("disassemble");
+    assert!(asm.contains("OpBranchConditional"), "{asm}");
+    assert_eq!(asm.matches("OpAtomicUMax").count(), 2, "{asm}");
+    assert_eq!(asm.split("OpLabel").filter(|b| b.contains("OpAtomicUMax")).count(), 2, "{asm}");
+}
+
+#[test]
+fn texture_records_mixed_effects() {
+    use super::texture_arguments::record_translation;
+    for (call, declaration, opcode) in [
+        (
+            "  call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %chosen, <2 x i32> zeroinitializer, <4 x i32> zeroinitializer, i32 0, i32 3)",
+            "declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)",
+            Op::ImageWrite,
+        ),
+        (
+            "  %old = call <4 x i32> @air.atomic_fetch_add_explicit_texture_2d.u.v4i32(ptr addrspace(1) %chosen, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, <4 x i32> <i32 1, i32 1, i32 1, i32 1>, i32 0, i32 3)\n  store <4 x i32> %old, ptr addrspace(1) %out, align 16",
+            "declare <4 x i32> @air.atomic_fetch_add_explicit_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <2 x i32>, <4 x i32>, i32, i32)",
+            Op::AtomicIAdd,
+        ),
+    ] {
+        let choice = format!("{MIXED_ARRAY}{MIXED_MEMBER}  %bits = select i1 %cond, i64 %element, i64 %member\n  %chosen = inttoptr i64 %bits to ptr addrspace(1)");
+        let ll = mixed_kernel(&choice, call, declaration)
+            .replace("air.sample", "air.read_write")
+            .replace("float, sample", "uint, read_write");
+        // A computed member of one record and a computed record of the same buffer.
+        for case in [&ll, &ll.replace("i64 0, i32 0, i64 %member_index", "i64 %member_index, i32 0, i64 0")] {
+            assert_eq!(record_translation(case, true).unwrap_err(), crate::missing_heap_binding(2));
+            let (m, r) = record_translation(case, false).unwrap();
+            assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == opcode).count(), 2);
+            let bound = r.binding_at(crate::reflect::ResourceKind::TextureArray, 0).unwrap();
+            assert_eq!(bound.descriptor.unwrap().binding, 480);
+            assert!(crate::spirv_module::descriptor_bindings_in_set(&m, 0).contains(&480));
+            if case != &ll {
+                assert!(crate::spirv_module::descriptor_bindings_in_set(&m, 2).contains(&2));
+            }
+        }
+    }
+}
+
+fn check_bound_record_choice(body: &str, projection: &str) {
+    let ll = mixed_kernel(body, MIXED_READ,
+        "declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32)");
+    let lowered = crate::native::chosen_texture::choose_texture_pointers(&ll);
+    assert!(lowered.contains(projection), "{lowered}");
+    assert_eq!(lowered.matches(" = getelementptr ").count(), 1, "{lowered}");
+    assert_eq!(lowered.matches(" = load ptr addrspace(1), ptr ").count(), 1, "{lowered}");
+    for off in [false, true] {
+        let (m, r) = super::texture_arguments::record_translation(&ll, off).unwrap();
+        let array = r.binding_at(crate::reflect::ResourceKind::TextureArray, 0).unwrap();
+        assert_eq!(array.descriptor, Some(crate::reflect::DescriptorLocation { set: 0, binding: 32, count: 8 }));
+        assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageFetch).count(), 1);
+        let heap = crate::spirv_module::descriptor_bindings_in_set(&m, 2);
+        assert!(heap.contains(&0) && !heap.contains(&2));
+    }
+}
+
+#[test]
+fn texture_records_bound_pair() {
+    check_bound_record_choice(r#"  %aidx = and i32 %x, 7
+  %a64 = zext i32 %aidx to i64
+  %pa = getelementptr inbounds [8 x %"struct.metal::texture2d"], ptr %table, i64 0, i64 %a64
+  %va = load i64, ptr %pa, align 8
+  br i1 %cond, label %other, label %join
+other:
+  %bidx = xor i32 %aidx, 1
+  %b64 = zext i32 %bidx to i64
+  %pb = getelementptr inbounds [8 x %"struct.metal::texture2d"], ptr %table, i64 0, i64 %b64
+  %vb = load i64, ptr %pb, align 8
+  br label %join
+join:
+  %bits = phi i64 [ %va, %entry ], [ %vb, %other ]
+  %chosen = inttoptr i64 %bits to ptr addrspace(1)"#, "phi i64 [ %a64, %entry ], [ %b64, %other ]");
+}
+
+#[test]
+fn texture_records_bound_three() {
+    check_bound_record_choice(r#"  %i = and i32 %x, 7
+  %odd = icmp eq i32 %i, 1
+  %pa = getelementptr inbounds [8 x ptr addrspace(1)], ptr %table, i64 0, i32 %i
+  %pb = getelementptr inbounds [8 x ptr addrspace(1)], ptr %table, i64 0, i64 5
+  %pc = getelementptr inbounds [8 x ptr addrspace(1)], ptr %table, i64 0, i64 7
+  %pair = select i1 %cond, ptr %pa, ptr %pb
+  %addr = select i1 %odd, ptr %pc, ptr %pair
+  %chosen = load ptr addrspace(1), ptr %addr, align 8"#, "select i1 %odd, i64 7, i64 %");
+}
+
+#[test]
+fn texture_records_bound_loop() {
+    check_bound_record_choice(r#"  %pa = getelementptr inbounds [8 x ptr addrspace(1)], ptr %table, i64 0, i64 2
+  %va = load ptr addrspace(1), ptr %pa, align 8
+  br label %loop
+loop:
+  %n = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %prior = phi ptr addrspace(1) [ %va, %entry ], [ %picked, %loop ]
+  %sum = add i32 %n, %x
+  %idx = and i32 %sum, 7
+  %pb = getelementptr inbounds [8 x ptr addrspace(1)], ptr %table, i64 0, i32 %idx
+  %vb = load ptr addrspace(1), ptr %pb, align 8
+  %take = icmp ult i32 %idx, 4
+  %picked = select i1 %take, ptr addrspace(1) %vb, ptr addrspace(1) %prior
+  %next = add i32 %n, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %loop, label %exit
+exit:
+  %chosen = bitcast ptr addrspace(1) %picked to ptr addrspace(1)"#, "phi i64 [ 2, %entry ], [ %");
+}
+
+#[test]
+fn texture_records_helpers() {
+    let ll = NESTED_WRITE_HELPER.replace("%buffer, i64 0, i32 0", "%buffer, i64 3, i32 1");
+    let device = ll.replace("addrspace(2)", "addrspace(1)")
+        .replace(r#"!"air.address_space", i32 2"#, r#"!"air.address_space", i32 1"#);
+    for source in [&ll, &device] {
+        for off in [false, true] {
+            let (m, r) = super::texture_arguments::record_translation(source, off).unwrap();
+            let field = r.binding_at(crate::reflect::ResourceKind::EmbeddedArgBufferTexture, 2).unwrap();
+            let src = field.embedded_source.unwrap();
+            assert_eq!((src.field_offset, src.field_ordinal, src.argument_index), (56, 1, 1));
+            assert_eq!(field.descriptor.unwrap().binding, 482);
+            assert!(crate::spirv_module::descriptor_bindings_in_set(&m, 0).contains(&482));
+            assert!(!crate::spirv_module::descriptor_bindings_in_set(&m, 2).contains(&2));
+        }
+    }
 }

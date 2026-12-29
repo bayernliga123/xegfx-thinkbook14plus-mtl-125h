@@ -58,6 +58,26 @@ impl LlModule {
         kern: Option<&meta::KernMeta>,
         entry_name: Option<&str>,
     ) -> Result<Self, String> {
+        let arrays = if let Some(m) = kern {
+            m.embedded_arrays.clone()
+        } else if !ll.contains("air.indirect_buffer") {
+            Default::default()
+        } else if ll.contains("!air.fragment") {
+            crate::parse_stage_meta(ll, crate::passes::Stage::Fragment)
+                .frag.map(|m| m.embedded_arrays).unwrap_or_default()
+        } else {
+            crate::parse_stage_meta(ll, crate::passes::Stage::Vertex)
+                .vert.map(|m| m.embedded_arrays).unwrap_or_default()
+        };
+        // Fold a helper's GEP together with its caller's element address and constant arguments.
+        let inlined = if !arrays.is_empty()
+            && ll.lines().filter(|l| l.starts_with("define ")).nth(1).is_some()
+        {
+            crate::native::inline_all_internal_calls_ungated(ll)
+        } else {
+            None
+        };
+        let ll = inlined.as_deref().unwrap_or(ll);
         let mut types = HashMap::default();
         let mut loop_metadata = HashMap::default();
         let mut compile_option_ids: HashSet<&str> = HashSet::default();
@@ -299,6 +319,14 @@ impl LlModule {
                 }
             }
         }
+        let mut nested_sampler_roots = HashSet::default();
+        if let Some(entry) = functions.iter().find(|f| Some(f.name.as_str()) == entry_name) {
+            for (_, sampler) in &arrays.samplers {
+                if let Some((name, _)) = entry.params.get(sampler.buffer_param_index as usize) {
+                    nested_sampler_roots.insert(name.clone());
+                }
+            }
+        }
         let mut module = Self {
             air_data_layout: crate::layout::AirDataLayout::from_ir(layout_line.unwrap_or(""))?,
             types,
@@ -325,6 +353,8 @@ impl LlModule {
             metadata_byte_buffer_params,
             metadata_data_buffer_params,
             has_kernel_metadata: kern.is_some(),
+            has_embedded_arrays: !arrays.is_empty(),
+            nested_sampler_roots,
             fragment: kern.is_none() && ll.contains("!air.fragment = "),
             metadata_primitive_buffer_pointees,
             metadata_fc_buffer_locations,
@@ -348,6 +378,12 @@ impl LlModule {
         module.infer_local_alloca_pointees();
         module.infer_byte_storage_roots(kern, entry_name);
         module.infer_raw_buffer_params();
+        // A directly passed sampler address need not have a pointer-typed load to trigger raw inference.
+        if let Some(entry) = entry_name {
+            for root in &module.nested_sampler_roots {
+                module.raw_buffer_params.insert((entry.to_owned(), root.clone()));
+            }
+        }
         module.infer_call_connected_raw_buffer_params();
         module.propagate_raw_buffer_params();
         module.propagate_data_buffer_params();

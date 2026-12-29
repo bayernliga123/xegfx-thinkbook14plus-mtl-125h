@@ -25,6 +25,7 @@ mod precise_math;
 mod raster_order;
 mod record_copies;
 mod record_padding;
+mod scalar_leaf;
 mod texture_arguments;
 mod textures;
 mod threadgroup;

@@ -179,7 +179,7 @@ impl LocalPtrTrack {
 }
 
 fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
-    if !body.iter().any(|line| line.trim_start().starts_with("store ptr addrspace(")) {
+    if !body.iter().any(|line| ["store ptr addrspace(", "store ptr %"].iter().any(|store| line.trim_start().starts_with(store))) {
         return 0;
     }
     // blocks: line index of each instruction -> block number
@@ -226,12 +226,18 @@ fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
     let ps = params(header);
     // local objects and their field addresses
     let mut allocas: HashSet<String> = HashSet::new();
+    // ANGLE keeps the addresses of its texture variables in a struct. The address of a variable of the entry block is
+    // valid everywhere, like a parameter.
+    let mut variables: HashSet<String> = HashSet::new();
     let mut field_of: HashMap<String, (String, String)> = HashMap::new(); // gep name -> (object, indices)
     let mut lifetime_casts: HashSet<String> = HashSet::new();
-    for line in body.iter() {
+    for (i, line) in body.iter().enumerate() {
         let Some((lhs, rhs)) = assigned(line) else { continue };
         if rhs.starts_with("alloca ") {
             allocas.insert(lhs.to_string());
+            if block_of[i] == 0 {
+                variables.insert(lhs.to_string());
+            }
         } else if let Some(rest) = rhs.strip_prefix("getelementptr inbounds ") {
             // getelementptr inbounds %T, ptr %obj, <indices>
             // the type may itself hold commas (a literal struct), so anchor on the base operand
@@ -263,6 +269,7 @@ fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
             }
         }
     }
+    let carried = |ty: &str, value: &str| ty.starts_with("ptr addrspace(") || ty == "ptr" && variables.contains(value);
     let lines_of = |name: &str| uses.get(name).into_iter().flatten().map(|&i| &body[i]);
     // escape check: every use of an object is a field address, a lifetime marker, or a cast used only by markers
     let mut escaped: HashSet<String> = HashSet::new();
@@ -349,7 +356,7 @@ fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
         .filter(|((obj, _), ss)| {
             !escaped.contains(obj)
                 && field_uses_ok.get(obj) != Some(&false)
-                && ss.iter().any(|s| s.ty.starts_with("ptr addrspace("))
+                && ss.iter().any(|s| carried(&s.ty, &s.value))
         })
         .map(|((obj, _), _)| obj)
         .collect();
@@ -432,7 +439,7 @@ fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
                 match track {
                     LocalPtrTrack::Exact(obj, slot) => {
                         if let Some((ty, value)) = ty_val.rsplit_once(' ') {
-                            if ty.starts_with("ptr addrspace(") {
+                            if carried(ty, value) {
                                 events.push(crate::slot_reaching::SlotEvent::Store {
                                     root: obj.clone(),
                                     slot: slot.clone(),
@@ -524,11 +531,11 @@ fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
             continue;
         }
         let last = ss.iter().max_by_key(|s| s.line).unwrap();
-        if !last.ty.starts_with("ptr addrspace(") {
+        if !carried(&last.ty, &last.value) {
             continue;
         }
         let v = last.value.as_str();
-        let global = ps.contains(v) || v.starts_with('@') || v == "null";
+        let global = ps.contains(v) || v.starts_with('@') || v == "null" || last.ty == "ptr";
         // A computed span base is available wherever its sole store dominates.
         if !global && !(ss.len() == 1 && body[..last.line].iter().enumerate().any(|(i, line)| {
             block_of[i] == block_of[last.line] && assigned(line)
@@ -586,7 +593,7 @@ fn forward_in_function(header: &str, body: &mut Vec<String>) -> usize {
         if escaped.contains(obj) || field_uses_ok.get(obj) == Some(&false) {
             continue;
         }
-        if !ss.iter().all(|s| s.ty.starts_with("ptr addrspace(")) {
+        if !ss.iter().all(|s| carried(&s.ty, &s.value)) {
             continue;
         }
         let Some(store_slot) = parse_const_gep_slot(raw_idx) else {
@@ -686,6 +693,43 @@ pub(crate) fn forward_local_pointer_fields(san_ll: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::forward_local_pointer_fields;
+
+    /// Firefox's WebRender through ANGLE: a struct of pointers to texture variables, read in two branches. The merge of
+    /// the two loads had no texture and its reads were zero.
+    #[test]
+    fn a_texture_variable_is_followed_through_a_struct_of_addresses() {
+        let ll = "define void @main0(ptr addrspace(1) %t, i1 %c) {
+  %v = alloca %tex, align 8
+  %env = alloca { ptr, ptr }, align 8
+  %vf = getelementptr inbounds %tex, ptr %v, i64 0, i32 0
+  store ptr addrspace(1) %t, ptr %vf, align 8
+  %e0 = getelementptr inbounds { ptr, ptr }, ptr %env, i64 0, i32 0
+  store ptr %v, ptr %e0, align 8
+  br i1 %c, label %a, label %b
+a:
+  %e1 = getelementptr inbounds { ptr, ptr }, ptr %env, i64 0, i32 0
+  %p1 = load ptr, ptr %e1, align 8
+  %f1 = getelementptr inbounds %tex, ptr %p1, i64 0, i32 0
+  %h1 = load ptr addrspace(1), ptr %f1, align 8
+  br label %m
+b:
+  %p2 = load ptr, ptr %e0, align 8
+  %f2 = getelementptr inbounds %tex, ptr %p2, i64 0, i32 0
+  %h2 = load ptr addrspace(1), ptr %f2, align 8
+  br label %m
+m:
+  %h = phi ptr addrspace(1) [ %h1, %a ], [ %h2, %b ]
+  %w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %h, i32 0)
+  ret void
+}
+";
+        let out = forward_local_pointer_fields(ll).unwrap();
+        assert!(out.contains("@air.get_width_texture_2d(ptr addrspace(1) %t, i32 0)"), "{out}");
+        assert!(!out.contains("store ptr %v"), "{out}");
+        // a second address in the slot: which variable it is depends on the path
+        let two = ll.replace("  br i1 %c", "  %u = alloca %tex, align 8\n  store ptr %u, ptr %e0, align 8\n  br i1 %c").replace("b:\n", "b:\n  store ptr %v, ptr %e0, align 8\n");
+        assert!(forward_local_pointer_fields(&two).is_none_or(|out| !out.contains("texture_2d(ptr addrspace(1) %t")));
+    }
 
     const SHAPE: &str = "define void @k(ptr addrspace(1) %as, ptr addrspace(1) %tab) {
   %r = alloca { ptr addrspace(2), ptr addrspace(1), ptr addrspace(1) }, align 8

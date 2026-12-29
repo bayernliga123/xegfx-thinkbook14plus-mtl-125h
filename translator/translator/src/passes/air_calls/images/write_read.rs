@@ -18,7 +18,7 @@ pub(in crate::passes) fn lower_write(
         {
             img = storage_img;
         } else if texture_operand_is_absent(ctx, img) {
-            return lower_absent_texture_write(ctx);
+            return lower_absent_texture_write(ctx, img);
         } else {
             return Err(format!(
                 "air.write_texture on non-storage image id {img} ({})",
@@ -353,7 +353,7 @@ pub(in crate::passes) fn lower_read(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result(ctx, img, res, rty);
         }
     }
     if image_is_storage(ctx, img) {
@@ -606,7 +606,7 @@ pub(in crate::passes) fn lower_read_depth(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result(ctx, img, res, rty);
         }
     }
     let (dim, arrayed) = ctx

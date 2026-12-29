@@ -278,7 +278,7 @@ impl Emitter {
             for byte in (0..len).step_by(step as usize) {
                 let value = if src.device_addr_base.is_some() {
                     let value = self.fresh();
-                    self.emit_device_addr_load(value, &ty, &Self::memop_at(src, byte)?, instructions)?;
+                    self.emit_device_addr_load(value, &ty, &Self::memop_at(src, byte)?, None, instructions)?;
                     value
                 } else if step == 4 {
                     self.emit_raw_word_load(src, byte, instructions)?
@@ -2238,6 +2238,80 @@ impl Emitter {
         call: &LlCall,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
+        let start = instructions.len();
+        let done = self.emit_member_memcpy(call, instructions)?;
+        if done {
+            self.state_copy_aligns(call, &instructions[start.min(instructions.len())..])?;
+        }
+        Ok(done)
+    }
+
+    /// A copy member by member is made of accesses of the members' own sizes. Where the call promises less, or the
+    /// record is packed, the accesses have to say so; what the address proves still counts, see `apply_air_access_aligns`.
+    fn state_copy_aligns(&mut self, call: &LlCall, copied: &[Instruction]) -> Result<(), String> {
+        fn holds_packed(ty: &LlType) -> bool {
+            match ty {
+                LlType::PackedStruct(_) => true,
+                LlType::Struct(fields) => fields.iter().any(holds_packed),
+                LlType::Array(elem, _) => holds_packed(elem),
+                _ => false,
+            }
+        }
+        for (side, op) in [(0, Op::Store), (1, Op::Load)] {
+            let (Some(pointer), Some(stated)) = (call.args.get(side), call.arg_aligns.get(side)) else { continue };
+            if !matches!(self.resolve_type(&pointer.ty)?, LlType::Ptr(1 | 2)) {
+                continue;
+            }
+            let stated = stated.unwrap_or(1).min(16) as u32;
+            let packed = match self.pointer_pointee_for_value(&pointer.value)? {
+                Some(pointee) => holds_packed(&self.resolve_type(&pointee)?),
+                None => false,
+            };
+            let claim = if packed || stated < 4 { 1 } else { stated };
+            if claim >= 8 {
+                continue;
+            }
+            let types = &self.module.types_global_values;
+            let definition = |id: Word| types.iter().find(|i| i.result_id == Some(id));
+            let mut value_types = HashMap::default();
+            for i in copied {
+                if let (Some(id), Some(ty)) = (i.result_id, i.result_type) {
+                    value_types.insert(id, ty);
+                }
+            }
+            let size = |ty: Word| -> Option<(u32, u32)> {
+                let scalar = |ty: Word| match (definition(ty)?.class.opcode, definition(ty)?.operands.first()?) {
+                    (Op::TypeInt | Op::TypeFloat, Operand::LiteralBit32(bits)) => Some(bits / 8),
+                    _ => None,
+                };
+                match (definition(ty)?.class.opcode, definition(ty)?.operands.as_slice()) {
+                    (Op::TypeVector, [Operand::IdRef(lane), Operand::LiteralBit32(lanes)]) => {
+                        Some((scalar(*lane)?, scalar(*lane)? * lanes))
+                    }
+                    _ => Some((scalar(ty)?, scalar(ty)?)),
+                }
+            };
+            let mut notes = Vec::new();
+            for i in copied.iter().filter(|i| i.class.opcode == op) {
+                let Some(Operand::IdRef(at)) = i.operands.first() else { continue };
+                let moved = match i.operands.get(1) {
+                    Some(Operand::IdRef(value)) if op == Op::Store => value_types.get(value).copied(),
+                    _ => i.result_type,
+                };
+                if let Some((_, bytes)) = moved.and_then(size).filter(|(scalar, _)| claim < *scalar) {
+                    notes.push((*at, (claim, bytes)));
+                }
+            }
+            self.emit_sidecar.air_access_aligns.extend(notes);
+        }
+        Ok(())
+    }
+
+    fn emit_member_memcpy(
+        &mut self,
+        call: &LlCall,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
         if self.emit_typed_memcpy_paths(call, instructions)? {
             return Ok(true);
         }
@@ -2554,7 +2628,10 @@ impl Emitter {
         if len == 0 {
             return Ok(true);
         }
-        if self.can_emit_whole_copy_memory(dst_pointee, src_pointee, dst_storage, src_storage)? {
+        // `a.rows = b.rows` copies less than the record that both addresses name: only its first members.
+        let size = self.raw_type_size_align(src_pointee)?.0;
+        let covered = len >= size || matches!(src_pointee, LlType::Vector(_, 3)) && len >= size / 4 * 3;
+        if covered && self.can_emit_whole_copy_memory(dst_pointee, src_pointee, dst_storage, src_storage)? {
             self.emit_copy_memory(dst, src, dst_storage, dst_pointee, instructions)?;
             return Ok(true);
         }
@@ -2905,6 +2982,7 @@ impl Emitter {
             Some(result),
             ops,
         ));
+        self.note_record_step(result, provenance.root, &provenance.source_ty, parent_indices)?;
         Ok(Some((result, storage, parent, start)))
     }
 

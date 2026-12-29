@@ -786,8 +786,8 @@ mod tests {
         let mut ctx = Ctx::new(module);
         ctx.air_struct_offsets.insert(8, vec![0, 8]);
         ctx.air_struct_offsets.insert(7, vec![0, 8]);
-        assert_eq!(remap_air_struct_member_index(&ctx, &defs, 8, 14), None);
-        assert_eq!(remap_air_struct_member_index(&ctx, &defs, 7, 14), None);
+        assert_eq!(remap_air_struct_member_index(&ctx, &defs, 8, 14), Some(1), "the alignment makes this gap by itself");
+        assert_eq!(remap_air_struct_member_index(&ctx, &defs, 7, 14), Some(1));
 
         rewrite_record_array_buffer(&mut ctx, 0, 50, 12, 10, 8, &defs);
 

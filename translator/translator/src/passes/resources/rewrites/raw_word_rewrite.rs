@@ -118,8 +118,11 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
                     },
                 );
             } else if let Some(base_path) = paths.get(base).cloned() {
-                let mut combined = base_path.indices;
-                combined.extend(indices);
+                let Some(combined) =
+                    continued_path(ctx, &mut types, base_path.indices, snapshot.class.opcode, &indices)
+                else {
+                    continue;
+                };
                 paths.insert(
                     result,
                     BufferAccessPath {
@@ -263,10 +266,14 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
                                                 _ => None,
                                             })
                                             .collect::<Option<Vec<_>>>()
-                                            .map(|mut indices| {
-                                                let mut combined = base_path.indices.clone();
-                                                combined.append(&mut indices);
-                                                combined
+                                            .and_then(|indices| {
+                                                continued_path(
+                                                    ctx,
+                                                    &mut types,
+                                                    base_path.indices.clone(),
+                                                    snapshot.class.opcode,
+                                                    &indices,
+                                                )
                                             });
                                         if let (Some(combined_indices), Some(pointee)) =
                                             (combined_indices, result_pointee)
@@ -464,6 +471,32 @@ pub(in crate::passes) fn rewrite_raw_word_alias_chains(
         });
     }
     Ok(())
+}
+
+/// The indices from the root for a chain on a pointer reached by `path`. The first index of an `OpPtrAccessChain` is no
+/// walk into what the pointer names: it steps over whole elements, so it adds to the last index of `path`.
+fn continued_path(
+    ctx: &mut Ctx,
+    types: &mut crate::idmap::Defs,
+    mut path: Vec<Word>,
+    op: Op,
+    indices: &[Word],
+) -> Option<Vec<Word>> {
+    let mut indices = indices;
+    if op == Op::PtrAccessChain {
+        let (step, rest) = indices.split_first()?;
+        indices = rest;
+        let step = const_u32(types, *step);
+        if step != Some(0) {
+            let last = const_u32(types, path.pop()?)?;
+            let element = ctx.const_uint(last.wrapping_add(step?));
+            let definition = type_def_of(ctx, element)?.clone();
+            types.insert(element, definition);
+            path.push(element);
+        }
+    }
+    path.extend(indices);
+    Some(path)
 }
 
 pub(in crate::passes) struct RawPointerRewrite {

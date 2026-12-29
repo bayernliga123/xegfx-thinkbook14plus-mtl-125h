@@ -1,4 +1,4 @@
-use crate::fxhash::HashMap;
+use crate::fxhash::{HashMap, HashSet};
 use crate::meta::AirType;
 use crate::native::ir::{ll_type_from_air_type, round_up_u64, LlType};
 use crate::spirv_module::Instruction;
@@ -376,6 +376,7 @@ pub(crate) fn air_metadata_extent(ty: &AirType) -> Option<u64> {
 #[derive(Clone, Copy)]
 pub(crate) struct SpirvLayout<'a> {
     offsets: Option<&'a HashMap<Word, Vec<u32>>>,
+    packed: Option<&'a HashSet<Word>>,
     data_layout: Option<&'a AirDataLayout>,
     runtime_arrays_have_one_element_extent: bool,
 }
@@ -384,6 +385,7 @@ impl<'a> SpirvLayout<'a> {
     pub(crate) const fn natural(data_layout: Option<&'a AirDataLayout>) -> Self {
         Self {
             offsets: None,
+            packed: None,
             data_layout,
             runtime_arrays_have_one_element_extent: false,
         }
@@ -395,9 +397,20 @@ impl<'a> SpirvLayout<'a> {
     ) -> Self {
         Self {
             offsets: Some(offsets),
+            packed: None,
             data_layout,
             runtime_arrays_have_one_element_extent: true,
         }
+    }
+
+    /// `packed`: the structs the emitter declared for packed ones. The members do not tell: { uint, uchar } has the same
+    /// offsets either way and takes 5 bytes packed, 8 bytes not.
+    pub(crate) const fn with_packed(self, packed: &'a HashSet<Word>) -> Self {
+        Self { packed: Some(packed), ..self }
+    }
+
+    fn is_packed(self, ty: Word) -> bool {
+        self.packed.is_some_and(|packed| packed.contains(&ty))
     }
 
     fn struct_offsets(self, ty: Word) -> Option<&'a [u32]> {
@@ -466,12 +479,14 @@ pub(crate) fn spirv_size_align(
             let mut end = 0u32;
             let mut max_align = 1u32;
             let explicit_offsets = rule.struct_offsets(ty);
+            let packed = rule.is_packed(ty);
             for (index, operand) in def.operands.iter().enumerate() {
                 let Operand::IdRef(member) = operand else {
                     continue;
                 };
                 let (size, align) = spirv_size_align(*member, defs, rule);
                 let alloc = round_up_u32(size, align);
+                let align = if packed { 1 } else { align };
                 let member_offset = explicit_offsets
                     .and_then(|offsets| offsets.get(index).copied())
                     .unwrap_or_else(|| round_up_u32(cursor, align));
@@ -504,7 +519,7 @@ pub(crate) fn spirv_struct_member(
         let (size, align) = spirv_size_align(*member_ty, defs, rule);
         let offset = explicit_offsets
             .and_then(|offsets| offsets.get(index).copied())
-            .unwrap_or_else(|| round_up_u32(cursor, align));
+            .unwrap_or_else(|| round_up_u32(cursor, if rule.is_packed(struct_ty) { 1 } else { align }));
         if index == member_index {
             return Some((offset, *member_ty));
         }

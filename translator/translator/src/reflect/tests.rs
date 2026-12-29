@@ -2253,6 +2253,47 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     assert!(asm.contains(&format!("Binding {binding}\n")), "{asm}");
 }
 
+/// The textures of an argument buffer get their bindings behind every element of an `array<texture2d<...>, N>` argument.
+/// Bound over its second element, they swallowed the writes to it.
+#[test]
+fn an_argument_buffer_texture_comes_after_every_element_of_a_texture_array_argument() {
+    let ll = r#"
+%A1 = type { ptr addrspace(1) }
+define void @k(ptr readonly byval([2 x ptr addrspace(1)]) %b, ptr addrspace(2) %a, <2 x i32> %p) {
+entry:
+  %q = getelementptr inbounds [2 x ptr addrspace(1)], ptr %b, i64 0, i64 1
+  %t = load ptr addrspace(1), ptr %q, align 8
+  tail call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %t, <2 x i32> %p, <4 x i32> splat (i32 2), i32 0, i32 2)
+  %r = getelementptr inbounds %A1, ptr addrspace(2) %a, i64 0, i32 0
+  %u = load ptr addrspace(1), ptr addrspace(2) %r, align 8
+  tail call void @air.write_texture_2d.u.v4i32(ptr addrspace(1) %u, <2 x i32> %p, <4 x i32> splat (i32 3), i32 0, i32 2)
+  ret void
+}
+declare void @air.write_texture_2d.u.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32>, i32, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !7}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 2, !"air.write", !"air.arg_type_name", !"array<texture2d<uint, write>, 2>", !"air.arg_name", !"b"}
+!4 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"A1", !"air.arg_name", !"a"}
+!5 = !{i32 0, i32 8, i32 0, !"texture2d<uint, write>", !"t", !"air.indirect_argument", !6}
+!6 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<uint, write>", !"air.arg_name", !"t"}
+!7 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"p"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_reflect_heap_texture_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let (_, reflection) = crate::translate_sanitized_native_reflected(
+        ll,
+        crate::passes::Stage::Kernel,
+        &tmp,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let index = |kind| reflection.bindings.iter().find(|binding| binding.kind == kind).map(|binding| binding.metal_index);
+    assert_eq!(index(ResourceKind::EmbeddedArgBufferTexture), Some(2), "{:?}", reflection.bindings);
+}
+
 /// The samplers of an argument buffer get their bindings behind every element of an `array<sampler, N>` argument, in the
 /// module and in the reflection.
 #[test]

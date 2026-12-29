@@ -987,7 +987,10 @@ pub(in crate::passes) fn apply_bindings(
                 )?;
                 splices.push((pid, value));
             }
-            ParamBinding::WorkgroupMemory { var } => {
+            ParamBinding::WorkgroupMemory { var, array_of_pointee } => {
+                if array_of_pointee {
+                    name_first_element(ctx, entry_idx, pid, defs);
+                }
                 splices.push((pid, var));
                 workgroup_vars.push(var);
             }
@@ -1097,6 +1100,26 @@ pub(in crate::passes) fn apply_bindings(
         ctx.interface_buffer_var(address_table);
     }
     Ok(())
+}
+
+/// `threadgroup T *g` becomes an array of T. An address inside `*g` (`g->m3`) then lies in element 0 of it and has to say
+/// so; `g[n].m3` already starts with an element number (OpPtrAccessChain, or a noted step over a record).
+fn name_first_element(ctx: &mut Ctx, entry_idx: usize, param: Word, defs: &crate::idmap::Defs) {
+    let zero = Operand::IdRef(ctx.const_uint(0));
+    let func = &mut ctx.module.functions[entry_idx];
+    let param_ty = func.parameters.iter().find(|p| p.result_id == Some(param)).and_then(|p| p.result_type);
+    let Some(pointee) = param_ty.and_then(|ty| ptr_pointee(defs, ty)) else {
+        return;
+    };
+    for inst in func.blocks.iter_mut().flat_map(|block| &mut block.instructions) {
+        if matches!(inst.class.opcode, Op::AccessChain | Op::InBoundsAccessChain)
+            && inst.operands.len() > 1
+            && inst.operands[0] == Operand::IdRef(param)
+            && access_chain_matches_direct_struct_path(defs, &ctx.emit_sidecar.record_steps, pointee, inst)
+        {
+            inst.operands.insert(1, zero.clone());
+        }
+    }
 }
 
 fn remove_dead_local_image_array_memcpy(ctx: &mut Ctx, entry_idx: usize, param: Word) {

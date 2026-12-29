@@ -903,7 +903,7 @@ impl Emitter {
         }
     }
 
-    pub(in crate::native::emitter) fn emit_first_scalar_aggregate_reinterpret_store(
+    fn emit_first_scalar_aggregate_reinterpret_store(
         &mut self,
         object: &TypedValue,
         ptr: &TypedValue,
@@ -911,8 +911,28 @@ impl Emitter {
         pointee: &LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        staged_emit(instructions, |instructions| {
-            if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_)) {
+        let Some((scalar_ty, path)) = first_scalar_access_path(pointee) else {
+            return Ok(false);
+        };
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let storage = match self.resolve_type(&ptr.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: store pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        if !same_width_scalar(object_ty, &scalar_ty) {
+            // Keep the existing local-only rules for vector values and odd widths.
+            if matches!(pointee, LlType::Vector(..))
+                || !matches!(
+                    storage,
+                    StorageClass::Function | StorageClass::Workgroup | StorageClass::Private
+                )
+            {
                 return Ok(false);
             }
             if matches!(object_ty, LlType::Vector(..))
@@ -920,68 +940,117 @@ impl Emitter {
             {
                 return Ok(false);
             }
-            let storage = match self.resolve_type(&ptr.ty)? {
-                LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr.value, addrspace)?,
-                other => {
-                    return Err(format!(
-                        "native emitter: store pointer is not a pointer: {other:?}"
-                    ))
-                }
-            };
-            if !matches!(
-                storage,
-                StorageClass::Function | StorageClass::Workgroup | StorageClass::Private
-            ) {
+            if !types_compatible(object_ty, &scalar_ty)
+                && (bitcast_width(object_ty).is_none()
+                    || bitcast_width(object_ty) != bitcast_width(&scalar_ty))
+            {
                 return Ok(false);
             }
-            let Some((scalar_ty, access_path)) = first_scalar_access_path(pointee) else {
-                return Ok(false);
-            };
-            let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
-            let store_value = if types_compatible(object_ty, &scalar_ty) {
-                object_id
-            } else {
-                let Some(object_bits) = bitcast_width(object_ty) else {
-                    return Ok(false);
-                };
-                let Some(scalar_bits) = bitcast_width(&scalar_ty) else {
-                    return Ok(false);
-                };
-                if object_bits != scalar_bits {
-                    return Ok(false);
-                }
-                let scalar_type = self.type_id(&scalar_ty)?;
-                let cast = self.fresh();
-                instructions.push(Self::inst(
-                    Op::Bitcast,
-                    Some(scalar_type),
-                    Some(cast),
-                    vec![Operand::IdRef(object_id)],
-                ));
-                cast
-            };
+        }
+        let base = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+        let leaf = self.emit_aggregate_field_pointer(storage, &scalar_ty, base, &path, instructions)?;
+        self.emit_scalar_leaf_store(object, &scalar_ty, leaf, instructions)?;
+        Ok(true)
+    }
 
-            let ptr_id = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
-            let scalar_ptr_ty = self.ptr_type_id(storage, &scalar_ty)?;
-            let scalar_ptr = self.fresh();
-            let mut ops = vec![Operand::IdRef(ptr_id)];
-            for idx in access_path {
-                ops.push(Operand::IdRef(self.const_uint(idx)?));
+    fn emit_scalar_leaf_store(
+        &mut self,
+        object: &TypedValue,
+        scalar_ty: &LlType,
+        leaf: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let mut value = self.value_id_in(&object.value, &object.ty, instructions)?;
+        let ty = self.type_id(scalar_ty)?;
+        if self.type_id(&object.ty)? != ty {
+            let cast = self.fresh();
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(ty),
+                Some(cast),
+                vec![Operand::IdRef(value)],
+            ));
+            value = cast;
+        }
+        instructions.push(Self::inst(
+            Op::Store,
+            None,
+            None,
+            vec![Operand::IdRef(leaf), Operand::IdRef(value)],
+        ));
+        Ok(())
+    }
+
+    // A raw GEP already includes the byte offset of the aggregate. Its pointer may
+    // be a placeholder after an opaque bitcast, so use the recorded address.
+    pub(super) fn emit_physical_scalar_access(
+        &mut self,
+        name: &str,
+        raw: &RawBufferOffset,
+        view: &LlType,
+        access: LocalAccess<'_>,
+        align: Option<u64>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let Some(base) = raw.device_addr_base else {
+            return Ok(false);
+        };
+        if raw.unmodelable || !is_scalar_storage_type(view) {
+            return Ok(false);
+        }
+        let Some(pointee) = self.pointer_pointees.get(name) else {
+            return Ok(false);
+        };
+        let pointee = self.resolve_type(pointee)?;
+        let Some((scalar_ty, path)) = first_scalar_access_path(&pointee) else {
+            return Ok(false);
+        };
+        if path.is_empty() || !same_width_scalar(view, &scalar_ty) {
+            return Ok(false);
+        }
+
+        // Keep null guards and constant-space wrappers. The device helper can
+        // address the leaf directly because the entire path has offset zero.
+        if let LocalAccess::Load(result) = access {
+            if self.constant_space_load
+                || (!self.known_nonnull_bda_bases.contains(&base)
+                    && !self.block_nonnull_bda_bases.contains(&base))
+            {
+                let cast = self.type_id(view)? != self.type_id(&scalar_ty)?;
+                let loaded = if cast { self.fresh() } else { result };
+                self.emit_raw_load(loaded, &scalar_ty, raw, align, instructions)?;
+                if cast {
+                    instructions.push(Self::inst(
+                        Op::Bitcast,
+                        Some(self.type_id(view)?),
+                        Some(result),
+                        vec![Operand::IdRef(loaded)],
+                    ));
+                }
+                return Ok(true);
             }
-            instructions.push(Self::inst(
-                Op::InBoundsAccessChain,
-                Some(scalar_ptr_ty),
-                Some(scalar_ptr),
-                ops,
-            ));
-            instructions.push(Self::inst(
-                Op::Store,
-                None,
-                None,
-                vec![Operand::IdRef(scalar_ptr), Operand::IdRef(store_value)],
-            ));
-            Ok(true)
-        })
+        }
+        self.used_device_address = true;
+        let storage = StorageClass::PhysicalStorageBuffer;
+        let address = self.materialize_device_address(raw, instructions)?;
+        let ptr = self.fresh();
+        instructions.push(Self::inst(
+            Op::ConvertUToPtr,
+            Some(self.ptr_type_id(storage, &pointee)?),
+            Some(ptr),
+            vec![Operand::IdRef(address)],
+        ));
+        let leaf = self.emit_aggregate_field_pointer(storage, &scalar_ty, ptr, &path, instructions)?;
+        match access {
+            LocalAccess::Load(result) => {
+                self.emit_scalar_leaf_load(result, scalar_ty, view, leaf, None, instructions)?;
+            }
+            LocalAccess::Store(object) => {
+                self.block_nonnull_bda_bases.insert(base);
+                self.emit_scalar_leaf_store(object, &scalar_ty, leaf, instructions)?;
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn emit_aggregate_field_pointer(
@@ -1217,12 +1286,14 @@ impl Emitter {
         ptr: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_) | LlType::PackedStruct(_)) {
-            return Ok(false);
-        }
         let Some((scalar_ty, access_path)) = first_scalar_access_path(pointee) else {
             return Ok(false);
         };
+        if access_path.is_empty()
+            || (matches!(pointee, LlType::Vector(..)) && !same_width_scalar(result_ty, &scalar_ty))
+        {
+            return Ok(false);
+        }
         let Some(scalar_bits) = bitcast_width(&scalar_ty) else {
             return Ok(false);
         };
@@ -1245,39 +1316,47 @@ impl Emitter {
                 ))
             }
         };
-        let scalar_ptr_ty = self.ptr_type_id(storage, &scalar_ty)?;
-        let scalar_ptr = self.fresh();
-        let mut ops = vec![Operand::IdRef(ptr)];
-        for idx in access_path {
-            ops.push(Operand::IdRef(self.const_uint(idx)?));
-        }
-        instructions.push(Self::inst(
-            Op::InBoundsAccessChain,
-            Some(scalar_ptr_ty),
-            Some(scalar_ptr),
-            ops,
-        ));
+        let leaf = self.emit_aggregate_field_pointer(
+            storage,
+            &scalar_ty,
+            ptr,
+            &access_path,
+            instructions,
+        )?;
+        self.emit_scalar_leaf_load(
+            result,
+            scalar_ty,
+            result_ty,
+            leaf,
+            low_bytes.then_some((scalar_bits, result_bits)),
+            instructions,
+        )?;
+        Ok(true)
+    }
 
+    fn emit_scalar_leaf_load(
+        &mut self,
+        result: Word,
+        scalar_ty: LlType,
+        result_ty: &LlType,
+        scalar_ptr: Word,
+        narrow: Option<(u32, u32)>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
         let scalar_type = self.type_id(&scalar_ty)?;
-        if types_compatible(&scalar_ty, result_ty) {
-            instructions.push(Self::inst(
-                Op::Load,
-                Some(scalar_type),
-                Some(result),
-                vec![Operand::IdRef(scalar_ptr)],
-            ));
-            return Ok(true);
-        }
-
-        let loaded = self.fresh();
+        let direct = narrow.is_none() && scalar_type == self.type_id(result_ty)?;
+        let loaded = if direct { result } else { self.fresh() };
         instructions.push(Self::inst(
             Op::Load,
             Some(scalar_type),
             Some(loaded),
             vec![Operand::IdRef(scalar_ptr)],
         ));
+        if direct {
+            return Ok(());
+        }
         let mut steps = vec![(Op::Bitcast, result_ty.clone())];
-        if low_bytes {
+        if let Some((scalar_bits, result_bits)) = narrow {
             steps.insert(0, (Op::UConvert, LlType::Int(result_bits)));
             steps.insert(0, (Op::Bitcast, LlType::Int(scalar_bits)));
         }
@@ -1287,10 +1366,25 @@ impl Emitter {
                 continue;
             }
             let type_id = self.type_id(&ty)?;
-            let id = if ty == *result_ty { result } else { self.fresh() };
-            instructions.push(Self::inst(op, Some(type_id), Some(id), vec![Operand::IdRef(value)]));
+            let id = if ty == *result_ty {
+                result
+            } else {
+                self.fresh()
+            };
+            instructions.push(Self::inst(
+                op,
+                Some(type_id),
+                Some(id),
+                vec![Operand::IdRef(value)],
+            ));
             (value, value_ty) = (id, ty);
         }
-        Ok(true)
+        Ok(())
     }
+}
+
+fn same_width_scalar(view: &LlType, leaf: &LlType) -> bool {
+    is_scalar_storage_type(view)
+        && matches!(bitcast_width(view), Some(8 | 16 | 32 | 64))
+        && bitcast_width(view) == bitcast_width(leaf)
 }

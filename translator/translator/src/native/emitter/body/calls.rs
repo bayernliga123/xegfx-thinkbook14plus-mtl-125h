@@ -56,7 +56,7 @@ impl Emitter {
             ));
         }
         let result = self.result_id(name, &result_ty)?;
-        self.emit_device_addr_load(result, &result_ty, &raw, instructions)?;
+        self.emit_device_addr_load(result, &result_ty, &raw, None, instructions)?;
         Ok(true)
     }
 
@@ -283,7 +283,8 @@ impl Emitter {
         let (size, align) = crate::layout::spirv_size_align(
             cell_ty,
             &defs,
-            crate::layout::SpirvLayout::natural(self.air_data_layout.as_ref()),
+            crate::layout::SpirvLayout::natural(self.air_data_layout.as_ref())
+                .with_packed(&self.emit_sidecar.packed_structs),
         );
         Ok(crate::layout::round_up_u32(size, align.max(1)))
     }
@@ -424,6 +425,10 @@ impl Emitter {
                     .byte_image_leaf_array(&pointee)
                     .unwrap_or_else(|| pointee.clone());
                 match self.function_param_pointees.get(&key) {
+                    // `f(l + 1)` and `f(l)`: the parameter points at an element; as the array of the second call it would
+                    // make the helper's steps element numbers of the variable
+                    Some(existing) if matches!(&declared, LlType::Array(row, _)
+                        if types_compatible(&self.resolve_type(row)?, &self.resolve_type(existing)?)) => {}
                     Some(existing) if !types_compatible(existing, &declared) => {
                         if self.callee_param_accepts_call_pointee(
                             &call.callee,
@@ -449,6 +454,17 @@ impl Emitter {
             }
         } else {
             for arg in &call.args {
+                // A raw field address has no SSA id. argument_buffer_sampler_arg_id resolves it at emission.
+                if let (LlValue::Local(name), LlType::Ptr(2)) = (&arg.value, &arg.ty) {
+                    if !self.values.contains_key(name)
+                        && super::super::functions::is_air_texture_operation(&call.callee)
+                        && self.raw_offsets.get(name).is_some_and(|raw| {
+                            raw.device_addr_base.is_none() && self.ir.nested_sampler_roots.contains(&raw.root)
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let _ = self.value_id_in(&arg.value, &arg.ty, instructions)?;
             }
         }
@@ -467,14 +483,27 @@ impl Emitter {
         let (LlValue::Local(name), LlType::Ptr(2)) = (&arg.value, &arg.ty) else {
             return Ok(None);
         };
-        // Only in the retry of a module that failed (crate::with_argument_buffer_samplers) or with NVMTL_ARGBUF_SAMPLERS=1:
-        // on by default it took over sampler operands three app modules already translated another way (measured on a 12,446-shader corpus).
-        if !crate::reflect::bindless_fixed_fields_on() || !argbuf_samplers_on() {
-            return Ok(None);
-        }
         let Some(raw) = self.raw_offsets.get(name).cloned() else {
             return Ok(None);
         };
+        // AIR can pass the address of the sampler field directly, without a pointer load.
+        let nested = self.ir.nested_sampler_roots.contains(&raw.root) && raw.device_addr_base.is_none();
+        if !nested && (!crate::reflect::bindless_fixed_fields_on() || !argbuf_samplers_on()) {
+            return Ok(None);
+        }
+        if nested && raw.dyn_terms.is_empty() && raw.const_off >= 0 {
+            if let Some(&(root, _)) = self.values.get(&raw.root) {
+                let id = self.fresh();
+                self.emit_sidecar.buffer_pointer_field_loads.push(
+                    crate::emit_sidecar::BufferPointerFieldLoad {
+                        id,
+                        root,
+                        byte_offset: raw.const_off as u64,
+                    },
+                );
+                return Ok(Some(id));
+            }
+        }
         let low = self.emit_raw_word_load_for_access(&raw, 0, Some(8), instructions)?;
         let mask = self.const_uint(crate::reflect::BINDLESS_SAMPLER_SLOTS - 1)?;
         let u32_ty = self.type_id(&LlType::Int(32))?;
@@ -622,7 +651,7 @@ impl Emitter {
                 }
                 continue;
             }
-            if let Some(id) = self.decayed_global_call_arg_id(
+            if let Some(id) = self.decayed_call_arg_id(
                 &call.callee,
                 index,
                 &param_name,
@@ -790,7 +819,9 @@ impl Emitter {
         Ok(types_compatible(&arg_ty, &param_ty))
     }
 
-    pub(in crate::native::emitter) fn decayed_global_call_arg_id(
+    /// The argument of a parameter that points at the first element of the variable handed over, `f(records)` for `f(S1 *p)`:
+    /// without its own step to that element, `p->m3` in the helper would be read as `records[3]`.
+    pub(in crate::native::emitter) fn decayed_call_arg_id(
         &mut self,
         callee: &str,
         param_index: usize,
@@ -799,7 +830,7 @@ impl Emitter {
         arg: &TypedValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<Word>, String> {
-        let LlValue::Global(global_name) = &arg.value else {
+        let (LlValue::Global(name) | LlValue::Local(name)) = &arg.value else {
             return Ok(None);
         };
         let LlType::Ptr(param_addrspace) = self.resolve_type(param_ty)? else {
@@ -815,22 +846,41 @@ impl Emitter {
         else {
             return Ok(None);
         };
-        let Some(global_pointee) = self.pointer_pointees.get(global_name).cloned() else {
+        let Some(pointee) = self.pointer_pointees.get(name).cloned() else {
             return Ok(None);
         };
         let expected = self.resolve_type(&expected)?;
-        let global_pointee = self.resolve_type(&global_pointee)?;
-        let Some(decay_indices) = decayed_global_call_arg_indices(&global_pointee, &expected)
-        else {
+        let pointee = self.resolve_type(&pointee)?;
+        let Some(decay_indices) = decayed_call_arg_indices(&pointee, &expected) else {
             return Ok(None);
+        };
+        let storage = match &arg.value {
+            LlValue::Local(_) => {
+                // a chosen, raw or unknown pointer has no memory of this type to step into
+                let plain = self.values.contains_key(name)
+                    && !self.raw_offsets.contains_key(name)
+                    && !self.unmodeled_pointers.contains(name)
+                    && !self.selected_pointers.contains_key(name)
+                    && !self.selected_access_trees.contains_key(name)
+                    && !self.selected_load_pointers.contains_key(name)
+                    && !self.dynamic_pointer_tables.contains_key(name);
+                let storage = self.pointer_storage.get(name).copied();
+                match storage {
+                    Some(storage @ (StorageClass::Function | StorageClass::Private | StorageClass::Workgroup))
+                        if plain && !is_scalar_storage_type(&expected) => storage,
+                    _ => return Ok(None),
+                }
+            }
+            _ if arg_addrspace == 3 => StorageClass::Workgroup,
+            _ => StorageClass::Private,
         };
         let base = self.value_id(&arg.value, &arg.ty)?;
         if self
             .flat_scalar_reinterpret_globals
-            .contains_key(global_name)
-            && matches!(&global_pointee, LlType::Array(elem, _) if types_compatible(elem, &expected))
+            .contains_key(name)
+            && matches!(&pointee, LlType::Array(elem, _) if types_compatible(elem, &expected))
         {
-            let ptr_ty = self.ptr_type_id(StorageClass::Private, &expected)?;
+            let ptr_ty = self.ptr_type_id(storage, &expected)?;
             let zero = self.const_int(32, 0)?;
             let result = self.fresh();
             instructions.push(Self::inst(
@@ -841,11 +891,6 @@ impl Emitter {
             ));
             return Ok(Some(result));
         }
-        let storage = if arg_addrspace == 3 {
-            StorageClass::Workgroup
-        } else {
-            StorageClass::Private
-        };
         let ptr_ty = self.ptr_type_id(storage, &expected)?;
         let result = self.fresh();
         let mut ops = Vec::with_capacity(decay_indices.len() + 1);
@@ -1128,28 +1173,19 @@ impl Emitter {
     }
 }
 
-fn decayed_global_call_arg_indices(
-    global_pointee: &LlType,
-    expected: &LlType,
-) -> Option<Vec<TypedValue>> {
-    let zero = TypedValue {
-        ty: LlType::Int(32),
-        value: LlValue::Int(0),
-    };
-    match global_pointee {
-        LlType::Array(elem, _) if types_compatible(elem, expected) => Some(vec![zero]),
-        LlType::Struct(fields) => {
-            let first = fields.first()?;
-            if types_compatible(first, expected) {
-                Some(vec![zero])
-            } else if matches!(first, LlType::Array(elem, _) if types_compatible(elem, expected)) {
-                Some(vec![zero.clone(), zero])
-            } else {
-                None
-            }
-        }
-        _ => None,
+/// Zeros that lead from a variable to its first part of the wanted type: an array and its first element, or a record and its
+/// first member, start at the same address.
+fn decayed_call_arg_indices(pointee: &LlType, expected: &LlType) -> Option<Vec<TypedValue>> {
+    let (mut at, mut zeros) = (pointee, Vec::new());
+    while !types_compatible(at, expected) {
+        at = match at {
+            LlType::Array(elem, _) => elem,
+            LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.first()?,
+            _ => return None,
+        };
+        zeros.push(TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) });
     }
+    (!zeros.is_empty()).then_some(zeros)
 }
 
 fn agreeing_constant_call_cursors(ir: &LlModule) -> HashSet<(String, usize)> {

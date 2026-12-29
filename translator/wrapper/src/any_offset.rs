@@ -284,6 +284,16 @@ pub fn split_word_atomics(m: &mut Module, next: &mut u32) {
     m.types_global_values = globals;
 }
 
+/// Allows storage buffers of 1-byte or 2-byte integers.
+pub(crate) fn small_storage(m: &mut Module, unit: u32) {
+    let (int_cap, cap) = if unit == 1 { (Capability::Int8, Capability::StorageBuffer8BitAccess) } else { (Capability::Int16, Capability::StorageBuffer16BitAccess) };
+    for c in [int_cap, cap] {
+        if !m.capabilities.iter().any(|i| i.operands == [Operand::Capability(c)]) { m.capabilities.push(Instruction::new(Op::Capability, None, None, vec![Operand::Capability(c)])); }
+    }
+    let ext = vec![Operand::LiteralString("SPV_KHR_8bit_storage".into())];
+    if unit == 1 && !m.extensions.iter().any(|i| i.operands == ext) { m.extensions.push(Instruction::new(Op::Extension, None, None, ext)); }
+}
+
 /// `bias` holds, for each function and each buffer that stays a descriptor, how many bytes past the bound word it starts.
 pub fn split_descriptors(m: &mut Module, bias: &HashMap<(usize, u32), u32>, unit: u32, uint: u32, ulong: u32, value_types: &HashMap<u32, u32>, next: &mut u32) -> Result<(), String> {
     if bias.is_empty() { return Ok(()); }
@@ -309,12 +319,7 @@ pub fn split_descriptors(m: &mut Module, bias: &HashMap<(usize, u32), u32>, unit
                 vec![Operand::IdRef(st), Operand::Decoration(Decoration::Block)],
             ].map(|o| Instruction::new(Op::Decorate, None, None, o)));
             m.annotations.push(Instruction::new(Op::MemberDecorate, None, None, vec![Operand::IdRef(st), Operand::LiteralBit32(0), Operand::Decoration(Decoration::Offset), Operand::LiteralBit32(0)]));
-            let (int_cap, cap) = if unit == 1 { (Capability::Int8, Capability::StorageBuffer8BitAccess) } else { (Capability::Int16, Capability::StorageBuffer16BitAccess) };
-            for c in [int_cap, cap] {
-                if !m.capabilities.iter().any(|i| i.operands == [Operand::Capability(c)]) { m.capabilities.push(Instruction::new(Op::Capability, None, None, vec![Operand::Capability(c)])); }
-            }
-            let ext = vec![Operand::LiteralString("SPV_KHR_8bit_storage".into())];
-            if unit == 1 && !m.extensions.iter().any(|i| i.operands == ext) { m.extensions.push(Instruction::new(Op::Extension, None, None, ext)); }
+            small_storage(m, unit);
             let b = (int, e.global(Op::TypePointer, vec![sb.clone(), Operand::IdRef(int)]), e.global(Op::TypePointer, vec![sb, Operand::IdRef(st)]));
             blocks.insert(unit, b);
             b
