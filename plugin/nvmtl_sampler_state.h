@@ -28,26 +28,22 @@ static inline int nvmtl_sampler_info(const nvmtl_sampler_desc *d,
     if (!out) return -1;
     memset(out, 0, sizeof *out);
     if (!d || !caps || d->min_filter > 1 || d->mag_filter > 1 || d->mip_filter > 2 ||
-        d->compare_function > 7 || d->border_color > 2 || d->max_anisotropy < 1 ||
-        d->max_anisotropy > 16 || !isfinite(d->lod_min) || !isfinite(d->lod_max) || !isfinite(d->lod_bias) || d->reduction > 2 ||
-        d->lod_max < d->lod_min) return -1;
+        d->compare_function > 7 || d->max_anisotropy < 1 ||
+        d->max_anisotropy > 16 || !isfinite(d->lod_bias) || d->reduction > 2) return -1;
     VkSamplerCreateInfo s = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    if (nvmtl_sampler_lod_clamps(d->lod_min, d->lod_max, VK_LOD_CLAMP_NONE, &s.minLod, &s.maxLod)) return -1;
     s.minFilter = d->min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     s.magFilter = d->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     s.mipmapMode = d->mip_filter == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     if (nvmtl_sampler_address(d->address_s, caps->mirror_clamp, &s.addressModeU) ||
         nvmtl_sampler_address(d->address_t, caps->mirror_clamp, &s.addressModeV) ||
         nvmtl_sampler_address(d->address_r, caps->mirror_clamp, &s.addressModeW)) return -1;
-    int zero = d->address_s == 4 || d->address_t == 4 || d->address_r == 4;
-    int border = d->address_s == 5 || d->address_t == 5 || d->address_r == 5;
-
-    if (zero && border && d->border_color != 0) return -1;
-    s.borderColor = zero || d->border_color == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK :
-                    d->border_color == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-    /* Metal takes any lodMinClamp; a negative one means "no lower clamp" (Blender 4.2 sets -1000 on every sampler).
-       WAS refused - every Blender sampler failed and the UI drew without them. LOD 0 is the same floor in Vulkan. */
+    static const VkBorderColor colors[] = { VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE };
+    int border = nvmtl_sampler_border(d);
+    if (border < 0) return -1;
+    s.borderColor = colors[border];
     s.mipLodBias = fminf(fmaxf(d->lod_bias, -16.0f), 15.984375f);   /* S4.6 in Metal; hardware and ANV take the same range */
-    s.minLod = d->lod_min < 0 ? 0.0f : d->lod_min; s.maxLod = d->lod_max < s.minLod ? s.minLod : d->lod_max;
     if (d->mip_filter == 0) {
 
         s.minLod = 0; s.maxLod = d->min_filter == d->mag_filter ? 0 : 0.25f;

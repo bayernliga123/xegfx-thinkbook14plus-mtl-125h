@@ -10,6 +10,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 #include <libkern/OSByteOrder.h>
@@ -28,8 +29,10 @@ int g_nvmtl_cf_sync_denied_latch = 0;
 #include <stdatomic.h>
 #include <time.h>
 #include "nvmtl_sample_positions.h"
+#include "nvmtl_logic_op.h"
 #include "nvmtl_log_failure.h"
 #include "nvmtl_xpc_relay_logic.h"
+#include "nvmtl_xevdec_match.h"
 #include <crt_externs.h>
 #include <libproc.h>
 #include <sys/sysctl.h>
@@ -68,6 +71,7 @@ void nvmtl_gl_caps_enable(void);
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 void nvmtl_vk_open_accounting(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
+static bool nvmtl_vk_device_opened(uint16_t vendor);
 const char *nvmtl_vk_device_name(void);
 void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, size_t *bytes);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);
@@ -387,35 +391,49 @@ static bool nvmtl_is_sandboxed(void)
     });
     return sbc ? (sbc(getpid(), NULL, 0) != 0) : false;
 }
-static bool nvmtl_is_decode_service(const char *me)
+static bool nvmtl_signed_by_apple(void)
 {
-    return me && strncmp(me, "VTDecoderXPCService", 19) == 0;
+    extern int csops(pid_t, unsigned int, void *, size_t);   /* not in the SDK */
+    static bool apple;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint32_t flags = 0;
+        apple = csops(getpid(), 0 /* CS_OPS_STATUS */, &flags, sizeof flags) == 0 && (flags & 0x04000000 /* CS_PLATFORM_BINARY */) != 0;
+        /* Apple's apps from the App Store are no platform binaries: go by the signed identifier. A long one is cut (ERANGE). */
+        struct { uint32_t magic, length; char name[256]; } ident = { 0 };
+        if (!apple) { (void)csops(getpid(), 11 /* CS_OPS_IDENTITY */, &ident, sizeof ident); apple = !strncmp(ident.name, "com.apple.", 10); }
+    });
+    return apple;
 }
-// Apple's sandboxed apps (Safari's WebKit GPU process, QuickTime Player, Preview) hand decoding to VTDecoderXPCService,
-// where the decoder is registered; inside them the in-process registration fails on the sandbox (#349). Chromium and
-// Electron decode in their own GPU process and ask VideoToolbox for a hardware decoder there, so skipping it left
-// Discord with no H.264 decoder at all and its videos stopped playing on 2.5.4. Only Apple's own processes delegate.
-static bool nvmtl_decode_is_delegated(const char *me)
+static unsigned nvmtl_process_video_policy(bool gpu_open)
 {
-    if (!nvmtl_is_sandboxed() || nvmtl_is_decode_service(me)) return false;
-    CFBundleRef main = CFBundleGetMainBundle();
-    CFStringRef ident = main ? CFBundleGetIdentifier(main) : NULL;
-    return ident && CFStringHasPrefix(ident, CFSTR("com.apple."));
+    return nvmtl_video_policy(getprogname(), nvmtl_signed_by_apple(), nvmtl_is_sandboxed(), gpu_open);
+}
+
+static bool nvmtl_video_can_open_gpu(bool intel)
+{
+    if (nvmtl_vk_device_opened(intel ? 0x8086 : 0x10de)) return true;
+    io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault,
+        IOServiceMatching(intel ? "NMXAccel" : "NVAccel"));
+    if (!accel && intel)
+        accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel"));
+    if (!accel) return false;
+    io_connect_t conn = IO_OBJECT_NULL;
+    kern_return_t kr = IOServiceOpen(accel, mach_task_self(), intel ? 0x58474452u /* 'XGDR' */ : 0, &conn);
+    IOObjectRelease(accel);
+    if (kr != KERN_SUCCESS) return false;
+    IOServiceClose(conn);
+    return true;
 }
 static void nvmtl_nvdec_register(void)
 {
+    typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
+    RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
+    if (!reg) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
         if (getenv("NVMTL_NO_NVDEC")) { nvlog("nvdec: NVMTL_NO_NVDEC set - not registering in %s", me); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        if (nvmtl_decode_is_delegated(me)) {
-            nvlog("nvdec: %s is a sandboxed Apple process - not registering in-process H.264 decoder (delegates to VTDecoderXPCService)", me);
-            return;
-        }
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
-        if (!reg) { nvlog("nvdec: VideoToolbox is not loaded in %s - not registering", me); return; }
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvdec_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
@@ -434,16 +452,15 @@ static void nvmtl_nvdec_register(void)
 }
 static void nvmtl_nvenc_register(void)
 {
+    typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
+    RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+    if (!reg) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
         if (getenv("NVMTL_NO_NVENC")) { nvlog("nvenc: NVMTL_NO_NVENC set - not registering in %s", me); return; }
         const char *lib = nvmtl_nvenc_library_for_this_gpu();
         if (!lib) { nvlog("nvenc: no encoder library for %s - H.264 encode stays on Apple's encoder", nvmtl_vk_device_name()); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
-        if (!reg) { nvlog("nvenc: VideoToolbox is not loaded in %s - not registering", me); return; }
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvenc_register, &di) || !di.dli_fname) { nvlog("nvenc: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
@@ -495,7 +512,6 @@ static void nvmtl_nvencvt_register(void)
             for (char *t = strtok(list, ", :"); t && !named; t = strtok(NULL, ", :")) named = !strcmp(t, me);
             if (!named) return;
         }
-        if (!strcmp(me, "WindowServer")) return;     // the codec registrars all stay out of it
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
@@ -520,18 +536,13 @@ static void nvmtl_nvencvt_register(void)
 }
 static void nvmtl_nvdec_hevc_register(void)
 {
+    typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
+    RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
+    if (!reg) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
         if (getenv("NVMTL_NO_NVDEC_HEVC")) { nvlog("nvdec: NVMTL_NO_NVDEC_HEVC set - not registering HEVC in %s", me); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        if (nvmtl_decode_is_delegated(me)) {
-            nvlog("nvdec: %s is a sandboxed Apple process - not registering in-process HEVC decoder (delegates to VTDecoderXPCService)", me);
-            return;
-        }
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
-        if (!reg) { nvlog("nvdec: VideoToolbox is not loaded in %s - not registering HEVC", me); return; }
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvdec_hevc_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering HEVC"); return; }
         char dir[1024], path[1200];
@@ -548,33 +559,21 @@ static void nvmtl_nvdec_hevc_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
 }
-// GH #175: with Chrome's GPU sandbox on, decoding runs in VTDecoderXPCService. Metal maps this bundle there (the
-// process holds the bundle's mappings but never creates a Metal device), but the decoders were registered only when a Metal
-// device came up, so that process never had them and H.264 fell to AppleH264SW. The decoder libraries open NVRM
-// themselves (IOKit; nothing from the Vulkan device), as NVIDIA's own decoder is a per-process capability needing no
-// render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
-// instead of the Vulkan device name.
-#include "nvmtl_xevdec_match.h"
 static bool nvmtl_is_chromium_gpu_helper(const char *me)
 {
     int *argcp = _NSGetArgc();
     char ***argvp = _NSGetArgv();
     return nvmtl_match_chromium_gpu_helper(me, argcp ? *argcp : 0, (argvp && *argvp) ? *argvp : NULL);
 }
-static bool nvmtl_wants_xevdec(const char *me)
-{
-    if (!me) return false;
-    return nvmtl_match_wants_xevdec_ex(me, nvmtl_is_decode_service(me), nvmtl_is_chromium_gpu_helper(me),
-                                       getenv("NVMTL_XEVDEC_APPS"));
-}
-    static void *g_xevdec_dylib;
+static _Atomic(void *) g_xevdec_dylib;
 static void nvmtl_xevdec_prewarm(void) {
     const char *me = getprogname();
-    if (!g_xevdec_dylib || (!nvmtl_is_decode_service(me) && !nvmtl_is_chromium_gpu_helper(me))) return;
+    void *h = atomic_load_explicit(&g_xevdec_dylib, memory_order_acquire);
+    if (!h || (!nvmtl_is_decode_service(me) && !nvmtl_is_chromium_gpu_helper(me))) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         typedef void (*PrewarmFn)(void);
-        PrewarmFn pw = (PrewarmFn)dlsym(g_xevdec_dylib, "XeVDec_Prewarm");
+        PrewarmFn pw = (PrewarmFn)dlsym(h, "XeVDec_Prewarm");
         if (pw) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 pw();
@@ -582,12 +581,12 @@ static void nvmtl_xevdec_prewarm(void) {
         }
     });
 }
-static bool nvmtl_detect_intel_gpu(uint32_t *outDev)
+static uint32_t nvmtl_video_pci_device(uint16_t vendor)
 {
-    uint32_t intelDev = 0;
+    uint32_t dev = 0;
     io_iterator_t it = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
-        for (io_object_t o; !intelDev && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
+        for (io_object_t o; !dev && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
             CFTypeRef v = IORegistryEntryCreateCFProperty(o, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
             CFTypeRef c = IORegistryEntryCreateCFProperty(o, CFSTR("class-code"), kCFAllocatorDefault, 0);
             CFTypeRef d = IORegistryEntryCreateCFProperty(o, CFSTR("device-id"), kCFAllocatorDefault, 0);
@@ -598,15 +597,18 @@ static bool nvmtl_detect_intel_gpu(uint32_t *outDev)
                 CFDataGetBytes((CFDataRef)c, CFRangeMake(0, 4), (UInt8 *)&cc);
             if (d && CFGetTypeID(d) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)d) >= 4)
                 CFDataGetBytes((CFDataRef)d, CFRangeMake(0, 4), (UInt8 *)&dd);
-            if ((vv & 0xffff) == 0x8086 && (cc >> 16) == 0x03) intelDev = dd & 0xffff;
+            if ((vv & 0xffff) == vendor && (cc >> 16) == 0x03) dev = dd & 0xffff;
             if (v) CFRelease(v);
             if (c) CFRelease(c);
             if (d) CFRelease(d);
         }
         IOObjectRelease(it);
     }
-    if (outDev) *outDev = intelDev;
-    if (intelDev) return true;
+    return dev;
+}
+static bool nvmtl_detect_intel_gpu(void)
+{
+    if (nvmtl_video_pci_device(0x8086)) return true;
     const char *xeServices[3] = { "XeGfx", "XeGfxDeviceControl", "XeGfxIntelFramebuffer" };
     for (int i = 0; i < 3; i++) {
         io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(xeServices[i]));
@@ -2041,9 +2043,6 @@ static void nvmtl_xevdec_prewarm_xpc_async(const char *me)
 }
 static void nvmtl_xevdec_register_delegated_caps(const char *me)
 {
-    if (!me || strcmp(me, "WindowServer") == 0 || getenv("NVMTL_NO_XEVDEC") ||
-        !nvmtl_decode_is_delegated(me) || !nvmtl_accel_armed())
-        return;
     typedef void (*SuppFn)(uint32_t);
     SuppFn supp = (SuppFn)dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable");
     if (!supp) return; /* ZERO dynamic library loading (forbidden in GPUProcess.sb) */
@@ -2052,122 +2051,71 @@ static void nvmtl_xevdec_register_delegated_caps(const char *me)
         supp('vp09');
         supp('hvc1');
         supp('av01');
-        int nXpc = 0;
-        bool prewarm = false;
-        if (strncmp(me, "VTEncoderXPCService", 19) != 0) {
-            nXpc = nvmtl_xevdec_register_delegated_xpc_entries();
-            if (nXpc > 0 && nvmtl_xevdec_should_prewarm_xpc(me)) {
-                nvmtl_xevdec_prewarm_xpc_async(me);
-                prewarm = true;
-            }
-        }
+        int nXpc = nvmtl_xevdec_register_delegated_xpc_entries();
+        bool prewarm = nXpc > 0 && nvmtl_xevdec_should_prewarm_xpc(me);
+        if (prewarm) nvmtl_xevdec_prewarm_xpc_async(me);
         nvlog("xevdec: registered supplemental VideoToolbox decoders (vp09/hvc1/av01) + %d/10 delegated XPC routes (prewarm=%d) in %s (decodes via VTDecoderXPCService)",
               nXpc, prewarm ? 1 : 0, me);
     });
 }
-static void nvmtl_xevdec_register(void)
+/* libxevdec registers our encoder too. Programs that leave decoding to the service do not load it and need the encoder alone. */
+static void nvmtl_xevenc_register(void)
+{
+    if (getenv("NVMTL_NO_XEVDEC") || getenv("XEGFX_NO_XEVENC") || !nvmtl_accel_armed() ||
+        !dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo")) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *path = "/Library/Video/Plug-Ins/XeVEnc.bundle/Contents/MacOS/XeVEnc";
+        /* Some sandboxes (WebKit's GPU process) refuse foreign code: ask first, without a report in the log. */
+        if (sandbox_check(getpid(), "file-map-executable", 1 | 0x40000000, path) != 0) return;
+        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+        int32_t (*reg)(int) = h ? (int32_t (*)(int))dlsym(h, "XeVEnc_RegisterAll") : NULL;
+        int32_t st = reg ? reg(2000) : -1;
+        nvlog("xevenc: hardware encoders in %s -> %d", getprogname(), (int)st);
+    });
+}
+static void nvmtl_xevdec_register(unsigned policy, bool decoder_service)
 {
     const char *me = getprogname();
+    if ((policy & NVMTL_VIDEO_ENCODE) && !(policy & NVMTL_VIDEO_DECODE)) nvmtl_xevenc_register();
+    if (!(policy & (NVMTL_VIDEO_DECODE | NVMTL_VIDEO_DELEGATE))) return;
     if (getenv("NVMTL_NO_XEVDEC")) { nvlog("xevdec: NVMTL_NO_XEVDEC set - not registering in %s", me); return; }
     if (!nvmtl_accel_armed()) return;
-    if (nvmtl_decode_is_delegated(me)) {
+    if (policy & NVMTL_VIDEO_DELEGATE) {
         nvmtl_xevdec_register_delegated_caps(me);
-        nvlog("xevdec: %s is a sandboxed Apple process - delegates video decode to VTDecoderXPCService", me);
         return;
     }
-    if (!nvmtl_wants_xevdec(me)) return;
+    if (!decoder_service && !dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         void *vt_h = NULL;
-        if (!dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) {
+        if (decoder_service && !dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) {
             vt_h = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY | RTLD_LOCAL | RTLD_FIRST);
         }
         if (!dlsym(vt_h ? vt_h : RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) return;
         const char *path = "/Library/GPUBundles/nvmtl/libxevdec.dylib";
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
         if (!h) { nvlog("xevdec: dlopen %s FAILED in %s: %s", path, me, dlerror()); return; }
-        g_xevdec_dylib = h;
         typedef int32_t (*RegAllFn)(int);
         RegAllFn fn = (RegAllFn)dlsym(h, "XeVDec_RegisterAll");
         if (!fn) { nvlog("xevdec: %s missing XeVDec_RegisterAll", path); return; }
         int32_t st = fn(2000);
+        atomic_store_explicit(&g_xevdec_dylib, h, memory_order_release);
         nvlog("xevdec: Intel GT1 hardware decoders (H.264/HEVC/VP9/AV1/MPEG-2/JPEG) %s in %s (-> %d)",
               st ? "PARTIAL/FAILED" : "REGISTERED", me, (int)st);
     });
 }
-static void nvmtl_nvdec_hevc_register(void);
-static void nvmtl_conf_knobs(void);
-__attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
-{
-    nvmtl_conf_knobs();
-    const char *me = getprogname();
-    if (nvmtl_decode_is_delegated(me)) {
-        if (me && strcmp(me, "WindowServer") != 0 &&
-            !getenv("NVMTL_NO_NVDEC") && !getenv("NVMTL_NO_XEVDEC") &&
-            nvmtl_detect_intel_gpu(NULL)) {
-            nvmtl_xevdec_register_delegated_caps(me);
-        }
-        return;
-    }
-    const bool is_dec_svc = nvmtl_is_decode_service(me);
-    const bool is_chr_hlp = nvmtl_is_chromium_gpu_helper(me);
-    const bool wants_xevdec = nvmtl_wants_xevdec(me);
-    if ((!is_dec_svc && !is_chr_hlp && !wants_xevdec) || getenv("NVMTL_NO_NVDEC")) return;
-    // Register Intel XeVDec synchronously (<0.1 ms in-memory CFRegistry dictionary insert; Prewarm stays async)
-    // so Chrome/Electron GPU and media apps (VLC, OBS, Telegram, Nightly, IINA, mpv) have VideoToolbox
-    // decoders registered even before MTLDevice init.
-    if (is_chr_hlp || is_dec_svc || wants_xevdec) {
-        uint32_t intelDev = 0;
-        if (nvmtl_detect_intel_gpu(&intelDev)) {
-            nvlog("xevdec: sync early register in %s, Intel GPU 8086:%04x: registering H.264/HEVC/VP9/AV1/MPEG-2/JPEG hardware decoders", me, intelDev);
-            nvmtl_xevdec_register();
-            // VTDecoderXPCService never creates an NVMTLDevice; Chromium GPU Helper prewarms after nvmtl_vk_init() rebinds sandbox imports.
-            if (is_dec_svc && !is_chr_hlp) nvmtl_xevdec_prewarm();
-            return;
-        }
-    }
-    if (!is_dec_svc) return;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        uint32_t dev = 0;
-        io_iterator_t it = IO_OBJECT_NULL;
-        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
-            for (io_object_t o; !dev && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
-                CFDataRef v = IORegistryEntryCreateCFProperty(o, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
-                CFDataRef c = IORegistryEntryCreateCFProperty(o, CFSTR("class-code"), kCFAllocatorDefault, 0);
-                CFDataRef d = IORegistryEntryCreateCFProperty(o, CFSTR("device-id"), kCFAllocatorDefault, 0);
-                uint32_t vv = 0, cc = 0, dd = 0;
-                if (v && CFDataGetLength(v) >= 4) CFDataGetBytes(v, CFRangeMake(0, 4), (UInt8 *)&vv);
-                if (c && CFDataGetLength(c) >= 4) CFDataGetBytes(c, CFRangeMake(0, 4), (UInt8 *)&cc);
-                if (d && CFDataGetLength(d) >= 4) CFDataGetBytes(d, CFRangeMake(0, 4), (UInt8 *)&dd);
-                if ((vv & 0xffff) == 0x10de && (cc >> 16) == 0x03) dev = dd & 0xffff;
-                if (v) CFRelease(v); if (c) CFRelease(c); if (d) CFRelease(d);
-            }
-            IOObjectRelease(it);
-        }
-        if (!dev) { nvlog("nvdec: no NVIDIA GPU in the I/O registry - not registering in %s", me); return; }
-        char layout[32];
-        int bw = 0;
-        if (nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout)) bw = !strcmp(layout, "blackwell") ? 1 : 0;
-        else bw = (dev >= 0x2b00 && dev < 0x3000) ? 1 : 0;   // no profile (older NVRM): the GB20x device-id block
-        atomic_store_explicit(&g_video_blackwell, bw, memory_order_release);
-        nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
-              bw ? "Blackwell" : "before Blackwell");
-        nvmtl_nvdec_register();
-        nvmtl_nvdec_hevc_register();
-    });
-}
 static void nvmtl_nvenc_hevc_register(void)
 {
+    typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
+    RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+    if (!reg) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
         if (getenv("NVMTL_NO_NVENC_HEVC")) { nvlog("nvenc: NVMTL_NO_NVENC_HEVC set - not registering HEVC in %s", me); return; }
         const char *lib = nvmtl_nvenc_hevc_library_for_this_gpu();
         if (!lib) { nvlog("nvenc: no HEVC encoder library for %s - HEVC encode stays on Apple's encoder", nvmtl_vk_device_name()); return; }
-        if (!strcmp(me, "WindowServer")) return;
-        typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
-        RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
-        if (!reg) { nvlog("nvenc: VideoToolbox is not loaded in %s - not registering HEVC", me); return; }
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvenc_hevc_register, &di) || !di.dli_fname) { nvlog("nvenc: dladdr failed - not registering HEVC"); return; }
         char dir[1024], path[1200];
@@ -2185,6 +2133,93 @@ static void nvmtl_nvenc_hevc_register(void)
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
 }
+static void nvmtl_nv_video_register(unsigned policy, bool early)
+{
+    if (policy & NVMTL_VIDEO_DECODE) {
+        nvmtl_nvdec_register();
+        nvmtl_nvdec_hevc_register();
+    }
+    if (policy & NVMTL_VIDEO_ENCODE) {
+        nvmtl_nvenc_register();
+        nvmtl_nvenc_hevc_register();
+        if (!early) nvmtl_nvencvt_register();
+    }
+}
+
+static void nvmtl_video_register_without_metal(void)
+{
+    const bool decoder_service = nvmtl_is_decode_service(getprogname());
+    const bool vt_decode = dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo") != NULL;
+    const bool vt_encode = dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo") != NULL;
+    if (!decoder_service && !vt_decode && !vt_encode) return;
+
+    unsigned policy = nvmtl_process_video_policy(true);
+    if (!policy) return;
+    const unsigned without_gpu = nvmtl_process_video_policy(false);
+    const bool early_decode = !getenv("NVMTL_NO_NVDEC") && (decoder_service || vt_decode);
+    const bool intel_open = nvmtl_vk_device_opened(0x8086);
+    if (!getenv("NVMTL_NO_NVDEC") && (intel_open || nvmtl_detect_intel_gpu())) {
+        if (policy != without_gpu && !nvmtl_video_can_open_gpu(true)) policy = without_gpu;
+        nvmtl_xevdec_register(policy, decoder_service);
+        if (decoder_service || intel_open) nvmtl_xevdec_prewarm();
+        return;   /* an NVIDIA card beside it registers its codecs when Metal opens it */
+    }
+    if (!early_decode) policy &= ~NVMTL_VIDEO_DECODE;
+    if (!vt_encode) policy &= ~NVMTL_VIDEO_ENCODE;
+    policy &= NVMTL_VIDEO_DECODE | NVMTL_VIDEO_ENCODE;
+    if (!policy) return;
+
+    // NVDEC/NVENC open the GPU themselves. Old NVRM publishes no video layout, so use the existing PCI fallback.
+    uint32_t dev = nvmtl_video_pci_device(0x10de);
+    if (!dev && !nvmtl_vk_device_opened(0x10de)) return;
+    if ((policy & ~without_gpu) && !nvmtl_video_can_open_gpu(false)) policy &= without_gpu;
+    if (!policy) return;
+    if (dev) {
+        char layout[32];
+        bool blackwell = nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout)
+                        ? !strcmp(layout, "blackwell") : (dev >= 0x2b00 && dev < 0x3000);
+        atomic_store_explicit(&g_video_blackwell, blackwell, memory_order_release);
+    }
+    if (decoder_service) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            nvmtl_nv_video_register(policy, true);
+        });
+    } else {
+        nvmtl_nv_video_register(policy, true);
+    }
+}
+
+static void nvmtl_video_image_added(const struct mach_header *header, intptr_t slide)
+{
+    (void)slide;
+    Dl_info info;
+    if (!dladdr(header, &info) || !info.dli_fname ||
+        !strstr(info.dli_fname, "/VideoToolbox.framework/")) return;
+    // The add-image callback precedes library initialization. Registration can itself load a library.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        nvmtl_video_register_without_metal();
+    });
+}
+
+static void nvmtl_conf_knobs(void);
+__attribute__((constructor)) static void nvmtl_video_at_load(void)
+{
+    nvmtl_conf_knobs();
+    const char *disable = getenv("NVMTL_DISABLE");
+    if ((disable && disable[0] == '1') || !nvmtl_process_video_policy(true)) return;
+    if (dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo") ||
+        dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo")) {
+        // Preserve the early registration for video clients that never make a Metal device (#175).
+        nvmtl_video_register_without_metal();
+    } else if (nvmtl_is_decode_service(getprogname())) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            nvmtl_video_register_without_metal();
+        });
+    } else {
+        _dyld_register_func_for_add_image(nvmtl_video_image_added);
+    }
+}
+
 // ANGLE refuses Metal on NVIDIA (disableMetalOnNvidia), and Chromium on macOS has no other GL backend, so without this
 // the GPU process exits at start-up and the app draws everything on the CPU. Chrome, Chromium, Brave, Edge and Discord
 // get it by default: without it their GPU process cannot start. Electron stays opt-in (NVMTL_ANGLE_METAL=1) because it showed artifacts,
@@ -2648,15 +2683,12 @@ static void nvmtl_install_hw_resource_pools(id dev)
     nvmtl_vk_open_accounting(port);
     nvmtl_mempressure_install();
     nvmtl_gl_caps_enable();
-    if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
-        nvmtl_nvdec_register();
-        nvmtl_nvenc_register();
-        nvmtl_nvdec_hevc_register();
-        nvmtl_nvenc_hevc_register();
-        nvmtl_nvencvt_register();   // last, so an opt-in external encoder registers above ours
+    unsigned video_policy = nvmtl_process_video_policy(true); // The selected accelerator and Vulkan device opened.
+    if (nvmtl_vk_vendor() == 0x10de) {
+        nvmtl_nv_video_register(video_policy, false);
     } else if (nvmtl_vk_vendor() == 0x8086) {
-        nvmtl_xevdec_register();
-        nvmtl_xevdec_prewarm();
+        nvmtl_xevdec_register(video_policy, nvmtl_is_decode_service(prog));
+        if (video_policy & NVMTL_VIDEO_DECODE) nvmtl_xevdec_prewarm();
     }
     SEL il = sel_registerName("initLimits");
     if ([self respondsToSelector:il]) {
@@ -3094,7 +3126,14 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     } else if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, (uint32_t)MAX(d.mipmapLevelCount, 1), 1, vkf, 0, wantStex, 0, 0, &t->_i) == 0) {
         t->_rtPoolable = YES; t->_rtFresh = YES; nvmtl_rt_taken(t, YES);
     } else {
-        if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+        const uint32_t type = (uint32_t)d.textureType, mips = (uint32_t)d.mipmapLevelCount;
+        const uint32_t layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
+        int made = 0;
+        // Native alpha preserves the logical alpha of both opaque border colors.
+        if (a8 && d.usage == MTLTextureUsageShaderRead && nvmtl_vk_sampled_a8(mips > 1))
+            made = !nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, VK_FORMAT_A8_UNORM_KHR, bpp, 0, mips, 0, type, layers, &t->_i);
+        if (!made && nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, mips, wantStex, type, layers, &t->_i)) {
+            nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
         if (canPoolC) { t->_rtPoolable = YES; nvmtl_rt_taken(t, NO); }
     }
     nvmtl_alloc_ok();
@@ -4456,6 +4495,11 @@ BOOL nvmtl_compute_render_pso_key(MTLRenderPipelineDescriptor *d, NVMTLFunction 
                   | (multi ? 16u : 0u) | ((const nvk_rt *)rt_)->any_unit << 5;
     uint32_t meta[4] = { samples, a8mask, envf, td_ ? 1u : 0u };
     CC_SHA256_Update(&ctx, meta, sizeof meta);
+    const nvk_rt *rt = rt_;
+    if (rt->logic_op_enabled) {
+        const uint32_t logic[] = { rt->logic_op_enabled, rt->logic_op };
+        CC_SHA256_Update(&ctx, logic, sizeof logic);
+    }
     if (d) {
         uint32_t tess[7] = {
             (uint32_t)d.tessellationPartitionMode,
@@ -4838,9 +4882,31 @@ static BOOL nvmtl_lib_fits_path(id lib, NSString *path) {
     if (![lib isKindOfClass:[NVMTLLibrary class]] || [nvmtl_library_file(lib) isEqualToString:path]) return YES;
     return !nvmtl_mtlb_imports_relative(((NVMTLLibrary *)lib)->_raw);
 }
+/* The library this process already made from a file that has not changed since (device, inode, size and both times). VideoToolbox opens its
+ * library again for every transfer session, which is one per tile of a HEIC picture, and reading and hashing it took most of the decode. */
+static os_unfair_lock g_file_lib_lk = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, NSArray<NSData *> *> *g_file_lib;   // path -> stat, content key
+static id<MTLLibrary> nvmtl_file_lib_get(NSString *path, const struct stat *now) {
+    os_unfair_lock_lock(&g_file_lib_lk);
+    NSArray<NSData *> *e = g_file_lib[path];
+    os_unfair_lock_unlock(&g_file_lib_lk);
+    if (!e || !nvmtl_stat_same(e[0].bytes, now)) return nil;
+    id<MTLLibrary> lib = nvmtl_ram_lib_get(e[1].bytes);
+    return lib && nvmtl_lib_fits_path(lib, path) ? lib : nil;
+}
+static void nvmtl_file_lib_note(NSString *path, const struct stat *before, NSData *key) {
+    struct stat now;
+    if (!path || key.length != 32 || stat(path.fileSystemRepresentation, &now) != 0 || !nvmtl_stat_same(before, &now)) return;   // changed while it was read
+    NSArray *e = @[[NSData dataWithBytes:&now length:sizeof now], key];
+    os_unfair_lock_lock(&g_file_lib_lk);
+    if (!g_file_lib || g_file_lib.count >= 256) g_file_lib = [NSMutableDictionary new];
+    g_file_lib[[path copy]] = e;
+    os_unfair_lock_unlock(&g_file_lib_lk);
+}
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err {
     if (err) *err = nil;
     NSString *fp = url.isFileURL ? url.absoluteURL.path : nil; struct stat s0; int st0 = fp ? stat(fp.fileSystemRepresentation, &s0) : -1;
+    if (st0 == 0) { id<MTLLibrary> same = nvmtl_file_lib_get(fp, &s0); if (same) return same; }
     NSData *d = nil;
     @autoreleasepool {
         NSData *mapped = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:NULL];
@@ -4859,6 +4925,7 @@ static BOOL nvmtl_lib_fits_path(id lib, NSString *path) {
     if (!d) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithURL: cannot read %@", url.path ?: url.absoluteString]);
     NSDictionary *stages = nil, *airs = nil;
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(fp, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
+    if (st0 == 0) nvmtl_file_lib_note(fp, &s0, ckey);
     if (ckey.length == 32 && nvmtl_fscache_active()) {
         id<MTLLibrary> ramHit = nvmtl_ram_lib_get((const uint8_t *)ckey.bytes);
         if (ramHit && nvmtl_lib_fits_path(ramHit, fp)) return ramHit;
@@ -4877,6 +4944,7 @@ static BOOL nvmtl_lib_fits_path(id lib, NSString *path) {
     if (err) *err = nil;
     if (!path) return nvmtl_fail(err, @"newLibraryWithFile: nil path");
     struct stat s0; const int st0 = stat(path.fileSystemRepresentation, &s0);
+    if (st0 == 0) { id<MTLLibrary> same = nvmtl_file_lib_get(path, &s0); if (same) return same; }
     NSData *d = nil;
     @autoreleasepool {
         NSData *mapped = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL];
@@ -4888,6 +4956,7 @@ static BOOL nvmtl_lib_fits_path(id lib, NSString *path) {
     if (!d) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: cannot read %@", path]);
     NSDictionary *stages = nil, *airs = nil;
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(path, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
+    if (st0 == 0) nvmtl_file_lib_note(path, &s0, ckey);
     if (ckey.length == 32 && nvmtl_fscache_active()) {
         id<MTLLibrary> ramHit = nvmtl_ram_lib_get((const uint8_t *)ckey.bytes);
         if (ramHit && nvmtl_lib_fits_path(ramHit, path)) return ramHit;
@@ -4968,8 +5037,8 @@ static uint32_t nvmtl_a8_factor(uint32_t f) {
     default: return f;
     }
 }
-static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int noWrite, int a8, nvk_blend_state *b) {
-    *b = (nvk_blend_state){ .enabled = ca.blendingEnabled,
+static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int noWrite, int a8, int logic, nvk_blend_state *b) {
+    *b = (nvk_blend_state){ .enabled = !logic && ca.blendingEnabled,
         .src_rgb = VK_BLEND_FACTOR_ONE, .dst_rgb = VK_BLEND_FACTOR_ZERO, .op_rgb = VK_BLEND_OP_ADD,
         .src_alpha = VK_BLEND_FACTOR_ONE, .dst_alpha = VK_BLEND_FACTOR_ZERO, .op_alpha = VK_BLEND_OP_ADD };
     if (!noWrite && a8) {
@@ -4985,6 +5054,14 @@ static int nvmtl_blend_from(MTLRenderPipelineColorAttachmentDescriptor *ca, int 
         nvmtl_blend_factor(ca.sourceAlphaBlendFactor, &b->src_alpha) || nvmtl_blend_factor(ca.destinationAlphaBlendFactor, &b->dst_alpha) ||
         nvmtl_blend_op(ca.alphaBlendOperation, &b->op_alpha)))
         return -1;
+    return 0;
+}
+static int nvmtl_logic_from(MTLRenderPipelineDescriptor *d, nvk_rt *rt) {
+    if (!nvmtl_logic_operation_enabled(d)) return 0;
+    if (![d respondsToSelector:@selector(logicOperation)]) return -1;
+    int op = nvmtl_vk_logic_operation(d.logicOperation);
+    if (op < 0) return -1;
+    rt->logic_op_enabled = 1; rt->logic_op = (uint32_t)op;
     return 0;
 }
 static NSString *nvmtl_hex_of_key32(const uint8_t k[32]);
@@ -5036,13 +5113,14 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
 
     nvk_rt rt; memset(&rt, 0, sizeof rt); uint32_t a8mask = 0;
     rt.multi_viewport = multi; rt.any_unit = unit;
+    if (nvmtl_logic_from(d, &rt)) return nvmtl_fail(err, @"pipeline: unsupported logic operation");
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
         uint32_t svk = 0, sbpp = 0; int sa8 = 0;
         if (nvmtl_pixfmt(ca.pixelFormat, &svk, &sbpp, &sa8))
             return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: colour attachment %u pixel format %lu not carried by this driver", i, (unsigned long)ca.pixelFormat]);
-        if (nvmtl_blend_from(ca, noFrag, sa8, &rt.blend[i]))
+        if (nvmtl_blend_from(ca, noFrag, sa8, rt.logic_op_enabled, &rt.blend[i]))
             return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: colour attachment %u has a blend factor or operation this driver cannot translate (the reason is the preceding \"blend:\" log line)", i]);
         if (sa8) {
             a8mask |= 1u << i;
@@ -5389,12 +5467,13 @@ NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescrip
     NVMTLFunction *vf = (NVMTLFunction *)vfn, *ff = (NVMTLFunction *)ffn;
     nvk_rt rt; memset(&rt, 0, sizeof rt); uint32_t a8mask = 0;
     rt.multi_viewport = multi; rt.any_unit = unit;
+    if (nvmtl_logic_from(d, &rt)) return nil;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (ca.pixelFormat == MTLPixelFormatInvalid) continue;
         uint32_t svk = 0, sbpp = 0; int sa8 = 0;
         if (nvmtl_pixfmt(ca.pixelFormat, &svk, &sbpp, &sa8)) return nil;
-        if (nvmtl_blend_from(ca, noFrag, sa8, &rt.blend[i])) return nil;
+        if (nvmtl_blend_from(ca, noFrag, sa8, rt.logic_op_enabled, &rt.blend[i])) return nil;
         if (sa8) {
             a8mask |= 1u << i;
             if (rt.blend[i].enabled) {
@@ -5863,6 +5942,8 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     NVMTLSamplerState *s = [NVMTLSamplerState new];
     s->_label = [sd.label copy];
     if (!sd.normalizedCoordinates) {
+        float minLod, maxLod;
+        if (nvmtl_sampler_lod_clamps(sd.lodMinClamp, sd.lodMaxClamp, VK_LOD_CLAMP_NONE, &minLod, &maxLod)) return nil;
         NSArray *addresses=@[@"ClampToEdge",@"MirrorClampToEdge",@"Repeat",@"MirroredRepeat",@"ClampToZero",@"ClampToBorder"];
         NSArray *compare=@[@"None",@"Less",@"Equal",@"LessEqual",@"Greater",@"NotEqual",@"GreaterEqual",@"Always"];
         if(sd.sAddressMode>=addresses.count || sd.tAddressMode>=addresses.count || sd.rAddressMode>=addresses.count || sd.compareFunction>=compare.count) return nil;
@@ -5871,7 +5952,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             @"mip_filter":(@[@"None",@"Nearest",@"Linear"])[MIN((NSUInteger)sd.mipFilter,2u)],
             @"address_mode_s":addresses[sd.sAddressMode],@"address_mode_t":addresses[sd.tAddressMode],@"address_mode_r":addresses[sd.rAddressMode],
             @"coordinates":@"Pixel",@"compare_function":compare[sd.compareFunction],@"max_anisotropy":@(sd.maxAnisotropy),
-            @"lod_min_clamp":@(fminf(fmaxf(sd.lodMinClamp, 0), FLT_MAX)),@"lod_max_clamp":@(fminf(fmaxf(sd.lodMaxClamp, 0), FLT_MAX)),   // JSON has no INFINITY and no NAN
+            @"lod_min_clamp":@(minLod),@"lod_max_clamp":@(maxLod),
             @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN((NSUInteger)sd.borderColor,2u)],
             @"reduction":@"WeightedAverage",@"lod_bias":@0};
         s->_pixelId = nvmtl_assign_pixel_sampler_id(s->_pixelState);
@@ -5970,6 +6051,8 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     const BOOL canBinary = (havePsoKey && fscActive && nvmtl_vk_pipeline_binary_active());
 
     const uint8_t *psoKeyPtr = psoKey;
+    const BOOL external = havePsoKey && (nvmtl_linked_functions_has_any(lfIn) || dylibs.count);
+    NSData *reflKey = external ? [NSData dataWithBytes:psoKey length:32] : haveStageKey ? [NSData dataWithBytes:stageKey length:32] : nil;
     NSArray *tableFnsCopy = nvmtl_linked_all_table_fns(lfIn);
     MTLLinkedFunctions *lfCopy = lfIn ? [lfIn copy] : nil;
     NSArray *dylibsCopy = dylibs.count ? [dylibs copy] : nil;
@@ -5980,6 +6063,13 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             return nil;
         cps->_p.ag_owner = (__bridge const void *)cps;
         cps->_function = f;
+        if (external) {   // the same function, answering with what was found out when it was linked with these
+            NVMTLFunction *own = cps->_function = [NVMTLFunction new];
+            own->_fname = f->_fname; own->_stage = f->_stage; own->_air = f->_air; own->_airBitcode = f->_airBitcode; own->_airFlags = f->_airFlags; own->_fc = f->_fc;
+            own->_lib = f->_lib; own->_fcv = f->_fcv; own->_specName = f->_specName; own->_stageInLayout = f->_stageInLayout;
+            own->_needsLink = f->_needsLink; own->_isLinked = f->_isLinked; own->_hashSpirv = f->_hashSpirv; own->_spirv = f->_spirv;
+            own->_reflKey = reflKey;
+        }
         cps->_origFunction = origF;
         cps->_linkedFunctions = lfCopy;
         cps->_preloadedLibraries = dylibsCopy;
@@ -6086,6 +6176,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
         }
     };
 
+    NVMTLFunction *const unlinked = f;
     if (fscActive && (f->_needsLink || nvmtl_linked_functions_has_any(lfIn) || dylibs.count)) {
         NSError *le = nil;
         id<MTLFunction> lk = nvmtl_link_stage(f, lfIn, dylibs, &le);
@@ -6115,6 +6206,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
         }
     }
+    if (f != unlinked) f->_reflKey = reflKey;
     uint8_t cspStageKey[32] = {0};
     const BOOL haveCspStageKey = nvmtl_fn_stage_key(f, cspStageKey);
 

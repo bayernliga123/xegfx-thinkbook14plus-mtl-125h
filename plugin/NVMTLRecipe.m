@@ -127,6 +127,7 @@ static NSData *nvmtl_rcp_of_render(MTLRenderPipelineDescriptor *d, BOOL multi, u
         @"t": @[@(d.tessellationPartitionMode), @(d.tessellationOutputWindingOrder), @(d.tessellationFactorStepFunction), @(d.tessellationFactorScaleEnabled ? 1 : 0),
                 @(d.tessellationControlPointIndexType), @(d.tessellationFactorFormat), @(d.maxTessellationFactor)] } mutableCopy];
     if (f) j[@"f"] = f;
+    if (nvmtl_logic_operation_enabled(d)) j[@"lo"] = @(d.logicOperation);
     if (a.count) { j[@"a"] = a; j[@"b"] = l; }
     if (skey) j[@"m"] = [[NSString alloc] initWithData:skey encoding:NSUTF8StringEncoding];
     return nvmtl_rcp_pack(j, libs);
@@ -163,6 +164,12 @@ static id<MTLFunction> nvmtl_rcp_fn(NSDictionary *j, NSArray<NVMTLLibrary *> *li
 }
 static MTLRenderPipelineDescriptor *nvmtl_rcp_descriptor(NSDictionary *j, NSArray<NVMTLLibrary *> *libs) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    if (j[@"lo"]) {
+        NSNumber *op = j[@"lo"];
+        if (![op isKindOfClass:[NSNumber class]] || nvmtl_vk_logic_operation(op.unsignedLongLongValue) < 0 ||
+            ![d respondsToSelector:@selector(setLogicOperation:)] || ![d respondsToSelector:@selector(setLogicOperationEnabled:)]) return nil;
+        d.logicOperation = op.unsignedIntegerValue; d.logicOperationEnabled = YES;
+    }
     d.vertexFunction = nvmtl_rcp_fn(j[@"v"], libs);
     if (j[@"f"]) d.fragmentFunction = nvmtl_rcp_fn(j[@"f"], libs);
     NSArray<NSNumber *> *s = j[@"d"], *t = j[@"t"];
@@ -308,7 +315,7 @@ static void nvmtl_rcp_note_compute(NVMTLFunction *f, const uint8_t *key) {
 }
 static void nvmtl_rcp_note_group(nvk_pipeline *p, const uint32_t l[3]) {
     NVMTLComputePipelineState *ps = (__bridge NVMTLComputePipelineState *)p->ag_owner;
-    if (!ps || tl_rcp.mode || !p->has_pso_key || !nvmtl_rcp_wanted()) return;
+    if (!ps || ps->_variantMake || tl_rcp.mode || !p->has_pso_key || !nvmtl_rcp_wanted()) return;
     NVMTLFunction *f = ps->_origFunction ?: ps->_function;
     const uint32_t a = l[0], b = l[1], c = l[2];
     nvmtl_rcp_store(^{ return nvmtl_rcp_of_compute(f, (const uint32_t[3]){ a, b, c }); }, p->pso_key);

@@ -25,9 +25,11 @@
 #define NVMTL_FOREIGN_OP_MARK_READY    2u
 #define NVMTL_FOREIGN_OP_WAIT_READY    3u
 #define NVMTL_FOREIGN_OP_WAIT_AND_MARK 4u
+#define NVMTL_FOREIGN_OP_LOCK_ARM      5u   /* CPU locks of these surfaces wait for the writes marked now */
 #define NVMTL_FOREIGN_FLAG_READ_ONLY   (1u << 16)
 #define NVMTL_FOREIGN_CAP_READ_ONLY          (1u << 16)
 #define NVMTL_FOREIGN_CAP_NO_ACQUIRE_ON_FAIL (1u << 17)
+#define NVMTL_FOREIGN_CAP_LOCK_WAITS         (1u << 18)   /* the kext offers NVMTL_FOREIGN_OP_LOCK_ARM */
 #define NVMTL_FOREIGN_MAX_SIDS        28u
 #define NVMTL_FOREIGN_BUF_SIDS        256u
 #define NVMTL_WS_FOREIGN_HOLD_MAX     48u
@@ -996,6 +998,8 @@ typedef struct {
     uint8_t wsStickyFull;
     uint8_t cbTouched;
     uint8_t cbClearValid;
+    uint8_t drawable, hostImg;
+    uint32_t surfaceID;   /* survives part retirement without retaining the texture */
     float cbClearColor[4];
 } nvmtl_cb_dirty_entry;
 
@@ -1004,6 +1008,7 @@ typedef struct {
     nvmtl_cb_dirty_entry *heap;
     uint32_t count;
     uint32_t cap;
+    uint8_t presents, foreignReady;
 } nvmtl_cb_dirty_map;
 
 static inline nvmtl_cb_dirty_entry *nvmtl_cb_dirty_map_buf(nvmtl_cb_dirty_map *m)
@@ -1805,40 +1810,50 @@ static inline void nvmtl_calc_surf_pin_limits_v2(
  * and synchronize via XGDR Selector 4 before GPU submission (r53):
  * MUST be enabled for ALL Intel processes (WindowServer, Chrome, Safari WebKit.GPU,
  * CoreImage, etc.) — limiting to WindowServer alone caused cross-process IOSurface
- * read races / visual corruption when _scheduleAfterPublish=NO. */
+ * read races / visual corruption with early scheduling. */
 static inline int nvmtl_should_track_foreign_sample(uint32_t vendor_id, int is_xescale_tiled)
 {
     return (vendor_id == 0x8086u && !is_xescale_tiled) ? 1 : 0;
 }
 
-/* Decide whether non-CAMetalLayer IOSurface writes must delay MTLCommandBuffer
- * Scheduled/waitUntilScheduled until GPU completion (r52):
- *   - WindowServer always returns 0 (its display swap waits in kernel/GPU FIFO).
- *   - Explicit NVMTL_SCHEDULE_AFTER_SURFACE_WRITES env overrides default ('0' -> 0, else 1).
- *   - On Intel (0x8086), when XeGfxAccel XGDR selector 4 foreign_surf sync is active
- *     (foreign_surf_ready != 0), kernel WAIT_READY already orders cross-process readers
- *     without stalling CGMetal/Safari multi-tile waitUntilScheduled -> return 0.
- *   - Falls back safely to 1 on Intel only when foreign_surf sync is unavailable/disabled. */
-static inline int nvmtl_should_schedule_after_surface_writes(
-    uint32_t vendor_id, int is_ws, int foreign_surf_ready, const char *env_override)
+static inline int nvmtl_drawable_exempt(int presents, int host_img, int foreign_surf_ready)
 {
-    if (is_ws) return 0;
-    if (env_override && env_override[0]) return (env_override[0] != '0') ? 1 : 0;
-    if (vendor_id == 0x8086u) return foreign_surf_ready ? 0 : 1;
-    return 0;
+    return presents || (host_img && foreign_surf_ready);
 }
 
-/* Per-part refinement (r53): even when process-level `after == 0`, a non-CAMetalLayer
- * Intel command buffer that writes ANY non-hostImg (private readback) IOSurface MUST
- * still wait for nvmtlSurfaceOut before marking Scheduled, because its IOSurface RAM
- * pages are not populated until GPU completion + CPU/GPU copy-out runs. */
-static inline int nvmtl_part_needs_schedule_after_publish(
-    uint32_t vendor_id, int is_ws, int process_after, int has_presentations,
-    int has_dirty_surfaces, int has_non_host_dirty_surface)
+/* Core Graphics can lock the surface immediately after CGContextFlush. Unless the kernel
+ * orders that lock, its scheduled wait/handler must see published pixels. Status stays early.
+ *   - WindowServer: never; its swap waits in the kernel.
+ *   - Layer drawables: no; they go to WindowServer, whose GPU read the kernel orders (XGDR selector 4). A drawable that
+ *     this command buffer presents never delays: its present waits by itself.
+ *   - An image that is not the surface's own pages (host_img == 0) is copied out after the GPU: always.
+ *   - kernel_lock_waits: the accelerator kext makes the lock itself wait (capability bit); then only the copied ones. */
+static inline int nvmtl_surface_delays_scheduled(
+    uint32_t vendor_id, int is_ws, int is_drawable, int presents, int host_img, int foreign_surf_ready,
+    int kernel_lock_waits)
 {
-    if (is_ws || has_presentations || !has_dirty_surfaces) return 0;
-    if (process_after) return 1;
-    if (vendor_id == 0x8086u && has_non_host_dirty_surface) return 1;
+    if (is_ws || vendor_id != 0x8086u) return 0;
+    if (is_drawable) return !nvmtl_drawable_exempt(presents, host_img, foreign_surf_ready);
+    return !host_img || !foreign_surf_ready || !kernel_lock_waits;
+}
+
+static inline int nvmtl_cg_waits_for_writes(int caller_cg, int needs_publish, int failed)
+{
+    return caller_cg && needs_publish && !failed;
+}
+
+static inline int nvmtl_earlier_surface_writer(const nvmtl_cb_dirty_map *current, uint64_t before,
+                                               const nvmtl_cb_dirty_map *other, uint64_t order)
+{
+    if (!order || order >= before) return 0;
+    const nvmtl_cb_dirty_entry *a = current->heap ? current->heap : current->inlineEntries;
+    const nvmtl_cb_dirty_entry *b = other->heap ? other->heap : other->inlineEntries;
+    for (uint32_t i = 0; i < current->count; i++) {
+        if (!a[i].surfaceID) continue;
+        if (a[i].drawable && nvmtl_drawable_exempt(current->presents, a[i].hostImg, current->foreignReady)) continue;
+        for (uint32_t j = 0; j < other->count; j++)
+            if (a[i].surfaceID == b[j].surfaceID) return 1;
+    }
     return 0;
 }
 
