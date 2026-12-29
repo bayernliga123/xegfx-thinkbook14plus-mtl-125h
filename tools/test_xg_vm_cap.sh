@@ -2,6 +2,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$HOME/src/xe-src"
+mkdir -p "$ROOT/shim/fbsd" # links that harness/score.py makes too
+ln -sfn "$SRC/freebsd/sys/amd64/include" "$ROOT/shim/fbsd/machine"
+ln -sfn "$SRC/freebsd/sys/x86/include" "$ROOT/shim/fbsd/x86"
 LKPI="$SRC/freebsd/sys/compat/linuxkpi"
 KMOD="$SRC/drm-kmod"
 T="${TMPDIR:-/tmp}/xg_vm_cap_test_$$"
