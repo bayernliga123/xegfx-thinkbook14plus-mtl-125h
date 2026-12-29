@@ -871,6 +871,47 @@ static inline bool xevenc_vkdma_submit_upload(XeEncVkDmaContext *dma,
     return (subRes == VK_SUCCESS);
 }
 
+/* Submits an empty command buffer. The caller waits for sigVal before the next upload reuses it. */
+static inline bool xevenc_vkdma_submit_nothing(XeEncVkDmaContext *dma, VkSemaphore timelineSem, uint64_t sigVal) {
+    const VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    const VkCommandBufferSubmitInfo cmd = {
+        .sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = dma->cmdBuf,
+    };
+    const VkSemaphoreSubmitInfo signal = {
+        .sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = timelineSem,
+        .value     = sigVal,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    const VkSubmitInfo2 submit = {
+        .sType                    = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount   = 1u,
+        .pCommandBufferInfos      = &cmd,
+        .signalSemaphoreInfoCount = 1u,
+        .pSignalSemaphoreInfos    = &signal,
+    };
+    pthread_mutex_lock(&dma->mtx);
+    dma->lastSubmitResult = VK_SUCCESS;
+    bool ok = dma->state == 1 &&
+              dma->pResetCommandBuffer(dma->cmdBuf, 0u) == VK_SUCCESS &&
+              dma->pBeginCommandBuffer(dma->cmdBuf, &beginInfo) == VK_SUCCESS &&
+              dma->pEndCommandBuffer(dma->cmdBuf) == VK_SUCCESS;
+    if (ok) {
+        if (dma->queueMtx) pthread_mutex_lock(dma->queueMtx);
+        VkResult subRes = dma->pQueueSubmit2(dma->queue, 1u, &submit, VK_NULL_HANDLE);
+        if (dma->queueMtx) pthread_mutex_unlock(dma->queueMtx);
+        dma->lastSubmitResult = subRes;
+        if (subRes == VK_ERROR_DEVICE_LOST) dma->state = -1;
+        ok = (subRes == VK_SUCCESS);
+    }
+    pthread_mutex_unlock(&dma->mtx);
+    return ok;
+}
+
 #endif /* XEVENC_VKDMA_ENABLE_RUNTIME */
 
 #endif /* XEVENC_VKDMA_H */

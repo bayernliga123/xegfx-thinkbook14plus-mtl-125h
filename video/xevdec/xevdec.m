@@ -423,6 +423,9 @@ typedef struct {
     AVFrame                 *hwFrame;
     CFDataRef                extradataRef;
     CFDataRef                doviAtomRef;
+    uint64_t                 lastFeedNs;    /* when the last packet came in, and the longest recent gap between two */
+    uint64_t                 feedGapNs;
+    BOOL                     heldWatch;     /* a check for held pictures is on its way (xevdec_watch_held_locked) */
     BOOL                     usingVulkan;
     BOOL                     awaitingSync;
     uint8_t                  nalLengthSize;
@@ -1640,41 +1643,48 @@ static void xevdec_noop_buf_free(void *opaque, uint8_t *data) {
     (void)data;
 }
 
-static CVPixelBufferRef xevdec_frame_to_pixelbuffer_ex(XeVDecState *s, AVFrame *src, CFDictionaryRef colorAtts,
-                                                       const char **backendOut, BOOL allowVkDma) {
+static CMVideoDimensions xevdec_h26x_format_size(const XeVDecState *s) {
+    if (s->fmtDesc && (s->avCodecId == AV_CODEC_ID_H264 || s->avCodecId == AV_CODEC_ID_HEVC))
+        return CMVideoFormatDescriptionGetDimensions(s->fmtDesc);
+    return (CMVideoDimensions){0, 0};
+}
+
+static CMVideoDimensions xevdec_frame_size(const AVFrame *src, CMVideoDimensions fmtSize,
+                                           int *outCropL, int *outCropT) {
+    enum AVPixelFormat fmt = src->format;
+    if (fmt == AV_PIX_FMT_VULKAN) {
+        const AVHWFramesContext *hwfc = src->hw_frames_ctx ? (const void *)src->hw_frames_ctx->data : NULL;
+        fmt = hwfc && hwfc->sw_format != AV_PIX_FMT_NONE ? hwfc->sw_format : AV_PIX_FMT_NV12;
+    }
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(fmt);
+    const int alignX = desc ? 1 << desc->log2_chroma_w : 1;
+    const int alignY = desc ? 1 << desc->log2_chroma_h : 1;
+    int cropL = 0, cropT = 0, visW = src->width, visH = src->height;
+    if (src->crop_left < (size_t)src->width &&
+        src->crop_right < (size_t)src->width - src->crop_left &&
+        src->crop_top < (size_t)src->height &&
+        src->crop_bottom < (size_t)src->height - src->crop_top) {
+        cropL = (int)(src->crop_left & ~(size_t)(alignX - 1));
+        cropT = (int)(src->crop_top & ~(size_t)(alignY - 1));
+        visW -= cropL + (int)src->crop_right;
+        visH -= cropT + (int)src->crop_bottom;
+    }
+    if (outCropL) *outCropL = cropL;
+    if (outCropT) *outCropT = cropT;
+    if (alignX == 2 && alignY == 2 &&
+        xevdec_format_size_fits_420_crop(visW, visH, fmtSize.width, fmtSize.height))
+        return fmtSize;
+    return (CMVideoDimensions){visW, visH};
+}
+
+static CVPixelBufferRef xevdec_frame_to_pixelbuffer_ex(XeVDecState *s, AVFrame *src, CMVideoDimensions fmtSize,
+                                                       CFDictionaryRef colorAtts, const char **backendOut, BOOL allowVkDma) {
     if (!src || src->width <= 0 || src->height <= 0) return NULL;
     const BOOL isVkSrc = (src->format == AV_PIX_FMT_VULKAN);
 
-    int cropL = 0, cropT = 0, visW = src->width, visH = src->height;
-    if (src->crop_left || src->crop_right || src->crop_top || src->crop_bottom) {
-        if (src->crop_left < (size_t)INT_MAX - src->crop_right &&
-            src->crop_top  < (size_t)INT_MAX - src->crop_bottom &&
-            (src->crop_left + src->crop_right) < (size_t)src->width &&
-            (src->crop_top  + src->crop_bottom) < (size_t)src->height) {
-            int alignX = 1, alignY = 1;
-            if (isVkSrc) {
-                alignX = 2;
-                alignY = 2;
-            } else {
-                const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)src->format);
-                if (desc) {
-                    alignX = 1 << desc->log2_chroma_w;
-                    alignY = 1 << desc->log2_chroma_h;
-                }
-            }
-            const int cl = (int)(src->crop_left & ~(size_t)(alignX - 1));
-            const int ct = (int)(src->crop_top  & ~(size_t)(alignY - 1));
-            const int cr = (int)src->crop_right;
-            const int cb = (int)src->crop_bottom;
-            if (cl + cr < src->width && ct + cb < src->height) {
-                cropL = cl;
-                cropT = ct;
-                visW = src->width  - cl - cr;
-                visH = src->height - ct - cb;
-            }
-        }
-    }
-    const int w = visW, h = visH;
+    int cropL, cropT;
+    const CMVideoDimensions size = xevdec_frame_size(src, fmtSize, &cropL, &cropT);
+    const int w = size.width, h = size.height;
     if (w <= 0 || h <= 0) return NULL;
 
     if (isVkSrc) {
@@ -1729,7 +1739,7 @@ static CVPixelBufferRef xevdec_frame_to_pixelbuffer_ex(XeVDecState *s, AVFrame *
                         }
 
                         /* Graceful fallback (Round 2): uncropped av_hwframe_transfer_data into locked CVPixelBuffer */
-                        if (cropL == 0 && cropT == 0) {
+                        if (cropL == 0 && cropT == 0 && w == src->width && h == src->height) {
                             uint8_t *dstY    = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
                             size_t   strideY = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
                             uint8_t *dstUV   = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
@@ -1959,12 +1969,12 @@ static CVPixelBufferRef xevdec_frame_to_pixelbuffer_ex(XeVDecState *s, AVFrame *
     return pb;
 }
 
-static inline CVPixelBufferRef xevdec_frame_to_pixelbuffer(XeVDecState *s, AVFrame *src, CFDictionaryRef colorAtts,
-                                                           const char **backendOut) {
-    return xevdec_frame_to_pixelbuffer_ex(s, src, colorAtts, backendOut, YES);
+static inline CVPixelBufferRef xevdec_frame_to_pixelbuffer(XeVDecState *s, AVFrame *src, CMVideoDimensions fmtSize,
+                                                           CFDictionaryRef colorAtts, const char **backendOut) {
+    return xevdec_frame_to_pixelbuffer_ex(s, src, fmtSize, colorAtts, backendOut, YES);
 }
 
-static BOOL xevdec_try_submit_vkdma(XeVDecState *s, AVFrame *src,
+static BOOL xevdec_try_submit_vkdma(XeVDecState *s, AVFrame *src, CMVideoDimensions fmtSize,
                                     CVPixelBufferRef *outPb, XeVkDmaJob *outJob,
                                     uint64_t *outDmaSub, BOOL *outDeviceLost) {
     if (outPb) *outPb = NULL;
@@ -1974,26 +1984,8 @@ static BOOL xevdec_try_submit_vkdma(XeVDecState *s, AVFrame *src,
         src->width <= 0 || src->height <= 0)
         return NO;
 
-    int cropL = 0, cropT = 0, visW = src->width, visH = src->height;
-    if (src->crop_left || src->crop_right || src->crop_top || src->crop_bottom) {
-        if (src->crop_left < (size_t)INT_MAX - src->crop_right &&
-            src->crop_top  < (size_t)INT_MAX - src->crop_bottom &&
-            (src->crop_left + src->crop_right) < (size_t)src->width &&
-            (src->crop_top  + src->crop_bottom) < (size_t)src->height) {
-            const int cl = (int)(src->crop_left & ~(size_t)1u);
-            const int ct = (int)(src->crop_top  & ~(size_t)1u);
-            const int cr = (int)src->crop_right;
-            const int cb = (int)src->crop_bottom;
-            if (cl + cr < src->width && ct + cb < src->height) {
-                cropL = cl;
-                cropT = ct;
-                visW = src->width  - cl - cr;
-                visH = src->height - ct - cb;
-            }
-        }
-    }
-    (void)cropL; (void)cropT;
-    const int w = visW, h = visH;
+    const CMVideoDimensions size = xevdec_frame_size(src, fmtSize, NULL, NULL);
+    const int w = size.width, h = size.height;
     if (w <= 0 || h <= 0) return NO;
 
     enum AVPixelFormat swFmt = AV_PIX_FMT_NV12;
@@ -2163,6 +2155,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
             continue;
         }
         if (outCleanFrames) (*outCleanFrames)++;
+        const CMVideoDimensions fmtSize = xevdec_h26x_format_size(s);
 
         if ((flags & kVTDecodeFrame_EnableAsynchronousDecompression) != 0 &&
             s->emitQueue && s->emitSlots && !atomic_load_explicit(&s->invalidated, memory_order_acquire)) {
@@ -2218,7 +2211,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                             dispatch_semaphore_wait(dmaSem, DISPATCH_TIME_FOREVER);
                             if (!atomic_load_explicit(&s->invalidated, memory_order_acquire) &&
                                 atomic_load_explicit(&s->flushGen, memory_order_acquire) == jobGen) {
-                                hasDmaJob = xevdec_try_submit_vkdma(s, qframe, &submittedPb, &job, &dmaSub, &dmaDeviceLost);
+                                hasDmaJob = xevdec_try_submit_vkdma(s, qframe, fmtSize, &submittedPb, &job, &dmaSub, &dmaDeviceLost);
                             }
                             if (!hasDmaJob) {
                                 dispatch_semaphore_signal(dmaSem);
@@ -2277,7 +2270,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                                     } else {
                                         const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
                                         /* dmaWaitQueue must not contend on vkdma slots without dmaSem; use direct fallback. */
-                                        pb = xevdec_frame_to_pixelbuffer_ex(s, eframe, atts, &backendLabel, NO);
+                                        pb = xevdec_frame_to_pixelbuffer_ex(s, eframe, fmtSize, atts, &backendLabel, NO);
                                         if (pb) {
                                             uint64_t n = __atomic_add_fetch(&s->decodedFrames, 1, __ATOMIC_RELAXED);
                                             xevdec_log_frame_progress(s, n, eframe->width, eframe->height, backendLabel);
@@ -2296,7 +2289,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                             } else {
                                 const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
                                 /* dmaQueue already attempted vkdma submit under dmaSem; use direct fallback here. */
-                                pb = xevdec_frame_to_pixelbuffer_ex(s, eframe, atts, &backendLabel, NO);
+                                pb = xevdec_frame_to_pixelbuffer_ex(s, eframe, fmtSize, atts, &backendLabel, NO);
                                 if (pb) {
                                     uint64_t n = __atomic_add_fetch(&s->decodedFrames, 1, __ATOMIC_RELAXED);
                                     xevdec_log_frame_progress(s, n, eframe->width, eframe->height, backendLabel);
@@ -2375,7 +2368,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
                         emitInfo |= kVTDecodeInfo_FrameDropped;
                     } else {
                         const char *backendLabel = useVk ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
-                        pb = xevdec_frame_to_pixelbuffer(s, qframe, atts, &backendLabel);
+                        pb = xevdec_frame_to_pixelbuffer(s, qframe, fmtSize, atts, &backendLabel);
                         if (pb) {
                             uint64_t n = __atomic_add_fetch(&s->decodedFrames, 1, __ATOMIC_RELAXED);
                             xevdec_log_frame_progress(s, n, qframe->width, qframe->height, backendLabel);
@@ -2417,7 +2410,7 @@ static void xevdec_drain_available(VTVideoDecoderRef dec, XeVDecState *s, VTDeco
         }
 
         const char *backendLabel = s->usingVulkan ? "Intel-GT1-VulkanVideo-AVX2" : XEVDEC_SW_BACKEND;
-        CVPixelBufferRef pb = xevdec_frame_to_pixelbuffer(s, s->hwFrame, s->colorAtts, &backendLabel);
+        CVPixelBufferRef pb = xevdec_frame_to_pixelbuffer(s, s->hwFrame, fmtSize, s->colorAtts, &backendLabel);
         av_frame_unref(s->hwFrame);
 
         if (pb) {
@@ -3571,6 +3564,48 @@ static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, 
 }
 
 #ifndef XEVDEC_UNIT_TEST
+/* With temporal processing we keep pictures back for display order until later packets, or FinishDelayedFrames, push them
+ * out. macOS's Dolby Vision wrapper stands between VideoToolbox and this decoder for every HEVC stream with a dvcC/dvvC box
+ * and never passes FinishDelayedFrames on, so a caller that waits for the last pictures waits for ever. From here the
+ * wrapper looks like any other caller. So: when no packet has come for a while and pictures are still held, hand them out. The DPB
+ * stays as it is, later packets decode as before. The time follows the caller: four times the longest recent gap between
+ * packets, at least a quarter of a second, at most two seconds. Runs on decodeQueue with s->lock held. */
+static void xevdec_check_held_later(VTVideoDecoderRef dec, XeVDecState *s) {
+    uint64_t wait = s->feedGapNs * 4u;
+    if (wait < NSEC_PER_SEC / 4u) wait = NSEC_PER_SEC / 4u;
+    if (wait > NSEC_PER_SEC * 2u) wait = NSEC_PER_SEC * 2u;
+    const uint64_t seen = s->lastFeedNs;
+    VTVideoDecoderRef decRef = xevdec_retain_dec(dec);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait), s->decodeQueue, ^{
+        atomic_store_explicit(&s->decodeOwnerThread, (uintptr_t)pthread_self(), memory_order_release);
+        pthread_mutex_lock(&s->lock);
+        s->heldWatch = NO;
+        if (!atomic_load_explicit(&s->invalidated, memory_order_acquire) && s->nPending > 0 && s->session &&
+            s->avctx && avcodec_is_open(s->avctx)) {
+            if (s->lastFeedNs != seen) {
+                s->heldWatch = YES;
+                xevdec_check_held_later(decRef, s);
+            } else {
+                xevdec_drain_available(decRef, s, kVTDecodeFrame_EnableAsynchronousDecompression, NULL, NULL, NULL);
+            }
+        }
+        pthread_mutex_unlock(&s->lock);
+        atomic_store_explicit(&s->decodeOwnerThread, 0, memory_order_release);
+        xevdec_release_dec(decRef);
+    });
+}
+static void xevdec_watch_held_locked(VTVideoDecoderRef dec, XeVDecState *s, VTDecodeFrameFlags flags) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t gap = s->lastFeedNs ? now - s->lastFeedNs : 0u, old = s->feedGapNs - s->feedGapNs / 8u;
+    s->lastFeedNs = now;
+    s->feedGapNs = gap > old ? gap : old;
+    if (s->heldWatch || s->nPending <= 0 || !s->decodeQueue || !(flags & kVTDecodeFrame_EnableTemporalProcessing) ||
+        (s->avCodecId != AV_CODEC_ID_H264 && s->avCodecId != AV_CODEC_ID_HEVC))
+        return;
+    s->heldWatch = YES;
+    xevdec_check_held_later(dec, s);
+}
+
 static OSStatus xevdec_vt_decode_frame(VTVideoDecoderRef dec, VTDecompressionFrameRef frameRef,
                                        CMSampleBufferRef sbuf, VTDecodeFrameFlags flags,
                                        VTDecodeInfoFlags *infoFlagsOut) {
@@ -3700,6 +3735,7 @@ static OSStatus xevdec_vt_decode_frame(VTVideoDecoderRef dec, VTDecompressionFra
             atomic_store_explicit(&s->decodeOwnerThread, (uintptr_t)pthread_self(), memory_order_release);
             pthread_mutex_lock(&s->lock);
             xevdec_process_packet_locked(dec, s, qpkt, frameRef, curFmt, doReset, sampleNotSync, samplePartialSync, flags);
+            xevdec_watch_held_locked(dec, s, flags);
             pthread_mutex_unlock(&s->lock);
             atomic_store_explicit(&s->decodeOwnerThread, 0, memory_order_release);
             av_packet_free(&qpkt);
@@ -3726,6 +3762,7 @@ static OSStatus xevdec_vt_decode_frame(VTVideoDecoderRef dec, VTDecompressionFra
                 dispatch_sync(s->emitQueue, ^{});
             pthread_mutex_lock(&s->lock);
             xevdec_process_packet_locked(dec, s, pkt, frameRef, curFmt, doReset, sampleNotSync, samplePartialSync, flags);
+            xevdec_watch_held_locked(dec, s, flags);
             pthread_mutex_unlock(&s->lock);
             atomic_store_explicit(&s->decodeOwnerThread, 0, memory_order_release);
         });

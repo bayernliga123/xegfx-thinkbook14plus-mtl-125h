@@ -7,6 +7,7 @@
 #ifndef XEVDEC_COPY_H
 #define XEVDEC_COPY_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +15,11 @@
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
+
+static inline bool xevdec_format_size_fits_420_crop(int width, int height, int fmtW, int fmtH) {
+    return fmtW > 0 && fmtH > 0 && fmtW <= width && fmtH <= height &&
+           width - fmtW < 2 && height - fmtH < 2;
+}
 
 /*
  * Copy a 2D image plane row-by-row using 256-bit AVX2 streaming loads (VMOVNTDQA)

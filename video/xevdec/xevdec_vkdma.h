@@ -1165,6 +1165,10 @@ static inline bool xevdec_vkdma_submit_frame(XeVkDmaContext *dma,
             return false;
     }
 
+    const size_t dstW = CVPixelBufferGetWidth(pb), dstH = CVPixelBufferGetHeight(pb);
+    if (dstW == 0 || dstH == 0 || dstW > (size_t)visW || dstH > (size_t)visH)
+        return false;
+
     pthread_mutex_lock(&dma->mtx);
 
     if (!xevdec_vkdma_ensure_init_locked(dma, hwfc)) {
@@ -1196,8 +1200,8 @@ static inline bool xevdec_vkdma_submit_frame(XeVkDmaContext *dma,
     }
 
     XeVkDmaPlaneLayout layout = {
-        .width         = visW,
-        .height        = visH,
+        .width         = (int)dstW,
+        .height        = (int)dstH,
         .codedWidth    = hwfc->width,
         .codedHeight   = hwfc->height,
         .cropLeft      = cropL,
