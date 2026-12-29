@@ -7,7 +7,7 @@
 # MSL_RECORD=<dir> keeps the source of every shader, MSL_LIBRARY=<dir> runs with the libraries offline.sh made from them (see source_hook.m).
 # Results: out/metal/. Exit 1 when something differs.
 cd "$(dirname "$0")" || exit 1; J=${1:-3}; O=${OUT:-$PWD/../../../out/metal}; mkdir -p "$O"/{bin,log,shaders} && O=$(cd "$O" && pwd); export O
-build() { n=$(basename "$1" .m); clang -fobjc-arc -O1 -w -mmacosx-version-min=26.0 "$1" -framework Metal -framework Foundation -framework QuartzCore -framework CoreGraphics -framework IOSurface -o "$O/bin/$n" 2> "$O/log/$n.build" || echo "BUILD $n: $(grep -m1 error: "$O/log/$n.build" | cut -c1-160)"; }
+build() { n=$(basename "$1" .m); clang -fobjc-arc -O1 -w -mmacosx-version-min=26.0 "$1" -framework Metal -framework Foundation -framework CoreImage -framework MetalPerformanceShaders -framework QuartzCore -framework CoreGraphics -framework IOSurface -o "$O/bin/$n" 2> "$O/log/$n.build" || echo "BUILD $n: $(grep -m1 error: "$O/log/$n.build" | cut -c1-160)"; }
 # perl sets the variable itself: macOS removes it from the environment of its own programs
 go() { t=$1; shift; perl -e 'alarm shift; $ENV{DYLD_INSERT_LIBRARIES} = "$ENV{O}/source_hook.dylib"; exec @ARGV' "$t" "$@"; }
 one() { n=$(basename "$1"); go 120 "$1" > "$O/log/$n.txt" 2>&1; echo "END rc=$?" >> "$O/log/$n.txt"; }

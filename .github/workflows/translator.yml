@@ -81,17 +81,16 @@ jobs:
           path: tools/translator-fuzz
       - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers libvulkan-dev csmith libcsmith-dev cvise spirv-tools llvm-18 clang gdb > /dev/null
       - run: bash tools/translator-fuzz/run.sh "$GITHUB_RUN_NUMBER" "${{ matrix.part }}" "${{ inputs.minutes || '45' }}"
+      # a worker that is still being stopped deletes its files, and the upload fails when one of them disappears: upload a copy
+      - run: mkdir -p out && cp -R tools/translator-fuzz/res tools/translator-fuzz/found tools/translator-fuzz/red tools/translator-fuzz/*.log out/ || true
+        if: always()
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: random-${{ matrix.part }}
           retention-days: 14
           if-no-files-found: ignore
-          path: |
-            tools/translator-fuzz/res
-            tools/translator-fuzz/found
-            tools/translator-fuzz/red
-            tools/translator-fuzz/*.log
+          path: out
 
   report:
     name: report

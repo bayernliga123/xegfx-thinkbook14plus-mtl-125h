@@ -9,7 +9,7 @@ static float ref(NSString *k, uint32_t x, int c) {
   BOOL s = [k containsString:@"snorm"];
   if ([k containsString:@"4x8"]) return s ? sn(x >> 8 * c & 255, 8) : un(x >> 8 * c & 255, 8);
   if ([k containsString:@"2x16"]) return s ? sn(x >> 16 * c & 65535, 16) : un(x >> 16 * c & 65535, 16);
-  if ([k containsString:@"565"]) { x &= 65535; return c == 0 ? un(x >> 11 & 31, 5) : c == 1 ? un(x >> 5 & 63, 6) : un(x & 31, 5); }
+  if ([k containsString:@"565"]) { x &= 65535; return c == 0 ? un(x & 31, 5) : c == 1 ? un(x >> 5 & 63, 6) : un(x >> 11 & 31, 5); } // component 0 is the lowest field, as Apple's driver answers
   return c == 3 ? (s ? sn(x >> 30, 2) : un(x >> 30, 2)) : s ? sn(x >> 10 * c & 1023, 10) : un(x >> 10 * c & 1023, 10); }
 int main() { @autoreleasepool {
   id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue]; srand(7);
