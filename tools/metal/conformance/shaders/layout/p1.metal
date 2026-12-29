@@ -1,0 +1,8 @@
+#include <metal_stdlib>
+using namespace metal;
+struct S1 { int m0; int2 m1; int m2; int m3; };
+struct S2 { uint a; uint b; };
+struct S3 { ushort a; half h[3]; ushort u[3]; };
+#define NI __attribute__((noinline)) static
+NI ulong f(thread S1 *p, uint i, uint c) { ulong w0 = i, w1 = c; p[0].m3 = int(c * 257u + 688104577u); w0 = (w0 ^ ulong(p[0].m2)) * 31; w1 = (w1 ^ ulong(p[0].m0)) * 1099511628211ul; return w0 * 31ul + w1; }
+kernel void k(device uint *o [[buffer(0)]], constant uint &c [[buffer(1)]], device uint *b [[buffer(2)]], uint i [[thread_position_in_grid]]) { S1 l[2]; for (int q = 0; q < 2; q++) { l[q].m0 = q * 7 + c; l[q].m1 = int2(q, i); l[q].m2 = q * 11 + i; l[q].m3 = -1; } ulong r = f(l, (c & 1) ^ 1, c); o[i] = uint(r) + uint(l[0].m3) * 3 + uint(l[1].m3); }

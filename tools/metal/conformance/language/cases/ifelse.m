@@ -1,0 +1,9 @@
+#import <Metal/Metal.h>
+int main(void) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil; int bad = 0;
+ id<MTLLibrary> l = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device float *a [[buffer(0)]], device float *b [[buffer(1)]], device float *o [[buffer(2)]], constant uint &c [[buffer(3)]], uint i [[thread_position_in_grid]]) { device float *t[2]; if ((c + i) & 1) { t[0] = a; t[1] = b; } else { t[0] = b; t[1] = a; } o[i] = t[i >> 1 & 1][i]; }\n" options:nil error:&e]; if (!l) { puts(e.description.UTF8String); return 1; }
+ id<MTLComputePipelineState> p = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!p) { printf("FAIL refused %.200s\n", e.localizedDescription.UTF8String); return 1; }
+ for (uint32_t c = 0; c < 2; c++) { float A[8], B[8]; for (int i = 0; i < 8; i++) { A[i] = i + 1; B[i] = 100 + i; }
+  id<MTLBuffer> a = [d newBufferWithBytes:A length:32 options:0], b = [d newBufferWithBytes:B length:32 options:0], o = [d newBufferWithLength:32 options:0]; id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer]; id<MTLComputeCommandEncoder> k = [cb computeCommandEncoder];
+  [k setComputePipelineState:p]; [k setBuffer:a offset:0 atIndex:0]; [k setBuffer:b offset:0 atIndex:1]; [k setBuffer:o offset:0 atIndex:2]; [k setBytes:&c length:4 atIndex:3]; [k dispatchThreads:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)]; [k endEncoding]; [cb commit]; [cb waitUntilCompleted];
+  float *r = o.contents; for (int i = 0; i < 8; i++) { int s = i >> 1 & 1, A0 = (c + i) & 1; float w = (A0 ^ s) ? A[i] : B[i]; if (r[i] != w) { printf("FAIL c %u [%d] got %g want %g\n", c, i, r[i], w); bad++; } } }
+ puts(bad ? "" : "PASS table filled in two branches"); return bad; } }

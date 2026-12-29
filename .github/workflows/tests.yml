@@ -1,0 +1,130 @@
+# Tests that need no Intel GPU: the unit tests of the shader translator, random programs for it on Linux, and the Metal tests on
+# one of GitHub's Macs, where Apple's own driver checks the expected results. Runs on a push to "ci" and by hand, not on a timer.
+name: tests
+on:
+  push:
+    branches: [ci]
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes of random programs per machine
+        default: "45"
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+jobs:
+  unit:
+    name: unit tests (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: library, what: "--lib" }
+          - { name: programs, what: "--test *" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: unit-${{ matrix.name }}-${{ hashFiles('translator/translator/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: unit-${{ matrix.name }}-${{ hashFiles('translator/translator/Cargo.lock') }}-
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq spirv-tools
+      - run: set -f; cargo test -q ${{ matrix.what }}
+        working-directory: translator/translator
+
+  build:
+    name: build the translator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: fuzz-${{ hashFiles('translator/translator/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: fuzz-${{ hashFiles('translator/translator/Cargo.lock') }}-
+      - run: python3 tools/translator-fuzz/fz.py translator/translator/src/main.rs
+      - run: cargo build --release --features serde --bin metal2vulkan
+        working-directory: translator/translator
+      - uses: actions/upload-artifact@v7
+        with:
+          name: metal2vulkan
+          path: target/release/metal2vulkan
+          retention-days: 3
+
+  random:
+    name: random programs ${{ matrix.part }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: metal2vulkan
+          path: tools/translator-fuzz
+      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mesa-vulkan-drivers libvulkan-dev csmith libcsmith-dev cvise spirv-tools llvm-18 clang gdb > /dev/null
+      - run: bash tools/translator-fuzz/run.sh "$GITHUB_RUN_NUMBER" "${{ matrix.part }}" "${{ inputs.minutes || '45' }}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: random-${{ matrix.part }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            tools/translator-fuzz/res
+            tools/translator-fuzz/found
+            tools/translator-fuzz/red
+            tools/translator-fuzz/*.log
+
+  report:
+    name: report
+    needs: random
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: random-*
+          path: parts
+      - run: python3 tools/translator-fuzz/report.py parts/* | tee -a "$GITHUB_STEP_SUMMARY"
+
+  metal:
+    name: Metal tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tools/metal/conformance/run.sh 3
+      - run: cat out/metal/summary.md >> "$GITHUB_STEP_SUMMARY"
+        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: metal-${{ matrix.os }}
+          path: |
+            out/metal/log
+            out/metal/shaders
+            out/metal/summary.md
+          retention-days: 14

@@ -1,0 +1,8 @@
+#include <metal_stdlib>
+using namespace metal;
+struct S1 { int m0; int2 m1; int m2; int m3; };
+struct S2 { uint a; uint b; };
+struct S3 { ushort a; half h[3]; ushort u[3]; };
+#define NI __attribute__((noinline)) static
+NI uint f(thread S2 *p, uint c) { p[0].b = c + 5; return p[0].a + p[c & 1].a; }
+kernel void k(device uint *o [[buffer(0)]], constant uint &c [[buffer(1)]], device uint *b [[buffer(2)]], uint i [[thread_position_in_grid]]) { S2 l[3]; for (int q = 0; q < 3; q++) { l[q].a = q * 100 + i; l[q].b = q * 1000 + i; } uint r = f(l, c); o[i] = r + 3 * l[0].b + 5 * l[1].a + 7 * l[1].b + 11 * l[2].b; }
