@@ -1,6 +1,10 @@
-use metal2vulkan::passes::Stage;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 const NOT_ENFORCED_BY_SPIRV_VAL: &[&str] = &[
     "ClipDistance",
@@ -298,28 +302,4 @@ fn scratch(label: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&directory).expect("scratch directory");
     directory
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }

@@ -2819,9 +2819,12 @@ pub(crate) fn record_resources(
         }
     }
     let nested_start = extra.len();
+    // Slot operations use the handle words. Only a remaining use of the placeholder needs a descriptor.
+    let used = if arrays.is_empty() { HashSet::default() } else { function_used_ids(entry) };
     let offsets = |param: u32, base: u32, path: &crate::meta::ArrayPath| {
         let root = entry.parameters.get(param as usize).and_then(|p| p.result_id);
         facts.buffer_pointer_field_loads.iter()
+            .filter(|f| used.contains(&f.id))
             .filter(|f| Some(f.root) == root && path.matches(f.byte_offset, base, buffer_sizes.get(&param)))
             .map(|f| u32::try_from(f.byte_offset).map_err(|_| "argument-buffer field offset exceeds u32"))
             .collect::<Result<std::collections::BTreeSet<_>, _>>()

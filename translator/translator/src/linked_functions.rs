@@ -827,7 +827,7 @@ pub fn trace_visible_function_table_parameters(
             .or_default()
             .insert(value.clone());
     }
-    for ((function, ordinal), _) in flow.table_parameters {
+    for (function, ordinal) in flow.table_parameters.into_keys().collect::<std::collections::BTreeSet<_>>() {
         let parameter = signatures
             .get(&function)
             .and_then(|signature| signature.parameters.get(ordinal))

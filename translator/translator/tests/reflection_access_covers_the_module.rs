@@ -1,7 +1,12 @@
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{ResourceAccess, ResourceKind, ShaderReflection};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 const CONTRADICTED_ACCESS: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 define void @k(ptr addrspace(1) %declared_read, ptr addrspace(1) %declared_write) {
@@ -96,7 +101,7 @@ fn assert_access_covers_the_module(
         let (Some(access), Some(location)) = (resource.access, resource.descriptor) else {
             continue;
         };
-        let Some((reads, writes)) = observed.get(&location.binding).copied() else {
+        let Some((reads, writes)) = observed.get(&(location.set, location.binding)).copied() else {
             continue;
         };
         let permitted = match access {
@@ -119,18 +124,9 @@ fn assert_access_covers_the_module(
     checked
 }
 
-fn accesses_the_module_performs(spirv: &[u8]) -> HashMap<u32, (bool, bool)> {
+fn accesses_the_module_performs(spirv: &[u8]) -> HashMap<(u32, u32), (bool, bool)> {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
-    let mut binding_of: HashMap<String, u32> = HashMap::new();
-    for line in text.lines() {
-        if let ["OpDecorate", target, "Binding", value] =
-            line.split_whitespace().collect::<Vec<_>>().as_slice()
-        {
-            if let Ok(value) = value.parse::<u32>() {
-                binding_of.insert((*target).to_string(), value);
-            }
-        }
-    }
+    let binding_of = sweep::descriptor_locations(&text);
     let mut root: HashMap<String, String> = binding_of
         .keys()
         .map(|id| (id.clone(), id.clone()))
@@ -166,7 +162,7 @@ fn accesses_the_module_performs(spirv: &[u8]) -> HashMap<u32, (bool, bool)> {
             break;
         }
     }
-    let mut observed: HashMap<u32, (bool, bool)> = HashMap::new();
+    let mut observed: HashMap<(u32, u32), (bool, bool)> = HashMap::new();
     for line in text.lines() {
         let tokens = line.split_whitespace().collect::<Vec<_>>();
         let (pointer, reads, writes) = match tokens.as_slice() {
@@ -208,28 +204,4 @@ fn scratch(label: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&directory).expect("scratch directory");
     directory
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }

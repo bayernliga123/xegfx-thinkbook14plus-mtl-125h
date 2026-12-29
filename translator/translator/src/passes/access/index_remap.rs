@@ -996,7 +996,7 @@ pub(in crate::passes) fn remap_dynamic_word_index_to_array_struct_field(
             .extend(field_ids.into_iter().map(Operand::IdRef));
     }
 
-    let mut by_block: HashMap<usize, Vec<usize>> = HashMap::default();
+    let mut by_block = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for &(bi, ii) in load_splits.keys() {
         by_block.entry(bi).or_default().push(ii);
     }

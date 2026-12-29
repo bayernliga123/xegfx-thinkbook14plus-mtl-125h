@@ -336,7 +336,7 @@ fn rewrite_body(body: &[&str], next: &mut usize, out: &mut Vec<String>) -> Resul
     }
     let mut lines: Vec<Vec<String>> = Vec::with_capacity(body.len());
     // casts a phi needs at the end of a predecessor, one per (block, pointer)
-    let mut at_end: HashMap<&str, Vec<String>> = HashMap::default();
+    let mut at_end = std::collections::BTreeMap::<&str, Vec<String>>::new();
     let mut at_end_names: HashMap<(&str, &str), String> = HashMap::default();
     // pointers to remake after the phis of their block
     let mut remade: Vec<String> = Vec::new();

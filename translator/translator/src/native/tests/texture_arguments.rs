@@ -563,6 +563,50 @@ fn texture_records_nested_texels() {
 }
 
 #[test]
+fn nested_slot_choices_do_not_reserve_fixed_descriptors() {
+    let air = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%S = type { ptr addrspace(1) }
+define void @k(ptr addrspace(1) %tex, ptr addrspace(2) %nested, ptr addrspace(1) %out, i32 %i) {
+entry:
+  %ap = getelementptr [2 x %S], ptr addrspace(2) %nested, i64 0, i64 0, i32 0
+  %a = load ptr addrspace(1), ptr addrspace(2) %ap, align 8
+  %bp = getelementptr [2 x %S], ptr addrspace(2) %nested, i64 0, i64 1, i32 0
+  %b = load ptr addrspace(1), ptr addrspace(2) %bp, align 8
+  %c = icmp eq i32 %i, 0
+  %t = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %x = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t, i32 0)
+  %y = call i32 @air.get_width_texture_2d(ptr addrspace(1) %tex, i32 0)
+  %w = add i32 %x, %y
+  %dst = getelementptr i32, ptr addrspace(1) %out, i32 %i
+  store i32 %w, ptr addrspace(1) %dst, align 4
+  ret void
+}
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 127, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"tex"}
+!4 = !{i32 1, !"air.indirect_buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !7, !"air.arg_type_size", i32 16, !"air.arg_type_name", !"Rows"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_name", !"uint"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+!7 = !{!"air.struct_type_info", !8, i32 0, i32 8, i32 2, !"S", !"row", !"air.indirect_argument", i32 0}
+!8 = !{i32 0, i32 8, i32 0, !"texture2d<float, read>", !"t", !"air.indirect_argument", !9}
+!9 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"t"}
+"#;
+    let (m, r) = record_translation(air, false).unwrap();
+    assert!(r.bindings.iter().all(|b| b.embedded_source.is_none()));
+    let image = &find(&m, Op::ImageQuerySizeLod).operands[0];
+    check_record_pointer(&m, &def(&m, image, Op::Load)[0], 2, 0);
+
+    // Leave one fixed binding for the second field, now also queried directly.
+    let mixed = air.replace("i32 127,", "i32 126,").replace("%tex, i32 0)", "%b, i32 0)");
+    let (_, r) = record_translation(&mixed, false).unwrap();
+    record_source(&r, 127, 1, 8, 159, 1);
+}
+
+#[test]
 fn texture_records_nested_choices() {
     let air = include_str!("../../../tests/fixtures/texture_records/nestedChoices.ll");
     let (m, r) = record_translation(air, true).unwrap();

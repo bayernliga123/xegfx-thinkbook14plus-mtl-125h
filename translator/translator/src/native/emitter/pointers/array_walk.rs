@@ -33,9 +33,11 @@ impl Emitter {
             .iter()
             .chain(self.values.iter())
             .filter(|(_, (id, _))| *id == variable)
-            .find_map(|(name, _)| {
-                self.array_variable(&LlValue::Local(name.clone())).map(|(_, element)| element)
+            .filter_map(|(name, _)| {
+                self.array_variable(&LlValue::Local(name.clone())).map(|(_, element)| (name, element))
             })
+            .min_by_key(|(name, _)| *name)
+            .map(|(_, element)| element)
     }
 
     /// The address of an element of an array variable that was reached through provenance (a walking pointer).
@@ -177,21 +179,23 @@ impl Emitter {
 
     /// What `root` was declared to point at; `source_ty` itself if any name of it says so.
     pub(in crate::native::emitter) fn declared_pointee(&self, root: Word, source_ty: &LlType) -> Option<LlType> {
-        let mut declared = None;
-        let mut look = |name: &str| {
+        let mut declared: Option<(bool, bool, String, LlType)> = None;
+        let mut look = |name: &str, local: bool| {
             let Some(Ok(pointee)) = self.pointer_pointees.get(name).map(|ty| self.resolve_type(ty)) else {
                 return false;
             };
-            let agrees = types_compatible(&pointee, source_ty);
-            if agrees || declared.is_none() {
-                declared = Some(pointee);
+            let mismatch = !types_compatible(&pointee, source_ty);
+            if declared.as_ref().is_none_or(|(bad, was_local, best, _)| {
+                (mismatch, local, name) < (*bad, *was_local, best.as_str())
+            }) {
+                declared = Some((mismatch, local, name.to_owned(), pointee));
             }
-            agrees
+            !local && !mismatch
         };
-        if !self.global_values.iter().any(|(name, (id, _))| *id == root && look(name)) {
-            self.values.any_named(root, |name, _| look(name));
+        if !self.global_values.iter().any(|(name, (id, _))| *id == root && look(name, false)) {
+            self.values.any_named(root, |name, _| look(name, true));
         }
-        declared
+        declared.map(|(_, _, _, pointee)| pointee)
     }
 
     /// Whether `root` is declared as an array of `source_ty`: the first index of a walk over that type is then an element

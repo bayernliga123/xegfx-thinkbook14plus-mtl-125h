@@ -1,6 +1,31 @@
-//! Runs a translated module for one invocation on the CPU, so that a test can state what a shader computes instead of which
-//! instructions it has. It knows the instructions the tests using it need and panics on every other one.
-use std::collections::HashMap;
+//! Shared fixture discovery and CPU execution for integration tests.
+#![allow(dead_code)] // Each integration test compiles its own subset of these helpers.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+pub fn public_fixtures() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let public = root.join("validation/fixtures/public");
+    let mut dirs = vec![public.clone(), root.join("tests/fixtures"), root.join("src")];
+    let mut paths = BTreeSet::new();
+    while let Some(dir) = dirs.pop() {
+        let in_fixtures = dir.strip_prefix(root).unwrap().iter().any(|part| part == "fixtures");
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() && dir != public {
+                dirs.push(path);
+            } else if in_fixtures && kind.is_file() && path.extension().is_some_and(|ext| ext == "ll") {
+                paths.insert(path);
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {

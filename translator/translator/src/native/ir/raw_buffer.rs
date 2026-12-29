@@ -1008,7 +1008,9 @@ impl LlModule {
             return true;
         };
         let mut largest_scalar = 0;
-        for ty in seen.iter().filter(|ty| !self.is_zero_wrapper_type(ty)) {
+        let mut sources = seen.iter().filter(|ty| !self.is_zero_wrapper_type(ty)).collect::<Vec<_>>();
+        sources.sort_by_cached_key(|ty| format!("{ty:?}"));
+        for ty in sources {
             match self.resolve_known_type(ty) {
                 LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _) => {
                     let Some((size, _align)) = self.type_storage_size_align(ty) else {

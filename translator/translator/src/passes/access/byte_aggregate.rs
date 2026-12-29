@@ -53,7 +53,7 @@ pub(in crate::passes) fn lower_private_byte_aggregate_reinterpret(
     }
 
     let mut accesses: Vec<PrivAggAccess> = Vec::new();
-    let mut need_len: HashMap<Word, (u32, Word)> = HashMap::default();
+    let mut need_len = std::collections::BTreeMap::<Word, (u32, Word)>::new();
 
     for (bi, block) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
         for (ii, inst) in block.instructions.iter().enumerate() {

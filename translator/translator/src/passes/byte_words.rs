@@ -1,6 +1,7 @@
 use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::{Function, Instruction, Module, Operand};
 use spirv::{Decoration, MemoryAccess, Op, StorageClass, Word};
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 enum Ty {
@@ -17,7 +18,7 @@ struct Offset {
 
 struct Types {
     ty: HashMap<Word, Ty>,
-    ptr: HashMap<Word, (StorageClass, Word)>,
+    ptr: BTreeMap<Word, (StorageClass, Word)>,
     konst: HashMap<Word, u64>,
 }
 
@@ -38,7 +39,7 @@ impl Types {
             }
         }
         let mut ty = HashMap::default();
-        let mut ptr = HashMap::default();
+        let mut ptr = BTreeMap::new();
         for i in &module.types_global_values {
             let Some(id) = i.result_id else { continue };
             match (i.class.opcode, i.operands.as_slice()) {
@@ -165,7 +166,7 @@ fn rewrite_function(
     let Some(entry) = function.blocks.first() else {
         return 0;
     };
-    let mut vars = HashMap::<Word, u64>::default();
+    let mut vars = BTreeMap::<Word, u64>::new();
     for i in &entry.instructions {
         if i.class.opcode != Op::Variable
             || i.operands != [Operand::StorageClass(StorageClass::Function)]

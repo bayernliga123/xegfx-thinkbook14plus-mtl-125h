@@ -3,38 +3,30 @@ use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{
     DescriptorBindingRange, DescriptorLayout, ResourceKind, ShaderReflection,
     BINDLESS_HEAP_BINDING, BINDLESS_HEAP_SET, BINDLESS_SAMPLER_BINDING, BINDLESS_STORAGE_BINDING,
-    DEFAULT_DESCRIPTOR_LAYOUT, SAMPLER_BINDING_RANGE, TEXTURE_BINDING_RANGE,
+    BINDLESS_STEXEL_BINDING, BINDLESS_UTEXEL_BINDING, DEFAULT_DESCRIPTOR_LAYOUT,
+    SAMPLER_BINDING_RANGE, TEXTURE_BINDING_RANGE,
 };
 use metal2vulkan::translate_sanitized_native_reflected;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 fn bindings_the_module_declares(spirv: &[u8]) -> BTreeSet<(u32, u32)> {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
-    let mut sets: Vec<(String, u32)> = Vec::new();
-    let mut bindings: Vec<(String, u32)> = Vec::new();
-    for line in text.lines() {
-        let tokens = line.split_whitespace().collect::<Vec<_>>();
-        let ["OpDecorate", target, decoration, value] = tokens.as_slice() else {
-            continue;
-        };
-        let Ok(value) = value.parse::<u32>() else {
-            continue;
-        };
-        match *decoration {
-            "DescriptorSet" => sets.push(((*target).to_string(), value)),
-            "Binding" => bindings.push(((*target).to_string(), value)),
-            _ => {}
-        }
-    }
-    bindings
-        .into_iter()
-        .filter_map(|(target, binding)| {
-            sets.iter()
-                .find(|(other, _)| *other == target)
-                .map(|(_, set)| (*set, binding))
-        })
-        .collect()
+    sweep::descriptor_locations(&text).into_values().collect()
+}
+
+fn driver_heap((set, binding): (u32, u32)) -> bool {
+    set == BINDLESS_HEAP_SET
+        && matches!(
+            binding,
+            BINDLESS_HEAP_BINDING | BINDLESS_SAMPLER_BINDING | BINDLESS_STORAGE_BINDING
+                | BINDLESS_UTEXEL_BINDING | BINDLESS_STEXEL_BINDING
+        )
 }
 
 fn bindings_reflection_reports(reflection: &ShaderReflection) -> BTreeSet<(u32, u32)> {
@@ -77,16 +69,39 @@ fn assert_reflection_covers_declarations(
 ) -> BTreeSet<(u32, u32)> {
     let declared = bindings_the_module_declares(spirv);
     let reported = bindings_reflection_reports(reflection);
-    // The driver binds its texture and sampler heap to every pipeline whose module names that set; it reads this from the
-    // module, not from the reflection. The heap has these two bindings and no others.
-    let heap = [BINDLESS_HEAP_BINDING, BINDLESS_SAMPLER_BINDING].map(|binding| (BINDLESS_HEAP_SET, binding));
-    let unreported = declared.difference(&reported).filter(|at| !heap.contains(at)).collect::<Vec<_>>();
+    // The driver binds these fixed heap locations independently of the shader layout.
+    let unreported = declared
+        .difference(&reported)
+        .copied()
+        .filter(|at| !driver_heap(*at))
+        .collect::<Vec<_>>();
     assert!(
         unreported.is_empty(),
         "{label} decorates {unreported:?} on a variable but reflection does not report those \
          bindings, so a descriptor-set layout built from the reflection would not cover the module"
     );
     declared
+}
+
+#[test]
+fn a_clamped_heap_read_identifies_the_texture_array_even_when_bindings_overlap() {
+    let text = "
+        OpDecorate %heap Binding 0
+        OpDecorate %heap DescriptorSet 2
+        OpDecorate %buffer DescriptorSet 0
+        OpDecorate %buffer Binding 0
+        %base = OpConstant %uint 66
+        %last = OpConstant %uint 3
+        %index = OpExtInst %uint %glsl UMin %i %last
+        %cell = OpIAdd %uint %base %index
+        %address = OpAccessChain %ptr %table %zero %cell %zero
+        %word = OpLoad %uint %address
+        %slot = OpBitwiseAnd %uint %word %mask
+        %read = OpAccessChain %image_ptr %heap %slot
+        %other = OpAccessChain %buffer_ptr %buffer %slot";
+    let locations = sweep::descriptor_locations(text);
+    assert_eq!(locations["%buffer"], (0, 0));
+    assert_eq!(sweep::heap_texture_reads(text, &locations), vec![("%image_ptr", 2, Some(4))]);
 }
 
 const SAMPLER_LESS_TEXTURE_READ: &str = r#"target triple = "spirv-unknown-vulkan1.2"
@@ -429,6 +444,7 @@ fn assert_counts_cover_declared_arrays(
         .bindings
         .iter()
         .filter_map(|resource| resource.descriptor)
+        .filter(|location| location.set == reflection.descriptor_layout.set)
     {
         let slot = reported.entry(location.binding).or_default();
         *slot = (*slot).max(location.count);
@@ -459,15 +475,10 @@ fn array_lengths_the_module_declares(spirv: &[u8], reflection: &ShaderReflection
     let mut arrays: Vec<(String, String)> = Vec::new();
     let mut pointees: Vec<(String, String)> = Vec::new();
     let mut variables: Vec<(String, String)> = Vec::new();
-    let mut bindings: Vec<(String, u32)> = Vec::new();
+    let bindings = sweep::descriptor_locations(&text);
     for line in text.lines() {
         let tokens = line.split_whitespace().collect::<Vec<_>>();
         match tokens.as_slice() {
-            ["OpDecorate", target, "Binding", value] => {
-                if let Ok(value) = value.parse::<u32>() {
-                    bindings.push(((*target).to_string(), value));
-                }
-            }
             [result, "=", "OpConstant", _, value] => {
                 if let Ok(value) = value.parse::<u32>() {
                     constants.push(((*result).to_string(), value));
@@ -492,8 +503,11 @@ fn array_lengths_the_module_declares(spirv: &[u8], reflection: &ShaderReflection
             .map(|(_, value)| value.clone())
     };
     let mut declared = std::collections::BTreeMap::<u32, u32>::new();
-    for (variable, binding) in bindings {
-        let Some(pointer) = find(&variables, &variable) else {
+    for (variable, &(set, binding)) in &bindings {
+        if set != reflection.descriptor_layout.set {
+            continue;
+        }
+        let Some(pointer) = find(&variables, variable) else {
             continue;
         };
         let Some(pointee) = find(&pointees, &pointer) else {
@@ -509,12 +523,11 @@ fn array_lengths_the_module_declares(spirv: &[u8], reflection: &ShaderReflection
         let slot = declared.entry(binding).or_insert(1);
         *slot = (*slot).max(length);
     }
-    let lines = text.lines().map(|line| line.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>();
-    let constant = |id: &str| constants.iter().find(|(c, _)| c == id).map(|(_, value)| *value);
-    for clamp in lines.iter().filter(|words| words.get(5) == Some(&"UMin")) {
-        let cell = lines.iter().find(|words| words.get(2) == Some(&"OpIAdd") && words[5] == clamp[0]);
-        if let (Some(first), Some(last)) = (cell.and_then(|words| constant(words[4])), constant(clamp[7])) {
-            declared.insert(reflection.descriptor_layout.sampled_textures.start + first - 64, last + 1);
+    for (_, index, count) in sweep::heap_texture_reads(&text, &bindings) {
+        let binding = reflection.descriptor_layout.sampled_texture_binding(index);
+        if let (Some(binding), Some(length)) = (binding, count) {
+            let slot = declared.entry(binding).or_insert(1);
+            *slot = (*slot).max(length);
         }
     }
     declared
@@ -660,6 +673,7 @@ fn every_public_fixture_reflects_every_descriptor_it_declares_under_a_shifted_la
         for (set, binding) in module
             .iter()
             .copied()
+            .filter(|at| !driver_heap(*at))
             .chain(bindings_reflection_reports(&reflection))
         {
             assert_eq!(
@@ -723,30 +737,6 @@ fn selected_bands(layout: DescriptorLayout) -> [DescriptorBindingRange; 8] {
         layout.storage_textures,
         layout.synthetic,
     ]
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }
 
 const RE_UNIQUED_CONSTEXPR_SAMPLERS: &str = r#"target triple = "spirv-unknown-vulkan1.2"

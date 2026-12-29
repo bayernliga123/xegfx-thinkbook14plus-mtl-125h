@@ -926,7 +926,7 @@ fn append_cond_phi_shared_witness_lines(graph: &str, blocks: &[BodyBlock], out: 
             .map(|predecessor| predecessor.name.clone())
             .collect::<Vec<_>>();
         dom_preds.sort();
-        let loop_role = loop_merges.iter().find_map(|(header, info)| {
+        let loop_role = loop_merges.iter().filter_map(|(header, info)| {
             if info.merge.as_str() == natural.as_str() {
                 Some((header.as_str(), "merge"))
             } else if info.continue_target.as_str() == natural.as_str() {
@@ -934,7 +934,7 @@ fn append_cond_phi_shared_witness_lines(graph: &str, blocks: &[BodyBlock], out: 
             } else {
                 None
             }
-        });
+        }).min();
         let sibling_claims = natural_merges
             .values()
             .filter(|merge| merge.as_str() == natural.as_str())
@@ -1146,7 +1146,7 @@ pub(in crate::native) fn reject_reason_inner(blocks: &[BodyBlock]) -> Option<Str
                     nat_forest.dominates(&b.name, &p.name)
                         && block_successors(p).iter().any(|s| s == natural)
                 });
-                let loop_role = loop_merges.iter().find_map(|(h, i)| {
+                let loop_role = loop_merges.iter().filter_map(|(h, i)| {
                     if i.merge.as_str() == natural.as_str() {
                         Some((h.as_str(), "merge"))
                     } else if i.continue_target.as_str() == natural.as_str() {
@@ -1154,7 +1154,7 @@ pub(in crate::native) fn reject_reason_inner(blocks: &[BodyBlock]) -> Option<Str
                     } else {
                         None
                     }
-                });
+                }).min();
                 let sibling_claims = sel
                     .values()
                     .filter(|m| m.as_str() == natural.as_str())

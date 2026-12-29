@@ -745,6 +745,7 @@ pub(crate) fn state_readonly_psb(
             }
         }
     }
+    decorate.sort_unstable();
     for n in decorate {
         module.annotations.push(Instruction::new(
             Op::Decorate,
@@ -1094,18 +1095,18 @@ fn wrap_nonwritable(module: &mut Module, wrap: &HashSet<Word>) -> usize {
             _ => false,
         })
     };
-    let uint = defs.iter().find_map(|(&n, i)| {
+    let uint = defs.iter().filter_map(|(&n, i)| {
         (i.class.opcode == Op::TypeInt
             && i.operands == vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)])
         .then_some(n)
-    });
+    }).min();
     let zero = uint.and_then(|u| {
-        defs.iter().find_map(|(&n, i)| {
+        defs.iter().filter_map(|(&n, i)| {
             (i.class.opcode == Op::Constant
                 && i.result_type == Some(u)
                 && i.operands == vec![Operand::LiteralBit32(0)])
             .then_some(n)
-        })
+        }).min()
     });
     let uint = uint.unwrap_or_else(|| {
         let n = module.fresh_id();

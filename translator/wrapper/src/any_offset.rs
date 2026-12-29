@@ -302,8 +302,7 @@ pub fn split_descriptors(m: &mut Module, bias: &HashMap<(usize, u32), u32>, unit
     let mut e = Emit { t, globals: &mut globals, next, uint, ulong, code: Vec::new() };
     let mut views: HashMap<u32, (Units, u32)> = HashMap::default();
     let mut blocks: HashMap<u32, (u32, u32, u32)> = HashMap::default();
-    for &(_, var) in bias.keys() {
-        if views.contains_key(&var) { continue; }
+    for var in bias.keys().map(|&(_, var)| var).collect::<std::collections::BTreeSet<_>>() {
         let pos = e.globals.iter().position(|i| i.result_id == Some(var)).ok_or("missing buffer variable")?;
         let mut v = e.globals.remove(pos);
         let block = v.result_type.and_then(|p| e.t.defs.get(&p)).and_then(|p| p.operands.get(1)).and_then(id).ok_or("buffer type")?;

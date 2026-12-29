@@ -407,10 +407,12 @@ impl LlModule {
         let data_layout = self.air_data_layout.clone();
         let data_layout_ref = data_layout.as_ref();
 
+        let mut ordered_types = original_types.iter().collect::<Vec<_>>();
+        ordered_types.sort_unstable_by_key(|(name, _)| *name);
         let mut normalized_types = original_types.clone();
         for _ in 0..=normalized_types.len() {
             let mut changed = false;
-            for (name, orig_ty) in &original_types {
+            for &(name, orig_ty) in &ordered_types {
                 let cand = normalize_type_candidate(
                     orig_ty,
                     &original_types,
@@ -439,7 +441,7 @@ impl LlModule {
 
         loop {
             let mut to_revert: HashSet<String> = HashSet::default();
-            for (name, orig_ty) in &original_types {
+            for &(name, orig_ty) in &ordered_types {
                 let cand_ty = &normalized_types[name];
                 if !layout_matches(
                     orig_ty,
@@ -1081,7 +1083,7 @@ fn source_loop_controls(
     if loop_metadata.is_empty() {
         return controls;
     }
-    let mut latch_hints: HashMap<String, (spirv::LoopControl, Option<u32>)> = HashMap::default();
+    let mut latch_hints = std::collections::BTreeMap::new();
     let mut current = entry_label.to_string();
     for raw in body {
         let line = strip_comment(raw).trim();

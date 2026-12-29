@@ -322,7 +322,7 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module, unit: u32, star
     }).collect();
     // The translator may have made the table itself (texture sizes, argument buffers). Its buffers are still lowered,
     // through that table, when it is a storage buffer of 8-byte entries; any other table leaves the shader as it is.
-    let table_var = bindings.iter().find(|(_, b)| **b == TABLE_BINDING).map(|(n, _)| *n);
+    let table_var = bindings.iter().filter_map(|(&n, &b)| (b == TABLE_BINDING).then_some(n)).min();
     let aliased = table_var.is_some_and(|tv| mark_aliased(m, tv, &roots, &nonwritable_vars, &defs));
     // Fragment buffers are in set 1. They stay descriptors, unless the module is for buffers bound at any element.
     let set = if unit == 0 { 0 } else { roots.first().and_then(|r| sets.get(&r.0)).copied().unwrap_or(0) };

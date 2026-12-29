@@ -14,7 +14,7 @@
 
 use crate::spirv_module::{Instruction, Module, Operand};
 use spirv::{ImageFormat, Op, StorageClass, Word};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn atomic_capable(format: ImageFormat) -> bool {
     matches!(
@@ -150,8 +150,8 @@ pub(super) fn construct_atomic_storage_image_formats(module: &mut Module) -> boo
         let image = *chain.last().unwrap_or(&0);
         let Some(img) = defs.get(&image) else { continue };
         let mut new_types: Vec<Instruction> = Vec::new();
-        // remap old type id -> new type id, innermost first
-        let mut remap: HashMap<Word, Word> = HashMap::new();
+        // Build inside out, then allocate pointer IDs in old type ID order.
+        let mut remap = BTreeMap::new();
         let mut ops = img.operands.clone();
         ops[6] = Operand::ImageFormat(want);
         // an image type may be declared only once: two textures in one shader share it

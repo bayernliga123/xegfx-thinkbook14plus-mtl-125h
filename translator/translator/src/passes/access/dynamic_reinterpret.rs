@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 pub(in crate::passes) fn rewrite_dynamic_struct_index_reinterpret(
     ctx: &mut Ctx,
@@ -179,18 +180,18 @@ pub(in crate::passes) fn rewrite_dynamic_struct_index_reinterpret(
         .iter()
         .flat_map(|p| use_sites.get(&p.ac_id).into_iter().flatten())
         .filter(|(_, _, is_load)| *is_load)
-        .map(|&(bi, ii, _)| ((bi, ii), 0))
-        .collect::<HashMap<_, _>>()
-        .into_keys()
+        .map(|&(bi, ii, _)| (bi, ii))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|k| (k, ctx.module.fresh_id()))
         .collect();
     let store_cast_id: HashMap<(usize, usize), Word> = plans
         .iter()
         .flat_map(|p| use_sites.get(&p.ac_id).into_iter().flatten())
         .filter(|(_, _, is_load)| !*is_load)
-        .map(|&(bi, ii, _)| ((bi, ii), 0))
-        .collect::<HashMap<_, _>>()
-        .into_keys()
+        .map(|&(bi, ii, _)| (bi, ii))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|k| (k, ctx.module.fresh_id()))
         .collect();
 
@@ -1656,18 +1657,18 @@ pub(in crate::passes) fn rewrite_chained_element_reinterpret(
         .iter()
         .flat_map(|p| use_sites.get(&p.ac_id).into_iter().flatten())
         .filter(|(_, _, is_load)| *is_load)
-        .map(|&(bi, ii, _)| ((bi, ii), 0))
-        .collect::<HashMap<_, _>>()
-        .into_keys()
+        .map(|&(bi, ii, _)| (bi, ii))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|k| (k, ctx.module.fresh_id()))
         .collect();
     let store_cast_id: HashMap<(usize, usize), Word> = plans
         .iter()
         .flat_map(|p| use_sites.get(&p.ac_id).into_iter().flatten())
         .filter(|(_, _, is_load)| !*is_load)
-        .map(|&(bi, ii, _)| ((bi, ii), 0))
-        .collect::<HashMap<_, _>>()
-        .into_keys()
+        .map(|&(bi, ii, _)| (bi, ii))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|k| (k, ctx.module.fresh_id()))
         .collect();
 

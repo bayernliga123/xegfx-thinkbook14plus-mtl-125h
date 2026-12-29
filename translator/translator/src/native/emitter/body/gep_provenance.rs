@@ -1879,7 +1879,7 @@ impl Emitter {
         }
         self.values
             .iter()
-            .find_map(|(candidate, (candidate_id, _))| {
+            .filter_map(|(candidate, (candidate_id, _))| {
                 (candidate_id == id
                     && self
                         .pointer_pointees
@@ -1887,6 +1887,7 @@ impl Emitter {
                         .is_some_and(is_i8_array_type))
                 .then(|| candidate.clone())
             })
+            .min()
     }
 
     pub(in crate::native::emitter) fn byte_array_reinterpret_root_for_id(
@@ -1904,7 +1905,7 @@ impl Emitter {
         self.values
             .iter()
             .chain(self.global_values.iter())
-            .find_map(|(candidate, (candidate_id, _))| {
+            .filter_map(|(candidate, (candidate_id, _))| {
                 (candidate_id == &id
                     && self
                         .pointer_pointees
@@ -1912,6 +1913,7 @@ impl Emitter {
                         .is_some_and(is_i8_array_type))
                 .then(|| candidate.clone())
             })
+            .min()
     }
 
     /// Few pointers name a byte array, and most searches for one in all values of the function find none.
@@ -2043,8 +2045,8 @@ impl Emitter {
         if !matches!(storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
             return Ok(indices);
         }
-        let name = self.global_values.iter().chain(self.values.iter()).find(|(_, (id, _))| *id == root).map(|(name, _)| name.clone());
-        let Some(ty) = name.and_then(|name| self.pointer_pointees.get(&name).cloned()) else { return Ok(indices) };
+        let name = self.global_values.iter().chain(self.values.iter()).filter_map(|(name, (id, _))| (*id == root).then_some(name)).min();
+        let Some(ty) = name.and_then(|name| self.pointer_pointees.get(name).cloned()) else { return Ok(indices) };
         let mut path = vec![TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) }];
         path.extend(indices);
         let mut path = self.carry_inner_index_overflow(&ty, &path, true, instructions)?;
