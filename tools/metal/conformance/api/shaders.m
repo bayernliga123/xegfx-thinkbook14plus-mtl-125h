@@ -198,7 +198,9 @@ static void layerOrViewport(BOOL layer) {
     Tex t=makeTexture(d);
     MTLRenderPassDescriptor *p=pass(t);
     if(layer) p.renderTargetArrayLength=2;
-    Render e=beginRender(p,renderPSO(pipeline(src,RGBA)));
+    MTLRenderPipelineDescriptor *q=pipeline(src,RGBA);
+    q.inputPrimitiveTopology=MTLPrimitiveTopologyClassTriangle; // a layer needs it on Apple GPUs
+    Render e=beginRender(p,renderPSO(q));
     if(!layer) {
         MTLViewport v[]={{0,0,8,8,0,1},{8,0,8,8,0,1}};
         MTLScissorRect s[]={{0,0,16,8},{0,0,16,8}};

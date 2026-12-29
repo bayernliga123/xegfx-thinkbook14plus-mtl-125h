@@ -1,9 +1,9 @@
-# Tests that need no Intel GPU: the unit tests of the shader translator, random programs for it on Linux, and the Metal tests on
-# one of GitHub's Macs, where Apple's own driver checks the expected results. Runs on a push to "ci" and by hand, not on a timer.
-name: tests
+# The shader translator on Linux: its unit tests, then random programs. Runs when it changes on "ci" and by hand, not on a timer.
+name: translator
 on:
   push:
     branches: [ci]
+    paths: ["translator/**", "tools/translator-fuzz/**"]
   workflow_dispatch:
     inputs:
       minutes:
@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tests-${{ github.ref }}
+  group: translator-${{ github.ref }}
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: never
@@ -105,26 +105,3 @@ jobs:
           pattern: random-*
           path: parts
       - run: python3 tools/translator-fuzz/report.py parts/* | tee -a "$GITHUB_STEP_SUMMARY"
-
-  metal:
-    name: Metal tests on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, macos-26-intel]
-    steps:
-      - uses: actions/checkout@v7
-      - run: bash tools/metal/conformance/run.sh 3
-      - run: cat out/metal/summary.md >> "$GITHUB_STEP_SUMMARY"
-        if: always()
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: metal-${{ matrix.os }}
-          path: |
-            out/metal/log
-            out/metal/shaders
-            out/metal/summary.md
-          retention-days: 14
