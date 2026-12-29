@@ -1233,6 +1233,7 @@ pub(in crate::passes) fn compose_derived_access_chains(ctx: &mut Ctx, entry_idx:
             {
                 if let Some(prev) = provenance.get(base).cloned() {
                     let mut rewrote = false;
+                    let base = *base;
                     if let Some(ops) = compose_array_pointer_access(
                         ctx,
                         &prev,
@@ -1242,6 +1243,7 @@ pub(in crate::passes) fn compose_derived_access_chains(ctx: &mut Ctx, entry_idx:
                     ) {
                         inst = Instruction::new(prev.op, inst.result_type, inst.result_id, ops);
                         rewrote = true;
+                        ctx.emit_sidecar.continue_record_step(result, base);
                     }
                     if !rewrote && pointer_pointee(ctx, prev.ptr_ty) == pointer_pointee(ctx, ptr_ty)
                     {
@@ -1267,6 +1269,7 @@ pub(in crate::passes) fn compose_derived_access_chains(ctx: &mut Ctx, entry_idx:
                                         inst.result_id,
                                         ops,
                                     );
+                                    ctx.emit_sidecar.continue_record_step(result, base);
                                 }
                             }
                         }

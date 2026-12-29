@@ -295,6 +295,9 @@ fn clone_nested_block_path(
         if let Some(offsets) = ctx.air_struct_offsets.get(&ty).cloned() {
             ctx.air_struct_offsets.insert(cloned, offsets);
         }
+        if ctx.emit_sidecar.packed_structs.contains(&ty) {
+            ctx.emit_sidecar.packed_structs.insert(cloned);
+        }
     }
     resolved.insert(ty, cloned);
     cloned
@@ -364,6 +367,9 @@ pub(in crate::passes) fn clone_unlaid_layout_conflicts(
     if def.class.opcode == Op::TypeStruct {
         if let Some(offsets) = ctx.air_struct_offsets.get(&ty).cloned() {
             ctx.air_struct_offsets.insert(cloned, offsets);
+        }
+        if ctx.emit_sidecar.packed_structs.contains(&ty) {
+            ctx.emit_sidecar.packed_structs.insert(cloned);
         }
     }
     resolved.insert(ty, cloned);

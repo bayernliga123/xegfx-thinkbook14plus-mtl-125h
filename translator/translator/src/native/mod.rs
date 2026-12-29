@@ -50,7 +50,9 @@ mod bit_reverse;
 use bit_reverse::lower_bit_reversal;
 mod chosen_sampler;
 mod chosen_texture;
+pub(crate) use chosen_texture::validate_chosen_texture_heap;
 mod sampler_memory;
+mod stored_handles;
 mod sampler_table;
 pub(crate) mod ir;
 mod lex;
@@ -300,6 +302,8 @@ pub(crate) fn requires_device_address_model_for_pre_lowered_source(
 pub(crate) fn inline_all_internal_calls_ungated(san_ll: &str) -> Option<String> {
     inline::inline_all_internal_calls_ungated(san_ll)
 }
+
+pub(crate) use stored_handles::store_numbers_as_pointers;
 
 pub(crate) struct LocalDevicePointerTableInfo {
     pub(crate) has_table: bool,

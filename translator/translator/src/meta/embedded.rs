@@ -317,14 +317,6 @@ impl ArgumentMember {
 
 const HANDLE_BYTES: u32 = 8;
 
-const MAX_ARGUMENT_NESTING: u32 = 8;
-
-fn embedded_argument_members(nodes: &HashMap<u32, String>, sref: u32) -> Vec<ArgumentMember> {
-    let mut out = vec![];
-    collect_argument_members(nodes, sref, Nesting::default(), &mut out);
-    out
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct Nesting {
     field_ordinal: u32,
@@ -334,52 +326,49 @@ struct Nesting {
     in_array_wrapper: bool,
 }
 
-fn collect_argument_members(
-    nodes: &HashMap<u32, String>,
-    sref: u32,
-    enclosing: Nesting,
-    out: &mut Vec<ArgumentMember>,
-) {
-    if enclosing.depth > MAX_ARGUMENT_NESTING {
-        return;
-    }
-    let Some(body) = nodes.get(&sref) else {
-        return;
+fn embedded_argument_members(nodes: &HashMap<u32, String>, sref: u32) -> Vec<ArgumentMember> {
+    let mut out = vec![];
+    let members = |id| {
+        let body = nodes.get(&id)?;
+        Some(member_tuples(&tokenize(body)).into_iter().enumerate())
     };
-    for (field_ordinal, member) in member_tuples(&tokenize(body)).into_iter().enumerate() {
-        let outer_ordinal = if enclosing.depth == 0 {
-            field_ordinal as u32
-        } else {
-            enclosing.field_ordinal
+    let Some(root) = members(sref) else { return out };
+    // Keep declaration order at any depth and stop only cycles on the current path.
+    let mut stack = vec![(sref, Nesting::default(), root)];
+    while let Some((_, enclosing, fields)) = stack.last_mut() {
+        let Some((ordinal, member)) = fields.next() else {
+            stack.pop();
+            continue;
         };
-        match (member.nested, member.argument_wrapper_id) {
-            (Some(wrapper), Some(id)) => collect_argument_members(
-                nodes,
-                wrapper,
-                Nesting {
-                    field_ordinal: outer_ordinal,
-                    field_offset: enclosing.field_offset + member.offset,
-                    argument_base: enclosing.argument_base + id,
-                    depth: enclosing.depth + 1,
-                    in_array_wrapper: enclosing.in_array_wrapper || member.array_len != 0,
-                },
-                out,
-            ),
-            _ => {
-                if let Some(node_ref) = member.argument_node {
-                    out.push(ArgumentMember {
-                        field_ordinal: outer_ordinal,
-                        field_offset: enclosing.field_offset + member.offset,
-                        node_ref,
-                        argument_base: enclosing.argument_base,
-                        depth: enclosing.depth,
-                        in_array_wrapper: enclosing.in_array_wrapper,
-                        array_len: member.array_len,
-                    });
-                }
+        let enclosing = *enclosing;
+        let field_ordinal = if enclosing.depth == 0 { ordinal as u32 } else { enclosing.field_ordinal };
+        let Some(field_offset) = enclosing.field_offset.checked_add(member.offset) else { continue };
+        if let (Some(wrapper), Some(id)) = (member.nested, member.argument_wrapper_id) {
+            if stack.iter().any(|(ancestor, _, _)| *ancestor == wrapper) {
+                continue;
             }
+            let Some(fields) = members(wrapper) else { continue };
+            let Some(argument_base) = enclosing.argument_base.checked_add(id) else { continue };
+            stack.push((wrapper, Nesting {
+                field_ordinal,
+                field_offset,
+                argument_base,
+                depth: enclosing.depth + 1,
+                in_array_wrapper: enclosing.in_array_wrapper || member.array_len != 0,
+            }, fields));
+        } else if let Some(node_ref) = member.argument_node {
+            out.push(ArgumentMember {
+                field_ordinal,
+                field_offset,
+                node_ref,
+                argument_base: enclosing.argument_base,
+                depth: enclosing.depth,
+                in_array_wrapper: enclosing.in_array_wrapper,
+                array_len: member.array_len,
+            });
         }
     }
+    out
 }
 
 #[cfg(test)]

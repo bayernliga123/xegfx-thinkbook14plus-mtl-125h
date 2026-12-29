@@ -14,7 +14,7 @@ impl Emitter {
         }
         if raw.device_addr_base.is_some() {
             let ty = self.resolve_type(ty)?;
-            return self.emit_device_addr_load(result, &ty, raw, instructions);
+            return self.emit_device_addr_load(result, &ty, raw, access_align, instructions);
         }
         self.emit_raw_load_at(result, ty, raw, 0, access_align, instructions)
     }
@@ -82,6 +82,7 @@ impl Emitter {
                             };
                             let word =
                                 self.emit_raw_word_load_at_index(raw, index, instructions)?;
+                            self.note_unproven_word(raw, extra + 4 * u64::from(pair), if pair + 1 < lanes / 2 { 8 } else { 2 }, instructions);
                             if pair + 1 < lanes / 2 {
                                 if let Some(align) = self.wide_word_load_hint(
                                     raw,
@@ -154,6 +155,7 @@ impl Emitter {
                             };
                             let word =
                                 self.emit_raw_word_load_at_index(raw, index, instructions)?;
+                            self.note_unproven_word(raw, extra + 4 * u64::from(quad), 1, instructions);
                             if quad + 1 < lanes / 4 {
                                 if let Some(align) = self.wide_word_load_hint(
                                     raw,
@@ -451,12 +453,28 @@ impl Emitter {
         }
     }
 
+    /// The alignment AIR states for a load, where it is less than that of the type: a packed member. `b78_tcg` puts it on
+    /// the load, or a better one if the address proves it; for a helper function that is an address of all its callers.
+    fn device_load_align(&mut self, ty: &LlType, stated: Option<u64>) -> u32 {
+        let natural = self.device_addr_align(ty);
+        stated.filter(|a| a.is_power_of_two()).map_or(natural, |a| natural.min(a.min(16) as u32))
+    }
+
+    fn state_device_load_align(&mut self, ptr: Word, ty: &LlType, align: u32) {
+        if align < self.device_addr_align(ty) {
+            if let Some(bytes) = super::super::body::core_inst::b78_store_bytes(ty) {
+                self.emit_sidecar.air_access_aligns.insert(ptr, (align, bytes));
+            }
+        }
+    }
+
     fn emit_direct_device_addr_load(
         &mut self,
         result: Word,
         ty: &LlType,
         addr: Word,
         constant_space: bool,
+        align: u32,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let prev_const = self.constant_space_load;
@@ -496,6 +514,7 @@ impl Emitter {
                 p
             }
         };
+        self.state_device_load_align(p, ty, align);
         let align = self.device_addr_align(ty);
         instructions.push(Self::inst(
             Op::Load,
@@ -515,6 +534,7 @@ impl Emitter {
         result: Word,
         ty: &LlType,
         raw: &RawBufferOffset,
+        stated: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         if matches!(ty, LlType::Bool | LlType::Int(24 | 40 | 48 | 56)) {
@@ -532,6 +552,7 @@ impl Emitter {
         let base = raw
             .device_addr_base
             .ok_or("native emitter: device load has no base")?;
+        let align = self.device_load_align(ty, stated);
         if self.known_nonnull_bda_bases.contains(&base)
             || self.block_nonnull_bda_bases.contains(&base)
         {
@@ -540,11 +561,12 @@ impl Emitter {
                 ty,
                 addr,
                 self.constant_space_load,
+                align,
                 instructions,
             );
         }
         let result_ty = self.type_id(ty)?;
-        let helper = self.null_bda_load_helper(ty)?;
+        let helper = self.null_bda_load_helper(ty, align)?;
         instructions.push(Self::inst(
             Op::FunctionCall,
             Some(result_ty),
@@ -560,14 +582,14 @@ impl Emitter {
 
     fn null_bda_multi_load_helper(
         &mut self,
-        specs: &[(LlType, bool)],
+        specs: &[(LlType, bool, u32)],
     ) -> Result<(Word, Word), String> {
         let key = specs.to_vec();
         if let Some(&cached) = self.null_bda_multi_load_helpers.get(&key) {
             return Ok(cached);
         }
         let mut member_tys = Vec::with_capacity(specs.len());
-        for (ty, _) in specs {
+        for (ty, _, _) in specs {
             member_tys.push(self.type_id(ty)?);
         }
         let struct_ty = self.fresh();
@@ -634,9 +656,9 @@ impl Emitter {
         ];
         let mut live_instructions = Vec::new();
         let mut loaded_ids = Vec::with_capacity(specs.len());
-        for ((ty, const_space), &addr) in specs.iter().zip(addr_params.iter()) {
+        for ((ty, const_space, align), &addr) in specs.iter().zip(addr_params.iter()) {
             let loaded = self.fresh();
-            self.emit_direct_device_addr_load(loaded, ty, addr, *const_space, &mut live_instructions)?;
+            self.emit_direct_device_addr_load(loaded, ty, addr, *const_space, *align, &mut live_instructions)?;
             loaded_ids.push(loaded);
         }
         live_instructions.push(Self::inst(
@@ -718,7 +740,7 @@ impl Emitter {
         if self.null_bda_load_helpers.is_empty() || instructions.len() < 2 {
             return Ok(());
         }
-        let helper_map: HashMap<Word, (LlType, bool)> = self
+        let helper_map: HashMap<Word, (LlType, bool, u32)> = self
             .null_bda_load_helpers
             .iter()
             .map(|(k, &v)| (v, k.clone()))
@@ -812,7 +834,7 @@ impl Emitter {
                 continue;
             }
             out.extend(deferred_pure);
-            let specs: Vec<(LlType, bool)> = group_calls
+            let specs: Vec<(LlType, bool, u32)> = group_calls
                 .iter()
                 .map(|(_, _, _, spec)| spec.clone())
                 .collect();
@@ -847,8 +869,8 @@ impl Emitter {
         Ok(())
     }
 
-    fn null_bda_load_helper(&mut self, ty: &LlType) -> Result<Word, String> {
-        let key = (ty.clone(), self.constant_space_load);
+    fn null_bda_load_helper(&mut self, ty: &LlType, align: u32) -> Result<Word, String> {
+        let key = (ty.clone(), self.constant_space_load, align);
         if let Some(helper) = self.null_bda_load_helpers.get(&key) {
             return Ok(*helper);
         }
@@ -926,6 +948,7 @@ impl Emitter {
                 p
             }
         };
+        self.state_device_load_align(p, ty, align);
         let align = self.device_addr_align(ty);
         instructions.push(Self::inst(
             Op::Load,

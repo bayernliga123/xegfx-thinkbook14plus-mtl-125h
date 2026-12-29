@@ -25,7 +25,7 @@ pub(in crate::passes) fn lower_gather(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result(ctx, img, res, rty);
         }
     }
     let (dim, _, _) = image_shape_or_recorded(ctx, img);
@@ -71,7 +71,7 @@ pub(in crate::passes) fn lower_gather_depth(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result(ctx, img, res, rty);
         }
     }
     let (dim, _, _) = image_shape_or_recorded(ctx, img);
@@ -119,7 +119,7 @@ pub(in crate::passes) fn lower_gather_compare_depth(
         {
             img = sampled_img;
         } else {
-            return lower_null_texture_result(ctx, res, rty);
+            return lower_null_texture_result(ctx, img, res, rty);
         }
     }
     let mut out = vec![];

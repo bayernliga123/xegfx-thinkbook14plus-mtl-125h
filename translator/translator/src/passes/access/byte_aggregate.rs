@@ -777,6 +777,22 @@ pub(in crate::passes) fn retype_private_direct_memory_placeholders(ctx: &mut Ctx
 }
 
 pub(in crate::passes) fn rewrite_strided_descent_access_chains(ctx: &mut Ctx, entry_idx: usize) {
+    stride_descents(ctx, entry_idx, false)
+}
+
+/// `a[1].m`, noted by the emitter, says that it steps over a record before any other pass folds chains: where the types
+/// also fit member 1, nothing could tell later. `rewrite_record_array_buffer` gives the ones on a buffer their record index.
+pub(in crate::passes) fn rewrite_record_step_access_chains(ctx: &mut Ctx) {
+    if ctx.emit_sidecar.record_steps.is_empty() {
+        return;
+    }
+    for function in 0..ctx.module.functions.len() {
+        stride_descents(ctx, function, true);
+    }
+}
+
+/// `noted`: the chains the emitter noted, if the step is constant or could be taken for a row number; else those whose types refuse a walk into the record.
+fn stride_descents(ctx: &mut Ctx, entry_idx: usize, noted: bool) {
     let mut ptr_info: HashMap<Word, (StorageClass, Word)> = HashMap::default();
     for inst in ctx
         .new_globals
@@ -804,10 +820,11 @@ pub(in crate::passes) fn rewrite_strided_descent_access_chains(ctx: &mut Ctx, en
             let Some((storage, result_pointee)) = ptr_info.get(&result_type).copied() else {
                 continue;
             };
-            if !ptr_access_chain_allowed_storage(storage) {
+            // a buffer is still in the storage class the emitter gave it when the notes are read
+            if !ptr_access_chain_allowed_storage(storage) && !(noted && storage == StorageClass::UniformConstant) {
                 continue;
             }
-            if inst.operands.len() < 3 {
+            if inst.operands.len() < if noted { 2 } else { 3 } {
                 continue;
             }
             let Some(Operand::IdRef(base)) = inst.operands.first() else {
@@ -820,7 +837,14 @@ pub(in crate::passes) fn rewrite_strided_descent_access_chains(ctx: &mut Ctx, en
                 continue;
             };
             let indices = &inst.operands[1..];
-            if walk_into_type(ctx, base_pointee, indices).is_some() {
+            let steps = if noted {
+                inst.result_id.is_some_and(|id| ctx.emit_sidecar.record_steps.contains(&id))
+                    && (matches!(indices[0], Operand::IdRef(first) if const_u32(ctx, first).is_some())
+                        || walk_into_type(ctx, base_pointee, indices).is_some())
+            } else {
+                walk_into_type(ctx, base_pointee, indices).is_none()
+            };
+            if !steps {
                 continue;
             }
             if walk_into_type(ctx, base_pointee, &indices[1..]) != Some(result_pointee) {

@@ -280,13 +280,14 @@ fn decorate_layout_recursive(ctx: &mut Ctx, ty: Word, defs: &crate::idmap::Defs)
         Op::TypeStruct => {
             let mut off = 0u32;
             let explicit_offsets = ctx.air_struct_offsets.get(&ty).cloned();
+            let packed = ctx.emit_sidecar.packed_structs.contains(&ty);
             for (mi, op) in def.operands.clone().iter().enumerate() {
                 let Operand::IdRef(mty) = op else { continue };
                 let (s, a) = layout_ty_size_align(ctx, *mty, defs);
                 off = explicit_offsets
                     .as_ref()
                     .and_then(|offsets| offsets.get(mi).copied())
-                    .unwrap_or_else(|| round_up(off, a));
+                    .unwrap_or_else(|| round_up(off, if packed { 1 } else { a }));
                 ctx.module.annotations.push(Instruction::new(
                     Op::MemberDecorate,
                     None,
@@ -343,7 +344,8 @@ pub(in crate::passes) fn layout_ty_size_align(
         crate::layout::SpirvLayout::air_offsets(
             &ctx.air_struct_offsets,
             ctx.air_data_layout.as_ref(),
-        ),
+        )
+        .with_packed(&ctx.emit_sidecar.packed_structs),
     )
 }
 

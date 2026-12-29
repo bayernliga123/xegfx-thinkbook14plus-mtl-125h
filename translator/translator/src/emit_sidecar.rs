@@ -14,12 +14,15 @@ pub(crate) struct EmitSidecar {
     /// (result, placeholder): loads through one that the emitter answered with a zero.
     pub(crate) placeholder_loads: Vec<(Word, Word)>,
     pub(crate) air_struct_offsets: HashMap<Word, Vec<u32>>,
+    /// Struct types that stand for packed ones, `<{ .. }>` in the AIR.
+    pub(crate) packed_structs: HashSet<Word>,
     pub(crate) air_struct_layout_mappings: Vec<AirStructLayoutMapping>,
     pub(crate) flat_raw_buffer_params: HashSet<u32>,
     pub(crate) buffer_address_words: Vec<BufferAddressWord>,
     pub(crate) buffer_access_offsets: Vec<BufferAccessOffset>,
     pub(crate) buffer_access_affine_offsets: Vec<BufferAccessAffineOffset>,
     pub(crate) buffer_root_source_types: HashMap<Word, Word>,
+    pub(crate) record_textures: Vec<crate::meta::EmbeddedTexture>,
     pub(crate) buffer_pointer_field_loads: Vec<BufferPointerFieldLoad>,
     pub(crate) buffer_pointer_dynamic_field_loads: Vec<BufferPointerDynamicFieldLoad>,
     pub(crate) buffer_pointer_heap_loads: Vec<BufferPointerHeapLoad>,
@@ -41,6 +44,12 @@ pub(crate) struct EmitSidecar {
     /// Callees of a `call fast`. Metal has no fast_ spelling for half math, only this flag.
     pub(crate) fast_callees: HashSet<String>,
     pub(crate) air_access_aligns: HashMap<Word, (u32, u32)>,
+    /// Access chains whose first index steps over whole records: `a[1].m`. The chain of `a[0].m` leaves the 0 out, so
+    /// its first index is a member; the types alone cannot tell the two apart.
+    pub(crate) record_steps: HashSet<Word>,
+    /// Pointers to a word that holds two halves or four bytes and may lie across two words of the buffer: 1 for bytes, 2 for
+    /// halves, 8 when the next word belongs to the same vector of halves.
+    pub(crate) unproven_words: HashMap<Word, u32>,
 }
 
 #[derive(Debug)]
@@ -238,6 +247,7 @@ impl EmitSidecar {
             ids.extend([result, pointer]);
         }
         ids.extend(self.air_struct_offsets.keys().copied());
+        ids.extend(self.packed_structs.iter().copied());
         ids.extend(
             self.air_struct_layout_mappings
                 .iter()
@@ -251,6 +261,11 @@ impl EmitSidecar {
 
     pub(crate) fn remap_ids(&mut self, remap: &HashMap<Word, Word>) {
         self.b78_remap_air_access_aligns(remap, false);
+        self.record_steps = self.record_steps.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
+        self.packed_structs = self.packed_structs.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
+        if !self.unproven_words.is_empty() {
+            self.unproven_words = self.unproven_words.iter().map(|(p, n)| (*remap.get(p).unwrap_or(p), *n)).collect();
+        }
         let replace = |id: &mut Word| {
             if let Some(replacement) = remap.get(id) {
                 *id = *replacement;
@@ -376,8 +391,21 @@ impl EmitSidecar {
         }
     }
 
+    /// `chain` now starts with the indices of `from`: its first index steps over a record only if that of `from` did.
+    pub(crate) fn continue_record_step(&mut self, chain: Word, from: Word) {
+        if self.record_steps.contains(&from) {
+            self.record_steps.insert(chain);
+        } else {
+            self.record_steps.remove(&chain);
+        }
+    }
+
     pub(crate) fn clone_inlined_facts(&mut self, remap: &HashMap<Word, Word>) {
         self.b78_remap_air_access_aligns(remap, true);
+        let clones: Vec<Word> = self.record_steps.iter().filter_map(|id| remap.get(id).copied()).collect();
+        self.record_steps.extend(clones);
+        let words: Vec<(Word, u32)> = self.unproven_words.iter().filter_map(|(p, n)| Some((*remap.get(p)?, *n))).collect();
+        self.unproven_words.extend(words);
         // A bindless texture or sampler handle read out of a device heap. Both the handle and the slot it
         // masks out of the handle word live in the helper's body, so an inlined copy needs its own fact: the
         // texture-array pass otherwise built the access chain on the ORIGINAL slot id, whose defining
@@ -835,6 +863,7 @@ mod tests {
                 terms: vec![(25, 48)],
             }],
             buffer_root_source_types: crate::fxhash::map_from([(18, 19)]),
+            record_textures: vec![],
             buffer_pointer_field_loads: vec![BufferPointerFieldLoad {
                 id: 11,
                 root: 12,
@@ -892,6 +921,9 @@ mod tests {
             }],
             aliased_imageblock_staging: Some(51),
             air_access_aligns: HashMap::default(),
+            record_steps: HashSet::default(),
+            packed_structs: HashSet::default(),
+            unproven_words: HashMap::default(),
         };
         let remap = crate::fxhash::map_from([
             (10, 110),

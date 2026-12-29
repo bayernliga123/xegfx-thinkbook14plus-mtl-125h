@@ -493,6 +493,60 @@ impl Emitter {
         Ok(out)
     }
 
+    /// `gep [4 x %S], ptr %a, 1, 2, 0` where `%a` is declared as records (the metadata of a buffer names the record, not
+    /// the row): record 6, member 0. Left as it is, 1 and 2 would be read as a record and its member.
+    pub(in crate::native::emitter) fn gep_from_row_of_records(
+        &mut self, name: &str, gep: &LlGep, instructions: &mut Vec<Instruction>,
+    ) -> Result<Option<LlGep>, String> {
+        let mut source = self.resolve_type(&gep.source_ty)?;
+        if !matches!(source, LlType::Array(..)) || !matches!(self.resolve_type(&gep.base.ty)?, LlType::Ptr(1 | 2)) {
+            return Ok(None);
+        }
+        let Some(record) = self.pointer_pointee_for_value(&gep.base.value)? else {
+            return Ok(None);
+        };
+        let record = self.resolve_type(&record)?;
+        let mut rows = Vec::new();
+        while let LlType::Array(row, count) = &source {
+            rows.push(*count);
+            source = self.resolve_type(row)?;
+        }
+        if !matches!(record, LlType::Struct(_) | LlType::PackedStruct(_)) || !types_compatible(&record, &source) {
+            return Ok(None);
+        }
+        let Some(mut number) = gep.indices.first().cloned() else {
+            return Ok(None);
+        };
+        for (depth, count) in rows.iter().enumerate() {
+            number = self.scale_gep_index(&number, *count, name, instructions)?;
+            if let Some(index) = gep.indices.get(depth + 1) {
+                number = self.combine_gep_indices(&number, index, instructions)?;
+            }
+        }
+        let mut indices = vec![number];
+        indices.extend(gep.indices.iter().skip(rows.len() + 1).cloned());
+        Ok(Some(LlGep { source_ty: record, indices, ..gep.clone() }))
+    }
+
+    /// To be called for every chain made of `gep_spirv_indices(indices)`, which leaves out a leading 0: without the note
+    /// nothing later can tell `[1, 4]` of `a[1].m4` from that of `a[0].m1[4]`, or `[1, 2, 0]` of `rows[1][2].m0` from that of
+    /// `rows[0][1].m2[0]`.
+    pub(in crate::native::emitter) fn note_record_step(
+        &mut self, chain: Word, root: Word, source_ty: &LlType, indices: &[TypedValue],
+    ) -> Result<(), String> {
+        let mut record = self.resolve_type(source_ty)?;
+        if const_index(indices.first()) == Some(0) || self.starts_at_array_element(root, &record) {
+            return Ok(());
+        }
+        while let LlType::Array(row, _) = &record {
+            record = self.resolve_type(row)?;
+        }
+        if matches!(record, LlType::Struct(_) | LlType::PackedStruct(_)) {
+            self.emit_sidecar.record_steps.insert(chain);
+        }
+        Ok(())
+    }
+
     /// The chain indices of a pointer that a phi or a select chose by index: a walk may have left its row.
     pub(in crate::native::emitter) fn merged_chain_indices(
         &mut self, provenance: &GepProvenance, storage: StorageClass, instructions: &mut Vec<Instruction>,

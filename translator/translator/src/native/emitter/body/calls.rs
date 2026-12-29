@@ -56,7 +56,7 @@ impl Emitter {
             ));
         }
         let result = self.result_id(name, &result_ty)?;
-        self.emit_device_addr_load(result, &result_ty, &raw, instructions)?;
+        self.emit_device_addr_load(result, &result_ty, &raw, None, instructions)?;
         Ok(true)
     }
 
@@ -283,7 +283,8 @@ impl Emitter {
         let (size, align) = crate::layout::spirv_size_align(
             cell_ty,
             &defs,
-            crate::layout::SpirvLayout::natural(self.air_data_layout.as_ref()),
+            crate::layout::SpirvLayout::natural(self.air_data_layout.as_ref())
+                .with_packed(&self.emit_sidecar.packed_structs),
         );
         Ok(crate::layout::round_up_u32(size, align.max(1)))
     }
@@ -424,6 +425,10 @@ impl Emitter {
                     .byte_image_leaf_array(&pointee)
                     .unwrap_or_else(|| pointee.clone());
                 match self.function_param_pointees.get(&key) {
+                    // `f(l + 1)` and `f(l)`: the parameter points at an element; as the array of the second call it would
+                    // make the helper's steps element numbers of the variable
+                    Some(existing) if matches!(&declared, LlType::Array(row, _)
+                        if types_compatible(&self.resolve_type(row)?, &self.resolve_type(existing)?)) => {}
                     Some(existing) if !types_compatible(existing, &declared) => {
                         if self.callee_param_accepts_call_pointee(
                             &call.callee,
@@ -825,12 +830,17 @@ impl Emitter {
             return Ok(None);
         };
         let base = self.value_id(&arg.value, &arg.ty)?;
+        let storage = if arg_addrspace == 3 {
+            StorageClass::Workgroup
+        } else {
+            StorageClass::Private
+        };
         if self
             .flat_scalar_reinterpret_globals
             .contains_key(global_name)
             && matches!(&global_pointee, LlType::Array(elem, _) if types_compatible(elem, &expected))
         {
-            let ptr_ty = self.ptr_type_id(StorageClass::Private, &expected)?;
+            let ptr_ty = self.ptr_type_id(storage, &expected)?;
             let zero = self.const_int(32, 0)?;
             let result = self.fresh();
             instructions.push(Self::inst(
@@ -841,11 +851,6 @@ impl Emitter {
             ));
             return Ok(Some(result));
         }
-        let storage = if arg_addrspace == 3 {
-            StorageClass::Workgroup
-        } else {
-            StorageClass::Private
-        };
         let ptr_ty = self.ptr_type_id(storage, &expected)?;
         let result = self.fresh();
         let mut ops = Vec::with_capacity(decay_indices.len() + 1);

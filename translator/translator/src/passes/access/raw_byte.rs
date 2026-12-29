@@ -868,7 +868,8 @@ fn source_access_affine(
                             ty,
                             member,
                             types,
-                            crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
+                            crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref())
+                                .with_packed(&ctx.emit_sidecar.packed_structs),
                         )?;
                         constant = constant.checked_add(member_offset)?;
                         ty = member_ty;
@@ -890,7 +891,8 @@ fn source_access_affine(
                 let (size, align) = crate::layout::spirv_size_align(
                     *element,
                     types,
-                    crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
+                    crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref())
+                                .with_packed(&ctx.emit_sidecar.packed_structs),
                 );
                 let stride = if definition.class.opcode == Op::TypeVector {
                     size

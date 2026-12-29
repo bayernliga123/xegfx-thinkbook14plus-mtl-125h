@@ -829,6 +829,7 @@ impl Emitter {
             Some(result),
             ops,
         ));
+        self.note_record_step(result, provenance.root, &provenance.source_ty, &indices)?;
         Ok(Some(result))
     }
 

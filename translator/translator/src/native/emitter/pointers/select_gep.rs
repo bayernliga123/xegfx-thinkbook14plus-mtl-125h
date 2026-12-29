@@ -721,6 +721,7 @@ impl Emitter {
                         ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
                     }
                     instructions.push(Self::inst(op, Some(ptr_type), Some(result), ops));
+                    self.note_record_step(result, prev.root, &prev.source_ty, &indices)?;
                     return Ok(());
                 }
             }
@@ -733,6 +734,7 @@ impl Emitter {
             ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
         }
         instructions.push(Self::inst(op, Some(ptr_type), Some(result), ops));
+        self.note_record_step(result, base, source_ty, indices)?;
         Ok(())
     }
 
@@ -779,6 +781,7 @@ impl Emitter {
         }
         let result = self.fresh();
         instructions.push(Self::inst(op, Some(ptr_type), Some(result), ops));
+        self.note_record_step(result, base, source_ty, indices)?;
         Ok(result)
     }
 
@@ -880,6 +883,7 @@ impl Emitter {
         }
         let result = self.fresh();
         instructions.push(Self::inst(op, Some(ptr_type), Some(result), ops));
+        self.note_record_step(result, base, source_ty, indices)?;
         Ok(result)
     }
 }

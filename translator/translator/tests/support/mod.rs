@@ -85,6 +85,7 @@ pub fn run(
         match w[0] {
             "OpConstant" | "OpSpecConstant" if global[w[1]][0] == "OpTypeFloat" => Float(w[2].parse().unwrap()),
             "OpConstant" | "OpSpecConstant" => Int(w[2].parse().unwrap()),
+            "OpConstantNull" if global[w[1]][0] == "OpTypeInt" => Int(0),
             "OpConstantTrue" => Bool(true),
             "OpConstantFalse" => Bool(false),
             "OpConstantComposite" => List(w[2..].iter().map(|c| constant(global, c)).collect()),

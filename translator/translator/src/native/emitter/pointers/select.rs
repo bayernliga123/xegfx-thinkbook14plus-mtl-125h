@@ -397,6 +397,7 @@ impl Emitter {
                     operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
                 }
                 instructions.push(Self::inst(op, Some(result_type), Some(result), operands));
+                self.note_record_step(result, provenance.root, &provenance.source_ty, &provenance.indices)?;
                 self.record_pointer_meta(name.clone(), meta.clone());
                 self.gep_provenance.insert(name, provenance.clone());
                 return Ok(());

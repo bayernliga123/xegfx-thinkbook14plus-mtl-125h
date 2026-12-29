@@ -107,6 +107,7 @@ impl Emitter {
                                 access_align,
                                 instructions,
                             )?;
+                            self.note_unproven_word(raw, 4 * u64::from(pair), if pair + 1 < *lanes / 2 { 8 } else { 2 }, instructions);
                         }
                         return Ok(());
                     }
@@ -148,6 +149,7 @@ impl Emitter {
                                 access_align,
                                 instructions,
                             )?;
+                            self.note_unproven_word(raw, 4 * u64::from(quad), 1, instructions);
                         }
                         return Ok(());
                     }

@@ -139,6 +139,9 @@ impl Emitter {
                 for field in fields {
                     operands.push(Operand::IdRef(self.type_id(field)?));
                 }
+                if matches!(ty, LlType::PackedStruct(_)) {
+                    self.emit_sidecar.packed_structs.insert(id);
+                }
                 Self::inst(Op::TypeStruct, None, Some(id), operands)
             }
             LlType::Named(name) => {

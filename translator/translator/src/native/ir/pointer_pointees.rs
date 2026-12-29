@@ -68,12 +68,18 @@ impl LlModule {
                 roots
             };
 
+            // Parameters typed only by a load or store at their very start so far. A member path says more than that does.
+            let mut typed_by_access = HashSet::default();
             for inst in f.carrier_insts() {
                 if let Some(gep) = &inst.gep() {
                     if let LlValue::Local(name) = &gep.base.value {
                         for voter in merge_arm_params(std::slice::from_ref(name)) {
                             let key = (f.name.clone(), voter);
-                            if self.gep_source_should_override(&key, &gep.source_ty) {
+                            let member = gep.indices.len() > 1
+                                && matches!(self.resolve_known_type(&gep.source_ty), LlType::Struct(_) | LlType::PackedStruct(_));
+                            if member && typed_by_access.remove(&key.1) {
+                                self.ptr_pointees.insert(key, gep.source_ty.clone());
+                            } else if self.gep_source_should_override(&key, &gep.source_ty) {
                                 self.metadata_pointee_params.remove(&key);
                                 self.ptr_pointees.insert(key, gep.source_ty.clone());
                             } else {
@@ -88,9 +94,10 @@ impl LlModule {
                 if let Some(load) = &inst.load() {
                     if let LlValue::Local(name) = &load.ptr.value {
                         if params.contains(name) {
-                            self.ptr_pointees
-                                .entry((f.name.clone(), name.clone()))
-                                .or_insert_with(|| load.result_ty.clone());
+                            self.ptr_pointees.entry((f.name.clone(), name.clone())).or_insert_with(|| {
+                                typed_by_access.insert(name.clone());
+                                load.result_ty.clone()
+                            });
                         }
                     }
                     continue;
@@ -98,9 +105,10 @@ impl LlModule {
                 if let Some((object, pointer)) = inst.store().as_deref() {
                     if let LlValue::Local(name) = &pointer.value {
                         if params.contains(name) {
-                            self.ptr_pointees
-                                .entry((f.name.clone(), name.clone()))
-                                .or_insert_with(|| object.ty.clone());
+                            self.ptr_pointees.entry((f.name.clone(), name.clone())).or_insert_with(|| {
+                                typed_by_access.insert(name.clone());
+                                object.ty.clone()
+                            });
                         }
                     }
                 }

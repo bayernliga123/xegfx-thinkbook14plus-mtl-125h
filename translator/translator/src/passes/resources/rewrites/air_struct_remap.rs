@@ -79,14 +79,20 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                 if old_indices.is_empty() {
                     None
                 } else {
-                    let (operands, pointee) = if let Some((indices, pointee)) =
-                        remap_direct_air_struct_access(
-                            ctx,
-                            &types,
-                            elem_ty,
-                            &old_indices,
-                            result_type,
-                        ) {
+                    let steps = result_id
+                        .is_some_and(|id| ctx.emit_sidecar.record_steps.contains(&id));
+                    let (operands, pointee) = if let Some((indices, pointee)) = (!steps)
+                        .then(|| {
+                            remap_direct_air_struct_access(
+                                ctx,
+                                &types,
+                                elem_ty,
+                                &old_indices,
+                                result_type,
+                            )
+                        })
+                        .flatten()
+                    {
                         let mut operands = vec![
                             Operand::IdRef(var),
                             Operand::IdRef(u0),
@@ -95,6 +101,7 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                         operands.extend(indices);
                         (operands, Some(pointee))
                     } else if let Some((indices, pointee)) = result_id
+                        .filter(|_| !steps)
                         .and_then(|rid| desired_pointees.get(&rid).and_then(|ty| *ty))
                         .and_then(|desired_pointee| {
                             remap_direct_air_struct_access_to_pointee(
@@ -119,6 +126,7 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                         elem_ty,
                         &old_indices,
                         result_type,
+                        steps,
                     ) {
                         let mut operands = vec![
                             Operand::IdRef(var),
@@ -127,15 +135,20 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                         ];
                         operands.extend(indices);
                         (operands, Some(pointee))
-                    } else if let Some((indices, pointee)) = resolve_record_member_fallback(
-                        ctx,
-                        &types,
-                        elem_ty,
-                        &old_indices,
-                        result_type,
-                        result_id,
-                        &desired_pointees,
-                    ) {
+                    } else if let Some((indices, pointee)) = (!steps)
+                        .then(|| {
+                            resolve_record_member_fallback(
+                                ctx,
+                                &types,
+                                elem_ty,
+                                &old_indices,
+                                result_type,
+                                result_id,
+                                &desired_pointees,
+                            )
+                        })
+                        .flatten()
+                    {
                         let mut operands = vec![
                             Operand::IdRef(var),
                             Operand::IdRef(u0),
@@ -169,7 +182,11 @@ pub(in crate::passes) fn rewrite_record_array_buffer(
                             }
                         }
                     }
-                    ctx.module.functions[entry_idx].blocks[bi].instructions[ii].operands = operands.into();
+                    let chain = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[ii];
+                    chain.operands = operands.into();
+                    if steps {
+                        *chain = Instruction::new(Op::InBoundsAccessChain, chain.result_type, chain.result_id, chain.operands.clone());
+                    }
                     pointee
                 }
             };
@@ -298,12 +315,13 @@ fn remap_indexed_air_struct_access(
     elem_ty: Word,
     indices: &[Operand],
     result_ptr_ty: Option<Word>,
+    steps: bool,
 ) -> Option<(Operand, Vec<Operand>, Word)> {
     let (record, suffix) = indices.split_first()?;
     let Operand::IdRef(record_id) = record else {
         return None;
     };
-    if const_u32(types, *record_id).is_some() || suffix.is_empty() {
+    if (!steps && const_u32(types, *record_id).is_some()) || suffix.is_empty() {
         return None;
     }
     let (remapped, pointee) =
@@ -550,11 +568,6 @@ pub(in crate::passes) fn remap_nested_air_struct_accesses(
                 else {
                     continue;
                 };
-                let Some((remapped, pointee)) =
-                    remap_air_struct_access_operands(ctx, &types, base_pointee, op, &operands)
-                else {
-                    continue;
-                };
                 let Some(old_ptr_ty) = result_type else {
                     continue;
                 };
@@ -562,12 +575,16 @@ pub(in crate::passes) fn remap_nested_air_struct_accesses(
                 else {
                     continue;
                 };
-                if old_pointee != pointee
-                    && !types_structurally_match(ctx, &types, old_pointee, pointee)
-                    && !types_match_with_elided_air_padding(ctx, &types, pointee, old_pointee)
-                {
+                let Some((remapped, pointee)) = GAP_RULES.into_iter().find_map(|every_gap| {
+                    remap_air_struct_access_operands(ctx, &types, base_pointee, op, &operands, every_gap)
+                        .filter(|(_, pointee)| {
+                            old_pointee == *pointee
+                                || types_structurally_match(ctx, &types, old_pointee, *pointee)
+                                || types_match_with_elided_air_padding(ctx, &types, *pointee, old_pointee)
+                        })
+                }) else {
                     continue;
-                }
+                };
                 let Some(storage) = ptr_storage(&types, old_ptr_ty) else {
                     continue;
                 };
@@ -591,6 +608,7 @@ pub(in crate::passes) fn remap_air_struct_access_operands(
     base_pointee: Word,
     op: Op,
     operands: &[Operand],
+    every_gap: bool,
 ) -> Option<(Vec<Operand>, Word)> {
     let first_index = if op == Op::PtrAccessChain { 2 } else { 1 };
     let mut remapped = operands.to_vec();
@@ -602,7 +620,7 @@ pub(in crate::passes) fn remap_air_struct_access_operands(
                 let Operand::IdRef(index) = operands[operand_index] else {
                     return None;
                 };
-                let member = remap_air_struct_member_index(ctx, types, cur, index)?;
+                let member = numbered_air_struct_member(ctx, types, cur, index, every_gap)?;
                 remapped[operand_index] = Operand::IdRef(ctx.const_uint(member));
                 let Operand::IdRef(member_ty) = def.operands.get(member as usize)? else {
                     return None;
@@ -676,15 +694,12 @@ pub(in crate::passes) fn resolve_record_member_path(
                 return None;
             };
             let member_count = def.operands.len() as u32;
-            let remapped = remap_air_struct_member_index(ctx, types, cur_ty, *idx_id);
+            let remapped = GAP_RULES.map(|every_gap| numbered_air_struct_member(ctx, types, cur_ty, *idx_id, every_gap));
             let raw = const_u32(types, *idx_id).filter(|r| *r < member_count);
             let mut candidates: Vec<u32> = Vec::new();
-            if let Some(remapped) = remapped {
-                candidates.push(remapped);
-            }
-            if let Some(raw) = raw {
-                if !candidates.contains(&raw) {
-                    candidates.push(raw);
+            for candidate in remapped.into_iter().chain([raw]).flatten() {
+                if !candidates.contains(&candidate) {
+                    candidates.push(candidate);
                 }
             }
             for cand in candidates {
@@ -765,7 +780,8 @@ pub(in crate::passes) fn air_struct_access_path_at_byte_offset(
                                 ty,
                                 member,
                                 types,
-                                crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref()),
+                                crate::layout::SpirvLayout::natural(ctx.air_data_layout.as_ref())
+                                .with_packed(&ctx.emit_sidecar.packed_structs),
                             )
                             .map(|(offset, _)| offset)
                         })?;
@@ -871,6 +887,19 @@ pub(in crate::passes) fn remap_direct_air_struct_access_to_pointee(
     indices: &[Operand],
     result_pointee: Word,
 ) -> Option<(Vec<Operand>, Word)> {
+    GAP_RULES
+        .into_iter()
+        .find_map(|every_gap| numbered_struct_access_to_pointee(ctx, types, root_ty, indices, result_pointee, every_gap))
+}
+
+fn numbered_struct_access_to_pointee(
+    ctx: &mut Ctx,
+    types: &crate::idmap::Defs,
+    root_ty: Word,
+    indices: &[Operand],
+    result_pointee: Word,
+    every_gap: bool,
+) -> Option<(Vec<Operand>, Word)> {
     let mut cur = root_ty;
     let mut remapped = Vec::with_capacity(indices.len());
 
@@ -881,7 +910,7 @@ pub(in crate::passes) fn remap_direct_air_struct_access_to_pointee(
                 let Operand::IdRef(index_id) = index else {
                     return None;
                 };
-                let member = remap_air_struct_member_index(ctx, types, cur, *index_id)?;
+                let member = numbered_air_struct_member(ctx, types, cur, *index_id, every_gap)?;
                 let Operand::IdRef(member_ty) = def.operands.get(member as usize)? else {
                     return None;
                 };
@@ -964,11 +993,27 @@ pub(in crate::passes) fn types_match_with_elided_air_padding(
     inner(ctx, types, compact, padded, &mut HashSet::default())
 }
 
+/// How the AIR numbers the members of a record whose type here leaves the padding out. First as the compiler does it: a
+/// padding member only where the alignment of the next member does not make the gap by itself. If the types refuse that
+/// (the AIR type was packed and nothing says so), with a padding member in every gap.
+const GAP_RULES: [bool; 2] = [false, true];
+
+#[cfg(test)]
 pub(in crate::passes) fn remap_air_struct_member_index(
     ctx: &Ctx,
     types: &crate::idmap::Defs,
     struct_ty: Word,
     index_id: Word,
+) -> Option<u32> {
+    numbered_air_struct_member(ctx, types, struct_ty, index_id, false)
+}
+
+fn numbered_air_struct_member(
+    ctx: &Ctx,
+    types: &crate::idmap::Defs,
+    struct_ty: Word,
+    index_id: Word,
+    every_gap: bool,
 ) -> Option<u32> {
     let index = const_u32(types, index_id)?;
     let def = types.get(&struct_ty)?;
@@ -983,6 +1028,11 @@ pub(in crate::passes) fn remap_air_struct_member_index(
         return (index < member_count as u32).then_some(index);
     }
 
+    let packed = every_gap
+        || ctx.emit_sidecar.packed_structs.contains(&struct_ty)
+        || def.operands.iter().zip(offsets).any(|(operand, offset)| {
+            matches!(operand, Operand::IdRef(member_ty) if offset % layout_ty_size_align(ctx, *member_ty, types).1.max(1) != 0)
+        });
     let mut padded_index = 0u32;
     let mut cursor = 0u32;
     for (compact_index, operand) in def.operands.iter().enumerate() {
@@ -990,7 +1040,8 @@ pub(in crate::passes) fn remap_air_struct_member_index(
             return None;
         };
         let offset = offsets[compact_index];
-        if offset > cursor {
+        let (size, align) = layout_ty_size_align(ctx, *member_ty, types);
+        if offset > if packed { cursor } else { round_up(cursor, align) } {
             if padded_index == index {
                 return None;
             }
@@ -999,7 +1050,6 @@ pub(in crate::passes) fn remap_air_struct_member_index(
         if padded_index == index {
             return Some(compact_index as u32);
         }
-        let (size, align) = layout_ty_size_align(ctx, *member_ty, types);
         cursor = offset.saturating_add(round_up(size, align));
         padded_index += 1;
     }

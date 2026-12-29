@@ -818,7 +818,7 @@ pub(super) fn build_stage_input(
             if let Some(base) = storage_base {
                 ctx.storage_array_base.insert(var, base);
             }
-            if !wtex_dims.contains_key(pid) && dim != Dim::DimBuffer {
+            if !wtex_dims.contains_key(pid) && (dim != Dim::DimBuffer || ctx.texel_heap) {
                 // the per-draw table holds slots for texture indices 0..128; an array_ref's length is unknown
                 // (its count is that ceiling), so it reaches the indices left from its base
                 if let Some(base) = metal_texture_index.filter(|base| *base < 128) {
@@ -1147,6 +1147,7 @@ pub(super) fn build_stage_input(
                     }
                     let all_chains_match_struct = buffer_access_chains_match_struct_path(
                         &layout_defs,
+                        &ctx.emit_sidecar.record_steps,
                         &ctx.module.functions[entry_idx],
                         *pid,
                         st,
@@ -1154,6 +1155,7 @@ pub(super) fn build_stage_input(
                     let has_struct_chain = all_chains_match_struct
                         || buffer_has_struct_path_access_chain(
                             &layout_defs,
+                            &ctx.emit_sidecar.record_steps,
                             &ctx.module.functions[entry_idx],
                             *pid,
                             st,
@@ -1197,6 +1199,7 @@ pub(super) fn build_stage_input(
             } else if is_struct
                 && struct_buffer_needs_record_array(
                     &defs,
+                    &ctx.emit_sidecar.record_steps,
                     &ctx.module.functions[entry_idx],
                     *pid,
                     pointee,
@@ -1273,6 +1276,7 @@ pub(super) fn build_stage_input(
                         )
                     } else if buffer_access_chains_match_struct_path(
                         &layout_defs,
+                        &ctx.emit_sidecar.record_steps,
                         &ctx.module.functions[entry_idx],
                         *pid,
                         st,
@@ -1292,6 +1296,7 @@ pub(super) fn build_stage_input(
                         )
                         && struct_buffer_needs_record_array(
                             &layout_defs,
+                            &ctx.emit_sidecar.record_steps,
                             &ctx.module.functions[entry_idx],
                             *pid,
                             st,
@@ -2761,6 +2766,60 @@ fn route_computed_address_handles(ctx: &mut Ctx, buffer_roots: &[Word]) {
     }
 }
 
+// The sidecar has already folded chained GEPs and inlined helper arguments into byte offsets.
+// Reserve one range per referenced (field, record), independent of load order and record number.
+pub(crate) fn record_textures(
+    entry: &Function,
+    facts: &crate::emit_sidecar::EmitSidecar,
+    embedded: &[crate::meta::EmbeddedTexture],
+    buffer_sizes: &HashMap<u32, u32>,
+) -> Result<Vec<crate::meta::EmbeddedTexture>, String> {
+    let mut extra = Vec::new();
+    let mut next = embedded.iter().map(|tex| {
+        let count = tex.array_length.filter(|_| tex.storage_format.is_some()).unwrap_or(1);
+        tex.synthetic_texture_index.saturating_add(count.max(1))
+    }).max().unwrap_or(0);
+    for &tex in embedded {
+        if tex.storage_format.is_none() && crate::reflect::bindless_fixed_fields_on() {
+            continue;
+        }
+        let Some(root) = entry.parameters.get(tex.buffer_param_index as usize).and_then(|p| p.result_id) else {
+            continue;
+        };
+        let Some(&size) = buffer_sizes.get(&tex.buffer_param_index) else {
+            continue;
+        };
+        let stride = u64::from(size);
+        let start = u64::from(tex.field_offset);
+        let count = tex.array_length.unwrap_or(1);
+        let end = start + u64::from(count) * 8;
+        if count == 0 || stride < end {
+            continue;
+        }
+        let mut records = std::collections::BTreeSet::new();
+        for load in &facts.buffer_pointer_field_loads {
+            if load.root != root || load.byte_offset < stride {
+                continue;
+            }
+            let field = load.byte_offset % stride;
+            if (start..end).contains(&field) && (field - start) % 8 == 0 {
+                records.insert(load.byte_offset - field + start);
+            }
+        }
+        for offset in records {
+            let field_offset = u32::try_from(offset).map_err(|_| "argument-buffer texture offset exceeds u32")?;
+            extra.push(crate::meta::EmbeddedTexture {
+                field_offset,
+                synthetic_texture_index: next,
+                ..tex
+            });
+            next = next.checked_add(count).filter(|&n| n <= crate::reflect::TEXTURE_ARGUMENT_COUNT)
+                .ok_or("argument-buffer texture records exceed the descriptor ABI band")?;
+        }
+    }
+    Ok(extra)
+}
+
 fn register_embedded_textures(
     ctx: &mut Ctx,
     entry_idx: usize,
@@ -2774,7 +2833,8 @@ fn register_embedded_textures(
     let mut loads: Vec<Instruction> = vec![];
     let mut replacements = Vec::new();
     let mut buffer_roots = Vec::new();
-    for tex in embedded.iter().copied() {
+    let extra = record_textures(&ctx.module.functions[entry_idx], &ctx.emit_sidecar, embedded, buffer_sizes)?;
+    for &tex in embedded.iter().chain(&extra) {
         if tex.array_length == Some(0) {
             continue;
         }
@@ -2967,6 +3027,7 @@ fn register_embedded_textures(
                 .map(|fact| (fact.id, lid)),
         );
     }
+    ctx.emit_sidecar.record_textures = extra;
     route_computed_address_handles(ctx, &buffer_roots);
     for (placeholder, image) in replacements {
         replace_id_in_function(&mut ctx.module.functions[entry_idx], placeholder, image);
@@ -3022,6 +3083,9 @@ impl Ctx {
                 memo.insert(ty, cloned);
                 if let Some(offsets) = self.air_struct_offsets.get(&ty).cloned() {
                     self.air_struct_offsets.insert(cloned, offsets);
+                }
+                if self.emit_sidecar.packed_structs.contains(&ty) {
+                    self.emit_sidecar.packed_structs.insert(cloned);
                 }
                 self.new_globals
                     .push(type_inst(Op::TypeStruct, cloned, members));

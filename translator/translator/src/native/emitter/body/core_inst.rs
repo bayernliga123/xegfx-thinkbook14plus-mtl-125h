@@ -1857,6 +1857,16 @@ impl Emitter {
                 return Ok(());
             }
             if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+                if self.emit_physical_scalar_access(
+                    ptr_name,
+                    &raw,
+                    &object.ty,
+                    LocalAccess::Store(&object),
+                    align,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
                 if matches!(object.ty, LlType::Ptr(_)) {
                     if let LlValue::Local(obj_name) = &object.value {
                         if self.direct_param_indices.contains_key(obj_name) {
@@ -2620,6 +2630,16 @@ impl Emitter {
                 return Ok(());
             }
             if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+                if self.emit_physical_scalar_access(
+                    ptr_name,
+                    &raw,
+                    &result_ty,
+                    LocalAccess::Load(result),
+                    load.align,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
                 // A sampler an argument buffer holds is its gpuResourceID, whose low word is the sampler-heap slot, whether
                 // the buffer is reached through a device address or bound directly (Blender binds its 17-sampler argument
                 // buffer directly; refusing it left the pipeline unbuilt and crashed Blender). Textures keep the
@@ -3196,7 +3216,7 @@ fn b78_air_access_hint(ptr: &LlType, align: Option<u64>, value: &LlType) -> Opti
     })
 }
 
-fn b78_store_bytes(ty: &LlType) -> Option<u32> {
+pub(in crate::native::emitter) fn b78_store_bytes(ty: &LlType) -> Option<u32> {
     match ty {
         LlType::Int(w) if *w >= 8 && w % 8 == 0 => Some(w / 8),
         LlType::Float => Some(4),

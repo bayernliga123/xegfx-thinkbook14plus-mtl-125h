@@ -47,6 +47,10 @@ pub(super) fn complete_inlined_access_chain_descent(ctx: &mut Ctx, entry_idx: us
             if !is_member_access_chain(instruction.class.opcode) || instruction.operands.len() < 2 {
                 continue;
             }
+            // the walk below would take a step over a record for a member number
+            if instruction.result_id.is_some_and(|id| ctx.emit_sidecar.record_steps.contains(&id)) {
+                continue;
+            }
             let Some(result_pointee) = instruction
                 .result_type
                 .and_then(|result_type| ptr_pointee(&defs, result_type))
@@ -406,7 +410,8 @@ fn struct_member_byte_offset(
         crate::layout::SpirvLayout::air_offsets(
             &ctx.air_struct_offsets,
             ctx.air_data_layout.as_ref(),
-        ),
+        )
+        .with_packed(&ctx.emit_sidecar.packed_structs),
     )
     .map(|(offset, _)| offset)
 }
@@ -877,12 +882,18 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         let defs = type_defs_with_new_globals(ctx);
         let result_types = collect_result_types(ctx);
         let mut chains: crate::idmap::Defs = Default::default();
+        let mut copies: HashMap<Word, Word> = HashMap::default();
         for blk in &ctx.module.functions[entry_idx].blocks {
             for inst in &blk.instructions {
                 if is_member_access_chain(inst.class.opcode) {
                     if let Some(rid) = inst.result_id {
                         chains.insert(rid, inst.clone());
                     }
+                }
+                if let (Op::CopyObject, Some(rid), Some(Operand::IdRef(from))) =
+                    (inst.class.opcode, inst.result_id, inst.operands.first())
+                {
+                    copies.insert(rid, *from);
                 }
             }
         }
@@ -903,20 +914,27 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                 let Some(Operand::IdRef(base)) = o.operands.first() else {
                     continue;
                 };
-                let Some(d) = chains.get(base) else {
+                let Some(base_ptr_ty) = result_types.get(base).copied() else {
+                    continue;
+                };
+                let steps = o.result_id.is_some_and(|id| ctx.emit_sidecar.record_steps.contains(&id));
+                // An inlined helper has its parameter as a copy of the argument. Thread memory and program tables have no
+                // OpPtrAccessChain, so a step over a record there can only become part of the argument's element number.
+                let mut base = *base;
+                while let Some(from) = copies.get(&base).filter(|from| steps && result_types.get(from) == Some(&base_ptr_ty)) {
+                    base = *from;
+                }
+                let Some(d) = chains.get(&base) else {
                     continue;
                 };
                 let d_indices = &d.operands[1..];
                 if d_indices.is_empty() {
                     continue;
                 }
-                let Some(base_ptr_ty) = result_types.get(base).copied() else {
-                    continue;
-                };
                 let Some(p) = ptr_pointee(&defs, base_ptr_ty) else {
                     continue;
                 };
-                if walk_access_chain_type(&defs, p, o_indices).is_some() {
+                if !steps && walk_access_chain_type(&defs, p, o_indices).is_some() {
                     continue;
                 }
                 let Some(Operand::IdRef(d_root)) = d.operands.first() else {
@@ -990,7 +1008,7 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                     ) else {
                         continue;
                     };
-                    if lt != st {
+                    if lt != st && !steps {
                         continue;
                     }
                     (
@@ -1033,7 +1051,19 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                 let cid = get_or_create_int_const(ctx, ty, val);
                 merged[slot] = Operand::IdRef(cid);
             }
-            MergePatch::Add { slot, ty, lhs, rhs } => {
+            MergePatch::Add { slot, ty, lhs, mut rhs } => {
+                // the two numbers of a step can have different widths; an index is signed
+                if let Some(have) = result_types.get(&rhs).copied().filter(|have| *have != ty) {
+                    let same = super::access::direct_scalar_width(ctx, have) == super::access::direct_scalar_width(ctx, ty);
+                    let converted = ctx.module.fresh_id();
+                    let op = if same { Op::Bitcast } else { Op::SConvert };
+                    ctx.module.functions[entry_idx].blocks[bi].instructions.insert(
+                        insert_at,
+                        Instruction::new(op, Some(ty), Some(converted), vec![Operand::IdRef(rhs)]),
+                    );
+                    insert_at += 1;
+                    rhs = converted;
+                }
                 let add_id = ctx.module.fresh_id();
                 let add = Instruction::new(
                     Op::IAdd,
@@ -1043,8 +1073,8 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
                 );
                 ctx.module.functions[entry_idx].blocks[bi]
                     .instructions
-                    .insert(ii, add);
-                insert_at = ii + 1;
+                    .insert(insert_at, add);
+                insert_at += 1;
                 merged[slot] = Operand::IdRef(add_id);
             }
         }
@@ -1062,6 +1092,12 @@ pub(super) fn compose_chained_access_chains(ctx: &mut Ctx, entry_idx: usize) {
         let mut new_ops = vec![Operand::IdRef(d_root)];
         new_ops.extend(merged);
         let inst = &mut ctx.module.functions[entry_idx].blocks[bi].instructions[insert_at];
+        if let (Some(chain), Some(&Operand::IdRef(mut from))) = (inst.result_id, inst.operands.first()) {
+            while let Some(original) = copies.get(&from) {
+                from = *original;
+            }
+            ctx.emit_sidecar.continue_record_step(chain, from);
+        }
         inst.operands = new_ops.into();
     }
 }

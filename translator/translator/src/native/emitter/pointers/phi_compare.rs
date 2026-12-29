@@ -212,6 +212,7 @@ impl Emitter {
                 Some(result),
                 operands,
             ));
+            self.note_record_step(result, provenance.root, &provenance.source_ty, &provenance.indices)?;
             self.record_pointer_meta(name.clone(), meta.clone());
             self.gep_provenance.insert(name.clone(), provenance.clone());
             return Ok(());
@@ -672,6 +673,7 @@ impl Emitter {
             ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
         }
         instructions.push(Self::inst(op, Some(ptr_ty), Some(result), ops));
+        self.note_record_step(result, provenance.root, &provenance.source_ty, &provenance.indices)?;
         Ok(result)
     }
 

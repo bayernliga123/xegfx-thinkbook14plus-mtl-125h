@@ -134,9 +134,11 @@ fn keep_on_storage_buffer(m: &mut rspirv::dr::Module, seeds: &[u32], sb_types: &
     m.annotations.extend(strides);
 }
 
+/// The alignment the translator stated for an access. It is less than that of the type only for a packed member, whose
+/// address then really is not a multiple of its size: Mesa reads such a word in pieces, and only when it is told so.
+/// spirv-val refuses the smaller value (VUID 06314), as in `any_offset::lower_alignments`.
 fn keep_stated_align(scalar: u32, stated: Option<&Operand>, no_air_align: bool) -> u32 {
-    if no_air_align { return scalar; }
-    match stated { Some(Operand::LiteralBit32(a)) if a.is_power_of_two() && *a <= 16 => scalar.max(*a), _ => scalar }
+    match stated { Some(Operand::LiteralBit32(a)) if a.is_power_of_two() && *a <= if no_air_align { scalar } else { 16 } => *a, _ => scalar }
 }
 
 /// Buffer bindings (one bit each) that must start on a multiple of 2 and of 4 bytes for the lowered module to read them
@@ -158,11 +160,27 @@ pub(crate) fn lower_module(m: &mut rspirv::dr::Module, unit: u32, starts: &mut S
     #[cfg(test)]
     let valid_before = tests::check_words(&m.assemble()).is_ok();
     let linearized = crate::linearize::apply_module(m).is_ok();
-    let lowered = lower_addresses_module(m, unit, starts)?;
+    let before = (unit == 0 && crate::exact_words::any(m)).then(|| m.clone());
+    let mut lowered = lower_addresses_module(m, unit, starts);
+    if let Some(before) = before.filter(|_| lowered.is_err()) {   // a refused module keeps its descriptors
+        *m = before;
+        lowered = exact_words_of_descriptors(m);
+    }
+    let lowered = lowered?;
     // Every module the tests lower: a valid one stays valid.
     #[cfg(test)]
     if valid_before && lowered { tests::check_words(&m.assemble()).expect("the lowered module"); }
     Ok(linearized || lowered)
+}
+
+/// The marked words of a module in which every buffer starts at its descriptor.
+fn exact_words_of_descriptors(m: &mut rspirv::dr::Module) -> Result<bool, String> {
+    if !crate::exact_words::any(m) { return Ok(false); }
+    let mut next = m.header.as_ref().ok_or("no SPIR-V header")?.bound;
+    crate::exact_words::apply(m, &mut next, &HashMap::default());
+    m.header.as_mut().unwrap().bound = next;
+    canonicalize_rspirv_ids(m);
+    Ok(true)
 }
 
 /// In-memory equivalent of `metal2vulkan::canonicalize_spirv_bytes`: renumbers all IDs densely
@@ -315,7 +333,7 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module, unit: u32, star
         Some(tv) => match existing_table(&defs, m, tv, sets.get(&tv) == Some(&set)) {
             Some(t) => Some(t),
             None if unit != 0 => return Err("a buffer bound off a 4-byte boundary needs the address table".into()),
-            None => return Ok(aliased),
+            None => return Ok(exact_words_of_descriptors(m)? || aliased),
         },
     };
     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| Some(r.0) != table_var).collect();
@@ -348,8 +366,9 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module, unit: u32, star
             crate::any_offset::lower_alignments(m, unit);
             m.header.as_mut().unwrap().bound = next;
             canonicalize_rspirv_ids(m);
+            return Ok(true);
         }
-        return Ok(unit != 0 || aliased);
+        return Ok(exact_words_of_descriptors(m)? || aliased);
     }
     if unit != 0 && kept.iter().any(|n| bindings.get(n).is_none_or(|b| *b >= 32) || sets.get(n) != Some(&set)) { return Err("unsupported source buffer descriptor".into()); }
     for &(n,_,b) in &roots {
@@ -551,7 +570,8 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module, unit: u32, star
                 if let Some(ty)=i.operands.first().and_then(id).and_then(|n|value_types.get(&n)).and_then(|t|sb_types.get(t)) {
                     let align=scalar_align(*ty,&defs,0)?;
                     if let Some(Operand::MemoryAccess(flags))=i.operands.get(at).cloned() {
-                        if flags.contains(MemoryAccess::ALIGNED) {
+                        if flags.contains(MemoryAccess::NONTEMPORAL) {   // for exact_words
+                        } else if flags.contains(MemoryAccess::ALIGNED) {
                             let new_align = keep_stated_align(align, i.operands.get(at + 1), no_air_align);
                             if at + 1 < i.operands.len() {
                                 i.operands[at + 1] = Operand::LiteralBit32(new_align);
@@ -570,6 +590,7 @@ pub(crate) fn lower_addresses_module(m: &mut rspirv::dr::Module, unit: u32, star
         let at=f.blocks[0].instructions.iter().position(|i|i.class.opcode!=Op::Variable).unwrap_or(f.blocks[0].instructions.len());
         f.blocks[0].instructions.splice(at..at,prelude);
     }
+    crate::exact_words::apply(m, &mut next, &bias);
     if unit != 0 {
         crate::any_offset::split_descriptors(m, &bias, unit, uint, ulong, &value_types, &mut next)?;
         crate::any_offset::split_word_atomics(m, &mut next);
@@ -687,6 +708,13 @@ OpFunctionEnd
         let output=lower(&input).unwrap(); validate(&output);
         let m=rspirv::dr::load_bytes(&output).unwrap();
         assert!(m.all_inst_iter().any(|i|i.operands.contains(&Operand::MemoryAccess(MemoryAccess::VOLATILE|MemoryAccess::ALIGNED))));
+    }
+    #[test] fn a_packed_member_keeps_its_smaller_alignment() {
+        for stated in [1, 2, 8] {
+            let output=lower(&source(&FIXTURE.replace("%x = OpLoad %uint %p",&format!("%x = OpLoad %uint %p Aligned {stated}")))).unwrap();
+            let m=rspirv::dr::load_bytes(&output).unwrap();
+            assert!(m.all_inst_iter().any(|i|i.class.opcode==Op::Load && i.operands.get(2)==Some(&Operand::LiteralBit32(stated))), "Aligned {stated} was changed");
+        }
     }
     #[test] fn a_module_that_already_has_the_translators_table_is_left_byte_identical() {
         let input=source(&FIXTURE.replace("Binding 0","Binding 640")); assert_eq!(lower(&input).unwrap(), input);

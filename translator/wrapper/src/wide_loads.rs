@@ -24,7 +24,7 @@ enum Leaf { Value(u32), Convert(u32, u32) }
 #[derive(Default, Debug)]
 struct Affine { k: u32, terms: BTreeMap<Leaf, u32> }
 
-struct Defs<'a> { local: &'a HashMap<u32, Instruction>, consts: &'a HashMap<u32, (u32, u32)>, uint: u32 }
+pub(crate) struct Defs<'a> { pub local: &'a HashMap<u32, Instruction>, pub consts: &'a HashMap<u32, (u32, u32)>, pub uint: u32 }
 
 impl Defs<'_> {
     fn constant(&self, v: u32) -> Option<u32> { self.consts.get(&v).map(|c| c.1) }
@@ -84,7 +84,11 @@ impl Defs<'_> {
         }
         true
     }
-    fn word_ptr(&self, p: u32) -> Option<(u32, u32, u32)> {
+    /// `hi` is `lo + delta` in 32 bits, whatever the carry.
+    pub(crate) fn steps_by(&self, lo: u32, hi: u32, delta: u32) -> bool {
+        matches!((self.affine_of(lo), self.affine_of(hi)), (Some(a), Some(b)) if a.terms == b.terms && a.k.wrapping_add(delta) == b.k)
+    }
+    pub(crate) fn word_ptr(&self, p: u32) -> Option<(u32, u32, u32)> {
         let d = self.local.get(&p)?;
         if !matches!(d.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) { return None; }
         match d.operands.iter().map(id).collect::<Option<Vec<_>>>()?.as_slice() {
@@ -106,7 +110,7 @@ pub(crate) fn is_pure(op: Op) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Route { Byte(u32), ByteViaWord(u32), Word }
+pub(crate) enum Route { Byte(u32), ByteViaWord(u32), Word }
 
 pub(crate) fn find_or_push(types: &mut Vec<Instruction>, op: Op, operands: Vec<Operand>, fresh: &mut impl FnMut() -> u32) -> u32 {
     if let Some(n) = types.iter().find(|t| t.class.opcode == op && t.operands == operands).and_then(|t| t.result_id) { return n; }
@@ -115,7 +119,7 @@ pub(crate) fn find_or_push(types: &mut Vec<Instruction>, op: Op, operands: Vec<O
     n
 }
 
-fn div4_base(d: &Defs<'_>, x: u32) -> Option<u32> {
+pub(crate) fn div4_base(d: &Defs<'_>, x: u32) -> Option<u32> {
     let u = d.local.get(&x)?;
     if u.result_type != Some(d.uint) { return None; }
     match (u.class.opcode, u.operands.as_slice()) {
@@ -142,7 +146,7 @@ fn plain_store_align(inst: &Instruction) -> Option<u32> {
     }
 }
 
-fn nonwritable_member0_blocks(m: &Module) -> HashSet<u32> {
+pub(crate) fn nonwritable_member0_blocks(m: &Module) -> HashSet<u32> {
     m.annotations.iter().filter_map(|a| {
         if a.class.opcode == Op::MemberDecorate {
             match a.operands.as_slice() {
@@ -160,7 +164,7 @@ fn ensure_vec_types(m: &mut Module, uint: u32, lanes: u32, fresh: &mut impl FnMu
     (v, pv)
 }
 
-fn ensure_nw_wrapper(m: &mut Module, v_ty: u32, fresh: &mut impl FnMut() -> u32) -> u32 {
+pub(crate) fn ensure_nw_wrapper(m: &mut Module, v_ty: u32, fresh: &mut impl FnMut() -> u32) -> u32 {
     let block = fresh();
     let pblock = fresh();
     m.types_global_values.push(Instruction::new(Op::TypeStruct, None, Some(block), vec![Operand::IdRef(v_ty)]));
@@ -174,7 +178,7 @@ fn ensure_nw_wrapper(m: &mut Module, v_ty: u32, fresh: &mut impl FnMut() -> u32)
     pblock
 }
 
-fn emit_wide_address(
+pub(crate) fn emit_wide_address(
     out: &mut Vec<Instruction>,
     route: Route,
     root: u32,

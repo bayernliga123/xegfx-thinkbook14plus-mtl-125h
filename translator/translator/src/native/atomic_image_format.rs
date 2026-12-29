@@ -152,10 +152,18 @@ pub(super) fn construct_atomic_storage_image_formats(module: &mut Module) -> boo
         let mut new_types: Vec<Instruction> = Vec::new();
         // remap old type id -> new type id, innermost first
         let mut remap: HashMap<Word, Word> = HashMap::new();
-        let new_image = module.fresh_id();
         let mut ops = img.operands.clone();
         ops[6] = Operand::ImageFormat(want);
-        new_types.push(Instruction::new(Op::TypeImage, None, Some(new_image), ops));
+        // an image type may be declared only once: two textures in one shader share it
+        let declared = module.types_global_values.iter().find(|i| i.class.opcode == Op::TypeImage && i.operands == ops);
+        let new_image = match declared.and_then(|i| i.result_id) {
+            Some(id) => id,
+            None => {
+                let id = module.fresh_id();
+                new_types.push(Instruction::new(Op::TypeImage, None, Some(id), ops));
+                id
+            }
+        };
         remap.insert(image, new_image);
         for &outer in chain.iter().rev().skip(1) {
             let d = &defs[&outer];
@@ -204,6 +212,11 @@ pub(super) fn construct_atomic_storage_image_formats(module: &mut Module) -> boo
             continue;
         };
         module.types_global_values[var_pos].result_type = Some(ptr_to[&top]);
+        // a shared type declared behind this variable moves in front of it
+        if let Some(at) = module.types_global_values.iter().position(|i| i.result_id == Some(new_image)).filter(|&at| at > var_pos) {
+            let shared = module.types_global_values.remove(at);
+            new_types.insert(0, shared);
+        }
         let tail = module.types_global_values.split_off(var_pos);
         module.types_global_values.extend(new_types);
         module.types_global_values.extend(tail);

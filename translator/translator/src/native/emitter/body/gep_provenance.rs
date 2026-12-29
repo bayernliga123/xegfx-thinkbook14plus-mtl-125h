@@ -88,6 +88,9 @@ impl Emitter {
         if let Some(member) = self.gep_from_record_bytes(gep)? {
             return self.emit_gep_result(name, &member, instructions);
         }
+        if let Some(record) = self.gep_from_row_of_records(name, gep, instructions)? {
+            return self.emit_gep_result(name, &record, instructions);
+        }
         let addrspace = match self.resolve_type(&gep.base.ty)? {
             LlType::Ptr(addrspace) => addrspace,
             other => {
@@ -614,12 +617,18 @@ impl Emitter {
         } else {
             None
         };
+        let declared_root = if was_composed && indices.len() > 1 {
+            self.declared_pointee(base, &source_ty)
+                .filter(|ty| types_compatible(ty, &source_ty) || self.starts_at_array_element(base, &source_ty))
+        } else {
+            None
+        };
         if self.emit_workgroup_scalar_aggregate_gep(
             name,
             addrspace,
             base,
             base_storage,
-            root_pointee.as_ref().or(base_pointee.as_ref()),
+            declared_root.as_ref().or(base_pointee.as_ref()),
             base_is_param,
             // A composed GEP already carries the offsets of its provenance.
             if was_composed { None } else { provenance.as_ref() },
@@ -905,8 +914,8 @@ impl Emitter {
             base_is_param,
             base_points_to_aggregate,
             base_is_pointer_phi,
-        // composed onto a walked array, the first index is an element number of the variable itself
-        }) && !(was_composed && provenance.as_ref().is_some_and(|prev| self.indexes_array_elements(prev)));
+        // where the variable is an array of what the indices walk, the first one is an element number of it
+        }) && !self.starts_at_array_element(base, &source_ty);
         let incompatible_aggregate_base = base_pointee.as_ref().is_some_and(|base_ty| {
             base_points_to_aggregate && !types_compatible(base_ty, &source_ty)
         });
@@ -949,6 +958,11 @@ impl Emitter {
             && !matches!(&gep.base.value,
                 LlValue::Local(base_name) if self.is_raw_buffer_param(base_name));
         let logical_indices = entry_metadata_indices.as_ref().unwrap_or(&indices);
+        // The first index then names member 0 of what the base points to: a later step must keep it.
+        let named_member0 = keep_incompatible_root_index
+            && !use_ptr_access_chain
+            && reinterpreted_workgroup_indices.is_none()
+            && composed_root_indices.is_none();
         let access_indices = if use_ptr_access_chain {
             logical_indices.clone()
         } else if let Some(indices) = reinterpreted_workgroup_indices {
@@ -979,6 +993,7 @@ impl Emitter {
             let logical = logical_indices.clone();
             let memory = matches!(access_storage,
                 StorageClass::Function | StorageClass::Private | StorageClass::Workgroup);
+            self.note_record_step(result, base, &walked, &logical)?;
             gep_spirv_indices(&self.carry_inner_index_overflow(&walked, &logical, memory, instructions)?)?
         };
         let mut ops = vec![Operand::IdRef(base)];
@@ -1068,7 +1083,8 @@ impl Emitter {
                     source_ty
                 },
                 indices: entry_metadata_indices.unwrap_or(indices),
-                root_indices: (composed_root_indices.is_some()
+                root_indices: (named_member0
+                    || composed_root_indices.is_some()
                     || member0_array_element_root_indices.is_some())
                 .then(|| access_indices.clone()),
                 root_is_indexed_container: previous_root_is_indexed_container

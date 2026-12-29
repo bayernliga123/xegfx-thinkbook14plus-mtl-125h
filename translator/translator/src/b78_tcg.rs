@@ -473,6 +473,30 @@ fn provable_address_aligns(
     al
 }
 
+/// Metal claims the alignment of the vector for a load of `half4`, but Apple's GPUs need only that of a half, and MPS reads
+/// matrix rows that start at 2 mod 4. The index of such a word is the byte offset divided by 4, which loses the difference.
+/// Nontemporal tells `wide_loads` in the wrapper to use the byte offset itself, and Mesa to keep the access in one message.
+pub(crate) fn mark_unproven_words(module: &mut Module, words: &HashMap<Word, u32>) {
+    if words.is_empty() {
+        return;
+    }
+    for i in module.functions.iter_mut().flat_map(|f| &mut f.blocks).flat_map(|b| &mut b.instructions) {
+        let at = match i.class.opcode {
+            Op::Load => 1,
+            Op::Store => 2,
+            _ => continue,
+        };
+        let Some(unit) = i.operands.first().and_then(id_of).and_then(|p| words.get(&p)) else {
+            continue;
+        };
+        i.operands.truncate(at);
+        i.operands.extend([
+            Operand::MemoryAccess(MemoryAccess::ALIGNED | MemoryAccess::NONTEMPORAL),
+            Operand::LiteralBit32(*unit),
+        ]);
+    }
+}
+
 pub(crate) fn apply_air_access_aligns(
     module: &mut Module,
     hints: &HashMap<Word, (u32, u32)>,

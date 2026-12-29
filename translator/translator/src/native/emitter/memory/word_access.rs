@@ -562,6 +562,23 @@ impl Emitter {
         Ok(word_index)
     }
 
+    /// Notes the word access that was just emitted when nothing but AIR's claim says that it starts on a word.
+    pub(in crate::native::emitter) fn note_unproven_word(&mut self, raw: &RawBufferOffset, extra_byte: u64, unit: u32, instructions: &[Instruction]) {
+        if raw.device_addr_base.is_some()
+            || self.raw_offset_aligned_to(raw, extra_byte, 4)
+            || !matches!(self.raw_access_storage(raw), Ok(StorageClass::UniformConstant | StorageClass::StorageBuffer))
+        {
+            return;
+        }
+        if let Some(Operand::IdRef(pointer)) = instructions
+            .last()
+            .filter(|i| matches!(i.class.opcode, Op::Load | Op::Store))
+            .and_then(|i| i.operands.first())
+        {
+            self.emit_sidecar.unproven_words.insert(*pointer, unit);
+        }
+    }
+
     pub(in crate::native::emitter) fn raw_word_access_can_use_word_index(
         &self,
         raw: &RawBufferOffset,

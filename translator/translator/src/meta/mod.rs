@@ -760,7 +760,8 @@ fn parse_air_kernel_meta_with_nodes(
                     texture_type_names.insert(idx, name);
                 }
                 let loc = texture_slot.unwrap_or_else(|| resource_location(node, idx));
-                top_level_texture_locations.push(loc);
+                // the last one of an `array<texture2d<...>, N>`: those of the argument buffers come after it
+                top_level_texture_locations.push(loc + declared_descriptor_counts.get(&idx).map_or(0, |count| count - 1));
                 KernRole::Texture(loc)
             }
             "instance_acceleration_structure" | "primitive_acceleration_structure"
@@ -2346,10 +2347,11 @@ fn parse_air_fragment_meta_with_nodes(
             };
         roles.push((idx, role));
     }
+    // the last one of an `array<texture2d<...>, N>`: those of the argument buffers come after it
     let top_level_texture_locations = roles
         .iter()
-        .filter_map(|(_, role)| match role {
-            FragRole::Texture(location) => Some(*location),
+        .filter_map(|(idx, role)| match role {
+            FragRole::Texture(location) => Some(location + declared_descriptor_counts.get(idx).map_or(0, |count| count - 1)),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -2691,10 +2693,11 @@ fn parse_air_vertex_meta_with_nodes(
             };
         roles.push((idx, role));
     }
+    // the last one of an `array<texture2d<...>, N>`: those of the argument buffers come after it
     let top_level_texture_locations = roles
         .iter()
-        .filter_map(|(_, role)| match role {
-            VertRole::Texture(location) => Some(*location),
+        .filter_map(|(idx, role)| match role {
+            VertRole::Texture(location) => Some(location + declared_descriptor_counts.get(idx).map_or(0, |count| count - 1)),
             _ => None,
         })
         .collect::<Vec<_>>();

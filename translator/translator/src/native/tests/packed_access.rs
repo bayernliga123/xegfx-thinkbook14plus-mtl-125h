@@ -32,6 +32,7 @@ fn id(op: &Operand) -> Word {
 fn constant(defs: &HashMap<Word, &Instruction>, word: Word) -> Option<u32> {
     match (defs[&word].class.opcode, defs[&word].operands.first()) {
         (Op::Constant, Some(Operand::LiteralBit32(v))) => Some(*v),
+        (Op::IAdd, _) => Some(constant(defs, id(&defs[&word].operands[0]))? + constant(defs, id(&defs[&word].operands[1]))?),
         _ => None,
     }
 }
@@ -1589,4 +1590,473 @@ entry:
             assert_eq!(constant(&defs, id(chain.operands.last().unwrap())), Some(0));
         }
     }
+}
+
+#[test]
+fn a_constant_element_is_no_member_number() {
+    // a[1].w and a[0].w of { [3 x float] a, b, c, d; float w }: member 1 is an array too, so [1, 4] also reads as a path into it
+    for (elements, paths) in [(&[1][..], vec![vec![0, 1, 4]]), (&[1, 0], vec![vec![0, 1, 4], vec![0, 0, 4]])] {
+        let mut body = String::new();
+        for (n, at) in elements.iter().enumerate() {
+            body += &format!("  %w{n} = getelementptr inbounds %S, ptr addrspace(1) %a, i64 {at}, i32 4\n  %v{n} = load float, ptr addrspace(1) %w{n}, align 4\n");
+            body += &format!("  %o{n} = getelementptr inbounds float, ptr addrspace(1) %o, i64 {n}\n  store float %v{n}, ptr addrspace(1) %o{n}, align 4\n");
+        }
+        let m = translate_valid(&format!(
+            r#"
+%S = type {{ [3 x float], [3 x float], [3 x float], [3 x float], float }}
+
+define void @k(ptr addrspace(1) noundef readonly "air-buffer-no-alias" %a, ptr addrspace(1) noundef "air-buffer-no-alias" %o) {{
+entry:
+{body}  ret void
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.struct_type_info", !5, !"air.arg_type_size", i32 52, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"S", !"air.arg_name", !"a"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"o"}}
+!5 = !{{i32 0, i32 12, i32 0, !"packed_float3", !"a", i32 12, i32 12, i32 0, !"packed_float3", !"b", i32 24, i32 12, i32 0, !"packed_float3", !"c", i32 36, i32 12, i32 0, !"packed_float3", !"d", i32 48, i32 4, i32 0, !"float", !"w"}}
+"#
+        ));
+        let defs = defs(&m);
+        let read: Vec<Vec<u32>> = m
+            .all_inst_iter()
+            .filter(|i| i.class.opcode == Op::Load)
+            .filter_map(|i| defs.get(&id(&i.operands[0])))
+            .filter(|c| matches!(c.class.opcode, Op::AccessChain | Op::InBoundsAccessChain))
+            .map(|c| c.operands[1..].iter().filter_map(|o| constant(&defs, id(o))).collect())
+            .collect();
+        assert_eq!(read, paths);
+    }
+}
+
+#[test]
+fn a_packed_member_behind_a_pointer_in_a_buffer_keeps_its_alignment() {
+    // g.a[1].u: the i32 at 22 bytes; g.b[1]: an ordinary i32
+    let m = translate(
+        r#"
+%A = type <{ i8, i16, i32, i64, i16, [2 x i8] }>
+%G = type { ptr addrspace(1), ptr addrspace(1) }
+
+define void @k(ptr addrspace(2) noundef readonly "air-buffer-no-alias" %g, ptr addrspace(1) noundef "air-buffer-no-alias" %o) {
+entry:
+  %ga = getelementptr inbounds %G, ptr addrspace(2) %g, i64 0, i32 0
+  %a = load ptr addrspace(1), ptr addrspace(2) %ga, align 8
+  %gb = getelementptr inbounds %G, ptr addrspace(2) %g, i64 0, i32 1
+  %b = load ptr addrspace(1), ptr addrspace(2) %gb, align 8
+  %pu = getelementptr inbounds %A, ptr addrspace(1) %a, i64 1, i32 2
+  %u = load i32, ptr addrspace(1) %pu, align 1
+  %pv = getelementptr inbounds i32, ptr addrspace(1) %b, i64 1
+  %v = load i32, ptr addrspace(1) %pv, align 4
+  %r = add i32 %u, %v
+  store i32 %r, ptr addrspace(1) %o, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !5, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"G", !"air.arg_name", !"g"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+!5 = !{i32 0, i32 8, i32 0, !"A", !"a", !"air.indirect_argument", !6, i32 8, i32 8, i32 0, !"uint", !"b", !"air.indirect_argument", !8}
+!6 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.struct_type_info", !7, !"air.arg_type_size", i32 19, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"A", !"air.arg_name", !"a"}
+!7 = !{i32 0, i32 1, i32 0, !"uchar", !"t", i32 1, i32 2, i32 0, !"ushort", !"h", i32 3, i32 4, i32 0, !"uint", !"u", i32 7, i32 8, i32 0, !"ulong", !"l", i32 15, i32 2, i32 0, !"ushort", !"g", i32 17, i32 1, i32 2, !"uchar", !"e"}
+!8 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+"#,
+    );
+    let defs = defs(&m);
+    let mut aligns: Vec<u32> = m
+        .all_inst_iter()
+        .filter(|i| i.class.opcode == Op::Load)
+        .filter(|i| {
+            let pointer = defs[&defs[&id(&i.operands[0])].result_type.unwrap()];
+            pointer.operands[0] == Operand::StorageClass(StorageClass::PhysicalStorageBuffer)
+        })
+        .map(|i| match i.operands[2] {
+            Operand::LiteralBit32(a) => a,
+            ref other => panic!("{other:?}"),
+        })
+        .collect();
+    aligns.sort();
+    assert_eq!(aligns, [2, 4]);
+}
+
+#[test]
+fn an_element_of_an_element_pointer_is_no_member_number() {
+    // unoptimised: p = a + 1 in a slot; p[1].w is a[2].w, and q = p + 1, q->d[1] is a[2].d[1]
+    let m = translate_valid(
+        r#"
+%S = type { [3 x float], [3 x float], [3 x float], [3 x float], float }
+
+define void @k(ptr addrspace(1) noundef "air-buffer-no-alias" %a, ptr addrspace(1) noundef "air-buffer-no-alias" %o) {
+entry:
+  %slot = alloca ptr addrspace(1), align 8
+  %p = getelementptr inbounds %S, ptr addrspace(1) %a, i64 1
+  store ptr addrspace(1) %p, ptr %slot, align 8
+  %p1 = load ptr addrspace(1), ptr %slot, align 8
+  %e = getelementptr inbounds %S, ptr addrspace(1) %p1, i64 1
+  %w = getelementptr inbounds %S, ptr addrspace(1) %e, i32 0, i32 4
+  %v = load float, ptr addrspace(1) %w, align 4
+  store float %v, ptr addrspace(1) %o, align 4
+  %p2 = load ptr addrspace(1), ptr %slot, align 8
+  %q = getelementptr inbounds %S, ptr addrspace(1) %p2, i64 1
+  %d = getelementptr inbounds %S, ptr addrspace(1) %q, i32 0, i32 3
+  %d1 = getelementptr inbounds [3 x float], ptr addrspace(1) %d, i64 0, i64 1
+  %u = load float, ptr addrspace(1) %d1, align 4
+  %o1 = getelementptr inbounds float, ptr addrspace(1) %o, i64 1
+  store float %u, ptr addrspace(1) %o1, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !5, !"air.arg_type_size", i32 52, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"S", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"o"}
+!5 = !{i32 0, i32 12, i32 0, !"packed_float3", !"a", i32 12, i32 12, i32 0, !"packed_float3", !"b", i32 24, i32 12, i32 0, !"packed_float3", !"c", i32 36, i32 12, i32 0, !"packed_float3", !"d", i32 48, i32 4, i32 0, !"float", !"w"}
+"#,
+    );
+    let defs = defs(&m);
+    let read: Vec<Vec<u32>> = m
+        .all_inst_iter()
+        .filter(|i| i.class.opcode == Op::Load)
+        .filter_map(|i| defs.get(&id(&i.operands[0])))
+        .filter(|c| matches!(c.class.opcode, Op::AccessChain | Op::InBoundsAccessChain))
+        .map(|c| c.operands[1..].iter().filter_map(|o| constant(&defs, id(o))).collect())
+        .collect();
+    assert_eq!(read, [vec![0, 2, 4], vec![0, 2, 3, 1]]);
+}
+
+/// `body` as kernel k(a, o): `a` is an array of %S with the members of `layout`, `o` words to write.
+fn kernel_over(record: &str, layout: &str, size: u32, align: u32, body: &str) -> String {
+    format!(
+        r#"
+%S = type {record}
+
+define void @k(ptr addrspace(1) noundef "air-buffer-no-alias" %a, ptr addrspace(1) noundef "air-buffer-no-alias" %o) {{
+entry:
+{body}
+  ret void
+}}
+
+declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1), ptr addrspace(1), i64, i1)
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !5, !"air.arg_type_size", i32 {size}, !"air.arg_type_align_size", i32 {align}, !"air.arg_type_name", !"S", !"air.arg_name", !"a"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}}
+!5 = !{{{layout}}}
+"#
+    )
+}
+
+/// The constant indices of every loaded access chain.
+fn loaded_paths(m: &Module) -> Vec<Vec<u32>> {
+    let defs = defs(m);
+    m.all_inst_iter()
+        .filter(|i| i.class.opcode == Op::Load)
+        .filter_map(|i| defs.get(&id(&i.operands[0])))
+        .filter(|c| matches!(c.class.opcode, Op::AccessChain | Op::InBoundsAccessChain))
+        .map(|c| c.operands[1..].iter().filter_map(|o| constant(&defs, id(o))).collect())
+        .collect()
+}
+
+#[test]
+fn a_gap_made_by_alignment_is_no_member_of_the_record() {
+    // y and w have the same type: a wrong number goes unnoticed. Member 4 of element 4 and of element 0.
+    let body = |element: u32| {
+        format!(
+            "  %w = getelementptr inbounds %S, ptr addrspace(1) %a, i64 {element}, i32 4
+  %v = load i32, ptr addrspace(1) %w, align 4
+  store i32 %v, ptr addrspace(1) %o, align 4"
+        )
+    };
+    let layout = r#"i32 0, i32 1, i32 3, !"uchar", !"p", i32 4, i32 4, i32 3, !"uint", !"arr", i32 16, i32 2, i32 4, !"ushort", !"dat", i32 24, i32 4, i32 0, !"int", !"y", i32 28, i32 4, i32 0, !"uint", !"w""#;
+    for (element, path) in [(4, vec![0, 4, 4]), (0, vec![4])] {
+        let m = translate_valid(&kernel_over(
+            "{ [3 x i8], [3 x i32], [4 x i16], i32, i32 }", layout, 32, 4, &body(element),
+        ));
+        assert_eq!(loaded_paths(&m), [path]);
+    }
+}
+
+#[test]
+fn a_packed_record_takes_no_more_than_its_members() {
+    // { uint, uchar } has the same offsets packed or not: 5 bytes against 8
+    let m = translate(&kernel_over(
+        "<{ i32, i8 }>",
+        r#"i32 0, i32 4, i32 0, !"uint", !"u", i32 4, i32 1, i32 0, !"uchar", !"c""#,
+        5,
+        1,
+        "  %p = getelementptr inbounds %S, ptr addrspace(1) %a, i64 3, i32 1
+  %c = load i8, ptr addrspace(1) %p, align 1
+  %v = zext i8 %c to i32
+  store i32 %v, ptr addrspace(1) %o, align 4",
+    ));
+    assert_eq!(loaded_paths(&m), [vec![0, 3, 1]]);
+    let strides: Vec<_> = m
+        .annotations
+        .iter()
+        .filter(|a| a.operands.get(1) == Some(&Operand::Decoration(spirv::Decoration::ArrayStride)))
+        .filter_map(|a| a.operands.get(2).cloned())
+        .collect();
+    assert!(strides.contains(&Operand::LiteralBit32(5)), "{strides:?}");
+    assert!(!strides.contains(&Operand::LiteralBit32(8)), "{strides:?}");
+}
+
+#[test]
+fn a_copy_of_a_packed_record_says_how_its_members_lie() {
+    let kernel = kernel_over(
+        "<{ i8, i32, i16 }>",
+        r#"i32 0, i32 1, i32 0, !"uchar", !"u", i32 1, i32 4, i32 0, !"uint", !"v", i32 5, i32 2, i32 0, !"ushort", !"h""#,
+        7,
+        1,
+        "  %sa = alloca ptr addrspace(1), align 8
+  %so = alloca ptr addrspace(1), align 8
+  store ptr addrspace(1) %a, ptr %sa, align 8
+  store ptr addrspace(1) %o, ptr %so, align 8
+  %pa = load ptr addrspace(1), ptr %sa, align 8
+  %s = getelementptr inbounds %S, ptr addrspace(1) %pa, i64 2
+  %po = load ptr addrspace(1), ptr %so, align 8
+  %d = getelementptr inbounds %S, ptr addrspace(1) %po, i64 1
+  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) align 1 %d, ptr addrspace(1) align 1 %s, i64 7, i1 false)",
+    );
+    // the destination holds the same records
+    let words = r#"!"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint""#;
+    assert!(kernel.contains(words));
+    let m = translate(&kernel.replace(
+        words,
+        r#"!"air.struct_type_info", !5, !"air.arg_type_size", i32 7, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"S""#,
+    ));
+    assert_eq!(buffer_accesses(&m, Op::Store), [(8, None), (32, Some(1)), (16, Some(1))]);
+    assert!(buffer_accesses(&m, Op::Load).contains(&(16, Some(1))));
+}
+
+#[test]
+fn a_row_of_records_is_no_record_of_the_first_row() {
+    // rows[1][2].m0 against rows[0][1].m2[0]: with members of one type [1, 2, 0] walks to a float both ways
+    let m = translate(&kernel_over(
+        "{ float, float, [3 x float] }",
+        r#"i32 0, i32 4, i32 0, !"float", !"a", i32 4, i32 4, i32 0, !"float", !"b", i32 8, i32 4, i32 3, !"float", !"t""#,
+        20,
+        4,
+        "  %i = load i32, ptr addrspace(1) %o, align 4
+  %n = and i32 %i, 1
+  %x = zext i32 %n to i64
+  %p = getelementptr inbounds [4 x %S], ptr addrspace(3) @rows, i64 %x
+  %r = getelementptr inbounds [4 x %S], ptr addrspace(3) %p, i64 1
+  %e = getelementptr inbounds [4 x %S], ptr addrspace(3) %r, i64 0, i64 2
+  %m = getelementptr inbounds %S, ptr addrspace(3) %e, i32 0, i32 0
+  %v = load float, ptr addrspace(3) %m, align 4
+  store float %v, ptr addrspace(1) %o, align 4",
+    ).replace("define void", "@rows = internal addrspace(3) global [3 x [4 x %S]] undef, align 4\n\ndefine void"));
+    let defs = defs(&m);
+    let load = m
+        .all_inst_iter()
+        .filter(|i| i.class.opcode == Op::Load)
+        .find(|i| {
+            let pointer = defs[&defs[&id(&i.operands[0])].result_type.unwrap()];
+            pointer.operands[0] == Operand::StorageClass(StorageClass::Workgroup)
+        })
+        .unwrap();
+    // row, record, member: nothing behind the member
+    let chain = defs[&id(&load.operands[0])];
+    assert_eq!(chain.operands.len(), 4, "{chain:?}");
+    assert_eq!(constant(&defs, id(&chain.operands[2])), Some(2));
+    assert_eq!(constant(&defs, id(&chain.operands[3])), Some(0));
+}
+
+/// The constant indices of every load from `storage`, chains on chains put together.
+fn whole_paths(m: &Module, storage: StorageClass) -> Vec<Vec<u32>> {
+    let defs = defs(m);
+    let path = |mut at: Word| {
+        let mut path: Vec<Option<u32>> = Vec::new();
+        while matches!(defs[&at].class.opcode, Op::AccessChain | Op::InBoundsAccessChain | Op::PtrAccessChain | Op::CopyObject) {
+            let chain = defs[&at];
+            let mut here: Vec<_> = chain.operands[1..].iter().map(|o| constant(&defs, id(o))).collect();
+            if chain.class.opcode == Op::PtrAccessChain {
+                let step = here.remove(0);
+                let below = id(&chain.operands[0]);
+                let under = defs[&below];
+                assert!(matches!(under.class.opcode, Op::AccessChain | Op::InBoundsAccessChain), "{under:?}");
+                let last = constant(&defs, id(under.operands.last().unwrap()));
+                here.insert(0, Some(step.unwrap() + last.unwrap()));
+                here.extend(path);
+                path = under.operands[1..under.operands.len() - 1].iter().map(|o| constant(&defs, id(o))).chain(here).collect();
+                at = id(&under.operands[0]);
+                continue;
+            }
+            here.extend(path);
+            path = here;
+            at = id(&chain.operands[0]);
+        }
+        path.into_iter().map(|index| index.expect("a constant index")).collect()
+    };
+    m.all_inst_iter()
+        .filter(|i| i.class.opcode == Op::Load)
+        .filter(|i| {
+            let pointer = defs[&defs[&id(&i.operands[0])].result_type.unwrap()];
+            pointer.operands[0] == Operand::StorageClass(storage)
+        })
+        .map(|i| path(id(&i.operands[0])))
+        .collect()
+}
+
+#[test]
+fn a_row_of_a_buffer_of_records_counts_records() {
+    // the metadata names the record, the instruction the row: rows[1][2] is record 6
+    let m = translate_valid(&kernel_over(
+        "{ [2 x float], [2 x float], [2 x float] }",
+        r#"i32 0, i32 8, i32 0, !"packed_float2", !"a", i32 8, i32 8, i32 0, !"packed_float2", !"b", i32 16, i32 4, i32 2, !"float", !"t""#,
+        24,
+        4,
+        "  %r = getelementptr inbounds [4 x %S], ptr addrspace(1) %a, i64 1, i64 2
+  %r1 = bitcast ptr addrspace(1) %r to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %r1, align 4
+  store i32 %v, ptr addrspace(1) %o, align 4
+  %t = getelementptr inbounds [4 x %S], ptr addrspace(1) %a, i64 1, i64 2, i32 2, i64 0
+  %t1 = bitcast ptr addrspace(1) %t to ptr addrspace(1)
+  %w = load i32, ptr addrspace(1) %t1, align 4
+  %o1 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 1
+  store i32 %w, ptr addrspace(1) %o1, align 4",
+    ));
+    assert_eq!(whole_paths(&m, StorageClass::StorageBuffer), [vec![0, 6, 0, 0], vec![0, 6, 2, 0]]);
+}
+
+#[test]
+fn a_threadgroup_record_after_a_step_keeps_its_rows() {
+    // p = l + 1; p[1].m[1][2], where member 1 of the record is an array of what the other members are
+    let kernel = kernel_over(
+        "{ [3 x float], [3 x [3 x float]], [4 x float] }",
+        r#"i32 0, i32 12, i32 0, !"packed_float3", !"a", i32 12, i32 12, i32 3, !"packed_float3", !"m", i32 48, i32 4, i32 4, !"float", !"t""#,
+        64,
+        4,
+        "  %slot = alloca ptr addrspace(3), align 8
+  %p = getelementptr inbounds %S, ptr addrspace(3) @l, i64 1
+  store ptr addrspace(3) %p, ptr %slot, align 8
+  %p1 = load ptr addrspace(3), ptr %slot, align 8
+  %e = getelementptr inbounds %S, ptr addrspace(3) %p1, i64 1
+  %m = getelementptr inbounds %S, ptr addrspace(3) %e, i32 0, i32 1
+  %r = getelementptr inbounds [3 x [3 x float]], ptr addrspace(3) %m, i64 0, i64 1
+  %f = getelementptr inbounds [3 x float], ptr addrspace(3) %r, i64 0, i64 2
+  %v = load float, ptr addrspace(3) %f, align 4
+  store float %v, ptr addrspace(1) %o, align 4",
+    );
+    let m = translate_valid(&kernel.replace("define void", "@l = internal addrspace(3) global [5 x %S] undef, align 4\n\ndefine void"));
+    assert_eq!(whole_paths(&m, StorageClass::Workgroup), [[2, 1, 1, 2]]);
+}
+
+#[test]
+fn a_helper_that_gets_an_element_and_the_array_steps_over_elements() {
+    let kernel = kernel_over(
+        "{ float, float, [3 x float] }",
+        r#"i32 0, i32 4, i32 0, !"float", !"a", i32 4, i32 4, i32 0, !"float", !"b", i32 8, i32 4, i32 3, !"float", !"t""#,
+        20,
+        4,
+        "  %v = call float @f(ptr addrspace(3) getelementptr inbounds ([7 x %S], ptr addrspace(3) @l, i64 0, i64 1))
+  %w = call float @f(ptr addrspace(3) @l)
+  %s = fadd float %v, %w
+  store float %s, ptr addrspace(1) %o, align 4",
+    );
+    let global = "@l = internal addrspace(3) global [7 x %S] undef, align 4\n\n";
+    // t[0] makes the path [2, 2, 0], which also reads as t[2] of the first record with a zero too many
+    for lane in [0, 1] {
+        let helper = format!(
+            "define internal float @f(ptr addrspace(3) %p) noinline {{
+entry:
+  %slot = alloca ptr addrspace(3), align 8
+  store ptr addrspace(3) %p, ptr %slot, align 8
+  %p1 = load ptr addrspace(3), ptr %slot, align 8
+  %e = getelementptr inbounds %S, ptr addrspace(3) %p1, i64 2
+  %t = getelementptr inbounds %S, ptr addrspace(3) %e, i32 0, i32 2
+  %q = getelementptr inbounds [3 x float], ptr addrspace(3) %t, i64 0, i64 {lane}
+  %r = load float, ptr addrspace(3) %q, align 4
+  ret float %r
+}}
+"
+        );
+        let first = kernel.replace("define void", &format!("{global}{helper}\ndefine void"));
+        let last = kernel
+            .replace("define void", &format!("{global}define void"))
+            .replace("\n}\n", &format!("\n}}\n\n{helper}\n"));
+        for (order, text) in [("helper first", first), ("kernel first", last)] {
+            let mut paths = whole_paths(&translate_valid(&text), StorageClass::Workgroup);
+            paths.sort();
+            assert_eq!(paths, [[2, 2, lane], [3, 2, lane]], "{order}");
+        }
+    }
+}
+
+#[test]
+fn a_helper_that_gets_an_element_of_a_program_table_steps_over_elements() {
+    // Private and Function memory have no OpPtrAccessChain, and the inlined parameter is a copy of `&l[1]`
+    let table = |n: u32| (0..n).map(|i| format!("%S {{ float {i}.0, float 1.0, [3 x float] [float 2.0, float 3.0, float 4.0] }}")).collect::<Vec<_>>().join(", ");
+    let kernel = kernel_over(
+        "{ float, float, [3 x float] }",
+        r#"i32 0, i32 4, i32 0, !"float", !"a", i32 4, i32 4, i32 0, !"float", !"b", i32 8, i32 4, i32 3, !"float", !"t""#,
+        20,
+        4,
+        "  %i = load i32, ptr addrspace(1) %o, align 4
+  %x = zext i32 %i to i64
+  %e = getelementptr inbounds [7 x %S], ptr addrspace(2) @l, i64 0, i64 %x
+  %v = call float @f(ptr addrspace(2) %e)
+  %w = call float @f(ptr addrspace(2) @l)
+  %s = fadd float %v, %w
+  store float %s, ptr addrspace(1) %o, align 4",
+    );
+    let m = translate_valid(&kernel.replace(
+        "define void",
+        &format!(
+            "@l = internal addrspace(2) constant [7 x %S] [{}], align 4
+
+define internal float @f(ptr addrspace(2) %p) noinline {{
+entry:
+  %slot = alloca ptr addrspace(2), align 8
+  store ptr addrspace(2) %p, ptr %slot, align 8
+  %p1 = load ptr addrspace(2), ptr %slot, align 8
+  %e = getelementptr inbounds %S, ptr addrspace(2) %p1, i64 2
+  %t = getelementptr inbounds %S, ptr addrspace(2) %e, i32 0, i32 2
+  %q = getelementptr inbounds [3 x float], ptr addrspace(2) %t, i64 0, i64 0
+  %r = load float, ptr addrspace(2) %q, align 4
+  ret float %r
+}}
+
+define void",
+            table(7)
+        ),
+    ));
+    let defs = defs(&m);
+    let mut constant_paths = 0;
+    for load in m.all_inst_iter().filter(|i| i.class.opcode == Op::Load) {
+        let chain = defs[&id(&load.operands[0])];
+        if !matches!(chain.class.opcode, Op::AccessChain | Op::InBoundsAccessChain) || chain.operands.len() != 4 {
+            continue;
+        }
+        let path: Vec<_> = chain.operands[1..].iter().map(|o| constant(&defs, id(o))).collect();
+        assert_eq!(path[1..], [Some(2), Some(0)], "t[0] of an element");
+        assert!(matches!(path[0], None | Some(2)), "{path:?}");
+        constant_paths += usize::from(path[0] == Some(2));
+    }
+    assert_eq!(constant_paths, 1);
+}
+
+#[test]
+fn a_record_that_is_read_as_bytes_only_is_a_buffer_of_words() {
+    // byte 23 lies in the gap behind the third lane of v[2]
+    let m = translate_valid(&kernel_over(
+        "{ [6 x <3 x half>], i32, i8 }",
+        r#"i32 0, i32 8, i32 6, !"half3", !"v", i32 48, i32 4, i32 0, !"uint", !"w", i32 52, i32 1, i32 0, !"uchar", !"t""#,
+        56,
+        8,
+        "  %p = getelementptr inbounds i8, ptr addrspace(1) %a, i64 23
+  %c = load i8, ptr addrspace(1) %p, align 1
+  %v = zext i8 %c to i32
+  store i32 %v, ptr addrspace(1) %o, align 4",
+    ));
+    assert_eq!(loaded_paths(&m), [vec![0, 5]]);
 }

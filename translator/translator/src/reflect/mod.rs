@@ -3135,7 +3135,7 @@ fn buffer_access(
     }
 }
 
-fn append_embedded_resources(
+pub(crate) fn append_embedded_resources(
     bindings: &mut Vec<ResourceBinding>,
     textures: &[crate::meta::EmbeddedTexture],
     samplers: &[crate::meta::EmbeddedSampler],
