@@ -9,6 +9,7 @@ sed -n '/^struct DoubleSurface {/,/^};/p' "$FB/Reserved.hpp" > "$T/surface.inc"
 sed -n '/^    bool handleModeSwitch(/,/^    }/p' "$FB/Reserved.hpp" > "$T/switch.inc"
 sed -n '/^    void linkBackLocked(/,/^    }/p;/^    uint32_t waitScramblingLocked(/,/^    }/p' "$FB/Reserved.hpp" >> "$T/switch.inc"
 sed -n '/^    void noteHpdLocked(/,/^    }/p' "$FB/Reserved.hpp" > "$T/hpd.inc"
+sed -n '/^    SinkSample readSinkLocked(/,/^    }/p;/^    bool sinkLostLocked(/,/^    }/p' "$FB/Reserved.hpp" > "$T/sink.inc"
 /usr/bin/grep -q prepareAndBind "$T/surface.inc" && /usr/bin/grep -q 'bool relink' "$T/switch.inc" || { echo "FAIL no relink in this source"; exit 1; }
 cat > "$T/t.cpp" <<'E'
 #include <cassert>
@@ -68,9 +69,11 @@ struct XeGfxHDMIFramebuffer {
     IOMemoryMap *baseMap() { return map; }
     uint32_t baseBytes() { return kExternalSlotBytes; }
     unsigned currentModeIdx() { return idx; }
-    bool beginModeSwitchDrain(bool) { return drained; }
+    bool *stopDuringDrain = nullptr;
+    bool beginModeSwitchDrain(bool) { if (stopDuringDrain) *stopDuringDrain = true; return drained; }
     void cancelModeSwitch(bool) { cancelled = true; }
     void drop() { for (int i = 0; i < 2; ++i) { OSSafeReleaseNULL(maps[i]); OSSafeReleaseNULL(mem[i]); } }
+    bool clearSlot(unsigned i) { memset((void *)maps[i]->getVirtualAddress(), 0, maps[i]->getLength()); return true; }
     void finishOfflineSlots() { online = false; drop(); }
     void bindActiveSlots(const ModeTiming &, IOBufferMemoryDescriptor *a, IOMemoryMap *am, IOBufferMemoryDescriptor *b, IOMemoryMap *bm, uint32_t) {
         drop(); mem[0] = a; maps[0] = am; mem[1] = b; maps[1] = bm;   // same order as the driver: let go first, then hold
@@ -82,7 +85,8 @@ static uint64_t clockMs; static unsigned answersAfter = 0, asked = 0;   // the d
 static void IOSleep(unsigned ms) { clockMs += ms; }
 static bool scdcRead(uint8_t r, uint8_t &v) { assert(r == 0x21u); ++asked; clockMs += 2; v = answersAfter && asked >= answersAfter; return true; }
 static constexpr uint32_t power = 1, pipeB = 0x71008u, portB = 3;
-static bool connected() { return true; }
+static bool hpdHigh = true;
+static bool connected() { return hpdHigh; }
 struct Engine {
     bool hdrActive = false; unsigned hdrExitLeft = 0, exitPolls = 20;
     int failUps = 0, ups = 0; ModeTiming activeMode = {}; bool activeHighTmds = false;
@@ -98,7 +102,7 @@ struct Mgr {
     struct PendingPublish { bool valid = false, offline = false, fireConnect = false; uint64_t seq = 0; };
     struct Panel { void setProperty(const char *, void *, unsigned) {} } *panel = nullptr;
     IOLock l = 0, *hwLock = &l, g = 0, *gmbusLock = &g; XeGfxHDMIFramebuffer *fb = new XeGfxHDMIFramebuffer;
-    bool quarantined = false, scdcActive = true; uint64_t publishSeq = 0; int told = 0;
+    bool quarantined = false, scdcActive = true, stopping = false; uint64_t publishSeq = 0; int told = 0;
     HotplugStateMachine sm; DoubleSurface surface; Engine engine; SinkCaps sinkCaps; SinkWatch sinkWatch; uint8_t edidTries = 0;
     ModeTiming parsedModes[2] = {default1080p60(), default1080p60()}; unsigned parsedModeCount = 2;
     static uint64_t nowMs(void *) { return clockMs; }
@@ -154,6 +158,16 @@ struct Pins {
     void pin(bool high) { if (high != bool(isr >> 17 & 1) && (ddi & 0x80u)) ddi |= high ? 0x20u : 0x10u; isr = high ? 1u << 17 : 0u; }
     void poll() { t += 100; noteHpdLocked(isr >> 17 & 1); }
 };
+// A display whose registers answer one by one; a failed read may leave anything behind.
+struct Sink {
+    IOLock g = 0, *gmbusLock = &g; bool scdcActive = true; struct { unsigned activePclkKhz = 594000u; } engine; SinkWatch sinkWatch;
+    uint8_t config = 3; bool nak21 = false, nak40 = false; unsigned writes = 0;
+    bool scdcRead(uint8_t r, uint8_t &v) { assert(g); v = r == 0x20u ? config : r == 0x21u ? config == 3 : config == 3 ? 15 : 0; const bool nak = (r == 0x21u && nak21) || (r == 0x40u && nak40); if (nak) v = 0xff; return !nak; }
+    bool rewriteScdcLocked() { ++writes; config = 3; return true; }
+    bool note(HdmiEvent, uint32_t = 0, uint32_t = 0, uint32_t = 0) { return true; }
+    void noteSourceLocked(bool) {}
+#include "sink.inc"
+};
 int main() {
     int bad = 0; auto say = [&](bool ok, const char *what, int v) { printf("%s %s: %d\n", ok ? "PASS" : "FAIL", what, v); bad |= !ok; };
     { Mgr m; m.frame(0, 0x11); m.frame(1, 0x22); const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);
@@ -161,9 +175,16 @@ int main() {
       m.frame(0, 0x33); xw(0x711acu, kExternalSlot0); say(m.shows() == 0x33 && m.fb->online, "the next frame arrives (want 51)", m.shows()); }
     { Mgr m; m.frame(1, 0x11); m.frame(0, 0x22); m.handleModeSwitch(0, ModeTiming{}, true);
       say(m.shows() == 0x22, "the same with the last frame in the first buffer (want 34)", m.shows()); }
+    for (int fails : {0, 1}) { Mgr m; m.frame(0, 0x11); m.frame(1, 0x22); m.engine.hdrActive = true; m.engine.failUps = fails;
+      const bool ok = m.handleModeSwitch(0, ModeTiming{}, true); const int first = m.shows(); xw(0x711acu, kExternalSlot1);
+      say(ok && !first && m.shows() == 0x22, "with HDR on the link comes up black, the last frame waits in the other buffer (want 34)", m.shows()); }
     { Mgr m; m.frame(1, 0x11); auto *ws = m.direct(0x44); const bool there = m.shows() == 0x44; const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);
       say(there && ok && !m.told && m.shows() == 0x44 && xr(0x7119cu) == kExternalSlot0, "WindowServer's own surface on the screen: a relink shows its picture from our buffer (want 68)", m.shows());
       m.handleModeSwitch(1, m.parsedModes[1]); say(ws->refs == 1 && !gDirect.b[0].md, "a mode switch lets the surface go (want 1)", ws->refs); ws->release(); }
+    { Mgr m; hpdHigh = false;
+      const bool ok = m.handleModeSwitch(1, m.parsedModes[1]);
+      hpdHigh = true;
+      say(!ok && m.engine.ups == 1, "queued mode refused after unplug", m.engine.ups); }
     { Mgr m; m.frame(1, 0x22); const bool ok = m.handleModeSwitch(1, m.parsedModes[1]);
       say(ok && m.shows() == 0 && m.fb->idx == 1 && m.surface.frameBytes == modeFrameBytes(1280, 720), "a mode switch still gets clean buffers of the new size (want 0)", m.shows()); }
     { Mgr m; m.frame(1, 0x22); xw(0x711acu, kExternalSlot1); ModeTiming old; ctaVicTiming(31, old); old.refreshMilliHz = 50000u;   // another display's list: 50 Hz was meant, 60 is there
@@ -179,6 +200,20 @@ int main() {
       say(!ok && m.sm.state == LinkState::Disconnected && !m.quarantined && !m.surface.pinned && m.told == 1 && m.nothingMapped(), "both fail: macOS is told once, no memory stays mapped (want 1)", m.told); }
     { Mgr m; m.frame(1, 0x22); m.fb->drained = false; const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);
       say(!ok && m.fb->cancelled && !m.quarantined && m.engine.ups == 1 && m.sm.state == LinkState::Connected, "a frame in flight: the output is not touched (want 1)", m.engine.ups); }
+    for (bool relink : {true, false}) for (bool late : {false, true}) {     // the driver stops before the switch, or while it waits for the last frame
+      Mgr m; m.frame(1, 0x22); if (late) m.fb->stopDuringDrain = &m.stopping; else m.stopping = true; const auto was = regs;
+      const bool ok = m.handleModeSwitch(!relink, m.parsedModes[!relink], relink);
+      say(!ok && m.engine.ups == 1 && regs == was && m.sm.state == LinkState::Connected && m.fb->online && !m.told && !m.sinkWatch.last[0] && m.fb->cancelled == late,
+          late ? "the driver stops during the wait for the last frame: no new link start (want 1)" : "the driver is stopping: no new link start (want 1)", m.engine.ups); }
+    for (int nak : {0, 1, 2, 3}) {                                          // bit 0: 0x21 does not answer, bit 1: 0x40
+        Sink k; k.nak21 = nak & 1; k.nak40 = nak & 2; auto &w = k.sinkWatch; w.linkUp(100000, true);
+        int restarts = 0; for (; w.due < 160000;) restarts += k.sinkLostLocked(w.due);
+        const bool calm = !restarts && !k.writes; k.config = 0; const uint64_t from = w.due; while (!k.writes && w.due < from + 60000) restarts += k.sinkLostLocked(w.due);
+        const bool lock = !k.nak21 && !k.nak40; say(calm && k.writes == 1 && w.due <= from + 1000 && !restarts && w.sawLock == lock, "the display lost its settings and does not answer all status registers: they are written again (want 1)", int(k.writes));
+    }
+    { Sink k; k.nak40 = true; k.config = 1; int restarts = 0; auto &w = k.sinkWatch; w.linkUp(100000, true);      // settings that do not come back: a new link, as for a display that answers everything
+      for (; w.due < 700000;) { const auto t = w.due; k.config = 1; if (k.sinkLostLocked(t)) { ++restarts; w.relinkStarted(t); w.linkUp(t + 1200, false); } }
+      say(restarts == 3, "settings that do not stay, no lock register: new link starts in ten minutes (want 3)", restarts); }
     {
         SinkWatch w;
         w.linkUp(100000, true);
@@ -187,11 +222,19 @@ int main() {
         const bool wrong = !w.sample(109000, {true, 0, 1, 15}) && w.sample(110000, {true, 0, 1, 15});
         say(stable && wrong, "lock overrides missing scrambler status only with correct settings", stable && wrong);
     }
-    for (SinkSample s : {SinkSample{true, 3, 1, 15}, SinkSample{true, 3, 1, 0}, SinkSample{}}) {
+    for (SinkSample s : {SinkSample{true, 3, 1, 15}, SinkSample{true, 3, 0, 15}, SinkSample{true, 3, 1, 0}, SinkSample{}}) {
         Mgr m; m.frame(0, 0x11); auto *ws = m.direct(0x44);
         m.current = s;
-        m.sinkWatch.pendingDark = true;
+        auto &w = m.sinkWatch;
+        w.linkUp(100000, true);
+        w.silentStarts = 1;
+        const SinkSample quiet{true, 3, 0, 0};
+        while (!w.sample(w.due, quiet)) assert(w.rewrite);
+        assert(w.pendingDark);
+        const auto due = w.due;
         const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);
+        assert(w.due == due && w.plugged == 100000 && !w.last[0] && !w.bad && !w.rewrite && !w.sawGood);
+        assert(w.reported == s.ok && w.sawLock == (s.flags == 15) && w.silentStarts == !s.ok);
         say(!ok && m.fb->cancelled && m.engine.ups == 1 && !m.sinkWatch.triedDark && !m.sinkWatch.relinks &&
             m.shows() == 0x44 && *m.at(kExternalSlot0) == 0x11 && gDirect.front(),
             "loss no longer confirmed after drain: keep the link and both pictures", m.engine.ups);
@@ -199,7 +242,10 @@ int main() {
     }
     { Mgr m; m.current = {true, 3, 0, 0};
       assert(!m.handleModeSwitch(0, ModeTiming{}, true) && m.fb->cancelled && m.engine.ups == 1);
-      m.sinkWatch.sawLock = true;
+      auto &w = m.sinkWatch;
+      assert(!w.sample(100000, {true, 3, 0, 15}));
+      assert(!w.sample(w.due, m.current) && w.rewrite);
+      assert(w.sample(w.due, m.current) && w.pendingDark);
       assert(m.handleModeSwitch(0, ModeTiming{}, true) && m.engine.ups == 2);
       puts("PASS silent status needs a qualified dark restart or previous lock"); }
     for (int refused : {0, 1, 2}) {
@@ -213,7 +259,9 @@ int main() {
         for (clockMs = 102000; clockMs < 120000; clockMs += 100)
             if (clockMs >= w.due && w.sample(clockMs, {true, 3, 0, 0})) break;
         assert(clockMs < 120000);
+        const auto attempt = clockMs;
         const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);
+        say(w.last[0] == attempt && !w.last[1], "one disruption even if setup fails", w.last[0] == attempt);
         const bool start = refused < 2;
         say(ok == start && w.triedDark == start && w.relinks == unsigned(start),
             "one charge for target or rollback, none if both SCDC writes fail", w.relinks);

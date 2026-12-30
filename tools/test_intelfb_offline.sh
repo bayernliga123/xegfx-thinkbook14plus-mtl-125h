@@ -42,7 +42,7 @@ struct Fb { IOLock l = 0, p = 0, *fStateLock = &l, *fPresentLock = &p; int switc
     bool copyModeAt(unsigned i, Mode &m) { if (i >= fModeCount) return false; m = fModes[i]; return true; }
     bool invokeModeSwitch(unsigned i, const Mode &) { switchedTo = int(i); return true; }
     Mode fModes[2] = {{1920}, {3840}}, fActiveMode{0}; unsigned fModeCount = 2, fCurModeIdx = 0; int timing = 0;
-    bool fAbortFlip = true, fVblNeedResync = false; uint32_t fOnlineAtomic = 0; struct { bool modeSwitching; void markOnline() {} } fGate;
+    bool fHdrTold = true, fResumeHdr = true, fAbortFlip = true, fVblNeedResync = false; uint32_t fOnlineAtomic = 0; struct { bool modeSwitching; void markOnline() {} } fGate;
     void setProperty(const char *, int) {} void setAudioReady(bool) {} void ensureVblArmed() {} void publishTimingPropsLocked(const Mode &m) { timing = m.w; }
 #include "gate.inc"
 };
@@ -79,6 +79,7 @@ int main() {
     static Fb g; beforeLock = [](IOLock *l) { if (l == g.fPresentLock) open = !*g.fStateLock; }; g.markOnlineGate(0, false); beforeLock = nullptr;
     Fb o; const bool later = o.setDisplayMode(2, 0) == kIOReturnSuccess && o.switchedTo == -1 && o.fActiveMode.w == 3840;
     printf("%s mode chosen at the moment of going online\n", set && !open && later ? "PASS" : "FAIL"); bad |= !set || open || !later;
+    printf("%s a mode set while offline is SDR\n", o.fHdrTold || o.fResumeHdr ? "FAIL" : "PASS"); bad |= o.fHdrTold || o.fResumeHdr;
     return bad || f.fActiveMode.w != 1920 || f.timing != 1920;
 }
 E

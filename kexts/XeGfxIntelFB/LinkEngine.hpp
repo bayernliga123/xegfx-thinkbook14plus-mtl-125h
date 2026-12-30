@@ -375,14 +375,13 @@ struct LinkEngine {
         writeDip(dipDrmDataB, sdrDrm);
     }
 
-    bool programHdr(bool on, const SinkCaps &caps) {
+    bool programHdr(bool on, const SinkCaps &caps, const uint32_t *metadata = nullptr) {
         uint32_t avi[8], drm[8];
-        const bool sdrNarrow = narrowRgb(caps, activeMode);
-        const bool narrow = !on && sdrNarrow;
-        buildAviInfoFrame(activeMode, avi, on, (sdrDip & dipVsEnable) != 0u, caps.hdmiForum, caps.listedVics, narrow);
-        if (on) buildDrmInfoFrame(caps, drm);
+        const bool narrow = narrowRgb(caps, activeMode);
+        buildAviInfoFrame(activeMode, avi, on, (sdrDip & dipVsEnable) != 0u, caps.isHdmi2(), caps.listedVics, narrow);
+        if (on && !metadata) buildDrmInfoFrame(caps, drm);
         const unsigned left = on ? 0 : hdrActive ? exitPolls : hdrExitLeft;
-        const uint32_t *packet = on ? drm : left ? sdrExit : sdrDrm;
+        const uint32_t *packet = on ? (metadata ? metadata : drm) : left ? sdrExit : sdrDrm;
         const uint32_t planeCtl = on ? Plane::xrgb2101010 : Plane::xrgb8888;
         const uint32_t misc = on ? (sdrMisc & ~ditherMask) | (1u << 4) : sdrMisc;
         const uint32_t dip = on || left ? sdrDip | dipDrmEnable : sdrDip;
@@ -393,7 +392,6 @@ struct LinkEngine {
         writeDip(dipAviDataB, avi);
         writeDip(dipDrmDataB, packet);
         xw(pipeMiscB, misc);
-        if (sdrNarrow) programOutputCsc(narrow);
         xw(0x71180u, planeCtl);
         xw(0x7119cu, surf); // latch the new format on the same buffer
         xw(dipCtlB, dip);
@@ -408,12 +406,12 @@ struct LinkEngine {
         return true;
     }
 
-    bool setHdr(bool on, const SinkCaps &caps) {
+    bool setHdr(bool on, const SinkCaps &caps, const uint32_t *metadata = nullptr) {
         if (!isUp() || !activeHdmiMode || !stDip || hdrDirty || (on && !caps.hdr10())) return false;
         if (on == hdrActive) return true;
         // Re-entering HDR during the exit must keep the original SDR snapshot.
         if (on && (xr(0x71180u) != Plane::xrgb8888 || (!hdrExitLeft && !saveSdr(xr(dipCtlB))))) return false;
-        if (programHdr(on, caps)) return true;
+        if (programHdr(on, caps, metadata)) return true;
         if (hdrActive || hdrDirty) {
             hdrDirty = true; // failed recovery must trigger normal unhealthy-link handling
             (void)programHdr(false, caps);
@@ -751,7 +749,7 @@ struct LinkEngine {
             xw(dipCtlB, dipBase);
             uint32_t avi[8];
             narrow = audioCaps && narrowRgb(*audioCaps, m);
-            buildAviInfoFrame(m, avi, false, hdmiVic != 0u, audioCaps && audioCaps->hdmiForum,
+            buildAviInfoFrame(m, avi, false, hdmiVic != 0u, audioCaps && (audioCaps->hdrOptIn ? audioCaps->isHdmi2() : audioCaps->hdmiForum),
                               audioCaps ? audioCaps->listedVics : 0u, narrow);
             for (unsigned i = 0; i < 8u; ++i) xw(dipAviDataB + i * 4u, avi[i]);
             if (hdmiVic) {

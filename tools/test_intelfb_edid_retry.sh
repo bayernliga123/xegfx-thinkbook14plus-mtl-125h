@@ -79,9 +79,9 @@ static bool silentDisplay() {
     const auto before = t.reads.size();
     t.polls(2800);
     const auto count = t.reads.size();
-    ok &= count - before == 28 && !t.slept;
+    ok &= count - before == 140 && !t.slept;
     for (auto i = before + 1; i < count; ++i)
-        ok &= t.reads[i] - t.reads[i-1] == 100;
+        ok &= t.reads[i] - t.reads[i-1] == 20;
     t.ready = true;
     t.polls(1000);
     ok &= t.online() && t.reads.size() == count + 1;
@@ -98,10 +98,10 @@ static bool lateBackoff() {
     for (int i = 0; i < 3; ++i) t.sm.onPoll(true, false, t.tick);
     t.ready = false;
     t.polls(400);
-    bool ok = t.reads.size() >= 7;
+    bool ok = t.reads.size() >= 20;
     for (size_t i = 2; i < t.reads.size(); ++i)
-        ok &= t.reads[i] - t.reads[i-1] == (i <= 5 ? 10 << (i-2) : 100);
-    printf("%s lateBackoff 1/2/4/8/10 s\n", ok ? "PASS" : "FAIL");
+        ok &= t.reads[i] - t.reads[i-1] == (i == 2 ? 10 : 20);
+    printf("%s lateBackoff 1/2 s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 

@@ -161,14 +161,14 @@ struct HotplugStateMachine {
         return act;
     }
 
-    // Unanswered EDID only: 1, 2, 4, 8, then 10 seconds on the 100 ms monitor poll.
+    // Unanswered EDID only: 1 then 2 seconds on the 100 ms monitor poll.
     void onEdidRead(bool answered) {
         if (answered) {
             if (edidRetryTicks) failedAttempts = 0u;
             edidRetryTicks = 0u;
         }
         else if (!edidRetryTicks) edidRetryTicks = 10u;
-        else edidRetryTicks = edidRetryTicks < 50u ? 2u * edidRetryTicks : 100u;
+        else edidRetryTicks = 20u;
     }
 
     // A display that has just started says so on the plug pin, often for less than one poll: ask it now, not at the end of the pause.
@@ -186,7 +186,7 @@ struct HotplugStateMachine {
             failedAttempts = edidRetryTicks = retryCooldown = 0u;
         } else {
             state = LinkState::Disconnected;
-            // Keep growing the EDID delay in parallel so a silent sink is already at 10 s after the fast phase.
+            // A sink can resume answering without an HPD edge. Leave time for link retries.
             if (edidRetryTicks && !fastEdidLeft) {
                 // The poll ending the cooldown is also the first high sample.
                 retryCooldown = edidRetryTicks - (kConnectDebounce - 1u);
@@ -355,7 +355,6 @@ struct PresentGate {
 
     void markOnline() {
         frontSlot = 0u;
-        pendingFlip = false;
         relinking = false;
         slotsReady = true;
         online = true;

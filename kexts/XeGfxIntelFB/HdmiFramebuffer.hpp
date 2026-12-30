@@ -27,6 +27,9 @@
 #ifndef NVRM_SCANOUT_FLAG_BACKBUFFER
 #define NVRM_SCANOUT_FLAG_BACKBUFFER 1u
 #endif
+#ifndef NVRM_SCANOUT_FLAG_HDR10
+#define NVRM_SCANOUT_FLAG_HDR10 2u   // with BACKBUFFER: the frame holds BT.2020 PQ, without it SDR
+#endif
 #ifndef NVRM_HDMI_FLIP_ABORT
 #define NVRM_HDMI_FLIP_ABORT 1u
 #endif
@@ -51,7 +54,7 @@ static bool fillHdrRange(IODisplayTimingRangeV2 &r, const HdmiB::SinkCaps &caps,
     r.supportedPixelEncoding = kIORangePixelEncodingRGB444;
     r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | kIORangeBitsPerColorComponent10;
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB |
-                                  kIORangeColorimetryBT709 | kIORangeColorimetryBT2020;
+                                  kIORangeColorimetryBT709 | kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
     r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR | kIORangeDynamicRangeHDR10;
     auto span = [](UInt32 &lo, UInt32 &hi, UInt32 v, UInt32 divisor = 1) {
         if (!lo || v / divisor < lo) lo = v / divisor;
@@ -121,15 +124,39 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     const bool fHdrEnabled = xifbHdrEnabled();
     bool fTwins = false, fHdrShown = false, fResumeHdr = false;
     unsigned fHdrRequest = ~0u; // public zero-based index during a synchronous timing change
+    bool fHdrTold = false;            // what macOS set last; its frames are made for this until it sets a mode again
+    uint64_t fHdrLostMs = 0u;
+    uint32_t fHdrPacket[8] = {}; // Keep the override on a silent relink only.
+    IOReturn setHdrMetadata(uintptr_t value);
     bool switchHdr(void *ctx, unsigned idx, const HdmiB::ModeTiming &target);
     void restoreHdrLocked(const HdmiB::ModeTiming &mode);
 
     bool showHdrLocked(bool on) {
         if (on == fHdrShown) return true;
         if (on && !setProperty(HdmiB::kHdrProperty, kOSBooleanTrue)) return false;
-        if (!on) removeProperty(HdmiB::kHdrProperty);
+        if (!on) {
+            fHdrPacket[0] = 0;
+            removeProperty(HdmiB::kHdrProperty);
+        }
         fHdrShown = on;
         return true;
+    }
+
+    // The driver alone changed what is shown (another display, HDR not restored). The monitor tells macOS at its next poll.
+    void checkHdrLocked() {
+        if (fHdrTold == fHdrShown) return;
+        fHdrLostMs = eventMs();
+        fNotice.ask(fHdrLostMs);
+    }
+
+    // A flip of the driver itself, while nobody holds a buffer. The gate learns of it as of any other.
+    bool showSlot(unsigned slot, unsigned frameMs) {
+        bool written = false;
+        const bool latched = HdmiB::Plane::flipTo(slot, frameMs, true, nullptr, &written);
+        IOLockLock(fPresentLock);
+        if (written) { fGate.pendingFlip = !latched; fGate.pendingSlot = slot; }
+        IOLockUnlock(fPresentLock);
+        return latched;
     }
 
     // Locks & interrupt slots (with multi-owner in-flight tracking for unregisterInterrupt)
@@ -491,6 +518,19 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
     }
 
 public:
+    // hwLock held, nothing in flight, the slot is not on the screen.
+    bool clearSlot(unsigned slot) {
+        if (slot >= 2u) return false;
+        IOLockLock(fStateLock);
+        void *p = fSlotMap[slot] && fSlotMap[slot]->getLength() >= fSlotBytes ? (void *)fSlotMap[slot]->getVirtualAddress() : nullptr;
+        if (p) {
+            bzero(p, fSlotBytes);
+            XifbCache::flushRange(p, fSlotBytes);
+        }
+        IOLockUnlock(fStateLock);
+        return p != nullptr;
+    }
+
     // Any thread, with any lock of this driver held. Returns false for a retry that was only counted.
     bool noteEvent(HdmiB::HdmiEvent ev, uint8_t state, uint32_t a, uint32_t b, uint32_t c) {
         if (!fEventLock) return false;
@@ -687,6 +727,10 @@ public:
                          IOBufferMemoryDescriptor *s0Mem, IOMemoryMap *s0Map,
                          IOBufferMemoryDescriptor *s1Mem, IOMemoryMap *s1Map,
                          uint32_t slotBytes) {
+        // Only a new link supersedes a pending latch. A cancelled relink still needs it.
+        IOLockLock(fPresentLock);
+        fGate.pendingFlip = false;
+        IOLockUnlock(fPresentLock);
         IOLockLock(fStateLock);
         for (unsigned i = 0; i < 2u; ++i) {
             OSSafeReleaseNULL(fSlotMap[i]);
@@ -700,7 +744,10 @@ public:
         fSlotMem[1] = s1Mem; fSlotMap[1] = s1Map;
         fSlotBytes = slotBytes;
         fActiveMode = activeMode;
-        if (fHdrEnabled) restoreHdrLocked(activeMode);
+        if (fHdrEnabled) {
+            restoreHdrLocked(activeMode);
+            if (fHdrRequest == ~0u) checkHdrLocked();   // else switchHdr() looks at the result
+        }
         publishTimingPropsLocked(activeMode);
         IOLockUnlock(fStateLock);
     }
@@ -831,6 +878,8 @@ public:
         IOLockLock(fStateLock);
         if (mode) *mode = (IODisplayModeID)(fCurModeIdx + 1u + (fHdrShown && fTwins ? HdmiB::kHdrOffset : 0u));
         if (depth) *depth = 0;
+        // Only WindowServer reads this from outside the kernel. If it finds the mode it wants it sets none: this answer tells it the curve.
+        if (fHdrEnabled && current_task() != kernel_task) fHdrTold = fHdrShown;
         IOLockUnlock(fStateLock);
         return kIOReturnSuccess;
     }
@@ -883,6 +932,7 @@ public:
             fCurModeIdx = idx;
             fActiveMode = fModes[fCurModeIdx];
             publishTimingPropsLocked(fActiveMode);
+            fHdrTold = fResumeHdr = false;   // offline modes are SDR only
         }
         IOLockUnlock(fStateLock);
         if (offline) return kIOReturnSuccess;
@@ -972,6 +1022,7 @@ public:
     XifbWake::HdmiPowerState fPowerState = {};
 
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+        if (attribute == kIOFBHDRMetaDataAttribute && fHdrEnabled) return setHdrMetadata(value);
         if (attribute == kIOFBLimitHDCPAttribute) {
             if (value & ~0x7ull) return kIOReturnBadArgument;
             if (!fStateLock || !fHooksLock) return kIOReturnNotReady;
@@ -1229,9 +1280,16 @@ IOReturn XeGfxHDMIFramebuffer::getAttributeForConnection(IOIndex idx, IOSelect a
         *value = 0x00000001;
         return kIOReturnSuccess;
     case kConnectionColorDepthsSupported:
-    case kConnectionControllerColorDepth:
     case kConnectionControllerDepthsSupported:
-        *value = 0x00000002;
+        *value = kIODisplayRGBColorComponentBits8;
+        if (fHdrEnabled && fStateLock) {
+            IOLockLock(fStateLock);
+            if (active() && fHdrShown) *value |= kIODisplayRGBColorComponentBits10;
+            IOLockUnlock(fStateLock);
+        }
+        return kIOReturnSuccess;
+    case kConnectionControllerColorDepth:
+        *value = kIODisplayRGBColorComponentBits8;
         return kIOReturnSuccess;
     default:
         return IOFramebuffer::getAttributeForConnection(idx, attr, value);
@@ -1280,7 +1338,12 @@ IOReturn XeGfxHDMIFramebuffer::callPlatformFunction(const OSSymbol *fn, bool wai
             const HdmiB::ModeTiming m = fActiveMode;
             const uint32_t pitch = HdmiB::modeStride(m.hActive);
             const uint64_t bytes = (uint64_t)pitch * (uint64_t)m.vActive;
-            void *kva = (smap && smap->getLength() >= bytes) ? (void *)smap->getVirtualAddress() : nullptr;
+            // A frame made for the other curve gets no buffer and the picture stays. As long as macOS does not know what is shown
+            // now, none of its frames fits. Its notice is repeated after 5 s; the limit keeps an unanswered one from holding the
+            // picture for good. Without the boot argument every frame fits, whatever its other flags say.
+            const bool fits = !fHdrEnabled || (!!(r->flags & NVRM_SCANOUT_FLAG_HDR10) == fHdrShown &&
+                              (fHdrTold == fHdrShown || eventMs() - fHdrLostMs > 16000u));
+            void *kva = (fits && smap && smap->getLength() >= bytes) ? (void *)smap->getVirtualAddress() : nullptr;
             IOLockUnlock(fStateLock);
 
             if (!kva) {

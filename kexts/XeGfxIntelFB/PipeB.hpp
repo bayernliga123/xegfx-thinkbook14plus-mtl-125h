@@ -145,16 +145,16 @@ static inline void programOutputCsc(bool narrow) {
 }
 
 static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false,
-                                     bool vendorVic = false, bool hdmiForum = true, uint64_t listedVics = 0u,
+                                     bool vendorVic = false, bool hdmi2 = true, uint64_t listedVics = 0u,
                                      bool narrow = false) {
-    uint8_t vic = vendorVic ? 0u : matchCtaVic(m, hdr);
+    uint8_t vic = vendorVic ? 0u : matchCtaVic(m);
     // An HDMI 1.4 display knows VIC 1 to 64 and the ones it lists itself (Linux vic_for_avi_infoframe).
-    const bool known = hdmiForum || vic <= 64u || (vic <= 128u && ((listedVics >> (vic - 65u)) & 1u));
-    if (!hdr && (!known || (vic > 64u && hdmiVicFromCta(vic, m.pclkKhz)))) vic = 0u;
+    const bool known = hdmi2 || vic <= 64u || (vic <= 128u && ((listedVics >> (vic - 65u)) & 1u));
+    if (!known || (vic > 64u && hdmiVicFromCta(vic, m.pclkKhz))) vic = 0u;
     uint8_t picAspect = 0u;
     if ((uint32_t)m.hActive * 9u == (uint32_t)m.vActive * 16u) picAspect = 2u;
     else if ((uint32_t)m.hActive * 3u == (uint32_t)m.vActive * 4u) picAspect = 1u;
-    else if (!hdr && m.hActive == 720u) picAspect = 2u; // VIC 3 and 18
+    else if (m.hActive == 720u) picAspect = 2u; // VIC 3 and 18
     uint8_t pb[17] = {};
     pb[0] = 0x82u; // AVI InfoFrame type
     pb[1] = 0x02u; // Version 2
@@ -168,7 +168,7 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
         pb[6] |= 6u << 4; // BT.2020 RGB, preserve Q and ITC
     }
     pb[7] = (uint8_t)(vic & 0x7fu);
-    pb[8] = !hdr && !narrow && hdmiForum ? 0x40u : 0u;
+    pb[8] = !narrow && hdmi2 ? 0x40u : 0u;
     uint8_t sum = 0u;
     for (unsigned i = 0; i < 17u; ++i) sum = (uint8_t)(sum + pb[i]);
     pb[3] = (uint8_t)(0u - sum);
@@ -198,19 +198,19 @@ static inline bool buildVendorInfoFrame(uint8_t hdmiVic, uint32_t out[8]) {
 // Type 0x87, version 1, length 26, ECC hole, checksum and an all-zero SDR payload.
 static constexpr uint32_t sdrExit[8] = {0x001a0187u, 0x5eu};
 
-static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
+static inline void packDrmInfoFrame(const uint16_t xy[8], uint32_t maximum, uint32_t minimum,
+                                    uint16_t maxCLL, uint16_t maxFALL, uint32_t out[8]) {
     // Intel reserves byte 3 for ECC. DB1 = ST 2084, DB2 = metadata type 1 (code 0).
     uint8_t bytes[32] = {0x87, 1, 26, 0, 0, 2};
     auto put = [&](unsigned pos, uint32_t value) {
         bytes[pos] = (uint8_t)value;
         bytes[pos + 1] = (uint8_t)(value >> 8);
     };
-    for (unsigned i = 0; i < 8; ++i) put(7 + 2 * i, caps.chromaticity[i]);
-    const uint32_t maximum = caps.maxNits();
+    for (unsigned i = 0; i < 8; ++i) put(7 + 2 * i, xy[i]);
     put(23, maximum > 65535u ? 65535u : maximum);
-    uint32_t minimum = caps.minNitsE4();
     put(25, minimum > 65535 ? 65535 : minimum);
-    // No mastering-average field. Sink average is not content MaxFALL. Both CLLs stay unknown.
+    put(27, maxCLL);
+    put(29, maxFALL);
     uint8_t sum = 0;
     for (uint8_t b : bytes) sum += b;
     bytes[4] = (uint8_t)(0u - sum);
@@ -218,6 +218,11 @@ static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
         const uint8_t *b = bytes + 4 * i;
         out[i] = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     }
+}
+
+static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
+    // Sink average is not content MaxFALL. Both content levels stay unknown.
+    packDrmInfoFrame(caps.chromaticity, caps.maxNits(), caps.minNitsE4(), 0, 0, out);
 }
 
 static inline void writeDip(uint32_t reg, const uint32_t words[8]) {

@@ -17,23 +17,62 @@ struct SinkWatch {
     static constexpr uint32_t kDarkMs = 8000u;      // a display that has not found the signal by then does not find it alone
     static constexpr uint8_t kMaxRelinks = 3u;      // in a minute
 
-    uint64_t due = 0u, last[kMaxRelinks] = {};      // last: when the link was brought up again, newest first
-    bool sawScrambler = false, sawLock = false;     // some displays never report these: only a loss counts
+    uint64_t due = 0u, last[kMaxRelinks] = {};      // last: automatic teardowns, newest first
+    bool sawLock = false, sawStatus = false;        // this plug, unlike reported which follows the display
     uint64_t plugged = 0u;
-    bool probed = false, triedDark = false, pendingDark = false, sawGood = false;
+    static constexpr uint32_t kFastProbes = kDarkMs / kAgainMs, kSlowMs = 10000u;
+    uint8_t probes = 0;
+    uint64_t nextProbe = 0;
+    bool triedDark = false, pendingDark = false, sawGood = false;
+    uint32_t displayId = 0;
+    uint8_t silentStarts = 0;
+    bool reported = false, unplugged = true;
+    bool acquiring = false;                         // the output was started, not only the link again: no status bit since then
+    uint64_t lowSince = 0, highSince = 0;
     bool rewrite = false;                           // set by sample(): write 0x20 again, the link stays up
     uint8_t bad = 0u, relinks = 0u;                 // relinks: since the last good reading
 
-    void linkUp(uint64_t now, bool newPlug) {
+    static uint32_t displayKey(const uint8_t *edid) {
+        uint32_t h = 2166136261u;
+        for (unsigned i = 0; i < 128; ++i) h = (h ^ edid[i]) * 16777619u;
+        return h;
+    }
+
+    // The sink itself can lower HPD for up to two seconds. A power cycle alone is not a new plug.
+    void pin(bool high, uint64_t now) {
+        if (high) {
+            if (!highSince) highSince = now;
+            lowSince = 0;
+        } else {
+            if (!lowSince) lowSince = now;
+            if (now - lowSince >= kFirstMs) unplugged = true;
+            highSince = 0;
+        }
+    }
+
+    void linkUp(uint64_t now, bool newPlug, uint32_t display = 0) {
         due = now + kFirstMs;
         bad = 0u;
         pendingDark = false;
+        // A restart during sustained loss must not repeat the fast burst.
+        if (newPlug || !sawStatus || probes < kFastProbes) probes = 0;
         if (!newPlug) return;
-        sawScrambler = sawLock = sawGood = probed = false;
-        if (now - last[0] > kRestMs) triedDark = false;
-        plugged = now;
+        acquiring = true;
+        if (displayId != display) {
+            displayId = display;
+            reported = false;
+            silentStarts = 0;
+        }
+        unplugged = false;
+        sawStatus = sawLock = sawGood = triedDark = false;
+        // Include time spent waiting for EDID, but always leave five seconds for acquisition.
+        plugged = highSince ? highSince : now;
+        if (now - plugged > kPeriodMs) plugged = now - kPeriodMs;
         renew(now);
     }
+    // Woken, switched on or in another mode, same plug: the display looks for the signal as after a plug, and each restart would
+    // make it begin again.
+    void acquire(uint64_t now) { acquiring = true; plugged = now; }
     void renew(uint64_t now) { if (now - last[0] > kRestMs) relinks = 0u; }
     // Three in a minute at most. When three in a row did not bring one good reading, the next ones wait 1, 2, 4, 8, then 10 minutes:
     // a display that lost the link is never given up (it would stay black until the cable is pulled), and one that cannot be
@@ -45,15 +84,34 @@ struct SinkWatch {
         const uint64_t useless = last[0] + (n < 4u ? kRestMs << n : kRestMaxMs);
         return useless > minute ? useless : minute;
     }
-    void pulse(uint64_t now) { renew(now); if (due > now + kPulseMs) due = now + kPulseMs; }
+    void pulse(uint64_t now) {
+        renew(now);
+        if (probes && rewrite) return; // Keep the full second after a live probe.
+        if (due > now + kPulseMs) due = now + kPulseMs;
+    }
+
+    void status(bool scrambler, bool lock) {
+        if (!scrambler && !lock) return;
+        sawLock |= lock;
+        sawStatus = reported = true;
+        acquiring = false;
+        silentStarts = 0;
+        probes = 0;
+    }
 
     // A confirmation read must not advance timers or count a second sample.
-    // Only an already qualified dark restart may treat silent status as loss.
-    bool lostLink(const SinkSample &s, bool dark) const {
+    // Before the first status on this plug, silence needs a qualified dark restart.
+    bool lostLink(const SinkSample &s, bool dark) {
         if (!s.ok) return false;
         const bool scrambler = s.scrambler & 1u, lock = (s.flags & 0xfu) == 0xfu;
-        return (s.config & 3u) != 3u || (!lock && (sawLock || (sawScrambler && !scrambler) ||
-               (dark && !triedDark && !sawScrambler && !scrambler)));
+        status(scrambler, lock);
+        if ((s.config & 3u) != 3u) {
+            pendingDark = false;
+            return true;
+        }
+        if (lock) return false;
+        if (scrambler) return sawLock && !dark;
+        return sawStatus || (dark && !triedDark && silentStarts < 2);
     }
 
     // true: bring the link up again. A failed read proves nothing: a display in standby does not answer.
@@ -64,28 +122,44 @@ struct SinkWatch {
         // No answer: asleep or starting. Ask again soon; a bad reading from before the silence says nothing about the display after it.
         if (!s.ok) { bad = 0u; due = now + kAgainMs; return false; }
         const bool scrambler = s.scrambler & 1u, lock = (s.flags & 0xfu) == 0xfu, set = (s.config & 3u) == 3u;
-        // The display needs its time to find a signal that was just started again, and that pause can move the plug pin by itself.
+        status(scrambler, lock);
         if (set && last[0] && now - last[0] < kFirstMs) { bad = 0u; due = last[0] + kFirstMs; return false; }
-        // It has the settings but never saw clock, lock or scrambling since the plug: "no signal" until a second mode set (LG on
-        // Meteor Lake, mail-archive.com/desktop-bugs@lists.ubuntu.com/msg835767). Tried once, it may just not report them; first the settings again, which nobody sees.
-        const bool silent = !sawScrambler && !sawLock && !scrambler && !lock && now - plugged >= kDarkMs;
-        if (set && silent && !probed) { probed = rewrite = true; due = now + kAgainMs; return false; }
-        const bool dark = silent && !triedDark;
-        // HDMI 2.0 SCDC 0x40: full lock overrides missing scrambler status, never a wrong 0x20 configuration.
-        const bool lost = lostLink(s, dark);
-        sawScrambler |= scrambler;
-        sawLock |= lock;
+        // Correct settings with no status can mean "no signal until a second mode set".
+        const bool silent = set && !lock && !scrambler;
+        const bool dark = silent && (sawStatus || (!triedDark && silentStarts < 2));
+        if (silent) {
+            const bool early = acquiring && now - plugged < kDarkMs;
+            const bool blocked = !dark || now < allowed() || early;
+            if (!probes || (blocked && probes < kFastProbes)) {
+                if (++probes == kFastProbes) nextProbe = now + kSlowMs;
+                rewrite = true;
+                bad = 0;
+                due = now + kAgainMs;
+                return false;
+            }
+            // Keep checking status and restart eligibility between slow writes.
+            if (blocked) {
+                if (now >= nextProbe) {
+                    rewrite = true;
+                    nextProbe = now + kSlowMs;
+                }
+                if (nextProbe < due) due = nextProbe;
+                if (early) return false;
+            }
+        }
+        const bool lost = dark || !set || (!lock && scrambler && sawLock);
         if (!lost) {
             bad = relinks = 0u;
             sawGood = true;
             return false;
         }
-        rewrite = !set;
-        if (++bad < 2u) { due = now + kAgainMs; return false; }
+        if (!set) rewrite = true;
+        // Silence was already sampled before the rewrite. Other faults need a second reading.
+        if (!dark && ++bad < 2u) { due = now + kAgainMs; return false; }
         bad = 0u;
         // A late first answer can already be dark. Keep the timed limit below,
         // but don't wait for a good reading that needs this one restart.
-        if (relinks >= kMaxRelinks && !sawGood && !(set && dark)) return false;
+        if (relinks >= kMaxRelinks && !sawGood && !dark) return false;
         const uint64_t next = allowed();
         if (now < next) { if (next < due) due = next; return false; }
         pendingDark = dark;
@@ -94,13 +168,27 @@ struct SinkWatch {
         return true;
     }
 
-    // A sample requests a restart. Only an actual link start spends the budget.
-    void relinkStarted(uint64_t now) {
-        if (pendingDark) triedDark = true;
-        pendingDark = false;
-        if (relinks < 255u) ++relinks;
+    // Every automatic teardown disrupts output, even when setup and rollback both fail.
+    void recordAttempt(uint64_t now) {
         for (unsigned i = kMaxRelinks - 1u; i; --i) last[i] = last[i - 1u];
         last[0] = now;
+    }
+
+    // Count an actual start once, whether it was the target or the fallback.
+    void relinkStarted() {
+        if (pendingDark && !sawStatus) {
+            triedDark = true;
+            if (!reported) ++silentStarts;
+        }
+        pendingDark = false;
+        if (relinks < 255u) ++relinks;
+        // Three restarts did not bring the full lock back. If scrambling is on, this is how the display reports a good picture.
+        if (relinks >= kMaxRelinks) sawLock = false;
+    }
+
+    void relinkStarted(uint64_t now) {
+        recordAttempt(now);
+        relinkStarted();
     }
 };
 

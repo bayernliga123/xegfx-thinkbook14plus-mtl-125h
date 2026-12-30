@@ -167,7 +167,7 @@ struct SinkCaps {
         if (gSourceTmdsKhz && gSourceTmdsKhz < limit) limit = gSourceTmdsKhz;
         return maxTmdsKhz < limit ? maxTmdsKhz : limit;
     }
-    bool hdr10() const { return hasHdmi && (eotf & 4u); }
+    bool hdr10() const { return hasHdmi && (eotf & 4u) && (staticMetadata & 1u) && bt2020Rgb; }   // we send BT.2020 as RGB
     uint32_t maxNits() const { return (uint32_t)((luminanceQ24(maxCode) + (1u << 23)) >> 24); }
     uint32_t avgNits() const { return (uint32_t)((luminanceQ24(avgCode) + (1u << 23)) >> 24); }
     uint32_t minNitsE4() const {
@@ -177,6 +177,9 @@ struct SinkCaps {
     }
     bool hasHdmi = false;
     bool hdmiForum = false;
+    bool y420 = false;
+    bool isHdmi2() const { return scdc || y420 || dc420; }
+    bool hdrOptIn = false; // Preserve legacy SDR AVI bytes unless HDR was requested.
     bool rgbQuantSelectable = false;
     uint64_t listedVics = 0; // VIC 65 (bit 0) to 128 in the video data blocks
     bool hasHdmiVsdb = false; // HDMI Licensing OUI 00-0C-03, and the display knows vendor InfoFrames.
@@ -396,7 +399,7 @@ static inline bool ctaVicTiming(uint8_t vic, ModeTiming &m) {
     }
 }
 
-static inline uint8_t matchCtaVic(const ModeTiming &m, bool hdr = false) {
+static inline uint8_t matchCtaVic(const ModeTiming &m) {
     if (!m.pclkKhz) return 0u;
     static constexpr uint8_t kVics[] = {
         1, 3, 4, 16, 18, 19, 31, 32, 33, 34, 63, 64, 90, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102
@@ -407,14 +410,6 @@ static inline uint8_t matchCtaVic(const ModeTiming &m, bool hdr = false) {
             ref.hActive != m.hActive || ref.hTotal != m.hTotal ||
             ref.vActive != m.vActive || ref.vTotal != m.vTotal)
             continue;
-        // Preserve the existing HDR packet's exact-clock VIC selection.
-        if (hdr) {
-            const uint32_t rate = calcRefreshMilliHz(ref.pclkKhz, ref.hTotal, ref.vTotal);
-            const uint32_t other = (rate + 500u) / 1000u % 6u ? ref.pclkKhz :
-                                   ref.vActive == 480u ? (ref.pclkKhz * 1001u + 500u) / 1000u : (ref.pclkKhz * 1000u + 500u) / 1001u;
-            if (m.pclkKhz == ref.pclkKhz || m.pclkKhz == other) return vic;
-            continue;
-        }
         if (ref.hSyncStart != m.hSyncStart || ref.hSyncEnd != m.hSyncEnd ||
             ref.vSyncStart != m.vSyncStart || ref.vSyncEnd != m.vSyncEnd ||
             ref.hSyncPos != m.hSyncPos || ref.vSyncPos != m.vSyncPos)
@@ -502,6 +497,10 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
                 if (p[5] & 0x80u) caps.scdc = true;
                 // The rate counts above 340 MHz only (Linux drm_parse_hdmi_forum_scds); up to there the HDMI 1.4 block has it.
                 if (p[4] * 5000u > 340000u && p[4] * 5000u > hfMaxKhz) hfMaxKhz = p[4] * 5000u;
+            } else if (tag == 7u && cnt && (p[0] == 0x0eu || p[0] == 0x0fu)) {
+                // Y420VDB lists VICs. A Y420 capability map without a bitmap covers all SVDs.
+                if (p[0] == 0x0fu && cnt == 1u) caps.y420 = true;
+                for (unsigned j = 1; j < cnt; ++j) caps.y420 |= p[j] != 0;
             } else if (tag == 7u && cnt >= 3 && cnt <= 6 && p[0] == 6) {
                 // Merge capabilities, but keep luminance codes from a single PQ descriptor.
                 if (((p[1] & 4) > (caps.eotf & 4)) ||

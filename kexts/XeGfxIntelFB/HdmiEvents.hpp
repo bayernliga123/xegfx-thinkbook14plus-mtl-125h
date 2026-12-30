@@ -50,6 +50,7 @@ struct NoticeWatch {
     uint8_t tries = 0u;
 
     void sent(uint64_t now) { tries = 0u; __atomic_store_n(&due, now + kFirstMs, __ATOMIC_RELEASE); }
+    void ask(uint64_t now) { tries = 0u; __atomic_store_n(&due, now, __ATOMIC_RELEASE); }   // the next again() tells it
     void seen() { __atomic_store_n(&due, uint64_t(0), __ATOMIC_RELEASE); }
     // Monitor thread. listening: IOGraphics has its callback registered; without it nothing is counted.
     bool again(uint64_t now, bool listening) {
@@ -80,8 +81,8 @@ struct HdmiEventLog {
     uint32_t total = 0u;
     bool dirty = false;
 
-    static bool isRetry(uint8_t code) {
-        return code == (uint8_t)HdmiEvent::Attempt || code == (uint8_t)HdmiEvent::Edid || code == (uint8_t)HdmiEvent::LinkFail ||
+    static bool isRetry(uint8_t code, uint32_t a) {   // Relink: a display that reports nothing gets its settings every 10 s
+        return (code == (uint8_t)HdmiEvent::Relink && a >= 5u) || code == (uint8_t)HdmiEvent::Attempt || code == (uint8_t)HdmiEvent::Edid || code == (uint8_t)HdmiEvent::LinkFail ||
                code == (uint8_t)HdmiEvent::Suspect || code == (uint8_t)HdmiEvent::Sink ||
                code == (uint8_t)HdmiEvent::Source || code == (uint8_t)HdmiEvent::Pin;
     }
@@ -90,11 +91,11 @@ struct HdmiEventLog {
     bool add(uint32_t ms, HdmiEvent ev, uint8_t state, uint32_t a, uint32_t b, uint32_t c) {
         const uint8_t code = (uint8_t)ev;
         dirty = true;
-        if (isRetry(code)) {
+        if (isRetry(code, a)) {
             const unsigned have = total < kEntries ? total : kEntries;
             for (unsigned i = 1u; i <= have; ++i) {
                 HdmiEventEntry &e = ring[(total - i) % kEntries];
-                if (!isRetry(e.code)) break;
+                if (!isRetry(e.code, e.a)) break;
                 if (e.code != code || e.a != a || e.b != b || e.c != c) continue;
                 e.lastMs = ms;
                 if (e.count != 0xffffu) ++e.count;
