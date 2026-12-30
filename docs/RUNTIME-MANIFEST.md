@@ -51,7 +51,21 @@ The NMTrust 1.0.2 source plist has SHA-256 `39e08df1ea50ad737fa89c0d322989bc753b
 
 The r111 source bundle versions are XeGfx 0.0.71, XeGfxIntelFB 0.9.69 and XeGfxAccel 0.9.33. Refer to the [r111 changelog](../CHANGELOG.md) for test scope.
 
-TODO-AFTER-INSTALL: record the loaded r111 bundle versions and hashes of the installed files.
+Read from the running ThinkBook on 31 December 2026. The UUIDs are those of the loaded kexts, the SHA-256 values those of the installed files:
+
+| Component | Version | Identity |
+|---|---|---|
+| XeGfxIntelFB | 0.9.69 | UUID `2B810BCB-BCF4-38AA-A2EC-7338CAFFCF01` |
+| XeGfxAGDC | 0.1.5 | UUID `1037B5A6-817B-38D6-9234-014F3568856C` |
+| XeGfx | 0.0.71 | UUID `D457DAD6-A627-3508-B8F0-E1160AB2F9AD` |
+| XeGfxAccel | 0.9.33 | UUID `55C98D2D-E103-38A6-9B9E-E6304201B4D8` |
+| `libnvmtl_translate.dylib` | | SHA-256 `dface4a2ba37d2223e25525dff681394afd7f768ffc15220caff2b5a87187288` |
+| `libvulkan_intel.dylib` | | SHA-256 `f6be8cd1d0f573f5286294ecb1f9ae065ae63fc4baa8c5628697de2a41b80539` |
+| `libxevdec.dylib` | | SHA-256 `ef585c1ca5b6743e89866c05ab1f7d4da05b0a4b9a81d16f9aa4784af2b51545` |
+| `libdrm.2.dylib` | | SHA-256 `fd6fee102c3b72ef7673a58745f2778fd9e1e4df3aacfae5bf543050aa4850dd` |
+| `NVMTLDriver` | | SHA-256 `62961f2506050c22a31a1f37d55e64f1ff680ae3a0dc7c5e9c086c02897b80ad` |
+| `XeVEnc` | | SHA-256 `d09a258bfda2932c28da4e30e9878087986745b677127662acf88c4dc5ebc886` |
+| `XeVADriver` | | SHA-256 `c188b23f13153486e0ed8aba7e36a483115528367646cdc9f6b99e747959d6a3` |
 
 The fork is based on [WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx). The reference build links `mtl_guc_70.bin`, `mtl_huc_gsc.bin` and `mtl_gsc_1.bin` from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) into XeGfx. Firmware is excluded here.
 

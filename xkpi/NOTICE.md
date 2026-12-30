@@ -3,6 +3,8 @@
 Overlay for the XeGfx build (`XEGFX_OVERLAY`, see `harness/score.py`): replacements for drm-kmod files
 that are GPL-only, so the kext contains no GPL-only code, and LinuxKPI fixes not yet in FreeBSD.
 
+Base revision of drm-kmod: `c16de0f9fa84`.
+
 | Path | Origin | Licence |
 |---|---|---|
 | `include/linux/dma-buf.h`, `dma-fence-unwrap.h`, `sync_file.h`, `src/dmabuf/nmx_dma_buf.c`, `nmx_dma_fence_unwrap.c` | NullMoth, nvidia-macos-driver commit bf2dee3, `gpu-port/xkpi/override/` (audited: Hackintosh `research/repository-audits/nullmoth-gpu-port.md`) | PolyForm Noncommercial 1.0.0 |

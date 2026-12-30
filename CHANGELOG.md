@@ -2,9 +2,13 @@
 
 ## ThinkBook r111 — XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33, translator and video decoder
 
-This is the r111 source. The release has yet to be installed on the ThinkBook.
+This is the r111 source. The release was installed on the ThinkBook on 31 December 2026.
 
-TODO-AFTER-INSTALL: record the installation date and first check after restart, including HDMI recovery on a display above 340 MHz.
+Checks after the installation:
+
+- The check script reported no fault after two restarts.
+- HDMI: a 3840x2160 TV at 594 MHz came up after a replug and ran for 24 minutes without losing the link. The retry for a display that loses its signal did not run in that time.
+- YouTube in WebKit, on mains: 1080p60 lost 1 of 927 frames. 2160p60 lost 4 of 923 in one run and 1 of 923 in the next.
 
 The core driver can skip the separate media graphics unit. The display driver uses the firmware's port table to decide whether to enable HDMI.
 
@@ -37,14 +41,14 @@ Off-machine host tests model panel brightness and HDMI recovery without a physic
 - Before a mode change, the driver checks that the display is connected and that shutdown has not begun. It checks again for a connected display before restarting the link.
 - The source includes experimental HDR10 code. It is off by default and has never run on a TV.
 
-TODO-AFTER-INSTALL: check automatic brightness with the ThinkBook's light sensor and panel.
+Checked on the ThinkBook: when the light sensor went from 0 to 46 lux, the panel level went from 17622 to 36960 (of 65536).
 
 ### Video decoder: B frames on web pages
 
 - The decoder responds in decode order for H.264 and HEVC. Holding B frames for display order could stall a caller that waits for each response before sending the next packet.
 - A standalone test submits one packet at a time and compares the decoded pictures with Apple's software decoder. It also tests seeking.
 
-TODO-AFTER-INSTALL: check H.264 and HEVC clips with B frames in Safari on pages that use `requestVideoFrameCallback`. Check playback from the start and after seeking.
+Checked after the installation in a WebKit page that uses MediaSource and `requestVideoFrameCallback`, with one H.264 and one HEVC clip with B frames. Each clip made three seeks, which took 4 to 49 ms, and then gave 60 (H.264) and 61 (HEVC) callbacks in about two seconds. With the decoder of r110 the same clips gave at most 1 callback.
 
 ### Tests
 
