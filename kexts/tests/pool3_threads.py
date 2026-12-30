@@ -32,8 +32,8 @@ rep('static uint64_t mach_absolute_time(){', '''static std::atomic<uint64_t> tic
 static uint64_t realNs(){ return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static uint64_t mach_absolute_time(){ for(;;){ uint64_t v=tickVirt, r=tickReal; if(v!=tickVirt) continue; uint64_t d=r?(realNs()-r)*8:0; return v+(d<11100000?d:11100000); } }
 static uint64_t unusedClock(){''')
-rep('std::this_thread::sleep_for(std::chrono::microseconds((uint64_t)us*SLOW))', 'std::this_thread::sleep_for(std::chrono::nanoseconds(us*1000ull/8))')
-src = src.replace('std::chrono::nanoseconds((dl-n)*SLOW)', 'std::chrono::nanoseconds((dl-n)/8)'); assert '(dl-n)/8' in src
+rep('std::this_thread::sleep_for(std::chrono::microseconds((uint64_t)us*kSlow))', 'std::this_thread::sleep_for(std::chrono::nanoseconds(us*1000ull/8))')
+src = src.replace('std::chrono::nanoseconds((dl-n)*kSlow)', 'std::chrono::nanoseconds((dl-n)/8)'); assert '(dl-n)/8' in src
 rep('static void thread_call_enter(tcp c){ std::thread(c->fn,nullptr,nullptr).detach(); }', '''
 static std::mutex tcM; static std::condition_variable tcV; static int tcN;
 static void thread_call_enter(tcp){ std::lock_guard<std::mutex> g(tcM); tcN++; tcV.notify_one(); }''')

@@ -1947,7 +1947,7 @@ static void test_r47_security_uaf_foreign_autogt(void)
         assert(count_substr(accel, "if (!gXeVaLock) gXeVaLock = IOLockAlloc();") == 0u);
         /* #17e: timer stops in NVAccel::stop() + version 0.9.16 (r61) */
         assert(count_substr(accel, "nvXeTraceStop();") == 1u);
-        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.32\"") == 1u);
+        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") == 1u);
         free(accel);
 
         char *glue = load_accel_src("XeGfxAccel/accel/xeflip_glue.inc");
@@ -2020,12 +2020,12 @@ static void test_r52_vp9_and_safari_tile_cap(void)
     assert(count_substr(accel, "svc->setProperty(\"IOGVAXDecode\", kOSBooleanTrue);") == 1u);
     assert(count_substr(accel, "IOAVDHEVCDecodeCapabilities") == 0u);
     assert(count_substr(accel, "IOAVDH264DecodeCapabilities") == 0u);
-    assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.32\"") == 1u);
+    assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") == 1u);
     free(accel);
 
     char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-    assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.32</string>") == 1u);
-    assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.32</string>") == 1u);
+    assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") == 1u);
+    assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") == 1u);
     free(plist);
 
     printf("PASS: test_r52_vp9_and_safari_tile_cap\n");
@@ -2205,7 +2205,7 @@ static void test_r55_vbl_guard_battery_autogt_and_drrs_edge(void)
      *    - Gate #118 preserved (gXeAutoGtIdleMhz = 0, IOGVAXDecode = kOSBooleanTrue, no IOAVDHEVC/IOAVDH264) */
     {
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.32\"") != NULL);
+        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") != NULL);
         assert(strstr(accel, "svc->setProperty(\"IOGVAXDecode\", kOSBooleanTrue);") != NULL);
         assert(strstr(accel, "setProperty(\"IOAVDHEVC") == NULL);
         assert(strstr(accel, "setProperty(\"IOAVDH264") == NULL);
@@ -2222,8 +2222,8 @@ static void test_r55_vbl_guard_battery_autogt_and_drrs_edge(void)
         free(glue);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.32</string>") != NULL);
-        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.32</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") != NULL);
         free(plist);
     }
 
@@ -2958,7 +2958,7 @@ static void test_r57_sleep_wake_pipelined_90hz_and_ggtt_rebind(void)
     /* 4. R57 source contracts: sleep/wake interest, systemWillSleep/DidWake, Gate #118, YouTube 4K, GGTT rebind. */
     {
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(strstr(accel, "0.9.32") != NULL);
+        assert(strstr(accel, "0.9.33") != NULL);
         assert(strstr(accel, "registerSleepWakeInterest") != NULL);
         assert(strstr(accel, "void systemWillSleep() APPLE_KEXT_OVERRIDE") != NULL);
         assert(strstr(accel, "void systemDidWake() APPLE_KEXT_OVERRIDE") != NULL);
@@ -3361,8 +3361,8 @@ static void test_r59_fifo_active_deque_and_clwb_multibuf(void)
         free(glue);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.32</string>") != NULL);
-        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.32</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") != NULL);
         free(plist);
     }
 
@@ -3540,7 +3540,7 @@ static void test_r61_scanout_drain_scale_band_clwb(void)
         free(glue);
 
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.32\"") != NULL);
+        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") != NULL);
         assert(strstr(accel, "closeOpenMinors()") != NULL);
         assert(strstr(accel, "nvXeScaleClientClose(fClientToken)") != NULL);
         assert(strstr(accel, "gXeScaleMap[slot].ownerToken = clientToken") != NULL);
@@ -3548,8 +3548,8 @@ static void test_r61_scanout_drain_scale_band_clwb(void)
         free(accel);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.32</string>") != NULL);
-        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.32</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") != NULL);
         free(plist);
     }
 
@@ -3582,12 +3582,12 @@ static void test_r71_antiflicker_scanout_and_foreign_progress(void)
         free(glue);
 
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.32\"") == 1u);
+        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") == 1u);
         free(accel);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.32</string>") == 1u);
-        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.32</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") == 1u);
         free(plist);
     }
 
@@ -3905,7 +3905,7 @@ static void test_r72_withhold_publish_and_disarm(void)
     /* (b) Source & Info.plist contracts for r72 (XeGfxAccel 0.9.20). */
     {
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.32\"") == 1u);
+        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") == 1u);
 
         /* onCountGrewLocked: deliverModeChange -> IOGLBundleName -> MetalPluginName (+ IOGL rollback) -> gNvAccelArmed=1 -> registerService */
         const char *pGrow = strstr(accel, "void onCountGrewLocked()");
@@ -3963,8 +3963,8 @@ static void test_r72_withhold_publish_and_disarm(void)
         free(accel);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.32</string>") == 1u);
-        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.32</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") == 1u);
         assert(count_substr(plist, "<key>MetalPluginName</key><string>NVMTLDriver</string>") == 1u);
         assert(strstr(plist, "../../../Library/GPUBundles/NVMTLDriver") == NULL);
         free(plist);
