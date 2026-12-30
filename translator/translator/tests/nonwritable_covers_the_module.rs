@@ -1,7 +1,12 @@
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{ResourceAccess, ResourceKind, ShaderReflection};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 const MIXED_ACCESS: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 define void @k(ptr addrspace(1) %read_only, ptr addrspace(1) %declared_read, ptr addrspace(1) %written) {
@@ -39,10 +44,10 @@ fn only_the_buffer_the_body_never_writes_is_decorated() {
             })
             .binding;
         assert_eq!(
-            decorated.contains(&binding),
+            decorated.contains(&(reflection.descriptor_layout.set, binding)),
             expected,
             "{name} at binding {binding}: NonWritable present={}, expected={expected}",
-            decorated.contains(&binding)
+            decorated.contains(&(reflection.descriptor_layout.set, binding))
         );
     }
 }
@@ -56,7 +61,7 @@ fn a_declared_read_the_body_writes_is_not_decorated() {
         .expect("declared_read is reflected with a descriptor")
         .binding;
     assert!(
-        !decorated_bindings(&spirv).contains(&binding),
+        !decorated_bindings(&spirv).contains(&(reflection.descriptor_layout.set, binding)),
         "declared_read carries air.read but the body stores through it; decorating it NonWritable \
          would license a driver to place a written buffer in read-only memory"
     );
@@ -112,10 +117,10 @@ fn only_the_storage_image_the_body_never_writes_is_decorated() {
             })
             .binding;
         assert_eq!(
-            decorated.contains(&binding),
+            decorated.contains(&(reflection.descriptor_layout.set, binding)),
             expected,
             "{name} at binding {binding}: NonWritable present={}, expected={expected}",
-            decorated.contains(&binding)
+            decorated.contains(&(reflection.descriptor_layout.set, binding))
         );
     }
 }
@@ -196,7 +201,7 @@ fn a_decorated_buffer_never_reflects_a_write() {
             let Some(descriptor) = resource.descriptor else {
                 continue;
             };
-            if !decorated.contains(&descriptor.binding) {
+            if !decorated.contains(&(descriptor.set, descriptor.binding)) {
                 continue;
             }
             assert!(
@@ -348,18 +353,12 @@ fn decorated_ids(text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn decorated_bindings(spirv: &[u8]) -> HashSet<u32> {
+fn decorated_bindings(spirv: &[u8]) -> HashSet<(u32, u32)> {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
     let decorated = decorated_ids(&text);
-    text.lines()
-        .filter_map(
-            |line| match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-                ["OpDecorate", target, "Binding", value] if decorated.contains(*target) => {
-                    value.parse::<u32>().ok()
-                }
-                _ => None,
-            },
-        )
+    sweep::descriptor_locations(&text)
+        .into_iter()
+        .filter_map(|(id, location)| decorated.contains(&id).then_some(location))
         .collect()
 }
 
@@ -442,28 +441,4 @@ fn scratch(label: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&directory).expect("scratch directory");
     directory
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }

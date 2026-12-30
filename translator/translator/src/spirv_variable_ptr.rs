@@ -2,6 +2,7 @@ use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::{Instruction, Module, Operand};
 use spirv::{Op, StorageClass, Word};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 struct AccessChainDef {
@@ -334,12 +335,12 @@ fn get_or_create_integer_constant(
     ty: Word,
     value: u32,
 ) -> Word {
-    if let Some(id) = defs.iter().find_map(|(&id, inst)| {
+    if let Some(id) = defs.iter().filter_map(|(&id, inst)| {
         (inst.class.opcode == Op::Constant
             && inst.result_type == Some(ty)
             && constant_u32(defs, id) == Some(value))
         .then_some(id)
-    }) {
+    }).min() {
         return id;
     }
     let id = *next_id;
@@ -665,8 +666,8 @@ fn collect_all_defs(module: &Module) -> HashMap<Word, Instruction> {
 
 struct PointerPhiGroup {
     phis: Vec<Word>,
-    steps: HashMap<Word, (Word, Word)>,
-    entries: HashMap<Word, Word>,
+    steps: BTreeMap<Word, (Word, Word)>,
+    entries: BTreeMap<Word, Word>,
     root: Word,
     leading: Vec<Word>,
     pointer_type: Word,
@@ -769,7 +770,7 @@ fn build_pointer_phi_group(
         return None;
     }
 
-    let mut steps: HashMap<Word, (Word, Word)> = HashMap::default();
+    let mut steps: BTreeMap<Word, (Word, Word)> = BTreeMap::new();
     for inst in function.blocks.iter().flat_map(|block| &block.instructions) {
         if !matches!(
             inst.class.opcode,
@@ -792,7 +793,7 @@ fn build_pointer_phi_group(
         steps.insert(result, (*base, *delta));
     }
 
-    let mut entries: HashMap<Word, Word> = HashMap::default();
+    let mut entries: BTreeMap<Word, Word> = BTreeMap::new();
     let mut root_and_leading: Option<(Word, Vec<Word>)> = None;
     for phi in &phis {
         let inst = defs.get(phi)?;

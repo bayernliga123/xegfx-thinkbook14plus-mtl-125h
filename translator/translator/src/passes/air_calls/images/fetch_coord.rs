@@ -633,6 +633,7 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
     let bool_ty = ctx.ty_bool();
     let mut comps = Vec::new();
     let mut in_bounds_border = None;
+    let mut zero_bounds = [None; 3];
     for (idx, converted) in signed_components.iter().copied().enumerate() {
         let zero = ctx.const_int_of(sint, 0);
         let below_zero = ctx.module.fresh_id();
@@ -783,7 +784,9 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
             vec![Operand::IdRef(addressed)],
         ));
         comps.push(Operand::IdRef(fetch_comp));
-        if let Some(border_color) = border.filter(|_| !zero_outside) {
+        if zero_outside {
+            zero_bounds[idx] = Some([below_zero, above_max]);
+        } else if let Some(border_color) = border {
             let not_below_zero = logical_not(ctx, below_zero, out);
             let not_above_max = logical_not(ctx, above_max, out);
             let component_in_bounds = logical_and(ctx, not_below_zero, not_above_max, out);
@@ -794,6 +797,19 @@ pub(in crate::passes) fn build_pixel_fetch_coord_from_signed_components(
                 ),
                 None => (component_in_bounds, border_color),
             });
+        }
+    }
+    // Keep the format's fetched zero even when another axis crosses an opaque border.
+    if let Some((keep_fetch, _)) = &mut in_bounds_border {
+        for outside in zero_bounds.into_iter().flatten().flatten() {
+            let keep = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::LogicalOr,
+                Some(bool_ty),
+                Some(keep),
+                vec![Operand::IdRef(*keep_fetch), Operand::IdRef(outside)],
+            ));
+            *keep_fetch = keep;
         }
     }
     if arrayed {

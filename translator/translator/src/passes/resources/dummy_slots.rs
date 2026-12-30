@@ -45,6 +45,7 @@ pub(in crate::passes) fn redirect_zero_heap_slots(ctx: &mut Ctx) {
     if targets.is_empty() {
         return;
     }
+    targets.sort_unstable_by_key(|target| target.0);
     let uint_ty = ctx.ty_uint();
     let bool_ty = ctx.ty_bool();
     let zero = ctx.const_uint(0);

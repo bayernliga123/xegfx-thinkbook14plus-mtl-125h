@@ -1,10 +1,11 @@
 use super::block_split::{labelled_block, CallSiteSplit};
-use crate::fxhash::{HashMap, HashSet};
+use crate::fxhash::HashMap;
 use crate::passes::resources::{address_table_usable, ensure_address_table};
 use crate::passes::value_queries::type_def_of;
 use crate::passes::Ctx;
 use crate::spirv_module::{Instruction, Operand};
 use spirv::{Capability, Decoration, LoopControl, Op, SelectionControl, StorageClass, Word};
+use std::collections::{BTreeMap, BTreeSet};
 
 const RAY_FLAG_OPAQUE: u32 = 0x1;
 const RAY_FLAG_NO_OPAQUE: u32 = 0x2;
@@ -106,8 +107,8 @@ struct Lowering {
     bool_ty: Word,
     c0: Word,
     c1: Word,
-    queries: HashMap<Word, Word>,
-    structure_roots: HashSet<Word>,
+    queries: BTreeMap<Word, Word>,
+    structure_roots: BTreeSet<Word>,
     dead_chains: Vec<Word>,
     query_sides: HashMap<Word, Word>,
     counterclockwise: HashMap<Word, bool>,
@@ -145,8 +146,8 @@ impl Lowering {
             bool_ty,
             c0,
             c1,
-            queries: HashMap::default(),
-            structure_roots: HashSet::default(),
+            queries: BTreeMap::new(),
+            structure_roots: BTreeSet::new(),
             dead_chains: Vec::new(),
             query_sides: HashMap::default(),
             counterclockwise: HashMap::default(),
@@ -1146,7 +1147,7 @@ pub(in crate::passes) fn lower_ray_queries(
     entry_idx: usize,
 ) -> Result<bool, String> {
     let names = air_function_names(ctx);
-    let families: HashMap<Word, (Family, String)> = names
+    let families: BTreeMap<Word, (Family, String)> = names
         .iter()
         .filter_map(|(id, name)| classify(name).map(|f| (*id, (f, name.clone()))))
         .collect();

@@ -259,10 +259,10 @@ impl LlModule {
                     self.local_alloca_pointees
                         .insert((f.name.clone(), name), candidate.clone());
                 } else if candidates.len() > 1 {
-                    let byte_view = candidates.iter().find(|ty| {
+                    let byte_view = candidates.iter().filter(|ty| {
                         matches!(self.resolve_known_type(ty),
                                  LlType::Array(elem, _) if *elem == LlType::Int(8))
-                    });
+                    }).min_by_key(|ty| format!("{ty:?}"));
                     if let Some(byte_view) = byte_view {
                         self.local_alloca_pointees
                             .insert((f.name.clone(), name), byte_view.clone());

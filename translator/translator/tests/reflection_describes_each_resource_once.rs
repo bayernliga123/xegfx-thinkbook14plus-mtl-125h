@@ -1,7 +1,12 @@
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::{ResourceKind, ShaderReflection};
 use metal2vulkan::translate_sanitized_native_reflected;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 const FRAGMENT_ARGUMENT_BUFFER: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 %Args = type <{ %"struct.metal::texture2d", ptr addrspace(1) }>
@@ -145,28 +150,4 @@ fn the_descriptor_abi_gate_rejects_a_repeated_resource() {
         error.contains("twice"),
         "the rejection should name the repeat, got {error}"
     );
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }

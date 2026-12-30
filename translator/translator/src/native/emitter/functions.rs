@@ -2665,7 +2665,7 @@ impl Emitter {
                 .instructions
                 .splice(start..start, self.entry_address_instructions.drain(..));
         }
-        if let Some(name) = self.at_definition.keys().next() {
+        if let Some(name) = self.at_definition.keys().min() {
             return Err(format!(
                 "native emitter: pointer {name} is used where its definition cannot reach"
             ));

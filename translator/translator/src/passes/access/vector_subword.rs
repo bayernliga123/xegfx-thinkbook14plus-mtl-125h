@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(in crate::passes) fn rewrite_flat_scalar_ptr_access_through_vector_array(
     ctx: &mut Ctx,
@@ -508,7 +509,7 @@ pub(in crate::passes) fn lower_cross_member_subword_store(ctx: &mut Ctx, entry_i
         return;
     }
 
-    let mut by_block: HashMap<usize, Vec<StorePlan>> = HashMap::default();
+    let mut by_block: BTreeMap<usize, Vec<StorePlan>> = BTreeMap::new();
     for plan in plans {
         by_block.entry(plan.bi).or_default().push(plan);
     }
@@ -702,7 +703,7 @@ pub(in crate::passes) fn lower_subword_scalar_store(ctx: &mut Ctx, entry_idx: us
         return;
     }
 
-    let mut by_block: HashMap<usize, Vec<StorePlan>> = HashMap::default();
+    let mut by_block: BTreeMap<usize, Vec<StorePlan>> = BTreeMap::new();
     for plan in plans {
         by_block.entry(plan.bi).or_default().push(plan);
     }
@@ -1142,7 +1143,7 @@ pub(in crate::passes) fn lower_cross_member_subword_load(
         .iter()
         .map(|plan| plan.source_pointer)
         .collect::<Vec<_>>();
-    let mut by_block: HashMap<usize, Vec<SubwordPlan>> = HashMap::default();
+    let mut by_block: BTreeMap<usize, Vec<SubwordPlan>> = BTreeMap::new();
     for plan in plans {
         by_block.entry(plan.bi).or_default().push(plan);
     }

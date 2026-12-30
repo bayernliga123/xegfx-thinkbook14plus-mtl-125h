@@ -1,8 +1,13 @@
 use metal2vulkan::meta::{TextureComponent, TextureDimension, TextureShape};
 use metal2vulkan::passes::{Stage, TransformOptions};
-use metal2vulkan::reflect::{ShaderReflection, TEXTURE_BINDING_RANGE};
+use metal2vulkan::reflect::{DescriptorLayout, ShaderReflection};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 const CUBE_TEXEL_COPY: &str = r#"target triple = "spirv-unknown-vulkan1.2"
 
@@ -154,13 +159,13 @@ fn assert_shapes_match_the_module(
     spirv: &[u8],
     reflection: &ShaderReflection,
 ) -> usize {
-    let declared = images_the_module_declares(spirv);
+    let declared = images_the_module_declares(spirv, reflection.descriptor_layout);
     let mut checked = 0;
     for resource in &reflection.bindings {
         let (Some(shape), Some(location)) = (resource.texture_shape, resource.descriptor) else {
             continue;
         };
-        let Some(Some(image)) = declared.get(&location.binding) else {
+        let Some(Some(image)) = declared.get(&(location.set, location.binding)) else {
             continue;
         };
         assert_eq!(
@@ -189,7 +194,10 @@ fn assert_shapes_match_the_module(
     checked
 }
 
-fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>> {
+fn images_the_module_declares(
+    spirv: &[u8],
+    layout: DescriptorLayout,
+) -> HashMap<(u32, u32), Option<TextureShape>> {
     let text = metal2vulkan::disassemble(spirv).expect("disassemble the translated module");
     let mut floats = Vec::new();
     let mut signed_integers = Vec::new();
@@ -198,15 +206,10 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
     let mut pointees: HashMap<String, String> = HashMap::new();
     let mut elements: HashMap<String, String> = HashMap::new();
     let mut variables: HashMap<String, String> = HashMap::new();
-    let mut bindings: Vec<(String, u32)> = Vec::new();
+    let bindings = sweep::descriptor_locations(&text);
     for line in text.lines() {
         let tokens = line.split_whitespace().collect::<Vec<_>>();
         match tokens.as_slice() {
-            ["OpDecorate", target, "Binding", value] => {
-                if let Ok(value) = value.parse::<u32>() {
-                    bindings.push(((*target).to_string(), value));
-                }
-            }
             [result, "=", "OpTypeFloat", ..] => floats.push((*result).to_string()),
             [result, "=", "OpTypeInt", _, signedness] => {
                 if *signedness == "1" {
@@ -263,24 +266,16 @@ fn images_the_module_declares(spirv: &[u8]) -> HashMap<u32, Option<TextureShape>
             _ => {}
         }
     }
-    // A texture argument that is only read has no variable of its own: its image comes from the driver's heap, at the slot in
-    // cell 64 + n of the address table for texture argument n. It counts at the binding the reflection gives argument n.
-    let lines = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>();
-    let def = |id: &str| lines.iter().find(|w| w.len() > 2 && w[0] == id && w[1] == "=");
-    for chain in lines.iter().filter(|w| w.len() == 6 && w[2] == "OpAccessChain") {
-        let slot = def(chain[5]).filter(|w| w[2] == "OpBitwiseAnd").and_then(|w| def(w[4])).filter(|w| w[2] == "OpLoad");
-        let Some(cell) = slot.and_then(|w| def(w[4])).filter(|w| w[2] == "OpAccessChain" && w.len() > 6) else {
-            continue;
-        };
-        let cell = def(cell[6]).and_then(|w| w.last()?.parse::<u32>().ok()).expect("a constant table cell");
-        variables.insert(format!("argument of {}", chain[0]), chain[3].to_string());
-        bindings.push((format!("argument of {}", chain[0]), TEXTURE_BINDING_RANGE.start + cell - 64));
-    }
-    let mut declared: HashMap<u32, Option<TextureShape>> = HashMap::new();
-    for (variable, binding) in bindings {
-        let Some(pointer) = variables.get(&variable) else {
-            continue;
-        };
+    let direct = bindings.iter().filter_map(|(id, &location)| {
+        Some((variables.get(id)?.as_str(), location))
+    });
+    let indirect = sweep::heap_texture_reads(&text, &bindings)
+        .into_iter()
+        .filter_map(|(pointer, index, _)| {
+            Some((pointer, (layout.set, layout.sampled_texture_binding(index)?)))
+        });
+    let mut declared: HashMap<_, Option<TextureShape>> = HashMap::new();
+    for (pointer, binding) in direct.chain(indirect) {
         let Some(mut pointee) = pointees.get(pointer).cloned() else {
             continue;
         };
@@ -320,28 +315,4 @@ fn scratch(label: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&directory).expect("scratch directory");
     directory
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }

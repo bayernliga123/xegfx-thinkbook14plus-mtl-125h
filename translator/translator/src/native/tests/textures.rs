@@ -1619,6 +1619,80 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 }
 
 #[test]
+fn mixed_corner_keeps_the_zero_fetch_for_samples_and_gather_components() {
+    use crate::reflect::{SamplerAddressMode, SamplerBorderColor, SamplerCoordinates, SamplerFilter};
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, ptr addrspace(1) %out) {
+entry:
+  %sample = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, <2 x float> <float 5.500000e+00, float 5.500000e+00>)
+  %gather = call { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %sampler, <2 x float> <float 5.500000e+00, float 5.500000e+00>, i1 true, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %a = extractvalue { <4 x float>, i8 } %sample, 0
+  %b = extractvalue { <4 x float>, i8 } %gather, 0
+  %sum = fadd <4 x float> %a, %b
+  store <4 x float> %sum, ptr addrspace(1) %out, align 16
+  ret void
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>)
+declare { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i32, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4*"}
+"#;
+    let mut state = runtime_sampler_state(
+        SamplerCoordinates::Pixel,
+        SamplerFilter::Nearest,
+        SamplerAddressMode::ClampToZero,
+    );
+    state.address_mode_t = SamplerAddressMode::ClampToBorder;
+    state.border_color = SamplerBorderColor::OpaqueWhite;
+    let options = passes::TransformOptions::default().with_runtime_sampler(0, state).unwrap();
+    let spv = crate::translate_sanitized_native_with_options(
+        ll, Stage::Kernel, std::path::Path::new(""), options,
+    ).unwrap();
+    let module = load_bytes(spv).unwrap();
+
+    // Replay each tap's S and T checks on a 4x4 image. Only T outside alone selects white.
+    for (s, t, keep_fetch) in [
+        (5, 5, true), (5, 1, true), (1, 5, false), (1, 1, true), (-1, -1, true), (1, -1, false),
+    ] {
+        let mut below = [s, t].into_iter().cycle();
+        let mut above = below.clone();
+        let mut predicates = HashMap::<Word, bool>::default();
+        let mut fetched = HashSet::default();
+        let mut checked = 0;
+        for inst in module.all_inst_iter() {
+            let arg = |i: usize| id_ref_operand(&inst.operands[i]).unwrap();
+            if inst.class.opcode == Op::ImageFetch
+                || (inst.class.opcode == Op::CompositeExtract && fetched.contains(&arg(0)))
+            {
+                fetched.insert(inst.result_id.unwrap());
+                continue;
+            }
+            let value = match inst.class.opcode {
+                Op::SLessThan => below.next().unwrap() < 0,
+                Op::SGreaterThan => above.next().unwrap() > 3,
+                Op::LogicalNot => !predicates[&arg(0)],
+                Op::LogicalAnd => predicates[&arg(0)] && predicates[&arg(1)],
+                Op::LogicalOr => predicates[&arg(0)] || predicates[&arg(1)],
+                Op::Select if fetched.contains(&arg(1)) => {
+                    assert_eq!(predicates[&arg(0)], keep_fetch, "tap ({s}, {t})");
+                    checked += 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            predicates.insert(inst.result_id.unwrap(), value);
+        }
+        assert_eq!(checked, 5, "one vector and four gather components");
+    }
+}
+
+#[test]
 fn runtime_pixel_sampler_rejects_unmodeled_pipeline_state() {
     let base = runtime_sampler_state(
         crate::reflect::SamplerCoordinates::Pixel,

@@ -1588,9 +1588,9 @@ impl Emitter {
         &self,
         root: Word,
     ) -> Option<String> {
-        self.values.iter().find_map(|(name, (id, _))| {
+        self.values.iter().filter_map(|(name, (id, _))| {
             (*id == root && self.gep_provenance.contains_key(name)).then(|| name.clone())
-        })
+        }).min()
     }
 
     pub(in crate::native::emitter) fn emit_pointer_index_equality(

@@ -2,6 +2,7 @@ use crate::dominators::{build_predecessors, dominance, dominates_interval};
 use crate::fxhash::{HashMap, HashSet};
 use crate::spirv_module::{is_block_terminator, Function, Instruction, Operand};
 use spirv::{Op, Word};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum OwnedModuleFailure {
     Invalid(String),
@@ -48,7 +49,7 @@ struct OwnedCfg {
     dominance: Vec<Option<(usize, usize)>>,
     idom: Vec<Option<usize>>,
     constructs: Vec<Construct>,
-    switches: HashMap<usize, SwitchInfo>,
+    switches: BTreeMap<usize, SwitchInfo>,
 }
 
 impl OwnedCfg {
@@ -73,7 +74,7 @@ impl OwnedCfg {
         let mut successors = Vec::with_capacity(function.blocks.len());
         let mut structural_successors = Vec::with_capacity(function.blocks.len());
         let mut constructs = Vec::new();
-        let mut switches = HashMap::default();
+        let mut switches = BTreeMap::new();
         let mut merge_owner = HashMap::<usize, usize>::default();
         for (header, block) in function.blocks.iter().enumerate() {
             let terminator = block
@@ -1690,7 +1691,7 @@ fn owned_block_layout_error(
     module: &crate::spirv_module::Module,
     definitions: &HashMap<Word, &Instruction>,
 ) -> Option<String> {
-    let mut block_roots = HashSet::default();
+    let mut block_roots = BTreeSet::new();
     let mut array_strides = HashSet::default();
     let mut member_offsets = HashSet::default();
     let mut matrix_strides = HashSet::default();

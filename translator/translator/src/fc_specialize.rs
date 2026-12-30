@@ -892,7 +892,7 @@ fn specialize_function_constant_bytes_impl(
         .filter_map(|vid| var_index.get(&vid).copied())
         .collect();
     applied.extend(fc_defined_marker_indices(&module).values().copied());
-    let missing: Vec<u32> = requested
+    let mut missing: Vec<u32> = requested
         .difference(&applied)
         .copied()
         .filter(|index| {
@@ -901,10 +901,11 @@ fn specialize_function_constant_bytes_impl(
         })
         .collect();
     if !missing.is_empty() {
+        missing.sort_unstable();
         return Err(format!(
             "specialize_function_constants: no MTL_FC_INIT global for FC index(es) {missing:?} \
              (module has indices {:?})",
-            var_index.values().collect::<crate::fxhash::HashSet<_>>()
+            var_index.values().collect::<std::collections::BTreeSet<_>>()
         ));
     }
 
@@ -979,8 +980,8 @@ fn rewrite_thread_local_scalar_byte_subslot_stores(
     use crate::spirv_module::{Instruction, Operand};
     use spirv::{Op, StorageClass, Word};
 
-    let mut type_defs: crate::fxhash::HashMap<Word, Instruction> =
-        crate::fxhash::HashMap::default();
+    let mut type_defs: std::collections::BTreeMap<Word, Instruction> =
+        std::collections::BTreeMap::new();
     let mut ptr_info: crate::fxhash::HashMap<Word, (StorageClass, Word)> =
         crate::fxhash::HashMap::default();
     let mut result_type: crate::fxhash::HashMap<Word, Word> = crate::fxhash::HashMap::default();
@@ -1055,8 +1056,8 @@ fn rewrite_thread_local_scalar_byte_subslot_stores(
         offset_bits: u32,
     }
 
-    let mut chain_base: crate::fxhash::HashMap<Word, (usize, usize, usize, Word, Word, u32, u32)> =
-        crate::fxhash::HashMap::default();
+    let mut chain_base: std::collections::BTreeMap<Word, (usize, usize, usize, Word, Word, u32, u32)> =
+        std::collections::BTreeMap::new();
     for (fi, function) in module.functions.iter().enumerate() {
         for (bi, block) in function.blocks.iter().enumerate() {
             for (ii, inst) in block.instructions.iter().enumerate() {

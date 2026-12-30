@@ -1,7 +1,12 @@
 use metal2vulkan::passes::{Stage, TransformOptions};
 use metal2vulkan::reflect::ResourceKind;
 use metal2vulkan::{translate_sanitized_native, translate_sanitized_native_reflected};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 fn scratch(label: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
@@ -13,7 +18,10 @@ fn scratch(label: &str) -> PathBuf {
     directory
 }
 
-const RUNS: usize = 6;
+// One baseline and RUNS - 1 comparisons. With two independent, equally likely
+// orders, a single check misses the swap with probability 2 * (1/2)^RUNS.
+// Six runs miss 1/32. Eleven is the first below 1/1000 (1/1024).
+const RUNS: usize = 11;
 
 fn assert_deterministic(label: &str, source: &str, stage: Stage) {
     let tmp = scratch(label);
@@ -219,26 +227,10 @@ fn every_public_fixture_is_stable_under_every_stage_it_translates_under() {
     );
 }
 
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
+#[test]
+fn only_a_unique_single_entry_stage_is_inferred() {
+    let source = "; !air.vertex = !{!1}\n!air.fragment = !{!2, !3}\n!air.kernel = !{!4}";
+    assert_eq!(stage_of(source), Some(Stage::Kernel));
+    assert_eq!(stage_of(&format!("{source}\n!air.vertex = !{{!5}}")), None);
+    assert_eq!(stage_of("!air.kernel = !{!0, !1}"), None);
 }

@@ -622,11 +622,12 @@ impl Emitter {
             if let Some(pointee) = pointee {
                 self.pointer_pointees.insert(name.to_string(), pointee);
             }
-            let argument_provenance = self.values.iter().find_map(|(candidate, (id, _))| {
-                (*id == argument_id)
-                    .then(|| self.gep_provenance.get(candidate).cloned())
-                    .flatten()
-            });
+            let argument_provenance = self.values.iter()
+                .filter_map(|(candidate, (id, _))| {
+                    (*id == argument_id).then_some(candidate).filter(|key| self.gep_provenance.contains_key(*key))
+                })
+                .min()
+                .and_then(|candidate| self.gep_provenance.get(candidate).cloned());
             if let Some(provenance) = argument_provenance {
                 self.gep_provenance.insert(name.to_string(), provenance);
             } else if let LlValue::Gep(gep) = &argument.value {
@@ -833,7 +834,7 @@ impl Emitter {
                 .get(composite_name)
                 .cloned()
                 .unwrap_or_default(),
-            _ => HashMap::default(),
+            _ => Default::default(),
         };
         pointer_values.retain(|path, _| !path.starts_with(indices));
         if matches!(object_ty, LlType::Ptr(_)) {
@@ -993,7 +994,7 @@ impl Emitter {
                             .filter(|suffix| !suffix.is_empty())
                             .map(|suffix| (suffix.to_vec(), pointer.clone()))
                     })
-                    .collect::<HashMap<_, _>>();
+                    .collect::<std::collections::BTreeMap<_, _>>();
                 if !nested.is_empty() {
                     if !self.bda_device_pointers {
                         for (path, pointer) in &nested {

@@ -1,6 +1,11 @@
 use metal2vulkan::passes::Stage;
 use metal2vulkan::{disassemble, translate_sanitized_native};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod support;
+mod sweep;
+use support::public_fixtures;
+use sweep::stage_of;
 
 fn global_variables_no_instruction_references(spirv: &[u8]) -> Vec<String> {
     let text = disassemble(spirv).expect("disassemble the translated module");
@@ -116,28 +121,4 @@ fn no_fixture_leaves_an_unused_global_variable_under_any_stage_it_translates_und
         "only {checked} fixture/stage pairs with {variables} global variables were inspected, so \
          this swept almost nothing"
     );
-}
-
-fn stage_of(source: &str) -> Option<Stage> {
-    if source.contains("!air.vertex =") {
-        Some(Stage::Vertex)
-    } else if source.contains("!air.fragment =") {
-        Some(Stage::Fragment)
-    } else if source.contains("!air.kernel =") {
-        Some(Stage::Kernel)
-    } else {
-        None
-    }
-}
-
-fn public_fixtures() -> Vec<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/fixtures/public");
-    let mut paths = std::fs::read_dir(&root)
-        .unwrap_or_else(|error| panic!("read {}: {error}", root.display()))
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
 }

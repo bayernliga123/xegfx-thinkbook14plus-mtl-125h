@@ -2,7 +2,7 @@ use super::*;
 use crate::fxhash::{HashMap, HashSet};
 use crate::native::ir::{LlType, LlValue, TypedValue};
 use crate::native::tir;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PREFIX: &str = "%metal2vulkan.ct.sl.";
 const PRE: &str = "%metal2vulkan.ct.sl.pre";
@@ -295,7 +295,7 @@ fn derive_witness_in_mode(
     let forest = analyze(&sblocks);
     let loop_headers: HashSet<&str> = forest.loops.iter().map(|l| l.header.as_str()).collect();
     let name_set: HashSet<&str> = sblocks.iter().map(|block| block.name.as_str()).collect();
-    let mut header_merge: HashMap<String, String> = HashMap::default();
+    let mut header_merge: BTreeMap<String, String> = BTreeMap::new();
     for (header, info) in &loop_merges {
         header_merge.insert(header.clone(), info.merge.clone());
     }

@@ -1,5 +1,6 @@
 use crate::fxhash::HashMap;
 use crate::fxhash::HashSet;
+use std::collections::BTreeMap;
 
 use crate::spirv_module::Instruction;
 use crate::spirv_module::Operand;
@@ -27,7 +28,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         .iter()
         .filter_map(|fact| fixed_array_element(ctx, fact).map(|resolved| (fact.id, resolved)))
         .collect::<Vec<_>>();
-    let mut fixed_handles: HashMap<Word, (Word, Word)> = fixed_elements
+    let mut fixed_handles: BTreeMap<Word, (Word, Word)> = fixed_elements
         .into_iter()
         .map(|(id, (arrayvar, element))| (id, (arrayvar, ctx.const_uint(element))))
         .collect();
@@ -90,7 +91,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
             local_table_handles.insert(fact.id, resolved);
         }
     }
-    let mut dynamic_handles: HashMap<Word, (Word, Word)> = ctx
+    let mut dynamic_handles: BTreeMap<Word, (Word, Word)> = ctx
         .emit_sidecar
         .local_pointer_dynamic_field_loads
         .iter()
@@ -616,7 +617,7 @@ pub(crate) fn sink_loop_header_texture_array_loads(ctx: &mut Ctx, entry_idx: usi
     }
 
     let function = &ctx.module.functions[entry_idx];
-    let mut defs: HashMap<Word, (usize, usize, Instruction)> = HashMap::default();
+    let mut defs: BTreeMap<Word, (usize, usize, Instruction)> = BTreeMap::new();
     let mut uses: HashMap<Word, Vec<(usize, usize)>> = HashMap::default();
     for (block_idx, block) in function.blocks.iter().enumerate() {
         for (inst_idx, inst) in block.instructions.iter().enumerate() {
@@ -740,7 +741,7 @@ fn local_table_array_elements(
     entry_idx: usize,
     defs: &crate::idmap::Defs,
     fact: &crate::emit_sidecar::LocalPointerDynamicFieldLoad,
-    fixed_handles: &HashMap<Word, (Word, Word)>,
+    fixed_handles: &BTreeMap<Word, (Word, Word)>,
     reaching: Option<Option<&crate::slot_reaching::DynamicLoadResult<Word>>>,
 ) -> Option<(Word, Word, Vec<(u32, Word)>)> {
     let mut entries = Vec::new();
@@ -802,7 +803,7 @@ fn local_table_array_elements(
 
 fn fixed_descriptor_element(
     defs: &crate::idmap::Defs,
-    fixed_handles: &HashMap<Word, (Word, Word)>,
+    fixed_handles: &BTreeMap<Word, (Word, Word)>,
     mut value: Word,
 ) -> Option<(Word, Word)> {
     for _ in 0..8 {

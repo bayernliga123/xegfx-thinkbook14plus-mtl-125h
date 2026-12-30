@@ -236,7 +236,7 @@ pub(in crate::passes) fn lower_buffer_address_facts(
         .buffer_address_words
         .iter()
         .map(|fact| (fact.id, (fact.param_index, fact.component)))
-        .collect::<HashMap<_, _>>();
+        .collect::<std::collections::BTreeMap<_, _>>();
     if address_words.is_empty() {
         return Ok(());
     }
