@@ -5,11 +5,17 @@
 
 #include <drm/drm_managed.h>
 #include <drm/intel/intel-gtt.h>
+/* xegfx: read non-snooped status pages and GuC state during probe. */
+#include <drm/drm_cache.h>
+#include "gt/uc/intel_guc_reg.h"
+#include "xg_i915.h"
 
 #include "gem/i915_gem_internal.h"
 #include "gem/i915_gem_lmem.h"
 
 #include "i915_drv.h"
+/* xegfx: drain the shared IRQ after disconnecting the media GT. */
+#include "i915_irq.h"
 #include "i915_perf_oa_regs.h"
 #include "i915_reg.h"
 #include "gt/intel_context.h"
@@ -524,12 +530,122 @@ static struct i915_address_space *kernel_vm(struct intel_gt *gt)
 		return i915_vm_get(&gt->ggtt->vm);
 }
 
+/* xegfx: stage 4 serializes GT probes, but a GuC reset can run concurrently. */
+struct intel_gt *xg_init_gt;
+unsigned int xg_init_cs_irqs, xg_init_ct_events;
+extern unsigned int xg_pci_irqs, xg_pci_handled;
+static unsigned int init_irqs, init_handled;
+static DEFINE_MUTEX(defaults_lock);
+static struct i915_request **init_requests;
+
+/* xegfx: compare the CPU's cached completion with the device's last write. */
+static void dump_default_request(struct i915_request *rq)
+{
+	struct intel_context *ce = rq->context;
+	struct intel_engine_cs *engine = rq->engine;
+	const u32 *hwsp;
+	u32 cached = ~0U, seqno = ~0U;
+	bool signaled = i915_request_signaled(rq);
+
+	rcu_read_lock();
+	hwsp = READ_ONCE(rq->hwsp_seqno);
+	if (hwsp) {
+		cached = READ_ONCE(*hwsp);
+		if (engine->gt->type == GT_MEDIA) {
+			drm_clflush_virt_range((void *)hwsp, sizeof(*hwsp));
+			mb();
+		}
+		seqno = READ_ONCE(*hwsp);
+	}
+	rcu_read_unlock();
+
+	gt_err(engine->gt, "%s rq=%u hwsp=%u->%u started=%d signaled=%d err=%d desc=%08x guc_id=%u sched=%x "
+	       "RING_HEAD=%08x RING_TAIL=%08x RING_CTL=%08x RING_ACTHD=%016llx "
+	       "RING_INSTDONE=%08x RING_MI_MODE=%08x RING_EXECLIST_STATUS=%08x%08x\n",
+	       engine->name, (u32)rq->fence.seqno, cached, seqno,
+	       hwsp && i915_request_started(rq), signaled, READ_ONCE(rq->fence.error),
+	       ce->lrc.lrca, ce->guc_id.id, READ_ONCE(ce->guc_state.sched_state),
+	       ENGINE_READ(engine, RING_HEAD), ENGINE_READ(engine, RING_TAIL),
+	       ENGINE_READ(engine, RING_CTL), (unsigned long long)intel_engine_get_active_head(engine),
+	       ENGINE_READ(engine, RING_INSTDONE), ENGINE_READ(engine, RING_MI_MODE),
+	       ENGINE_READ(engine, RING_EXECLIST_STATUS_HI),
+	       ENGINE_READ(engine, RING_EXECLIST_STATUS_LO));
+}
+
+/* xegfx: use this GT's actual forcewake domains and the media CT coherency workaround. */
+static void dump_default_gt(struct intel_gt *gt, int err)
+{
+	struct intel_uncore *uncore = gt->uncore;
+	struct intel_guc *guc = &gt->uc.guc;
+	struct guc_ct_buffer_desc *send = guc->ct.ctbs.send.desc;
+	struct guc_ct_buffer_desc *recv = guc->ct.ctbs.recv.desc;
+	unsigned int i;
+
+	gt_err(gt, "defaults err=%d CS_IRQ=%u CT_events=%u PCI_IRQ=%u handled=%u outstanding_submission_g2h=%d\n",
+	       err, READ_ONCE(xg_init_cs_irqs), READ_ONCE(xg_init_ct_events),
+	       READ_ONCE(xg_pci_irqs) - init_irqs, READ_ONCE(xg_pci_handled) - init_handled,
+	       atomic_read(&guc->outstanding_submission_g2h));
+	if (send && recv && intel_gt_needs_wa_22016122933(gt)) {
+		drm_clflush_virt_range(send, sizeof(*send));
+		drm_clflush_virt_range(recv, sizeof(*recv));
+		mb();
+	}
+	gt_err(gt, "CT enabled=%d head/tail H2G=%u/%u G2H=%u/%u GUC_STATUS=%08x\n",
+	       guc->ct.enabled, send ? READ_ONCE(send->head) : ~0U,
+	       send ? READ_ONCE(send->tail) : ~0U, recv ? READ_ONCE(recv->head) : ~0U,
+	       recv ? READ_ONCE(recv->tail) : ~0U, intel_uncore_read_fw(uncore, GUC_STATUS));
+	gt_err(gt, "PG_ENABLE=%08x RC_CONTROL=%08x RC_STATE=%08x TARGET_WP1=%08x VEBOX_VDBOX_DISABLE=%08x\n",
+	       intel_uncore_read_fw(uncore, GEN9_PG_ENABLE),
+	       intel_uncore_read_fw(uncore, GEN6_RC_CONTROL),
+	       intel_uncore_read_fw(uncore, GEN6_RC_STATE),
+	       intel_uncore_read_fw(uncore, MTL_MIRROR_TARGET_WP1),
+	       intel_uncore_read_fw(uncore, GEN11_GT_VEBOX_VDBOX_DISABLE));
+	for (i = 0; i < ARRAY_SIZE(uncore->fw_domain); i++) {
+		struct intel_uncore_forcewake_domain *domain = uncore->fw_domain[i];
+
+		if (domain)
+			gt_err(gt, "FORCEWAKE_ACK[%u] BAR0+%lx value=%08x\n", i, /* reg_ack is a mapped address */
+			       (unsigned long)((uintptr_t)domain->reg_ack - (uintptr_t)uncore->regs),
+			       readl(domain->reg_ack));
+	}
+	gt_err(gt, "MEDIA_SOFT_SCRATCH %08x %08x %08x %08x\n",
+	       intel_uncore_read_fw(uncore, MEDIA_SOFT_SCRATCH(0)), intel_uncore_read_fw(uncore, MEDIA_SOFT_SCRATCH(1)),
+	       intel_uncore_read_fw(uncore, MEDIA_SOFT_SCRATCH(2)), intel_uncore_read_fw(uncore, MEDIA_SOFT_SCRATCH(3)));
+}
+
+/* xegfx: snapshot once, while probe still owns FORCEWAKE_ALL and the request references. */
+void xg_gt_finish_defaults(struct intel_gt *gt, int err)
+{
+	unsigned int i;
+
+	BUILD_BUG_ON(I915_NUM_ENGINES + ARRAY_SIZE(gt->uncore->fw_domain) + 7 >= 60);
+	mutex_lock(&defaults_lock);
+	if (init_requests && gt == READ_ONCE(xg_init_gt)) {
+		if (err) {
+			dump_default_gt(gt, err);
+			for (i = 0; i < I915_NUM_ENGINES; i++) {
+				struct i915_request *rq = READ_ONCE(init_requests[i]);
+
+				if (rq)
+					dump_default_request(rq);
+			}
+		}
+		init_requests = NULL;
+	}
+	mutex_unlock(&defaults_lock);
+}
+
 static int __engines_record_defaults(struct intel_gt *gt)
 {
 	struct i915_request *requests[I915_NUM_ENGINES] = {};
 	struct intel_engine_cs *engine;
 	enum intel_engine_id id;
 	int err = 0;
+
+	/* xegfx: let reset preparation see submitted requests before it scrubs CT state. */
+	mutex_lock(&defaults_lock);
+	init_requests = requests;
+	mutex_unlock(&defaults_lock);
 
 	/*
 	 * As we reset the gpu during very early sanitisation, the current
@@ -573,19 +689,24 @@ static int __engines_record_defaults(struct intel_gt *gt)
 			goto err_rq;
 
 err_rq:
-		requests[id] = i915_request_get(rq);
+		/* xegfx: publish the retained request before the GPU can take it. */
+		WRITE_ONCE(requests[id], i915_request_get(rq));
 		i915_request_add(rq);
 err_fini:
 		intel_renderstate_fini(&so, ce);
 err:
 		if (err) {
-			intel_context_put(ce);
+			/* xegfx: a submitted context is still needed for the dump and is put at out. */
+			if (!requests[id])
+				intel_context_put(ce);
 			goto out;
 		}
 	}
 
 	/* Flush the default context image to memory, and enable powersaving. */
 	if (intel_gt_wait_for_idle(gt, I915_GEM_IDLE_TIMEOUT) == -ETIME) {
+		/* xegfx: preserve the timeout in the log before i915 converts it to -EIO. */
+		xg_gt_finish_defaults(gt, -ETIME);
 		err = -EIO;
 		goto out;
 	}
@@ -617,6 +738,8 @@ err:
 	}
 
 out:
+	/* xegfx: disarm the reset hook before wedging or putting any request. */
+	xg_gt_finish_defaults(gt, err);
 	/*
 	 * If we have to abandon now, we expect the engines to be idle
 	 * and ready to be torn-down. The quickest way we can accomplish
@@ -695,9 +818,17 @@ int intel_gt_wait_for_idle(struct intel_gt *gt, long timeout)
 	return intel_uc_wait_for_idle(&gt->uc, remaining_timeout);
 }
 
-int intel_gt_init(struct intel_gt *gt)
+/* xegfx: finish the normal error unwind before deciding whether probe can continue. */
+static int __intel_gt_init(struct intel_gt *gt)
 {
 	int err;
+
+	/* xegfx: measure routed GT interrupts and shared PCI delivery over the same interval. */
+	init_irqs = READ_ONCE(xg_pci_irqs);
+	init_handled = READ_ONCE(xg_pci_handled);
+	WRITE_ONCE(xg_init_cs_irqs, 0);
+	WRITE_ONCE(xg_init_ct_events, 0);
+	WRITE_ONCE(xg_init_gt, gt);
 
 	err = i915_inject_probe_error(gt->i915, -ENODEV);
 	if (err)
@@ -738,8 +869,12 @@ int intel_gt_init(struct intel_gt *gt)
 		goto err_engines;
 
 	err = intel_gt_resume(gt);
-	if (err)
+	/* xegfx: resume can fail after starting the media GuC. */
+	if (err) {
+		if (gt->type == GT_MEDIA && intel_guc_is_ready(&gt->uc.guc))
+			intel_uc_fini_hw(&gt->uc);
 		goto err_uc_init;
+	}
 
 	err = intel_gt_init_hwconfig(gt);
 	if (err)
@@ -766,6 +901,20 @@ err_gt:
 	__intel_gt_disable(gt);
 	intel_uc_fini_hw(&gt->uc);
 err_uc_init:
+	/* xegfx: parked heartbeats may still be running when engine teardown starts. */
+	if (gt->type == GT_MEDIA) {
+		struct intel_engine_cs *engine;
+		enum intel_engine_id id;
+
+		for_each_engine(engine, gt, id) {
+			struct i915_request *rq;
+
+			cancel_delayed_work_sync(&engine->heartbeat.work);
+			rq = xchg(&engine->heartbeat.systole, NULL);
+			if (rq)
+				i915_request_put(rq);
+		}
+	}
 	intel_uc_fini(&gt->uc);
 err_engines:
 	intel_engines_release(gt);
@@ -778,6 +927,73 @@ out_fw:
 		intel_gt_set_wedged_on_init(gt);
 	intel_uncore_forcewake_put(gt->uncore, FORCEWAKE_ALL);
 	return err;
+}
+
+/* xegfx: keep engine storage alive until outstanding RCU callbacks are gone. */
+static void gt_late_release(struct intel_gt *gt)
+{
+	intel_gt_fini_reset(gt);
+	intel_gt_fini_timelines(gt);
+	intel_gt_fini_tlb(gt);
+	intel_engines_free(gt);
+}
+
+/* xegfx: a detached GT no longer participates in the device's late release loop. */
+static void media_gt_late_release(struct drm_device *dev, void *data)
+{
+	struct intel_gt *gt = data;
+
+	rcu_barrier();
+	intel_uc_driver_late_release(&gt->uc);
+	gt_late_release(gt);
+}
+
+/* xegfx: discard only the failed GT's pending entries before UABI registration. */
+static void remove_media_engines(struct intel_gt *gt)
+{
+	struct llist_head *pending = &gt->i915->uabi_engines_llist;
+	struct llist_node *head = llist_del_all(pending);
+	struct intel_engine_cs *engine, *next;
+
+	llist_for_each_entry_safe(engine, next, head, uabi_llist)
+		if (engine->gt != gt)
+			llist_add(&engine->uabi_llist, pending);
+}
+
+/* xegfx: retire the optional GT without tearing down GT0 or its shared GGTT. */
+int intel_gt_init(struct intel_gt *gt)
+{
+	struct drm_i915_private *i915 = gt->i915;
+	int err = __intel_gt_init(gt);
+
+	/* xegfx: stop counting before teardown or normal operation. */
+	WRITE_ONCE(xg_init_gt, NULL);
+	if (!err || gt->type != GT_MEDIA)
+		return err;
+
+	gt_err(gt, "Media init failed (%d), continuing with GT0\n", err);
+	remove_media_engines(gt);
+	list_del_init(&gt->ggtt_link);
+	WRITE_ONCE(i915->media_gt, NULL);
+	WRITE_ONCE(i915->gt[gt->info.id], NULL);
+	intel_synchronize_irq(i915);
+
+	flush_work(&gt->watchdog.work);
+	intel_gt_fini_requests(gt);
+	intel_gt_fini_buffer_pool(gt);
+	intel_gt_fini_hwconfig(gt);
+	intel_wa_list_free(&gt->wa_list);
+	intel_uncore_forcewake_flush(gt->uncore, FORCEWAKE_ALL);
+	/* for_each_gt() does not reach this GT at unload any more */
+	intel_uc_cleanup_firmwares(&gt->uc);
+	kfree(gt->perf.group);
+	gt->perf.group = NULL;
+	if (gt->uc.gsc.wq) {
+		destroy_workqueue(gt->uc.gsc.wq);
+		gt->uc.gsc.wq = NULL;
+	}
+	drmm_add_action_or_reset(&i915->drm, media_gt_late_release, gt);
+	return 0;
 }
 
 void intel_gt_driver_remove(struct intel_gt *gt)
@@ -859,12 +1075,10 @@ void intel_gt_driver_late_release_all(struct drm_i915_private *i915)
 	rcu_barrier();
 
 	for_each_gt(gt, i915, id) {
+		/* xegfx: use the same final cleanup for live and detached GTs. */
 		intel_uc_driver_late_release(&gt->uc);
 		intel_gt_fini_requests(gt);
-		intel_gt_fini_reset(gt);
-		intel_gt_fini_timelines(gt);
-		intel_gt_fini_tlb(gt);
-		intel_engines_free(gt);
+		gt_late_release(gt);
 	}
 }
 
@@ -901,6 +1115,15 @@ static int intel_gt_tile_setup(struct intel_gt *gt, phys_addr_t phys_addr)
 	return 0;
 }
 
+/* xegfx: use the same stage environment and boot arguments as xegfx_no_display. */
+static bool xegfx_no_media(void)
+{
+	int v = 0;
+
+	getenv_int("compat.linuxkpi.i915_xegfx_no_media", &v);
+	return v != 0;
+}
+
 int intel_gt_probe_all(struct drm_i915_private *i915)
 {
 	struct pci_dev *pdev = to_pci_dev(i915->drm.dev);
@@ -934,6 +1157,13 @@ int intel_gt_probe_all(struct drm_i915_private *i915)
 	for (i = 1, gtdef = &INTEL_INFO(i915)->extra_gt_list[i - 1];
 	     gtdef->name != NULL;
 	     i++, gtdef = &INTEL_INFO(i915)->extra_gt_list[i - 1]) {
+		/* xegfx: skip media before allocating its uncore, workers or engines. */
+		if (gtdef->type == GT_MEDIA && xegfx_no_media()) {
+			drm_info(&i915->drm, "xegfx: skipping %s (compat.linuxkpi.i915_xegfx_no_media)\n",
+				 gtdef->name);
+			continue;
+		}
+
 		gt = drmm_kzalloc(&i915->drm, sizeof(*gt), GFP_KERNEL);
 		if (!gt) {
 			ret = -ENOMEM;

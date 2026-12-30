@@ -36,6 +36,8 @@
 #include "i915_reg.h"
 #include "i915_irq.h"
 #include "i915_trace.h"
+/* xegfx: share the defaults probe with interrupt and reset handling. */
+#include "xg_i915.h"
 
 /**
  * DOC: GuC-based command submission
@@ -1096,6 +1098,10 @@ static void guc_submission_tasklet(struct tasklet_struct *t)
 
 static void cs_irq_handler(struct intel_engine_cs *engine, u16 iir)
 {
+	/* xegfx: count interrupts on the target GT before class-wide breadcrumb dispatch. */
+	if (READ_ONCE(xg_init_gt) == engine->gt)
+		__atomic_fetch_add(&xg_init_cs_irqs, 1, __ATOMIC_RELAXED);
+
 	if (iir & GT_RENDER_USER_INTERRUPT)
 		intel_engine_signal_breadcrumbs(engine);
 }
@@ -1768,6 +1774,10 @@ static void guc_flush_destroyed_contexts(struct intel_guc *guc);
 
 void intel_guc_submission_reset_prepare(struct intel_guc *guc)
 {
+	/* xegfx: an asynchronous reset may beat the defaults timeout to the evidence. */
+	if (READ_ONCE(xg_init_gt) == guc_to_gt(guc))
+		xg_gt_finish_defaults(guc_to_gt(guc), -EIO);
+
 	if (unlikely(!guc_submission_initialized(guc))) {
 		/* Reset called during driver load? GuC not yet initialised! */
 		return;
@@ -2236,6 +2246,11 @@ void intel_guc_submission_fini(struct intel_guc *guc)
 	if (!guc->submission_initialized)
 		return;
 
+	/* xegfx: drain media work before its scheduler and context lookup disappear. */
+	if (guc_to_gt(guc)->type == GT_MEDIA) {
+		cancel_work_sync(&guc->submission_state.reset_fail_worker);
+		intel_guc_submission_flush_work(guc);
+	}
 	guc_fini_engine_stats(guc);
 	guc_flush_destroyed_contexts(guc);
 	guc_lrc_desc_pool_destroy_v69(guc);

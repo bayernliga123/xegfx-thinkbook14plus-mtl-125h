@@ -9,8 +9,14 @@ extern "C" {
 
 #define XG_I915_MAX_ENGINES	16
 
+/* Stage 4 probes one GT at a time. Count only interrupts routed to that GT. */
+extern struct intel_gt *xg_init_gt;
+extern unsigned int xg_init_cs_irqs, xg_init_ct_events;
+void xg_gt_finish_defaults(struct intel_gt *gt, int err);
+
 struct xg_i915_state {
 	int		gts;		/* GTs i915 brought up (MTL/ARL: primary and media) */
+	unsigned int	media_off;
 	int		wedged;		/* bit n: GT n is wedged, so probe "passed" but nothing will run */
 	int		guc_status;	/* enum intel_uc_fw_status of GT 0; 10 is RUNNING */
 	int		huc_status;

@@ -118,6 +118,8 @@ xg_i915_state(struct xg_i915_state *st)
 			st->wedged |= 1 << id;
 	}
 	gt = to_gt(i915);
+	/* xegfx: distinguish a missing standalone media GT from integrated video. */
+	st->media_off = !i915->media_gt && MEDIA_VER(i915) >= 13;
 	mgt = i915->media_gt ? i915->media_gt : gt;
 	st->guc_status = __intel_uc_fw_status(&gt->uc.guc.fw);
 	st->huc_status = __intel_uc_fw_status(&mgt->uc.huc.fw);

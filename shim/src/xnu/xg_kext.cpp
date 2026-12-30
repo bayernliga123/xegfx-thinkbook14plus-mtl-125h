@@ -730,7 +730,7 @@ xg_gt_check(bool probe)
 {
 	static int awake;
 	struct xg_i915_state st;
-	OSDictionary *d = OSDictionary::withCapacity(10);
+	OSDictionary *d = OSDictionary::withCapacity(12);
 	int rc = xg_i915_state(&st) == 0 ? 1 : -19;
 
 	if (rc == 1 && st.wedged)
@@ -742,6 +742,7 @@ xg_gt_check(bool probe)
 		awake = rc != 1 ? 0 : xg_i915_gtawake(xg_env_has("xegfx.gtawake=2") ? 2 : xg_env_has("xegfx.gtawake=1") ? 1 : 0);
 	if (d) {
 		xg_put(d, "gts", st.gts, 8);
+		xg_put(d, "media-off", st.media_off, 8);
 		xg_put(d, "wedged", st.wedged, 8);
 		xg_put(d, "guc-fw-status", (uint32_t)st.guc_status);
 		xg_put(d, "guc-version", st.guc_ver);
