@@ -128,11 +128,33 @@ static inline uint32_t transDdiFuncValue(const ModeTiming &m, bool hdmiMode = fa
     return v;
 }
 
-static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false, bool vendorVic = false) {
-    const uint8_t vic = vendorVic ? 0u : matchCtaVic(m);
+static inline void programOutputCsc(bool narrow) {
+    if (narrow) {
+        // i915 ilk_csc_matrix_limited_range, packed by icl_update_output_csc.
+        constexpr uint32_t gain = (235u - 16u) << 4, black = 16u << 4;
+        for (unsigned i = 0; i < 3; ++i) xw(0x49168u + 4 * i, 0u);
+        xw(0x49150u, gain << 16); // RY/GY
+        xw(0x49154u, 0u);         // BY
+        xw(0x49158u, gain);       // RU/GU
+        xw(0x4915cu, 0u);         // BU
+        xw(0x49160u, 0u);         // RV/GV
+        xw(0x49164u, gain << 16); // BV
+        for (unsigned i = 0; i < 3; ++i) xw(0x49174u + 4 * i, black);
+    }
+    xw(0x49128u, narrow ? 1u << 30 : 0u); // PIPE_CSC_MODE_B arms the output stage last.
+}
+
+static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false,
+                                     bool vendorVic = false, bool hdmiForum = true, uint64_t listedVics = 0u,
+                                     bool narrow = false) {
+    uint8_t vic = vendorVic ? 0u : matchCtaVic(m, hdr);
+    // An HDMI 1.4 display knows VIC 1 to 64 and the ones it lists itself (Linux vic_for_avi_infoframe).
+    const bool known = hdmiForum || vic <= 64u || (vic <= 128u && ((listedVics >> (vic - 65u)) & 1u));
+    if (!hdr && (!known || (vic > 64u && hdmiVicFromCta(vic, m.pclkKhz)))) vic = 0u;
     uint8_t picAspect = 0u;
     if ((uint32_t)m.hActive * 9u == (uint32_t)m.vActive * 16u) picAspect = 2u;
     else if ((uint32_t)m.hActive * 3u == (uint32_t)m.vActive * 4u) picAspect = 1u;
+    else if (!hdr && m.hActive == 720u) picAspect = 2u; // VIC 3 and 18
     uint8_t pb[17] = {};
     pb[0] = 0x82u; // AVI InfoFrame type
     pb[1] = 0x02u; // Version 2
@@ -140,13 +162,13 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
     pb[3] = 0x00u; // Checksum placeholder
     pb[4] = 0x12u; // RGB (0<<5) | ActiveFormatPresent (1<<4) | Underscan/NoOverscan (2)
     pb[5] = (uint8_t)((picAspect << 4) | 0x08u); // Colorimetry=Default | PictureAspect | ActiveAspect=Same
-    pb[6] = 0x88u; // ITC=1 | EC=0 | QuantizationRange=Full(2<<2) | SC=0
+    pb[6] = narrow ? 0x84u : 0x88u; // ITC=1, Q=1 (limited) or 2 (full)
     if (hdr) {
         pb[5] |= 3u << 6; // extended colorimetry
         pb[6] |= 6u << 4; // BT.2020 RGB, preserve Q and ITC
     }
     pb[7] = (uint8_t)(vic & 0x7fu);
-    pb[8] = 0x00u; // YQ=0 | CN=0 (Graphics) | PR=0
+    pb[8] = !hdr && !narrow && hdmiForum ? 0x40u : 0u;
     uint8_t sum = 0u;
     for (unsigned i = 0; i < 17u; ++i) sum = (uint8_t)(sum + pb[i]);
     pb[3] = (uint8_t)(0u - sum);
@@ -159,13 +181,18 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
     out[5] = out[6] = out[7] = 0u;
 }
 
-static inline void buildVendorInfoFrame(uint8_t hdmiVic, uint32_t out[8]) {
+static inline bool buildVendorInfoFrame(uint8_t hdmiVic, uint32_t out[8]) {
+    if (!hdmiVic || hdmiVic > 4u) {
+        for (unsigned i = 0; i < 8u; ++i) out[i] = 0u;
+        return false;
+    }
     // HDMI 1.4b extended resolution. As for AVI, DW0's high byte is reserved for ECC.
     const uint8_t checksum = (uint8_t)(0u - (0x81u + 1u + 5u + 0x03u + 0x0cu + 0x20u + hdmiVic));
     out[0] = 0x00050181u;
     out[1] = 0x000c0300u | checksum;
     out[2] = 0x20u | ((uint32_t)hdmiVic << 8);
     out[3] = out[4] = out[5] = out[6] = out[7] = 0u;
+    return true;
 }
 
 // Type 0x87, version 1, length 26, ECC hole, checksum and an all-zero SDR payload.
@@ -179,7 +206,8 @@ static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
         bytes[pos + 1] = (uint8_t)(value >> 8);
     };
     for (unsigned i = 0; i < 8; ++i) put(7 + 2 * i, caps.chromaticity[i]);
-    put(23, caps.maxNits());
+    const uint32_t maximum = caps.maxNits();
+    put(23, maximum > 65535u ? 65535u : maximum);
     uint32_t minimum = caps.minNitsE4();
     put(25, minimum > 65535 ? 65535 : minimum);
     // No mastering-average field. Sink average is not content MaxFALL. Both CLLs stay unknown.

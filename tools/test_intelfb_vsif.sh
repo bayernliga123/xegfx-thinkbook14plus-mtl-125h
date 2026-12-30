@@ -23,7 +23,7 @@ static void IODelay(unsigned) {}
 #include "PipeB.hpp"
 using namespace HdmiB;
 static bool program(const ModeTiming &m, const SinkCaps *audioCaps) {
-    bool stDip = false;
+    bool stDip = false, narrow = false;
     unsigned hdrExitLeft = 0, failedStep = 0;
     auto tearDown = [](bool) {};
     auto saveSdr = [](uint32_t) { return true; };
@@ -50,6 +50,56 @@ static SinkCaps sink(bool legacy) {
 }
 int main() {
     int bad = 0;
+    for (bool forum : {false, true}) {
+        SinkCaps caps = forum ? sink(false) : SinkCaps{};
+        caps.hasHdmi = true;
+        for (unsigned v : {95, 97, 90}) {
+            ModeTiming m;
+            assert(ctaVicTiming(v, m) && program(m, &caps));
+            const unsigned code = xr(0x61228) & 255;
+            if (code != (forum && v != 95 ? v : 0) || !checksum(0x61220)) {
+                printf("FAIL 7 Forum %u VIC %u sent %u\n", forum, v, code);
+                ++bad;
+            }
+        }
+    }
+    for (unsigned v : {95, 98, 97}) {
+        ModeTiming m;
+        assert(ctaVicTiming(v, m));
+        uint32_t words[8];
+        memset(words, 255, sizeof(words));
+        buildVendorInfoFrame(matchHdmiVic(m), words);
+        const uint32_t want[8] = {v == 97 ? 0u : 0x00050181u, v == 95 ? 0x000c0349u : v == 98 ? 0x000c0346u : 0u,
+                                  v == 95 ? 0x00000120u : v == 98 ? 0x00000420u : 0u};
+        if (memcmp(words, want, sizeof(words))) { printf("FAIL 8 vendor VIC %u\n", v); ++bad; }
+    }
+    for (unsigned v : {3, 18, 95, 98}) {
+        ModeTiming m;
+        auto caps = sink(true);
+        assert(ctaVicTiming(v, m) && program(m, &caps));
+        if (((xr(0x61224) >> 20) & 3) != (v == 98 ? 0 : 2) || !checksum(0x61220)) {
+            printf("FAIL 9 aspect VIC %u\n", v);
+            ++bad;
+        }
+    }
+    for (bool forum : {false, true}) {
+        SinkCaps caps = forum ? sink(true) : SinkCaps{};
+        caps.hasHdmi = true;
+        assert(program(default1080p60(), &caps));
+        assert((xr(0x61224) >> 24) == 0x84 && !(xr(0x61228) >> 8) && checksum(0x61220));
+        caps.rgbQuantSelectable = true;
+        assert(program(default1080p60(), &caps));
+        if ((xr(0x61224) >> 24) != 0x88 || (xr(0x61228) >> 8) != (forum ? 0x40 : 0) || !checksum(0x61220)) {
+            printf("FAIL 10 quantization Forum %u\n", forum);
+            ++bad;
+        }
+    }
+    { SinkCaps caps;
+      caps.maxCode = 255;
+      uint32_t words[8];
+      buildDrmInfoFrame(caps, words);
+      const unsigned maximum = (words[5] >> 24) | ((words[6] & 255) << 8);
+      if (caps.maxNits() != 12526 || maximum != 12526) { puts("FAIL 11 DRM maximum"); ++bad; } }
     for (unsigned rev = 0; rev <= 3; ++rev) {
         uint8_t e[256] = {};
         memset(e + 1, 255, 6);
@@ -77,17 +127,18 @@ int main() {
                           {98,0,true},{94,0,true},{96,0},{97,0},{100,0},{101,0},{102,0}};
     for (bool legacy : {true,false}) {
         auto caps = sink(legacy);
+        caps.rgbQuantSelectable = true;
         for (auto c : cases) {
             ModeTiming m;
             assert(ctaVicTiming(c.cta,m));
             if (c.fractional) m.pclkKhz = 296703;
             const unsigned vendor = legacy ? c.hdmi : 0;
-            const unsigned avi = vendor || (c.fractional && c.cta == 94) ? 0 : c.cta;
+            const unsigned avi = c.hdmi || (c.fractional && c.cta == 94) ? 0 : c.cta;
             writes = 0;
             assert(program(m, &caps));
             bool ok = xr(0x61200) == (vendor ? 0x1100 : 0x1000) && writes == (vendor ? 18 : 10) &&
                       xr(0x61220) == 0x000d0282 && xr(0x61224) >> 24 == 0x88 &&
-                      xr(0x61228) == avi && checksum(0x61220);
+                      xr(0x61228) == (0x4000u | avi) && checksum(0x61220);
             if (vendor) {
                 ok &= xr(0x61260) == 0x00050181 && xr(0x61264) >> 8 == 0x000c03 &&
                       xr(0x61268) == (0x20 | vendor << 8) && checksum(0x61260);
@@ -100,7 +151,7 @@ int main() {
             }
         }
     }
-    // One licensing block, no Forum block: vendor packet only when byte 8 says HDMI_Video_present, else VIC 95 as before.
+    // A legacy sink gets no extended AVI code. HDMI_Video_present gates the vendor packet.
     for (unsigned present : {0u, 0x20u}) {
         uint8_t e[256] = {};
         memset(e + 1, 255, 6);
@@ -111,7 +162,7 @@ int main() {
         const auto caps = parseSinkCaps(e, sizeof(e));
         ModeTiming m;
         assert(caps.hasHdmi && ctaVicTiming(95,m) && program(m, &caps));
-        if (xr(0x61200) != (present ? 0x1100 : 0x1000) || xr(0x61228) != (present ? 0 : 95)) {
+        if (xr(0x61200) != (present ? 0x1100 : 0x1000) || xr(0x61228) != 0) {
             printf("FAIL video present %#x: AVI %u, DIP %#x\n", present, xr(0x61228), xr(0x61200));
             ++bad;
         }

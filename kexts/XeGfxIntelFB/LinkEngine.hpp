@@ -376,7 +376,9 @@ struct LinkEngine {
 
     bool programHdr(bool on, const SinkCaps &caps) {
         uint32_t avi[8], drm[8];
-        buildAviInfoFrame(activeMode, avi, on, (sdrDip & dipVsEnable) != 0u);
+        const bool sdrNarrow = narrowRgb(caps, activeMode);
+        const bool narrow = !on && sdrNarrow;
+        buildAviInfoFrame(activeMode, avi, on, (sdrDip & dipVsEnable) != 0u, caps.hdmiForum, caps.listedVics, narrow);
         if (on) buildDrmInfoFrame(caps, drm);
         const unsigned left = on ? 0 : hdrActive ? exitPolls : hdrExitLeft;
         const uint32_t *packet = on ? drm : left ? sdrExit : sdrDrm;
@@ -390,6 +392,7 @@ struct LinkEngine {
         writeDip(dipAviDataB, avi);
         writeDip(dipDrmDataB, packet);
         xw(pipeMiscB, misc);
+        if (sdrNarrow) programOutputCsc(narrow);
         xw(0x71180u, planeCtl);
         xw(0x7119cu, surf); // latch the new format on the same buffer
         xw(dipCtlB, dip);
@@ -700,6 +703,7 @@ struct LinkEngine {
             }
         }
 
+        bool narrow = false;
         if (!hdmiMode || !audioCaps || !audioCaps->hdr10()) hdrExitLeft = 0;
         if (hdmiMode) {
             savedDipCtl = xr(dipCtlB);
@@ -716,7 +720,9 @@ struct LinkEngine {
             }
             xw(dipCtlB, dipBase);
             uint32_t avi[8];
-            buildAviInfoFrame(m, avi, false, hdmiVic != 0u);
+            narrow = audioCaps && narrowRgb(*audioCaps, m);
+            buildAviInfoFrame(m, avi, false, hdmiVic != 0u, audioCaps && audioCaps->hdmiForum,
+                              audioCaps ? audioCaps->listedVics : 0u, narrow);
             for (unsigned i = 0; i < 8u; ++i) xw(dipAviDataB + i * 4u, avi[i]);
             if (hdmiVic) {
                 uint32_t vendor[8];
@@ -729,6 +735,7 @@ struct LinkEngine {
             stDip = true;
         }
 
+        programOutputCsc(narrow);
         const uint32_t funcTarget = transDdiFuncValue(m, hdmiMode, highTmds);
         xw(funcB, funcTarget);
         stFunc = true;
