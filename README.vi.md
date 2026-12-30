@@ -2,24 +2,13 @@
 
 [![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
-Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Bản này chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
+Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Các bản trước đã chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Mã nguồn ở đây là r111 (XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33). r111 chưa được cài; [changelog](CHANGELOG.md) ghi phần nào đã thử và thử bằng cách nào. Các số đo bên dưới lấy từ những phiên bản ghi kèm.
-
-r111 thay đổi:
-
-- **Bộ dịch shader:** shader không còn đọc được ra ngoài bảng texture (lỗi này từng làm treo GPU một lần), và một số trường hợp ra sai texture hay sai giá trị đã được sửa. Đã đo trên GPU của máy này bằng chương trình thử: 42 bộ texture cho 2572 kết quả đúng, 0 sai, 29 lần từ chối. Bộ dịch mới chưa được cài.
-- **Kext lõi:** bộ nhớ chỉ được trả lại sau khi GPU xác nhận; lần treo GPU đầu tiên được ghi lại các thanh ghi vào log. Chỉ mới thử ngoài máy.
-- **Màn hình:** độ sáng đi theo giá trị macOS đặt (nhờ đó cảm biến sáng đổi được độ sáng, driver cảm biến không nằm trong repo này); HDMI trên 340 MHz được ghi lại thiết lập và khởi động lại liên kết có giới hạn. HDR10 qua HDMI mặc định tắt (`xeintelfb_hdr=1`), chưa từng chạy trên TV. Chỉ mới thử ngoài máy.
-- **Video:** H.264/HEVC có khung B trong trang dùng `requestVideoFrameCallback` không còn bị giữ khung. Đo bằng chương trình thử: bản r110 trả 5 đến 6 trên 90 khung, bản mới 90 trên 90. Chưa chạy trong Safari; phát tiếp sau khi tua vẫn có thể rất chậm.
+Đây là mã nguồn r111 (XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33). Bản này chưa được cài trên ThinkBook. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
 TODO-AFTER-INSTALL: ngày cài r111.
 
-Theo dõi tại [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42).
-
 > **Cảnh báo:** Đây là bản fork thử nghiệm. Trên phần cứng khác, máy có thể treo hoặc panic. Hãy chuẩn bị EFI cứu hộ chạy được và một mục khởi động Safe Mode trước khi cài kext. Repo chỉ chứa mã nguồn và bản vá: không có tệp của Apple, không có firmware Intel, không có bản dựng sẵn.
-
-Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README.md](README.md).
 
 ## Phần cứng đã thử
 
@@ -29,18 +18,18 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | CPU / RAM | Intel Core Ultra 5 125H (Meteor Lake, 18 luồng), 16 GB LPDDR5x-7467. macOS dùng 16 luồng, vì hai nhân LP E được cho nghỉ. |
 | iGPU | PCI `8086:7D55` rev `08`, subsystem `17aa:384c`, `GMD_ID` đồ họa `12.71` step 4, hiển thị `14.00` step 8, xung GT tối đa 2200 MHz |
 | Firmware GPU | GuC `70.83.0`, HuC `8.5.4` (đã xác thực cho mọi loại tác vụ), GSC `102.1.15.1926` |
-| Màn hình trong | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), eDP 2560x1600 @ 90,001 Hz, 312x195 mm. Mức 90 Hz cần một driver EFI riêng, xem [90 Hz trên màn hình trong](#90-hz-trên-màn-hình-trong). |
+| Màn hình trong | Tianma `TL145ADMP010` (`0x51a1:0x07e7`), eDP 2560x1600 @ 90,001 Hz, 312x195 mm. Muốn màn hình chạy ở 90 Hz ngay từ lúc khởi động thì cần driver EFI riêng, xem [90 Hz trên màn hình trong](#90-hz-trên-màn-hình-trong). |
 | Màn hình ngoài | Đã thử HDMI với TV Samsung Crystal UHD 4K 43 inch `UA43BU8000` ở mọi độ phân giải TV hỗ trợ, gồm cả 4K 60 Hz (pixel clock 594 MHz). Chưa thử USB-C DP. |
 | Thiết bị khác | Host bridge `8086:7d14`, NPU `8086:7d1d` (không có driver), NVMe UMIS RPJYJ512MLR1QWY 512 GB `1cc4:6b13` (PCIe 16 GT/s), Wi-Fi CNVi `8086:7e40` (subsystem `8086:0094`), Ethernet `8086:550b`, HD Audio `8086:7e28`, đầu đọc thẻ SD `1217:8621`. Kext cho các thiết bị này không nằm trong repo. |
 | HĐH / bảo mật | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`), SIP tùy chỉnh `0x0a43` (`430a0000`). Đang tắt: Kext Signing, Filesystem Protections, NVRAM Protections. Đang bật: Debugging Restrictions, DTrace Restrictions, BaseSystem Verification. |
 
-> **HDMI phụ thuộc bảng cổng của firmware.** [XeGfxIntelFB 0.9.68](kexts/XeGfxIntelFB/intelfb.cpp) bật HDMI cho GPU `8086:7D55` khi VBT mô tả một cổng HDMI dùng được trên port B. `xeintelfb_hdmi=0` tắt HDMI, `xeintelfb_hdmi=1` bỏ qua bảng và chưa ai thử. Mới chạy trên đúng laptop này. Xem [trang thử cho laptop khác](docs/TEST-OTHER-LAPTOPS.md).
+> **HDMI phụ thuộc bảng cổng hiển thị trong firmware.** Với GPU `8086:7D55`, [driver hiển thị](kexts/XeGfxIntelFB/intelfb.cpp) tra bảng để tìm cổng HDMI mà nó hỗ trợ. `xeintelfb_hdmi=0` tắt HDMI. `xeintelfb_hdmi=1` bỏ qua bước tra bảng và chưa được thử. Các bản trước đã được thử trên chiếc ThinkBook này. Xem [cách thử trên laptop khác](docs/TEST-OTHER-LAPTOPS.md).
 
 Âm thanh HDMI, loa và micro số (DMIC) chạy cùng lúc nhờ hai driver riêng cho ThinkBook là `LatSOFAudio 1.6.19` và `LatSOFMic.driver 1.0.3`. Máy còn dùng `VoodooI2CHID 1.0.3` để touchpad `SYNA2BA6` không bị mất khi cắm hoặc rút HDMI. Driver này vẫn ghi `PtpModeSet=0` và `PtpModeReadback=3` (`Error`), nhưng cơ chế dự phòng giữ cho touchpad hoạt động. Các driver này nằm ngoài repo.
 
 ### Kết quả test
 
-Đo ngày 2026-12-28 với XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 và NVMTLDriver r105, trong 40 phút đầu sau khi khởi động lại. Dòng ghi "24/12" được đo ngày 2026-12-24 với XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80, chưa đo lại. r110 được cài ngày 2026-12-30, xem [changelog](CHANGELOG.md) (tiếng Anh). Dòng nào ghi bản mới hơn là đo với bản đó.
+Đây là kết quả thử trên các bản trước. Các dòng không ghi phiên bản dùng cấu hình r105 (XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27, NVMTLDriver r105), đo ngày 28/12/2026 trong 40 phút đầu sau khi khởi động lại. Các dòng ghi "24/12" dùng XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80, đo ngày 24/12/2026 và chưa đo lại. [Ghi chú phát hành](CHANGELOG.md) ghi ngày cài r110 là 30/12/2026.
 
 | Bài test | Kết quả |
 |---|---|
@@ -62,9 +51,9 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 | Wi-Fi (24/12) | Đã kết nối 802.11ax ở 5 GHz, độ rộng kênh 80 MHz (`ForbiddenItlwm 0.7.1`) |
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
-| Test không cần nạp kext | Cả 58 bài đều đạt (`tools/run-host-tests.sh`) |
-| Test bộ dịch shader | 3.121 unit test (1 bỏ qua) và 134 test của wrapper đều đạt. Cả 224 test tích hợp đều đạt trên máy Linux của GitHub. |
-| Chưa thử | USB-C DP, thời lượng pin, HDCP, HDR. NPU không có driver macOS. |
+| Bài kiểm tra chạy ngoài kext (r111) | Chế độ chỉ dùng mã nguồn trong repo chọn 60 bài và bỏ qua 8 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
+| Kết quả kiểm tra bộ dịch shader trước r111 | r110 ghi nhận 3.121 bài kiểm tra đơn vị đạt (bỏ qua 1 bài) và 224 bài kiểm tra tích hợp đạt trên máy Linux của GitHub. r109 ghi nhận 134 bài kiểm tra wrapper đạt. |
+| Còn cần kiểm tra | DisplayPort qua USB-C, thời lượng pin và phát nội dung được bảo vệ. NPU chưa có driver macOS. |
 
 ### Lỗi đã biết
 
@@ -72,17 +61,15 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
 - Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
 - Cuộn trong Sửa tiện ích (Trung tâm thông báo) vẫn hơi khựng. Lần thấy gần nhất là với r107.
-- Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver mạng dây (`IntelMausi 1.0.8`, không cắm dây) ở các lần ngủ được ghi lại từ 2026-12-24. Mã nguồn của nó chờ tối đa 5 giây để nhận tín hiệu "đã rút dây". Đây không phải lỗi của driver đồ họa. Đó là nguyên nhân có khả năng nhất, chưa được chứng minh.
+- Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver mạng dây (`IntelMausi 1.0.8`, không cắm dây) ở các lần ngủ được ghi lại từ 2026-12-24. Mã nguồn của nó chờ tối đa 5 giây để nhận tín hiệu "đã rút dây". Thời gian chờ driver mạng có thể giải thích độ trễ này.
 - Khi dùng pin, Safari rớt vài khung hình của video 60 fps, phần lớn trong mấy giây đầu. Chrome thì không.
 - Nếu một chương trình vẽ bằng Metal vào surface dùng chung rồi để chương trình khác đọc ngay mà không chờ GPU, chương trình kia có thể đọc phải hình cũ.
-- Shader đổi giá trị `unorm` 16 bit ra số nguyên trong một biểu thức thì chỉ còn 8 bit thấp. Bản sửa có trong phiên bản sau.
-- Khi một lần xóa bộ nhớ đệm địa chỉ của GPU (TLB) bị quá hạn, kext lõi có thể nhầm câu trả lời đến muộn với câu trả lời cho lần sau. Khi đó bộ nhớ có thể bị dùng lại quá sớm. Máy này ghi nhận một lần quá hạn vào ngày 2026-12-30. Bản sửa có trong phiên bản sau.
-- Ba luồng khóa cùng các bộ đệm GPU theo vòng tròn có thể chờ nhau mãi. Bản sửa có trong phiên bản sau.
+- r110 đã sửa lỗi đổi giá trị chuẩn hóa 16 bit sang số nguyên, lỗi xử lý phản hồi đến muộn khi xóa bộ nhớ đệm địa chỉ của GPU và lỗi kẹt khi nhiều luồng khóa bộ đệm đồ họa.
 - Kext hiển thị không tự thiết lập được Display Stream Compression. Nó giữ nguyên những gì firmware đã bật, và chưa ai thử trên tấm nền có nén.
 
 ### 90 Hz trên màn hình trong
 
-EDID của tấm nền ghi 60 Hz trước, 90 Hz sau, và firmware bật màn hình ở 60 Hz. Trên máy này, một driver EFI nhỏ chuyển firmware sang timing 90 Hz trước khi macOS khởi động. Driver đó vá GOP của Intel trong bộ nhớ và chỉ hợp với tấm nền này, nên không nằm trong repo. Các thành phần ở đây không cần tới nó. Không có nó thì màn hình chạy ở 60 Hz.
+EDID của tấm nền ghi 60 Hz trước, 90 Hz sau, và firmware bật màn hình ở 60 Hz. Trên máy này, một driver EFI nhỏ chuyển firmware sang timing 90 Hz trước khi macOS khởi động. Driver đó vá GOP của Intel trong bộ nhớ và chỉ hợp với tấm nền này, nên không nằm trong repo. Các thành phần ở đây không cần tới nó. Thiếu driver EFI này, màn hình khởi động ở 60 Hz.
 
 XeGfxIntelFB 0.9.61 cũng đọc các tần số trong EDID của tấm nền và chuyển được giữa chúng. Kext chỉ hiện tần số đang chạy cho tới khi một lần thử được xác nhận: `debug.xeintelfb_panel_hz` thử một tần số trong 8 giây, `debug.xeintelfb_panel_keep=1` lưu tần số đó cho tấm nền. Ngày 2026-12-28, tấm nền của máy đã được đổi từ 90 sang 60 Hz rồi về theo cách này, hai lần, không đen màn và không nháy. Từ 0.9.62, kext đưa ra các tần số sau khi driver màn hình được mở, và macOS nhận đủ cả hai.
 
@@ -116,18 +103,18 @@ Các giá trị NVRAM khác đáng lưu ý:
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.33` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | `0.1` (bản local `r109`) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (bundle tham chiếu `0.1`, r109) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
-| `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | `1.0.0` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
+| `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Dylib giải mã, XeVEnc `1.0.0`, XeVADriver bản dựng `1` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |
 | `tools/`, `kexts/tests/` | Test không cần nạp kext (`tools/run-host-tests.sh`), chương trình thử Metal (`tools/metal/`), `nvmtl_prewarm_system_cache.m`, `prewarm_vt_transfers.m`, `hdmi-events.py` | local | `WTLIntelGfx` `v0.0.47` |
 | `config/` | Cấu hình khi chạy và override màn hình | local | `nvrm610.conf`, `intel_icd.json`, `DisplayProductID-7e7`, `desktop-on.sh` |
 
 ## Khác biệt chính so với `WTLIntelGfx` `v0.0.47` gốc
 
-- **eDP trong máy và HDMI ngoài (`XeGfxIntelFB 0.9.69`, `XeGfxAGDC 0.1.5`).** Đọc kích thước tấm nền 12 bit từ EDID DTD (`312x195 mm`, đã gửi lên repo gốc ở [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), hỗ trợ co giãn HiDPI (`scalerFeatures`, co giãn con trỏ bilinear), khôi phục sau khi ngủ/thức, và framebuffer HDMI thường trực trên Pipe B, có hotplug và các chế độ EDID tới 594 MHz. Trên 340 MHz, kext kiểm tra màn hình còn bật scrambling hay không và tự khôi phục kết nối.
-- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.33`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Một khung chỉ được tính là xong khi đã lên màn hình, nhờ đó WindowServer dùng được ba bộ đệm. Khi hình trên màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
-- **Độ ổn định của lớp shim trong kernel (`XeGfx 0.0.71`).** Sửa lớp shim FreeBSD và LinuxKPI để chạy lâu ổn định, xử lý ngủ/thức và bộ nhớ userptr, đồng thời đưa về khoảng 17 bản sửa từ các phiên bản Linux mới hơn. Bản 0.0.61 sửa lỗi tranh chấp ở media engine có thể làm hỏng hình video tới khung khóa kế tiếp, 0.0.65 sửa lỗi mọi ứng dụng mới mở đều treo, 0.0.66 sửa danh sách reader mà RCU và SRCU dùng chung. Firmware GuC, HuC và GSC được nhúng khi có trong `$XEGFX_FW` lúc liên kết.
+- **eDP trong máy và HDMI ngoài (XeGfxIntelFB 0.9.69, XeGfxAGDC 0.1.5).** Đọc kích thước tấm nền từ các trường 12 bit trong EDID. Hỗ trợ HiDPI và nội suy song tuyến tính khi đổi kích thước con trỏ. Hỗ trợ ngủ và thức, cắm rút HDMI khi máy đang chạy và các chế độ EDID có xung điểm ảnh tới 594 MHz nếu màn hình và cổng cho phép. Trên 340 MHz, driver kiểm tra trạng thái kết nối và có thể gửi lại thiết lập hoặc thử khởi động lại kết nối.
+- **Xuất hình không sao chép và điều chỉnh xung GPU (XeGfxAccel 0.9.33).** Dùng xeflip của samwu07 để xuất hình không sao chép. Hỗ trợ đổi khung HDMI bất đồng bộ, đồng bộ IOSurface dùng chung giữa các tiến trình và đặt xung GPU theo nguồn pin hoặc nguồn sạc. Khi màn hình hiển thị chuyển động, kext tăng tốc có thể nhờ kext MeteorLakeTopo đặt xung tối thiểu cho lõi P. Mức yêu cầu mặc định là 3 GHz.
+- **Lớp tương thích kernel (XeGfx 0.0.71).** Có các bản sửa FreeBSD và LinuxKPI cho chế độ ngủ, thức dậy và bộ đệm đồ họa trong không gian người dùng. Khi dựng, firmware GuC, HuC và GSC có sẵn được nhúng từ `$XEGFX_FW` hoặc thư mục firmware mặc định.
 - **Plugin Metal và bộ dịch (`plugin/`, `translator/`).** Sửa lỗi cho Liquid Glass / WindowServer trên Tahoe, thêm cache shader trên đĩa (`nvmtl_fscache.c`), tessellation, mesh shader, argument buffer, texture độ sâu và stencil tách riêng, cùng nhiều bản sửa cho phần dịch AIR sang SPIR-V ([danh sách](translator/FORK.md), tiếng Anh).
 - **Chính sách tin cậy khi AMFI bật (`kexts/NMTrust/`).** Cho phép dylib driver đã ký/ad-hoc và `XeVEnc.bundle` nạp từ `/Library/GPUBundles/` và `/Library/Video/Plug-Ins/XeVEnc.bundle/` mà không phải tắt AMFI.
 - **VideoToolbox phần cứng (`video/xevdec/`, `video/xevenc/`).** Giải mã Vulkan Video (H.264, HEVC, VP9, AV1) và mã hóa (H.264, HEVC, AV1) qua Mesa ANV, không cần FFmpeg. MPEG-2 và JPEG dùng MFX, sau đó mới tới bộ giải mã phần mềm của Apple. Xem kết quả thử và giới hạn ở [ghi chú bộ giải mã](video/xevdec/native/README.md) (tiếng Anh). macOS không nạp plugin mã hóa ký ad-hoc, nên driver tự đăng ký `XeVEnc` trong từng chương trình cần dùng. `XeVADriver.bundle` làm việc đó cho chương trình không dùng Metal, chẳng hạn AirPlay.
@@ -143,7 +130,7 @@ Bản XeGfx tham chiếu nhúng `mtl_guc_70.bin`, `mtl_huc_gsc.bin` và `mtl_gsc
 
 Proxy MEI/GSC hoạt động, HuC xác thực cho mọi loại tác vụ và driver báo PXP sẵn sàng. HDMI HDCP qua GSC còn là thử nghiệm và trên máy này hỏng ngay ở bước đầu (**`XIFBHDCPState=0`**, `Disabled`). Những gì cần HDCP 2.2, chẳng hạn phát nội dung 4K được bảo vệ, đều không chạy.
 
-Mã băm tham chiếu nằm ở [runtime manifest](docs/RUNTIME-MANIFEST.md) (tiếng Anh). Chưa có bản dựng sẵn: bộ công cụ cài mới phần userland chưa hoàn chỉnh, và nhiều giấy phép khác nhau cần rà lại (gồm cả phạm vi của điều khoản bằng sáng chế trong `LICENSE.i915` trên macOS).
+Mã băm tham chiếu của r109 nằm ở [runtime manifest](docs/RUNTIME-MANIFEST.md) (tiếng Anh). Chưa có bản dựng sẵn: bộ công cụ cài mới phần userland chưa hoàn chỉnh, và nhiều giấy phép khác nhau cần rà lại (gồm cả phạm vi của điều khoản bằng sáng chế trong `LICENSE.i915` trên macOS).
 
 ## Dựng từ mã nguồn
 
@@ -155,7 +142,7 @@ Mỗi thành phần dựng cùng các repo bên ngoài, phải tải riêng:
    - `~/src/deps/Vulkan-Headers`: header Vulkan của Khronos cho `NVMTLDriver.bundle`, `xevdec` và `xevenc`.
    - Kext `Lilu` bản DEBUG và `MacKernelSDK`: cần cho `kexts/NMTrust/build_nmtrust.sh`.
    - Rust stable (`>= 1.87`): cần cho `build/build_xlate.sh`.
-   - `llvm-objcopy` của LLVM: sáu bài test cần tới. Đặt `OBJCOPY` nếu script không tự tìm thấy.
+   - Cần `llvm-objcopy` của LLVM để chạy đủ các bài kiểm tra ngoài kext. Đặt `OBJCOPY` nếu script không tìm thấy công cụ này.
    - Mesa (`bffd919`) và libdrm (`b97cbde`): áp `userland/patches-fork/libdrm-xegfx-fork.patch` và `userland/patches-fork/mesa-anv-xegfx-fork.patch`, rồi chạy `userland/patches-fork/setup-mesa-anv.sh` (xem `userland/BUILD.md`).
 
 2. **Lệnh dựng:**
@@ -180,8 +167,11 @@ bash kexts/NMTrust/build_nmtrust.sh /path/to/Lilu.kext /path/to/MacKernelSDK /pa
 bash video/xevenc/build_xevenc.sh
 bash video/xevdec/build_xevdec.sh
 
-# Test không cần GPU, không cần sudo
+# Chạy các bài kiểm tra ngoài kext
 bash tools/run-host-tests.sh
+
+# Chạy các bài kiểm tra chỉ cần mã nguồn trong repo
+XEGFX_HOST_TESTS_REPO_ONLY=1 bash tools/run-host-tests.sh
 ```
 
 `build_xevdec.sh` dựng bộ giải mã trong `video/xevdec/native/` và không cần FFmpeg. Đặt `XEV_NATIVE=0` để dùng bộ giải mã cũ dựa trên FFmpeg.

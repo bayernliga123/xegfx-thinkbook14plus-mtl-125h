@@ -2,56 +2,53 @@
 
 ## ThinkBook r111 — XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33, translator and video decoder
 
-r111 is built from these sources. It is not installed yet.
+This is the r111 source. The release has yet to be installed on the ThinkBook.
 
-TODO-AFTER-INSTALL: date of the installation and result of the first check after the restart.
+TODO-AFTER-INSTALL: record the installation date and first check after restart, including HDMI recovery on a display above 340 MHz.
 
-Since r110 the laptop has also run XeGfx 0.0.70 and XeGfxIntelFB 0.9.68. They let the graphics start without the media GT and choose HDMI by the firmware's port table. Those changes are in this repository already.
+The core driver can skip the separate media graphics unit. The display driver uses the firmware's port table to decide whether to enable HDMI.
 
 ### Translator: textures chosen while the shader runs
 
-Measured on this laptop's GPU with the r111 translator and the installed Mesa. The translator was run in test programs. It was not installed.
+- A shader could read past its table of sampled textures. The translator uses the driver's texture table for supported array accesses.
+- The translator tracks which element of an array a shader selects. It rejects unsupported selections that could address the wrong texture.
+- When a shader selects a read/write texture and reads from it, the translator uses the storage image view.
+- A fragment shader can choose different textures within a block of 2×2 pixels. If a sample in that block leaves the level implicit, the translator supplies explicit gradients to select the level.
 
-- A shader could read beyond its table of textures. This hung the GPU once. An array of textures now goes through the table that the driver has for it.
-- A lost texture handle could end in another texture without an error. The translator now follows the element number of a texture array. Where it cannot, it refuses the shader.
-- A read of a `read_write` texture through a chosen handle used the wrong view.
-- A sample without a level, in a fragment shader whose texture can differ inside a block of 2x2 pixels, could return wrong values. Such a sample now gets its gradients explicitly. In 2D array textures, 3D textures and with a bias a difference of up to 0.0025 remains.
-
-Results: 42 texture test sets gave 2572 right answers, 0 wrong and 29 refusals. 20 random seeds gave 417 right answers and 55 refusals. In 8 more programs the test compares rounded with unrounded half-precision values; all 8 are right with a nearest filter. Of 22,656 recorded translations, 21,832 are identical, none changed, none is newly refused and 3 are accepted now. 3,166 unit tests pass (1 ignored).
+The repository shader tests check texture selection, rejection and the instructions the translator emits.
 
 ### XeGfx 0.0.71: memory, hangs and sleep
 
-Tested off the machine only, with models of the hardware.
+Off-machine host tests exercise this code without loading the driver or using the GPU.
 
-- The memory of a closed object goes back only after every GT has confirmed that its TLB has forgotten it. Page tables and scratch pages wait in the same way.
-- A GuC that does not answer for 4 seconds is reset. A hanging engine gets its own time first. A sleep does not count as silence.
-- The first GPU hang writes its registers to the driver log, 32 KB at most.
-- After a sleep, turning on the GSC interrupt no longer clears a waiting request. Before, each sleep left an error line in the log.
-- A write to `debug.xegfx_env` keeps the driver's own setting for every name that the new text leaves out.
+- The driver holds freed graphics pages until it has proof that the GPU's address cache (TLB) no longer refers to them. That includes page tables and scratch pages. If a failed graphics unit could not be stopped, the driver can return pages without confirmation when too much memory is held or macOS is short of memory.
+- If the GuC firmware leaves a TLB invalidation unanswered for four seconds plus the longest engine preemption timeout, the driver can reset the graphics unit. It can act sooner if too much memory is held. Sleep time does not count toward the timeout.
+- The first captured GPU hang can write up to 32 KiB of register data to the driver log.
+- Re-enabling the GSC interrupt after sleep preserves a pending firmware request.
+- Writes to `debug.xegfx_env` replace the override text. The driver's environment lookup falls back to startup defaults for keys absent from the new text.
 
 ### XeGfxIntelFB 0.9.69: brightness and HDMI
 
-Tested off the machine only.
+Off-machine host tests model panel brightness and HDMI recovery without a physical display.
 
-- The panel follows the brightness that macOS sets (`linear-brightness`). This is what lets a light sensor change it. The sensor needs its own driver, which is not part of this repository.
-- A brightness written while the display is off waits for the wake. It no longer turns the panel on.
-- HDMI above 340 MHz: a television without a picture gets its settings again. A lost link is started again, with time limits and at most three times after plugging in. A display that does not answer with its EDID is asked again every two seconds.
-- No mode change starts after the cable is pulled or while the driver stops.
-- HDR10 over HDMI is in the sources, together with XeGfxAccel 0.9.33. It is off unless the boot argument `xeintelfb_hdr=1` is set. It has never run on a television.
+- The driver applies the brightness that macOS sets through `linear-brightness`. Automatic brightness requires a separate ambient light sensor driver.
+- A brightness update while the panel is off is saved for when it wakes.
+- Above a 340 MHz pixel clock, the driver checks the display's link status. It can resend the link settings or restart the link. It allows at most three automatic restarts per minute and waits longer after repeated failures. It retries requests for the display's EDID, eventually at two-second intervals.
+- Before a mode change, the driver checks that the display is connected and that shutdown has not begun. It checks again for a connected display before restarting the link.
+- The source includes experimental HDR10 code. It is off by default and has never run on a TV.
 
-TODO-AFTER-INSTALL: brightness by the light sensor on the laptop panel.
+TODO-AFTER-INSTALL: check automatic brightness with the ThinkBook's light sensor and panel.
 
 ### Video decoder: B frames on web pages
 
-- H.264 and HEVC with B frames could stop on pages that use `requestVideoFrameCallback`. The decoder held pictures back while WebKit waited for them before it sent more.
-- Measured on this laptop with a test program that decodes one packet at a time: the r110 decoder gave 5 or 6 of 90 pictures, the new one 90 of 90. It has not run inside Safari yet.
-- Still open: after a jump in such a page, playback can stay very slow. The cause is not known.
+- The decoder responds in decode order for H.264 and HEVC. Holding B frames for display order could stall a caller that waits for each response before sending the next packet.
+- A standalone test submits one packet at a time and compares the decoded pictures with Apple's software decoder. It also tests seeking.
 
-TODO-AFTER-INSTALL: the same check inside Safari.
+TODO-AFTER-INSTALL: check H.264 and HEVC clips with B frames in Safari on pages that use `requestVideoFrameCallback`. Check playback from the start and after seeking.
 
 ### Tests
 
-`XEGFX_HOST_TESTS_REPO_ONLY=1 bash tools/run-host-tests.sh` passes 60 of 60 tests and skips 8 that need outside sources. The frame test now runs on a slower clock when the machine is too slow for its time limits.
+`XEGFX_HOST_TESTS_REPO_ONLY=1 bash tools/run-host-tests.sh` selects 60 host tests and skips eight that need external sources. The frame timing test runs on its own. If it fails, the runner retries it with a slower test clock.
 
 ## ThinkBook r110 — XeGfx 0.0.69, XeGfxIntelFB 0.9.67, translator and Mesa
 

@@ -4,7 +4,7 @@
 
 The reference machine runs macOS Tahoe 26.7.3 on a Core Ultra 5 125H with PCI subsystem `17AA:384C`. Versions below are bundle versions. The local label `r109` names the driver package installed on 2026-12-30. The hashes cover individual files, measured on that day from the installed copies. They are not whole-bundle checksums. The XeGfx hash comes from the installer payload, because the EFI partition was not mounted. The UUID of the loaded kext matches that file.
 
-## Load locations
+## r109 load locations
 
 | Location | Components |
 |---|---|
@@ -33,9 +33,9 @@ Optional EFI plugins from @trungkiengrxer are [CASyncFix](https://github.com/tru
 | `libdrm.2.dylib` | `fd6fee102c3b72ef7673a58745f2778fd9e1e4df3aacfae5bf543050aa4850dd` |
 | `XeVEnc.bundle` executable | `d09a258bfda2932c28da4e30e9878087986745b677127662acf88c4dc5ebc886` |
 
-## This source tree against the installed files
+## r109 source and installed files
 
-Built on the same laptop from this repository on 2026-12-30:
+The r109 source was built on the same laptop on 2026-12-30. The comparison below is with the r109 installation.
 
 | Component | Result |
 |---|---|
@@ -48,6 +48,10 @@ Built on the same laptop from this repository on 2026-12-30:
 The NMTrust 1.0.2 source plist has SHA-256 `39e08df1ea50ad737fa89c0d322989bc753bc93d8540dbe826506204dcfb7631`. The build script copies it unchanged. The installed NMTrust executable and plist hashes were unavailable for comparison. NMTrustList has no executable. Its generated plist depends on the installed CDHashes, so the template cannot establish its runtime hash.
 
 ## Source and release status
+
+The r111 source bundle versions are XeGfx 0.0.71, XeGfxIntelFB 0.9.69 and XeGfxAccel 0.9.33. Refer to the [r111 changelog](../CHANGELOG.md) for test scope.
+
+TODO-AFTER-INSTALL: record the loaded r111 bundle versions and hashes of the installed files.
 
 The fork is based on [WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx). The reference build links `mtl_guc_70.bin`, `mtl_huc_gsc.bin` and `mtl_gsc_1.bin` from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) into XeGfx. Firmware is excluded here.
 
