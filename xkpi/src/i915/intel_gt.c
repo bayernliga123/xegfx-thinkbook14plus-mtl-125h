@@ -537,6 +537,8 @@ extern unsigned int xg_pci_irqs, xg_pci_handled;
 static unsigned int init_irqs, init_handled;
 static DEFINE_MUTEX(defaults_lock);
 static struct i915_request **init_requests;
+/* xegfx: GT1 could not be reset, so its memory stays allocated and bound. */
+static bool media_stuck;
 
 /* xegfx: compare the CPU's cached completion with the device's last write. */
 static void dump_default_request(struct i915_request *rq)
@@ -745,8 +747,22 @@ out:
 	 * and ready to be torn-down. The quickest way we can accomplish
 	 * this is by declaring ourselves wedged.
 	 */
-	if (err)
+	if (err) {
+		/* xegfx: keep the contexts pinned until a reset of GT1 has worked. */
+		intel_engine_mask_t held = 0;
+
+		for (id = 0; gt->type == GT_MEDIA && id < ARRAY_SIZE(requests); id++)
+			if (requests[id] && intel_context_pin_if_active(requests[id]->context))
+				held |= BIT(id);
 		intel_gt_set_wedged(gt);
+		if (gt->type == GT_MEDIA && intel_gt_reset_all_engines(gt)) {
+			media_stuck = true;
+			return err;
+		}
+		for (id = 0; id < ARRAY_SIZE(requests); id++)
+			if (held & BIT(id))
+				intel_context_unpin(requests[id]->context);
+	}
 
 	for (id = 0; id < ARRAY_SIZE(requests); id++) {
 		struct intel_context *ce;
@@ -881,6 +897,8 @@ static int __intel_gt_init(struct intel_gt *gt)
 		gt_err(gt, "Failed to retrieve hwconfig table: %pe\n", ERR_PTR(err));
 
 	err = __engines_record_defaults(gt);
+	if (media_stuck)
+		goto out_fw;
 	if (err)
 		goto err_gt;
 
@@ -914,6 +932,12 @@ err_uc_init:
 			if (rq)
 				i915_request_put(rq);
 		}
+		/* xegfx: GT1 must be stopped and its interrupts drained before its memory goes. */
+		if (intel_gt_reset_all_engines(gt)) {
+			media_stuck = true;
+			goto out_fw;
+		}
+		intel_synchronize_irq(gt->i915);
 	}
 	intel_uc_fini(&gt->uc);
 err_engines:
@@ -973,10 +997,15 @@ int intel_gt_init(struct intel_gt *gt)
 
 	gt_err(gt, "Media init failed (%d), continuing with GT0\n", err);
 	remove_media_engines(gt);
-	list_del_init(&gt->ggtt_link);
+	/* xegfx: a reader without a lock may stand on this entry; keep its next pointer. */
+	list_del_rcu(&gt->ggtt_link);
 	WRITE_ONCE(i915->media_gt, NULL);
 	WRITE_ONCE(i915->gt[gt->info.id], NULL);
 	intel_synchronize_irq(i915);
+	if (media_stuck) {
+		gt_err(gt, "Media GT cannot be reset, its memory stays reserved until restart\n");
+		return 0;
+	}
 
 	flush_work(&gt->watchdog.work);
 	intel_gt_fini_requests(gt);

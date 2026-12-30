@@ -35,7 +35,8 @@ struct intel_gt {
 	for (e = head; e && ((n = e->field), 1); e = n)
 #define llist_add(p, h) (*(p) = (h)->first, (h)->first = (struct intel_engine_cs *)(p))
 #define WRITE_ONCE(p, v) ((p) = (v))
-#define list_del_init(p) (*(p) = 0)
+#define list_del_rcu(p) (*(p) = 0)
+static bool media_stuck;
 #define intel_synchronize_irq(i) assert(!(i)->media_gt && !(i)->gt[1])
 #define gt_err(...) ((void)0)
 #define flush_work(...) ((void)0)
