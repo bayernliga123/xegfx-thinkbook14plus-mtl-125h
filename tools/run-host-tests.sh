@@ -36,7 +36,9 @@ export -f one
 TESTS=$(ls tools/test_xg_*.sh tools/test_fbmove.sh tools/test_fmt_star.sh tools/test_installers.sh tools/test_desktop_guard.sh tools/test_intelfb_*.sh \
    tools/test_intelfb_{cursor,edplink,hdmi_dc5,modes,panel,scale,vbl,wake}.cpp \
    kexts/tests/{run_hdmi_r45_tests.sh,frames_test.py,marks_test.py,settle_test.py,vblank_test.py,pool3_threads.py,pool3_model.cpp,idletimer_test.cpp,lift_test.cpp,lift_release_test.cpp,lift_limit_test.py}) || exit 1
-xargs -P "${1:-4}" -I{} bash -c 'one "$1"' _ {} <<<"$TESTS" | sort | tee "$LOG/summary.txt" || exit 1
+# The test with limits in milliseconds runs alone, after the others: beside three compilers it fails on a small virtual machine.
+timed=kexts/tests/frames_test.py
+{ grep -vx "$timed" <<<"$TESTS" | xargs -P "${1:-4}" -I{} bash -c 'one "$1"' _ {}; one "$timed"; } | sort | tee "$LOG/summary.txt" || exit 1
 all=$(wc -l <<<"$TESTS"); good=$(grep -c '^ok ' "$LOG/summary.txt"); skipped=$(grep -c '^skip ' "$LOG/summary.txt")
 echo "$good of $((all - skipped)) passed"
 [ "$skipped" -eq 0 ] || echo "$skipped skipped"
