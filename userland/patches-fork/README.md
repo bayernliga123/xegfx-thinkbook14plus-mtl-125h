@@ -2,7 +2,7 @@
 
 | Patch | Base commit | Files |
 |---|---|---|
-| `mesa-anv-xegfx-fork.patch` | Mesa `bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel) | 119 |
+| `mesa-anv-xegfx-fork.patch` | Mesa `bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel) | 121 |
 | `libdrm-xegfx-fork.patch` | libdrm `b97cbde15c5c3abfe44d78e8f57139e50f612fec` (2.4.134) | 7 |
 
 Each patch is complete: do not apply the ones in `../patches/` first.
@@ -35,6 +35,8 @@ Each one gave a wrong result without a message, unless the line says otherwise. 
 - `nir_opt_combine_stores`: a store to `v[i]` was reordered with a pending store to the same vector.
 - `nir_opt_algebraic`: 64-bit left shift, lowered to 32 bits, by an amount of 32 or more.
 - `nir_opt_algebraic`: a 16-bit division by more than 2^14 gave 0.
+- `nir_opt_algebraic`: a 16-bit `unorm` value that was unpacked and multiplied back to an integer kept only its low 8 bits.
+- `nir_opt_algebraic`: a 64-bit shift by -32 was removed.
 - `nir_range_analysis`: the upper bound of a product that wraps was too small (unit test in the patch).
 - `nir_normalize_cubemap_coords`: cube sampling with explicit gradients read the wrong mip level.
 - `nir_loop_analyze`: wrong iteration counts for integers that wrap, rounded float steps and combined exit conditions. Of 9,600 generated loops about 370 were wrong before and none after (unit test in the patch).

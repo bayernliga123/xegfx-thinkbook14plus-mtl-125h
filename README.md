@@ -1,8 +1,10 @@
-# XeGfx 0.0.67 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+# XeGfx 0.0.69 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
 
 [![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`) running on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
+
+The sources here are r110 (XeGfx 0.0.69, XeGfxIntelFB 0.9.67). r110 is **not installed yet**: the laptop still runs r109, and the measurements below were made with the versions they name.
 
 Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42).
 
@@ -21,7 +23,7 @@ Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/is
 | Other devices | Host bridge `8086:7d14`, NPU `8086:7d1d` (no driver), UMIS RPJYJ512MLR1QWY 512 GB NVMe `1cc4:6b13` (PCIe 16 GT/s), Wi-Fi CNVi `8086:7e40` (subsystem `8086:0094`), Ethernet `8086:550b`, HD Audio `8086:7e28`, SD reader `1217:8621`. The kexts for these are not in this repository. |
 | OS / security | macOS 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI on (`NMTrust 1.0.2`), SIP custom `0x0a43` (`430a0000`). Kext Signing, Filesystem Protections and NVRAM Protections are disabled. Debugging Restrictions, DTrace Restrictions and BaseSystem Verification are enabled. |
 
-> **HDMI is specific to Lenovo PCI subsystem `17AA:384C`.** Both [XeGfx 0.0.67](shim/src/xnu/xg_kext.cpp) and [XeGfxIntelFB 0.9.66](kexts/XeGfxIntelFB/intelfb.cpp) check the subsystem ID. The boot argument `xeintelfb_hdmi=1` skips the check in XeGfxIntelFB only and is untested. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) hardcodes DDI B. On another `8086:7D55` laptop, check the VBT and physical connector routing before adapting the code. Do not spoof the subsystem ID.
+> **HDMI is specific to Lenovo PCI subsystem `17AA:384C`.** Both [XeGfx 0.0.69](shim/src/xnu/xg_kext.cpp) and [XeGfxIntelFB 0.9.67](kexts/XeGfxIntelFB/intelfb.cpp) check the subsystem ID. The boot argument `xeintelfb_hdmi=1` skips the check in XeGfxIntelFB only and is untested. [HdmiB.hpp](kexts/XeGfxIntelFB/HdmiB.hpp) hardcodes DDI B. On another `8086:7D55` laptop, check the VBT and physical connector routing before adapting the code. Do not spoof the subsystem ID.
 
 HDMI audio, laptop speakers and the internal digital microphone (DMIC) worked together with the separate ThinkBook drivers `LatSOFAudio 1.6.19` and `LatSOFMic.driver 1.0.3`. The ThinkBook also uses `VoodooI2CHID 1.0.3` for `SYNA2BA6` touchpad dropouts on HDMI hotplug. It logs `PtpModeSet=0` and `PtpModeReadback=3` (`Error`). The fallback keeps the touchpad working. These drivers are outside this repository.
 
@@ -49,8 +51,8 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 | Wi-Fi (24 Dec) | Connected with 802.11ax at 5 GHz, 80 MHz wide (`ForbiddenItlwm 0.7.1`) |
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
-| Host tests | All 54 pass (`tools/run-host-tests.sh`) |
-| Shader translator tests | 3,119 unit tests and 134 wrapper tests pass. 222 of 239 integration tests pass, see known problems |
+| Host tests | All 58 pass (`tools/run-host-tests.sh`) |
+| Shader translator tests | 3,121 unit tests (1 ignored) and 134 wrapper tests pass. All 224 integration tests pass on GitHub's Linux machines. |
 | Not tested | USB-C DP, battery life, HDCP, HDR. The NPU has no macOS driver. |
 
 ### Known problems
@@ -66,7 +68,6 @@ Measured on 2026-12-28 with XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27
 - When a flush of the GPU's address cache (TLB) times out, the core kext can take its late answer for the answer to the next flush. Memory may then be used again too early. This laptop logged one timeout on 2026-12-30. The repair comes with the next version.
 - Three threads that lock the same GPU buffers in a circle can wait for each other for ever. The repair comes with the next version.
 - The display kext cannot set up Display Stream Compression. It keeps what the firmware started, and nobody has tested that on a panel with compression.
-- 17 of the shader translator's 239 integration tests fail because they need sample shaders that cannot be published. [Details](translator/FORK.md#tests).
 
 ### 90 Hz on the internal panel
 
@@ -99,8 +100,8 @@ Other observed NVRAM values worth noting:
 
 | Folder | Component | Version | Upstream base |
 |---|---|---|---|
-| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.67` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
-| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.66` | `WTLIntelGfx` `v0.0.47` |
+| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.69` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
+| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.67` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.32` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
@@ -113,9 +114,9 @@ Other observed NVRAM values worth noting:
 
 ## Main differences from upstream `WTLIntelGfx` `v0.0.47`
 
-- **Internal eDP and external HDMI (`XeGfxIntelFB 0.9.66`, `XeGfxAGDC 0.1.5`).** Adds 12-bit EDID DTD panel size decoding (`312x195 mm`, sent upstream as [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), HiDPI scaling support (`scalerFeatures`, bilinear cursor scaling), sleep/wake restore, and a persistent Pipe B external HDMI framebuffer supporting hotplug and EDID modes up to 594 MHz. Above 340 MHz the kext checks whether the display still has scrambling on and repairs the link by itself.
+- **Internal eDP and external HDMI (`XeGfxIntelFB 0.9.67`, `XeGfxAGDC 0.1.5`).** Adds 12-bit EDID DTD panel size decoding (`312x195 mm`, sent upstream as [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), HiDPI scaling support (`scalerFeatures`, bilinear cursor scaling), sleep/wake restore, and a persistent Pipe B external HDMI framebuffer supporting hotplug and EDID modes up to 594 MHz. Above 340 MHz the kext checks whether the display still has scrambling on and repairs the link by itself.
 - **Zero-copy GGTT flip and GPU boost (`XeGfxAccel 0.9.32`).** Integrates zero-copy GGTT `xeflip` scanout (built on `samwu07`'s `xeflip_core.h` / `xeflip_glue.inc`), async HDMI Pipe B flip (`hdmi_async.inc`), foreign IOSurface sync, and AC/battery auto-GT frequency boost. A frame counts as done when it is on the screen, which lets WindowServer work with three buffers. While the panel is animating the kext asks `MeteorLakeTopo`, a separate kext that is not published here, to keep the P-cores at 3 GHz or more. Without that kext the request does nothing.
-- **Kernel shim stability (`XeGfx 0.0.67`).** Fixes the FreeBSD and LinuxKPI shim for long uptime, sleep/wake and userptr memory, and ports about 17 fixes from newer Linux versions. Version 0.0.61 fixed a media-engine race that could corrupt a video until the next keyframe, 0.0.65 a hang of every new app, and 0.0.66 reader lists that RCU and SRCU shared. Embeds GuC, HuC, and GSC firmware when present in `$XEGFX_FW` at link time.
+- **Kernel shim stability (`XeGfx 0.0.69`).** Fixes the FreeBSD and LinuxKPI shim for long uptime, sleep/wake and userptr memory, and ports about 17 fixes from newer Linux versions. Version 0.0.61 fixed a media-engine race that could corrupt a video until the next keyframe, 0.0.65 a hang of every new app, and 0.0.66 reader lists that RCU and SRCU shared. Embeds GuC, HuC, and GSC firmware when present in `$XEGFX_FW` at link time.
 - **Metal plugin and translator (`plugin/`, `translator/`).** Adds Tahoe Liquid Glass / WindowServer fixes, a shader disk cache (`nvmtl_fscache.c`), tessellation, mesh shaders, argument buffers, separate depth and stencil textures, and many AIR-to-SPIR-V translation fixes ([list](translator/FORK.md)).
 - **AMFI-ON trust policy (`kexts/NMTrust/`).** Allows signed/ad-hoc driver dylibs and `XeVEnc.bundle` to load under `/Library/GPUBundles/` and `/Library/Video/Plug-Ins/XeVEnc.bundle/` without disabling AMFI.
 - **Hardware VideoToolbox (`video/xevdec/`, `video/xevenc/`).** Vulkan Video decode (H.264, HEVC, VP9, AV1) and encode (H.264, HEVC, AV1) over Mesa ANV, without FFmpeg. MPEG-2 and JPEG use the MFX engine, then Apple's software decoder. See the [decoder notes](video/xevdec/native/README.md) for test results and limits. macOS does not load an ad-hoc signed encoder plug-in, so our driver registers `XeVEnc` in each program that uses it. `XeVADriver.bundle` does the same for programs without Metal, such as AirPlay.
@@ -149,7 +150,7 @@ Each component builds against external upstream repositories that are fetched se
 2. **Build commands:**
 
 ```bash
-# Core kext (XeGfx 0.0.67)
+# Core kext (XeGfx 0.0.69)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
 # Display, AGDC, and Accelerator kexts

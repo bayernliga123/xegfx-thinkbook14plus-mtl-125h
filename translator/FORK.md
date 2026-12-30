@@ -39,10 +39,10 @@ test generators.
 
 | Tests | Passed | Failed | Ignored |
 |---|---|---|---|
-| Unit tests in `translator` | 3,119 | 0 | 1 |
+| Unit tests in `translator` | 3,121 | 0 | 1 |
 | Tests of `wrapper` | 134 | 0 | 4 |
-| Integration tests in `translator/tests` | 222 | 17 | 0 |
+| Integration tests in `translator/tests` | 224 | 0 | 0 |
 
-The 17 failures are tests that go through sample shaders and need more than the 5 they find here. The other samples
-cannot be published. 19 more tests that expected older output are ported; three of them now run the module on the CPU
+The integration tests ran on GitHub's Linux machines. Tests that go through sample shaders use the samples of this
+repository; other samples cannot be published. 19 more tests that expected older output are ported; three of them now run the module on the CPU
 (`tests/support/mod.rs`).

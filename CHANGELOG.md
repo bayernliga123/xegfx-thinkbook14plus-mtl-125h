@@ -1,5 +1,44 @@
 # Changelog
 
+## ThinkBook r110 — XeGfx 0.0.69, XeGfxIntelFB 0.9.67, translator and Mesa
+
+Built and tested on 2026-12-30, **not installed yet**. The laptop still runs r109, and nothing here has been loaded into a real kernel. XeGfxAccel and XeGfxAGDC are unchanged.
+
+### XeGfx 0.0.69: memory and locks
+
+These faults were found while looking for the cause of the panic `pmap_recycle_page: page is referenced` in issue #42. None of them is proven to be that cause.
+
+- A mapping in the kernel now keeps its page until the mapping is gone. Before, a page could go back to macOS while the driver still had it mapped. Test: `tools/test_xg_vm_owner.sh`. It runs eight orders of events that go wrong with the old code, then random ones on several threads.
+- A request to map RAM that the driver does not own is counted, and the first 16 are logged with their caller. `sysctl debug.xegfx_vm` shows the counters. `debug.xegfx_vm_strict=1` refuses such requests. It is off, because it can only be judged on the running system.
+- A TLB flush always gets a new number. Before, the late answer to a flush that had timed out could end the next one too early, and the driver could free memory that the GPU still reached. A flush without an answer is sent a second time.
+- `wake_up` wakes all waiting threads, as in Linux. It woke one.
+- Three or more threads that lock the same buffers in a circle no longer wait for ever. The rule is that of Linux: the younger one gives way. FreeBSD's `ww_mutex` only finds circles of two.
+- A tasklet that is scheduled while it is being enabled is not lost. The old code lost 220 to 380 requests in a stress test on several threads, the new code none.
+
+### XeGfx 0.0.69: a picture that stood still at the start of a video
+
+- A thread that took new graphics memory first gave back everything that any process had closed, and above a limit also unmapped memory that was only idle. In WindowServer the screen stood still meanwhile, for example when Safari changed the quality of a video in its first seconds. Measured on r109: taking 3 MB lasts 1.4 ms, and 39 to 62 ms when another process has just closed 146 MB.
+- One worker thread does this now. Others wait for it only when it is far behind, 50 ms at most, and WindowServer 4 ms at most. Test: `tools/test_xg_userptr_worker.sh`.
+- The limits for idle memory follow the size of the RAM (1/16 and 1/8) while macOS reports no memory pressure. The fixed limit of 1280 MiB was exceeded all day on 16 GB, so memory in use was unmapped and mapped again every 250 ms.
+
+### XeGfxIntelFB 0.9.67: HDMI
+
+- Displays that do not let the source choose the RGB range get the narrow range (16 to 235) in TV modes, and the driver tells them so. Linux does the same. Before, such a TV could lose detail in the darkest and brightest parts of the picture. Tested on a model of the hardware, not on a TV.
+- The EDID parser follows CTA-861 and HDMI more closely: short HDMI Forum blocks, the highest of several data rates, the number of extension blocks (HF-EEODB), and a mode that matches a TV mode only when its sync position and polarity do too.
+- The information sent to the TV now has the picture's aspect ratio and only uses mode numbers above 64 for displays that know them. 4096x2160 at 25 Hz has its number (99) too.
+- A comparison with the old version on 32,000 made-up displays lost no mode.
+
+### Translator
+
+- The same shader gives the same bytes in every run. One table was read in random order, so two runs could number things differently. The result was correct both times, but caches and comparisons depend on equal bytes.
+- Both versions translated 22,656 recorded and generated shaders. 14 results differ, all of them generated tests, and each has the same size as before.
+- The 17 integration tests that needed unpublished shaders now use the samples of the repository. The integration programs of the translator pass 224 of 224 on GitHub's Linux machines, and the unit tests pass 3,121 (1 ignored).
+
+### Mesa patch
+
+- `uint(unpack_unorm2x16_to_float(p).x * 65535.0f)` and similar expressions kept only the low 8 bits of the value. A rule of the optimiser used the wrong width.
+- A 64-bit shift by -32 was removed as if it did nothing.
+
 ## ThinkBook r109 — XeGfxIntelFB 0.9.66, XeGfxAccel 0.9.32, NVMTLDriver r109, XeVADriver
 
 Installed on the laptop on 2026-12-30. This entry covers everything since r107, including r108 from 2026-12-29. XeGfx and XeGfxAGDC are unchanged.
@@ -51,12 +90,12 @@ Installed on the laptop on 2026-12-30. This entry covers everything since r107, 
 
 - A fresh clone could not build XeGfx. Two links in `shim/fbsd` pointed into a folder of our laptop, and the build script keeps links that exist. The links are gone from the repository, and `harness/score.py` makes them for your sources.
 
-### Known faults, repaired in the next version
+### Known faults, repaired in r110
 
 - The core kext gives a TLB flush the number of the one before it. When a flush times out, its late answer can end the next flush too early, and memory may be used again while the GPU still reaches it. Linux takes a new number each time. This laptop logged one timeout on 2026-12-30. FreeBSD's `xa_alloc_cyclic` has the same fault.
 - `wake_up` in the core kext wakes one waiting thread instead of all. FreeBSD's version has the same fault.
 - Three threads that lock the same GPU buffers in a circle wait for each other for ever. FreeBSD's `ww_mutex` finds circles of two threads only.
-- A shader that reads a 16-bit `unorm` value and turns it into an integer in one expression, `uint(unpack_unorm2x16_to_float(p).x * 65535.0f)`, keeps only the low 8 bits. A rule in Mesa's optimiser takes the wrong width. The repair is tested and comes with the next version.
+- A shader that reads a 16-bit `unorm` value and turns it into an integer in one expression, `uint(unpack_unorm2x16_to_float(p).x * 65535.0f)`, keeps only the low 8 bits. A rule in Mesa's optimiser takes the wrong width.
 
 ## ThinkBook r107 — XeGfxIntelFB 0.9.62, XeGfxAccel 0.9.28, NVMTLDriver r107
 
