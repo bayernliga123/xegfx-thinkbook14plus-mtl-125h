@@ -334,10 +334,10 @@ static void test_source_contracts(const char *root)
 	char p[512];
 
 	snprintf(p, sizeof(p), "%s/kext/Info.plist", root);
-	assert_file_contains(p, "<string>0.0.69</string>");
+	assert_file_contains(p, "<string>0.0.70</string>");
 
 	snprintf(p, sizeof(p), "%s/shim/src/xnu/xg_kext.cpp", root);
-	assert_file_contains(p, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, \"0.0.69\"");
+	assert_file_contains(p, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, \"0.0.70\"");
 	assert_file_contains(p, "kIOMessageSystemWillPowerOn");
 	assert_file_contains(p, "xg_i915_pm_suspend");
 	assert_file_contains(p, "xg_i915_pm_resume");

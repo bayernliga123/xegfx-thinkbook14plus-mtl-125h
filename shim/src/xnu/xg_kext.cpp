@@ -53,7 +53,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.69", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.70", _start, _stop)
 char xg_env[512];
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
 extern unsigned int xg_pci_irqs;
@@ -878,21 +878,21 @@ xg_accel_claim(void)
 
 	if (gpu == nullptr)
 		return -19;
-	if (gpu->configRead32(0) == 0x7d558086 && gpu->configRead32(0x2c) == 0x384c17aa) {
-		/* Always reserve 64 MiB GGTT [0x30000000, 0x34000000) (0 physical RAM) so hotplug works even if booted unplugged. */
-		int err = xg_i915_reserve_hdmi();
-		gpu->setProperty("XIFBHDMIGGTTSize", err == 0 ? 0x04000000ULL : 0ULL, 64);
+	if (gpu->configRead32(0) == 0x7d558086) {
 		OSIterator *it = gpu->getChildIterator(gIOServicePlane);
 		if (it) {
 			while (OSObject *obj = it->getNextObject()) {
 				IOService *fb = OSDynamicCast(IOService, obj);
-				if (!fb || !fb->metaCast("XeGfxIntelFramebuffer"))
+				if (!fb || !fb->metaCast("XeGfxIntelFramebuffer") ||
+				    fb->getProperty("XIFBHDMIRequested") != kOSBooleanTrue)
 					continue;
+				/* Keep the 64 MiB GGTT range available for hotplug even when booted unplugged. */
+				int err = xg_i915_reserve_hdmi();
+				gpu->setProperty("XIFBHDMIGGTTSize", err == 0 ? 0x04000000ULL : 0ULL, 64);
 				if (!err) {
 					IOReturn r = fb->callPlatformFunction("XIFBHDMIInit", false,
 					                                      gpu, nullptr, nullptr, nullptr);
-					if (r == kIOReturnUnsupported &&
-					    fb->getProperty("XIFBHDMIRequested") == kOSBooleanTrue) {
+					if (r == kIOReturnUnsupported) {
 						r = fb->callPlatformFunction("XIFBTestReserved1080", false,
 						                             gpu, nullptr, nullptr, nullptr);
 					}
