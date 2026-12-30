@@ -732,7 +732,8 @@ struct SimScanoutHoldHarness {
             if (mask == 0)
                 break;
             if (!waitedA && !waitedH) {
-                uint32_t capUs = xfScanoutHoldClampMaxUs(__atomic_load_n(&holdMaxUs, __ATOMIC_RELAXED));
+                const int us = __atomic_load_n(&holdMaxUs, __ATOMIC_RELAXED);
+                const uint32_t capUs = us < 0 ? uint32_t(-us) : xfScanoutHoldClampMaxUs(us); // below 0: longer than the driver allows
                 clock_interval_to_deadline(capUs, kMicrosecondScale, &deadline);
             }
             if (mask & 1) waitedA = true;
@@ -837,6 +838,8 @@ static void testHdmiCopyHoldWriteGenAndForeign60Hz() {
 
         // 4a: Producer targeting HDMI copySid (0x200) blocks until memcpy releases gHdmiCopySid,
         //     while Pipe A hold (0x100) clears independently mid-copy without dropping HDMI hold!
+        const int holdMaxUs = h.holdMaxUs;
+        h.holdMaxUs = -10000000; // here only the release may end the wait: a virtual machine can stand still for more than 60 ms
         h.setPipeA(0x100u, 0x101u);
         h.setHdmiCopy(0x200u);
         struct Guard {
@@ -898,6 +901,7 @@ static void testHdmiCopyHoldWriteGenAndForeign60Hz() {
         q.flags = NVRM_HDMI_FLIP_COMMIT;
         assert(fb.hdmiFlip(&q) == 0);
         prod.join();
+        h.holdMaxUs = holdMaxUs;
 
         assert(copyFinishedBeforeOverwrite.load());
         assert(h.hdmiWaits == 1 && h.hdmiTimeouts == 0 && h.pipeAWaits == 0);
