@@ -1653,6 +1653,7 @@ pub(crate) use module_cleanup::{
 };
 mod byte_words;
 mod prune;
+mod quad_gradients;
 mod raster_order;
 mod resource_phi_fold;
 mod resources;
@@ -1705,6 +1706,7 @@ use emitted_inline::{
 };
 use finalize::finalize;
 use prune::prune_unreachable_blocks;
+pub(crate) use quad_gradients::state_gradients_inside_quads;
 pub(crate) use raster_order::order_raster_groups;
 use resources::rewrites::{rewrite_affine_raw_word_loads, rewrite_exact_raw_word_loads};
 use resources::*;
@@ -2582,6 +2584,10 @@ pub(crate) fn validate_descriptor_bindings(
     layout: crate::reflect::DescriptorLayout,
 ) -> Result<(), String> {
     resources::validate_descriptor_binding_classes(module, layout)
+}
+
+pub(crate) fn separate_descriptor_arrays(module: &mut Module, layout: crate::reflect::DescriptorLayout) -> Result<(), String> {
+    resources::one_descriptor_for_each_binding(module, layout)
 }
 
 pub(crate) fn validate_descriptor_bindings_with_ray_table(

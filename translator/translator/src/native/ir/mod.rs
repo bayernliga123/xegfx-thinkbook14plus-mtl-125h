@@ -192,7 +192,6 @@ pub(super) struct LlModule {
     pub(super) metadata_data_buffer_params: HashSet<(String, String)>,
     /// The entry carries kernel metadata, so which parameters are buffers is known (metadata_data_buffer_params).
     pub(super) has_kernel_metadata: bool,
-    pub(super) has_embedded_arrays: bool,
     pub(super) nested_sampler_roots: HashSet<String>,
     pub(super) fragment: bool,
     pub(super) metadata_primitive_buffer_pointees: HashMap<(String, String), LlType>,

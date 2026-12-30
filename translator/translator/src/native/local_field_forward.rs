@@ -48,7 +48,7 @@ pub(crate) fn local_names(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn replace_token(line: &str, name: &str, with: &str) -> String {
+pub(super) fn replace_token(line: &str, name: &str, with: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut last = 0;
     for at in token_positions(line, name) {

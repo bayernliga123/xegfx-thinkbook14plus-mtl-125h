@@ -10267,9 +10267,11 @@ fn argument_buffer_texture_choices_keep_one_fetch() {
     );
 }
 
+// One fetch of the chosen element. The fetch once read `single` (table word 64 + 8), which is not among the choices, and
+// the count alone did not show it.
 #[test]
 fn bound_texture_array_choices_keep_one_fetch() {
-    check_mixed_reads(
+    let ll = check_mixed_reads(
         r#"  %idx = and i32 %x, 7
   %base = bitcast ptr %table to ptr
   %p = getelementptr inbounds [8 x ptr addrspace(1)], ptr %base, i64 0, i32 %idx
@@ -10279,6 +10281,9 @@ fn bound_texture_array_choices_keep_one_fetch() {
   %chosen = select i1 %cond, ptr addrspace(1) %h0, ptr addrspace(1) %h1"#,
         1,
     );
+    let module = crate::spirv_module::load_bytes(translate_checked(&ll)).unwrap();
+    let words = crate::native::array_elements::tests::constants_behind_the_fetch(&module);
+    assert!(words.contains(&64) && !words.contains(&72), "{words:?}");
 }
 
 #[test]

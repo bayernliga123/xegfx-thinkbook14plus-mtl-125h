@@ -353,7 +353,6 @@ impl LlModule {
             metadata_byte_buffer_params,
             metadata_data_buffer_params,
             has_kernel_metadata: kern.is_some(),
-            has_embedded_arrays: !arrays.is_empty(),
             nested_sampler_roots,
             fragment: kern.is_none() && ll.contains("!air.fragment = "),
             metadata_primitive_buffer_pointees,

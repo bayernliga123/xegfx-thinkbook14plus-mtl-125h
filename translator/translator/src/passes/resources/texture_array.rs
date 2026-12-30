@@ -134,6 +134,14 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         .filter(|fact| !fact.sampler)
         .map(|fact| (fact.id, fact.slot))
         .collect();
+    // A texture that is read and written is read as the storage image it is written through: the sampled view has a cache
+    // of its own, and neither a fence nor a barrier inside the shader reaches it. Without a write nothing can be stale.
+    let writes = ctx.module.functions[entry_idx].blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+        i.class.opcode == Op::FunctionCall && matches!(i.operands.first(), Some(Operand::IdRef(callee))
+            if names.get(callee).is_some_and(|n| n.starts_with("air.write_") || crate::air_intrinsics::is_texture_atomic(n)))
+    });
+    const READ_WRITE: u32 = 3; // the access word at the end of air.read_texture_*
+    let mut read_write: HashSet<Word> = HashSet::default();
     let mut device_candidates: Vec<(Word, Word, String)> = Vec::new();
     for blk in &ctx.module.functions[entry_idx].blocks {
         for inst in &blk.instructions {
@@ -155,6 +163,11 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
                 continue;
             };
             if let Some(&slot) = device_texture_slots.get(handle) {
+                if writes && name.starts_with("air.read_texture") && matches!(inst.operands.last(), Some(Operand::IdRef(access))
+                    if crate::passes::air_calls::constant_u32(ctx, *access) == Some(READ_WRITE))
+                {
+                    read_write.insert(*handle);
+                }
                 device_candidates.push((*handle, slot, name.to_string()));
                 seen.insert(*handle);
                 continue;
@@ -208,7 +221,7 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         let atomic = names
             .iter()
             .any(|n| crate::air_intrinsics::is_texture_atomic(n));
-        let storage = atomic || names.iter().any(|n| {
+        let storage = atomic || read_write.contains(&handle) || names.iter().any(|n| {
             n.starts_with("air.write_texture")
                 || n.starts_with("air.write_imageblock_slice_to_texture")
                 || n.contains(".device_coherent")

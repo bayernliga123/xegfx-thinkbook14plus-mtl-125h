@@ -23,8 +23,6 @@ pub mod linked_functions;
 pub mod mesh_lower;
 pub mod meta;
 pub mod native;
-#[path = "native/texture_slots.rs"]
-mod texture_slots;
 pub mod passes;
 mod passthrough;
 pub mod reflect;
@@ -900,7 +898,7 @@ fn translate_sanitized_native_reflected_with_layout(
     let stage_meta = parse_stage_meta(san_ll, stage);
     let options = options_for_air(san_ll, options)?;
     passes::validate_kernel_dispatch_options(stage, options)?;
-    let finished = translate_sanitized_with_meta_prevalidated_carrier(
+    let finished = texture_choice_retry(san_ll, |san_ll| translate_sanitized_with_meta_prevalidated_carrier(
         san_ll,
         stage,
         stage_meta.frag.as_ref(),
@@ -909,8 +907,8 @@ fn translate_sanitized_native_reflected_with_layout(
         stage_meta.entry_name.as_deref(),
         tmp,
         options,
-        datalayout,
-    )?;
+        datalayout.clone(),
+    ))?;
     let mut reflection = build_reflection(
         stage,
         stage_meta.frag.as_ref(),
@@ -1350,6 +1348,19 @@ fn local_table_bda_retry<T>(
         .map_err(|bda_err| format!("{last_err}; with local pointer-table BDA: {bda_err}"))
 }
 
+// Try the complete original chain first, including its helper-inline fallback.
+fn texture_choice_retry<T>(ll: &str, translate: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
+    let first = translate(ll);
+    if first.as_ref().is_err_and(|e| !needs_the_caller(e)) {
+        for rewrite in [native::texture_slots::rewrite_choices, native::array_elements::rewrite] {
+            if let Some(Ok(done)) = rewrite(ll).map(|text| translate(&text)) {
+                return Ok(done);
+            }
+        }
+    }
+    first
+}
+
 /// A helper that reads a texture through a pointer into its caller's memory does not show which texture that is: only
 /// the caller stored it. Such a module, or one with a lost pointer, is translated again with its helpers inlined. See also `native/stored_handles.rs`.
 fn texture_memory_retry<T>(
@@ -1358,6 +1369,8 @@ fn texture_memory_retry<T>(
     translate: impl Fn(&str, bool) -> Result<T, String>,
     routed: impl Fn(&T) -> bool,
 ) -> Result<T, String> {
+    let handles = native::texture_slots::canonical_handle_loads(san_ll)?;
+    let san_ll = handles.as_deref().unwrap_or(san_ll);
     let attempt = |ll: &str| {
         let first = translate(ll, false);
         let lost = ["was not followed to its texture", "has no unique reaching store", "an unmodeled pointer placeholder"];
@@ -1377,13 +1390,14 @@ fn texture_memory_retry<T>(
     let refusals = [
         "has no unique reaching store", "needs distinct access paths", "was not followed to its texture",
         "store cannot write symbolic buffer address placeholder", "index can reach any element",
-        "an unmodeled pointer placeholder",
+        "an unmodeled pointer placeholder", ") is unresolved", "whose store was not forwarded", "is indexed at run time, and the driver binds each element",
     ];
-    if first.as_ref().is_err_and(|e| !needs_the_caller(e) && refusals.iter().any(|s| e.contains(s)))
-        && !options.no_bindless_storage
-        && !matches!(std::env::var("NVMTL_NO_BINDLESS_ALL").as_deref(), Ok(v) if !v.is_empty() && v != "0")
-    {
-        for rewrite in [texture_slots::rewrite, texture_slots::rewrite_indirect] {
+    let retry_error = first.as_ref().err().filter(|e| !needs_the_caller(e))
+        .filter(|_| !matches!(std::env::var("NVMTL_NO_BINDLESS_ALL").as_deref(), Ok(v) if !v.is_empty() && v != "0"));
+    let retry_slots = retry_error.is_some_and(|e| refusals.iter().any(|s| e.contains(s)));
+    // Both rewrites index the descriptor heap at run time.
+    if retry_slots && !options.no_bindless_storage {
+        for rewrite in [native::texture_slots::rewrite, native::texture_slots::rewrite_indirect] {
             if let Some(done) = rewrite(san_ll).and_then(|ll| translate(&ll, true).ok()).filter(&routed) {
                 return Ok(done);
             }
@@ -1396,6 +1410,16 @@ fn texture_memory_retry<T>(
             return Ok(done);
         }
     }
+    // Preserve even a successful device-choice retry. Fixed arguments need neither the heap nor new view metadata:
+    // the driver switches the heap on only for argument buffers, so most kernels arrive here without it.
+    // A neighbouring sampler may fail before the texture store is diagnosed.
+    let sampler_load = retry_error.is_some_and(|e| e.contains("cannot reinterpret load to non-bitcastable result Ptr(2)"))
+        && san_ll.contains("load ptr addrspace(2)") && san_ll.contains("!\"air.sampler");
+    if retry_slots || sampler_load {
+        if let Some(Ok(done)) = native::texture_slots::rewrite_fixed(san_ll).map(|ll| translate(&ll, false)) {
+            return Ok(done);
+        }
+    }
     first
 }
 
@@ -1405,7 +1429,7 @@ pub fn translate_native_no_retry_constructed_with_options(
     options: passes::TransformOptions,
 ) -> Result<Vec<u8>, String> {
     let _scope = ParseScope::enter();
-    texture_memory_retry(san_ll, &options, |san_ll, _| large_trees_retry(|| loose_walks_retry(|| {
+    let attempt = |san_ll: &str, _views: bool| large_trees_retry(|| loose_walks_retry(|| {
         let first = translate_native_no_retry_constructed_once(san_ll, stage, options);
         let after_inline = ray_query_inline_retry(san_ll, first, |inlined| {
             translate_native_no_retry_constructed_once(inlined, stage, options)
@@ -1439,7 +1463,10 @@ pub fn translate_native_no_retry_constructed_with_options(
         let first = helper_table_retry(lowered.as_ref(), first, again);
         let first = padded_copies_retry(lowered.as_ref(), first, again);
         sampler_memory_retry(lowered.as_ref(), first, again)
-    })), |bytes| load_owned_module(bytes).is_ok_and(|m| texture_slots::routed(&m, options.descriptor_layout)))
+    }));
+    texture_choice_retry(san_ll, |ll| texture_memory_retry(ll, &options, attempt, |bytes| {
+        load_owned_module(bytes).is_ok_and(|m| native::texture_slots::routed(&m, options.descriptor_layout))
+    }))
 }
 
 /// Everything besides the text that decides how an attempt ends.
@@ -1880,6 +1907,9 @@ fn finish_module(
     let _ = b78_tcg::state_readonly_psb(&mut out, kern, options.descriptor_layout);
     native::decay_short_access_chains_module(&mut out);
     native::retype_punned_access_chains_module(&mut out);
+    if matches!(stage, passes::Stage::Fragment) {
+        passes::state_gradients_inside_quads(&mut out);
+    }
     if frag.is_some_and(|meta| meta.raster_order_groups) {
         passes::order_raster_groups(&mut out)?;
     }
@@ -1889,6 +1919,7 @@ fn finish_module(
         }
         return Err(failure.into());
     }
+    passes::separate_descriptor_arrays(&mut out, options.descriptor_layout)?;
     passes::validate_descriptor_bindings_with_ray_table(
         &out,
         options.descriptor_layout,
@@ -2049,12 +2080,11 @@ fn translate_sanitized_with_meta(
 ) -> Result<Vec<u8>, String> {
     let _scope = ParseScope::enter();
     passes::validate_kernel_dispatch_options(stage, options)?;
-    let first = translate_sanitized_with_meta_prevalidated_carrier(
-        san_ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
+    let translate = |ll: &str| translate_sanitized_with_meta_prevalidated_carrier(
+        ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
     );
-    ray_query_inline_retry(san_ll, first, |inlined| {
-        let lowered = lower_air_text_if_enabled(inlined);
-        translate_sanitized_with_meta_prevalidated_carrier(lowered.as_ref(), stage, frag, vert, kern, entry_name, tmp, options, datalayout)
+    texture_choice_retry(san_ll, |ll| {
+        ray_query_inline_retry(ll, translate(ll), |inlined| translate(&lower_air_text_if_enabled(inlined)))
     })
     .map(|finished| finished.bytes)
 }
@@ -2097,7 +2127,7 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
             let first = padded_copies_retry(san_ll, first, &translate);
             sampler_memory_retry(san_ll, first, &translate)
         }))
-    }, |done| texture_slots::routed(&done.module, options.descriptor_layout))
+    }, |done| native::texture_slots::routed(&done.module, options.descriptor_layout))
 }
 
 /// A descriptor's words have no float pointer; an address has one.
