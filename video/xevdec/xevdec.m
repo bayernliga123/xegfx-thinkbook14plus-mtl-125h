@@ -3294,6 +3294,16 @@ static CVPixelBufferRef xevdec_apple_sw_decode(XeVDecState *s, const AVPacket *p
 }
 #endif
 
+/* kVTDecodeFrame_EnableTemporalProcessing allows a decoder to keep pictures back, it does not ask for display order: Apple's software
+ * H.264 and HEVC decoders answer every packet at once, in decode order, with the flag or without. Callers depend on that.
+ * WebKit's decompression session sets the flag, sends one packet and sends the next only after the answer, so a picture held
+ * back for display order stopped MediaSource video with B frames for good. Callers sort by time stamp themselves. */
+static VTDecodeFrameFlags xevdec_output_flags(enum AVCodecID codec, VTDecodeFrameFlags flags) {
+    if (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC)
+        flags &= ~(VTDecodeFrameFlags)kVTDecodeFrame_EnableTemporalProcessing;
+    return flags;
+}
+
 static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, AVPacket *pkt, VTDecompressionFrameRef frameRef,
                                          CMFormatDescriptionRef curFmt, BOOL doReset, BOOL sampleNotSync,
                                          BOOL samplePartialSync, VTDecodeFrameFlags flags) {
@@ -3549,6 +3559,16 @@ static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, 
         }
     }
 
+#ifdef XEV_NATIVE
+    /* The decoder skips the leading pictures of an open GOP after a jump to its key picture. No picture will ever answer such
+     * a packet, so answer now: a caller that waits for it would stand still. */
+    if ((s->avCodecId == AV_CODEC_ID_H264 || s->avCodecId == AV_CODEC_ID_HEVC) && !xevdec_packet_pictures(s->avctx) &&
+        xevdec_pending_take(s, frameRef, NULL)) {
+        xevdec_emit_ordered(dec, s, frameRef, noErr, asyncFlag | kVTDecodeInfo_FrameDropped, NULL, isAsync, !isAsync);
+        return;
+    }
+#endif
+
     /* VP9 & AV1 with FF_THREAD_SLICE have zero DPB output reordering delay: if send_packet succeeded
      * and no picture emerged, the packet was an invisible altref/no-display frame — retire its frameRef
      * strictly in-order via emitQueue so s->pending[] & NumberOfFramesBeingDecoded never leak and
@@ -3564,12 +3584,10 @@ static void xevdec_process_packet_locked(VTVideoDecoderRef dec, XeVDecState *s, 
 }
 
 #ifndef XEVDEC_UNIT_TEST
-/* With temporal processing we keep pictures back for display order until later packets, or FinishDelayedFrames, push them
- * out. macOS's Dolby Vision wrapper stands between VideoToolbox and this decoder for every HEVC stream with a dvcC/dvvC box
- * and never passes FinishDelayedFrames on, so a caller that waits for the last pictures waits for ever. From here the
- * wrapper looks like any other caller. So: when no packet has come for a while and pictures are still held, hand them out. The DPB
- * stays as it is, later packets decode as before. The time follows the caller: four times the longest recent gap between
- * packets, at least a quarter of a second, at most two seconds. Runs on decodeQueue with s->lock held. */
+/* A picture normally leaves with its own packet (xevdec_output_flags). If one is still held when no packet has come for a
+ * while (a stream whose picture needs a second packet), hand it out: the macOS wrapper for Dolby Vision never passes
+ * FinishDelayedFrames on, so its caller would wait for ever. The DPB stays as it is. The time follows the caller: four times
+ * the longest recent gap between packets, at least a quarter of a second, at most two. Runs on decodeQueue with s->lock held. */
 static void xevdec_check_held_later(VTVideoDecoderRef dec, XeVDecState *s) {
     uint64_t wait = s->feedGapNs * 4u;
     if (wait < NSEC_PER_SEC / 4u) wait = NSEC_PER_SEC / 4u;
@@ -3594,12 +3612,12 @@ static void xevdec_check_held_later(VTVideoDecoderRef dec, XeVDecState *s) {
         xevdec_release_dec(decRef);
     });
 }
-static void xevdec_watch_held_locked(VTVideoDecoderRef dec, XeVDecState *s, VTDecodeFrameFlags flags) {
+static void xevdec_watch_held_locked(VTVideoDecoderRef dec, XeVDecState *s) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const uint64_t gap = s->lastFeedNs ? now - s->lastFeedNs : 0u, old = s->feedGapNs - s->feedGapNs / 8u;
     s->lastFeedNs = now;
     s->feedGapNs = gap > old ? gap : old;
-    if (s->heldWatch || s->nPending <= 0 || !s->decodeQueue || !(flags & kVTDecodeFrame_EnableTemporalProcessing) ||
+    if (s->heldWatch || s->nPending <= 0 || !s->decodeQueue ||
         (s->avCodecId != AV_CODEC_ID_H264 && s->avCodecId != AV_CODEC_ID_HEVC))
         return;
     s->heldWatch = YES;
@@ -3616,6 +3634,7 @@ static OSStatus xevdec_vt_decode_frame(VTVideoDecoderRef dec, VTDecompressionFra
         return -12903;
     }
 
+    flags = xevdec_output_flags(s->avCodecId, flags);
     const BOOL wantAsync = (flags & kVTDecodeFrame_EnableAsynchronousDecompression) != 0 && s->decodeQueue != NULL;
     /* Inspect ResetDecoderBeforeDecoding BEFORE empty-buffer early return (matching AV1DecoderSW). */
     CFTypeRef resetAtt = CMGetAttachment(sbuf, kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding, NULL);
@@ -3735,7 +3754,7 @@ static OSStatus xevdec_vt_decode_frame(VTVideoDecoderRef dec, VTDecompressionFra
             atomic_store_explicit(&s->decodeOwnerThread, (uintptr_t)pthread_self(), memory_order_release);
             pthread_mutex_lock(&s->lock);
             xevdec_process_packet_locked(dec, s, qpkt, frameRef, curFmt, doReset, sampleNotSync, samplePartialSync, flags);
-            xevdec_watch_held_locked(dec, s, flags);
+            xevdec_watch_held_locked(dec, s);
             pthread_mutex_unlock(&s->lock);
             atomic_store_explicit(&s->decodeOwnerThread, 0, memory_order_release);
             av_packet_free(&qpkt);
@@ -3762,7 +3781,7 @@ static OSStatus xevdec_vt_decode_frame(VTVideoDecoderRef dec, VTDecompressionFra
                 dispatch_sync(s->emitQueue, ^{});
             pthread_mutex_lock(&s->lock);
             xevdec_process_packet_locked(dec, s, pkt, frameRef, curFmt, doReset, sampleNotSync, samplePartialSync, flags);
-            xevdec_watch_held_locked(dec, s, flags);
+            xevdec_watch_held_locked(dec, s);
             pthread_mutex_unlock(&s->lock);
             atomic_store_explicit(&s->decodeOwnerThread, 0, memory_order_release);
         });
