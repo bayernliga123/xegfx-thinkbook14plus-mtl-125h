@@ -1,10 +1,19 @@
-# XeGfx 0.0.69: bản fork cho ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+# XeGfx 0.0.71: bản fork cho ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
 
 [![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Bản này chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Mã nguồn ở đây là r110 (XeGfx 0.0.69, XeGfxIntelFB 0.9.67). r110 đã được cài từ ngày 30/12/2026. Các số đo bên dưới lấy từ những phiên bản ghi kèm.
+Mã nguồn ở đây là r111 (XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33). r111 chưa được cài; [changelog](CHANGELOG.md) ghi phần nào đã thử và thử bằng cách nào. Các số đo bên dưới lấy từ những phiên bản ghi kèm.
+
+r111 thay đổi:
+
+- **Bộ dịch shader:** shader không còn đọc được ra ngoài bảng texture (lỗi này từng làm treo GPU một lần), và một số trường hợp ra sai texture hay sai giá trị đã được sửa. Đã đo trên GPU của máy này bằng chương trình thử: 42 bộ texture cho 2572 kết quả đúng, 0 sai, 29 lần từ chối. Bộ dịch mới chưa được cài.
+- **Kext lõi:** bộ nhớ chỉ được trả lại sau khi GPU xác nhận; lần treo GPU đầu tiên được ghi lại các thanh ghi vào log. Chỉ mới thử ngoài máy.
+- **Màn hình:** độ sáng đi theo giá trị macOS đặt (nhờ đó cảm biến sáng đổi được độ sáng, driver cảm biến không nằm trong repo này); HDMI trên 340 MHz được ghi lại thiết lập và khởi động lại liên kết có giới hạn. HDR10 qua HDMI mặc định tắt (`xeintelfb_hdr=1`), chưa từng chạy trên TV. Chỉ mới thử ngoài máy.
+- **Video:** H.264/HEVC có khung B trong trang dùng `requestVideoFrameCallback` không còn bị giữ khung. Đo bằng chương trình thử: bản r110 trả 5 đến 6 trên 90 khung, bản mới 90 trên 90. Chưa chạy trong Safari; phát tiếp sau khi tua vẫn có thể rất chậm.
+
+TODO-AFTER-INSTALL: ngày cài r111.
 
 Theo dõi tại [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42).
 
@@ -31,7 +40,7 @@ Bản tiếng Anh là bản gốc. Nếu hai bản khác nhau, hãy theo [README
 
 ### Kết quả test
 
-Đo ngày 2026-12-28 với XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 và NVMTLDriver r105, trong 40 phút đầu sau khi khởi động lại. Dòng ghi "24/12" được đo ngày 2026-12-24 với XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80, chưa đo lại. Bản hiện tại là r109, cài ngày 2026-12-30, xem [changelog](CHANGELOG.md) (tiếng Anh). Dòng nào ghi bản mới hơn là đo với bản đó.
+Đo ngày 2026-12-28 với XeGfx 0.0.67, XeGfxIntelFB 0.9.61, XeGfxAccel 0.9.27 và NVMTLDriver r105, trong 40 phút đầu sau khi khởi động lại. Dòng ghi "24/12" được đo ngày 2026-12-24 với XeGfx 0.0.61, XeGfxIntelFB 0.9.47, XeGfxAccel 0.9.22 và NVMTLDriver r80, chưa đo lại. r110 được cài ngày 2026-12-30, xem [changelog](CHANGELOG.md) (tiếng Anh). Dòng nào ghi bản mới hơn là đo với bản đó.
 
 | Bài test | Kết quả |
 |---|---|
@@ -102,9 +111,9 @@ Các giá trị NVRAM khác đáng lưu ý:
 
 | Thư mục | Thành phần | Phiên bản | Nguồn gốc |
 |---|---|---|---|
-| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.69` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
-| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.67` | `WTLIntelGfx` `v0.0.47` |
-| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.32` | `WTLIntelGfx` + `xeflip` của `samwu07` |
+| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.71` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
+| `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.69` | `WTLIntelGfx` `v0.0.47` |
+| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.33` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.5` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
 | `plugin/` | `NVMTLDriver.bundle` | `0.1` (bản local `r109`) | `WTLIntelGfx` / `nullmoth` |
@@ -116,9 +125,9 @@ Các giá trị NVRAM khác đáng lưu ý:
 
 ## Khác biệt chính so với `WTLIntelGfx` `v0.0.47` gốc
 
-- **eDP trong máy và HDMI ngoài (`XeGfxIntelFB 0.9.67`, `XeGfxAGDC 0.1.5`).** Đọc kích thước tấm nền 12 bit từ EDID DTD (`312x195 mm`, đã gửi lên repo gốc ở [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), hỗ trợ co giãn HiDPI (`scalerFeatures`, co giãn con trỏ bilinear), khôi phục sau khi ngủ/thức, và framebuffer HDMI thường trực trên Pipe B, có hotplug và các chế độ EDID tới 594 MHz. Trên 340 MHz, kext kiểm tra màn hình còn bật scrambling hay không và tự khôi phục kết nối.
-- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.32`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Một khung chỉ được tính là xong khi đã lên màn hình, nhờ đó WindowServer dùng được ba bộ đệm. Khi hình trên màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
-- **Độ ổn định của lớp shim trong kernel (`XeGfx 0.0.69`).** Sửa lớp shim FreeBSD và LinuxKPI để chạy lâu ổn định, xử lý ngủ/thức và bộ nhớ userptr, đồng thời đưa về khoảng 17 bản sửa từ các phiên bản Linux mới hơn. Bản 0.0.61 sửa lỗi tranh chấp ở media engine có thể làm hỏng hình video tới khung khóa kế tiếp, 0.0.65 sửa lỗi mọi ứng dụng mới mở đều treo, 0.0.66 sửa danh sách reader mà RCU và SRCU dùng chung. Firmware GuC, HuC và GSC được nhúng khi có trong `$XEGFX_FW` lúc liên kết.
+- **eDP trong máy và HDMI ngoài (`XeGfxIntelFB 0.9.69`, `XeGfxAGDC 0.1.5`).** Đọc kích thước tấm nền 12 bit từ EDID DTD (`312x195 mm`, đã gửi lên repo gốc ở [WTLIntelGfx#41](https://github.com/watchthelight-labs/WTLIntelGfx/pull/41)), hỗ trợ co giãn HiDPI (`scalerFeatures`, co giãn con trỏ bilinear), khôi phục sau khi ngủ/thức, và framebuffer HDMI thường trực trên Pipe B, có hotplug và các chế độ EDID tới 594 MHz. Trên 340 MHz, kext kiểm tra màn hình còn bật scrambling hay không và tự khôi phục kết nối.
+- **Lật khung GGTT không sao chép và tăng xung GPU (`XeGfxAccel 0.9.33`).** Tích hợp quét hình `xeflip` không sao chép qua GGTT (dựa trên `xeflip_core.h` / `xeflip_glue.inc` của `samwu07`), lật khung HDMI Pipe B bất đồng bộ (`hdmi_async.inc`), đồng bộ IOSurface của tiến trình khác, và tự tăng xung GT theo nguồn điện AC/pin. Một khung chỉ được tính là xong khi đã lên màn hình, nhờ đó WindowServer dùng được ba bộ đệm. Khi hình trên màn hình đang chuyển động, kext này nhờ `MeteorLakeTopo` giữ lõi P từ 3 GHz trở lên. `MeteorLakeTopo` là kext riêng, không công bố ở đây; thiếu nó thì yêu cầu này không có tác dụng.
+- **Độ ổn định của lớp shim trong kernel (`XeGfx 0.0.71`).** Sửa lớp shim FreeBSD và LinuxKPI để chạy lâu ổn định, xử lý ngủ/thức và bộ nhớ userptr, đồng thời đưa về khoảng 17 bản sửa từ các phiên bản Linux mới hơn. Bản 0.0.61 sửa lỗi tranh chấp ở media engine có thể làm hỏng hình video tới khung khóa kế tiếp, 0.0.65 sửa lỗi mọi ứng dụng mới mở đều treo, 0.0.66 sửa danh sách reader mà RCU và SRCU dùng chung. Firmware GuC, HuC và GSC được nhúng khi có trong `$XEGFX_FW` lúc liên kết.
 - **Plugin Metal và bộ dịch (`plugin/`, `translator/`).** Sửa lỗi cho Liquid Glass / WindowServer trên Tahoe, thêm cache shader trên đĩa (`nvmtl_fscache.c`), tessellation, mesh shader, argument buffer, texture độ sâu và stencil tách riêng, cùng nhiều bản sửa cho phần dịch AIR sang SPIR-V ([danh sách](translator/FORK.md), tiếng Anh).
 - **Chính sách tin cậy khi AMFI bật (`kexts/NMTrust/`).** Cho phép dylib driver đã ký/ad-hoc và `XeVEnc.bundle` nạp từ `/Library/GPUBundles/` và `/Library/Video/Plug-Ins/XeVEnc.bundle/` mà không phải tắt AMFI.
 - **VideoToolbox phần cứng (`video/xevdec/`, `video/xevenc/`).** Giải mã Vulkan Video (H.264, HEVC, VP9, AV1) và mã hóa (H.264, HEVC, AV1) qua Mesa ANV, không cần FFmpeg. MPEG-2 và JPEG dùng MFX, sau đó mới tới bộ giải mã phần mềm của Apple. Xem kết quả thử và giới hạn ở [ghi chú bộ giải mã](video/xevdec/native/README.md) (tiếng Anh). macOS không nạp plugin mã hóa ký ad-hoc, nên driver tự đăng ký `XeVEnc` trong từng chương trình cần dùng. `XeVADriver.bundle` làm việc đó cho chương trình không dùng Metal, chẳng hạn AirPlay.
@@ -152,7 +161,7 @@ Mỗi thành phần dựng cùng các repo bên ngoài, phải tải riêng:
 2. **Lệnh dựng:**
 
 ```bash
-# Kext lõi (XeGfx 0.0.69)
+# Kext lõi (XeGfx 0.0.71)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
 # Kext hiển thị, AGDC và tăng tốc

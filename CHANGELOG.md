@@ -1,5 +1,58 @@
 # Changelog
 
+## ThinkBook r111 — XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33, translator and video decoder
+
+r111 is built from these sources. It is not installed yet.
+
+TODO-AFTER-INSTALL: date of the installation and result of the first check after the restart.
+
+Since r110 the laptop has also run XeGfx 0.0.70 and XeGfxIntelFB 0.9.68. They let the graphics start without the media GT and choose HDMI by the firmware's port table. Those changes are in this repository already.
+
+### Translator: textures chosen while the shader runs
+
+Measured on this laptop's GPU with the r111 translator and the installed Mesa. The translator was run in test programs. It was not installed.
+
+- A shader could read beyond its table of textures. This hung the GPU once. An array of textures now goes through the table that the driver has for it.
+- A lost texture handle could end in another texture without an error. The translator now follows the element number of a texture array. Where it cannot, it refuses the shader.
+- A read of a `read_write` texture through a chosen handle used the wrong view.
+- A sample without a level, in a fragment shader whose texture can differ inside a block of 2x2 pixels, could return wrong values. Such a sample now gets its gradients explicitly. In 2D array textures, 3D textures and with a bias a difference of up to 0.0025 remains.
+
+Results: 42 texture test sets gave 2572 right answers, 0 wrong and 29 refusals. 20 random seeds gave 417 right answers and 55 refusals. In 8 more programs the test compares rounded with unrounded half-precision values; all 8 are right with a nearest filter. Of 22,656 recorded translations, 21,832 are identical, none changed, none is newly refused and 3 are accepted now. 3,166 unit tests pass (1 ignored).
+
+### XeGfx 0.0.71: memory, hangs and sleep
+
+Tested off the machine only, with models of the hardware.
+
+- The memory of a closed object goes back only after every GT has confirmed that its TLB has forgotten it. Page tables and scratch pages wait in the same way.
+- A GuC that does not answer for 4 seconds is reset. A hanging engine gets its own time first. A sleep does not count as silence.
+- The first GPU hang writes its registers to the driver log, 32 KB at most.
+- After a sleep, turning on the GSC interrupt no longer clears a waiting request. Before, each sleep left an error line in the log.
+- A write to `debug.xegfx_env` keeps the driver's own setting for every name that the new text leaves out.
+
+### XeGfxIntelFB 0.9.69: brightness and HDMI
+
+Tested off the machine only.
+
+- The panel follows the brightness that macOS sets (`linear-brightness`). This is what lets a light sensor change it. The sensor needs its own driver, which is not part of this repository.
+- A brightness written while the display is off waits for the wake. It no longer turns the panel on.
+- HDMI above 340 MHz: a television without a picture gets its settings again. A lost link is started again, with time limits and at most three times after plugging in. A display that does not answer with its EDID is asked again every two seconds.
+- No mode change starts after the cable is pulled or while the driver stops.
+- HDR10 over HDMI is in the sources, together with XeGfxAccel 0.9.33. It is off unless the boot argument `xeintelfb_hdr=1` is set. It has never run on a television.
+
+TODO-AFTER-INSTALL: brightness by the light sensor on the laptop panel.
+
+### Video decoder: B frames on web pages
+
+- H.264 and HEVC with B frames could stop on pages that use `requestVideoFrameCallback`. The decoder held pictures back while WebKit waited for them before it sent more.
+- Measured on this laptop with a test program that decodes one packet at a time: the r110 decoder gave 5 or 6 of 90 pictures, the new one 90 of 90. It has not run inside Safari yet.
+- Still open: after a jump in such a page, playback can stay very slow. The cause is not known.
+
+TODO-AFTER-INSTALL: the same check inside Safari.
+
+### Tests
+
+`XEGFX_HOST_TESTS_REPO_ONLY=1 bash tools/run-host-tests.sh` passes 60 of 60 tests and skips 8 that need outside sources. The frame test now runs on a slower clock when the machine is too slow for its time limits.
+
 ## ThinkBook r110 — XeGfx 0.0.69, XeGfxIntelFB 0.9.67, translator and Mesa
 
 Installed on 2026-12-30. The first check after the restart passed: both kexts load, the panel runs at 90 Hz, a television runs at 3840x2160 60 Hz, and no GPU hang was recorded. XeGfxAccel and XeGfxAGDC are unchanged.
