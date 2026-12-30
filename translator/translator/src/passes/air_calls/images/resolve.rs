@@ -322,12 +322,35 @@ pub(in crate::passes) fn recovered_image_for_private_operand(
         return None;
     }
     drop(candidates);
-    if !ctx.dominates_air_call_site(candidate) {
+    if !ctx.dominates_air_call_site(candidate) || !shader_has_one_texture(ctx) {
         return None;
     }
     let (dim, arrayed) = intrinsic_texture_shape(name)?;
     let (candidate_dim, candidate_arrayed, _) = image_shape_or_recorded(ctx, candidate);
     (candidate_dim == dim && candidate_arrayed == arrayed).then_some(candidate)
+}
+
+// A texture whose handle was lost is the one image in sight only when the shader has no other: with an array, a handle
+// in a buffer or a second texture it may be any of them, and the picture would be wrong without an error.
+fn shader_has_one_texture(ctx: &Ctx) -> bool {
+    let facts = &ctx.emit_sidecar;
+    if !ctx.image_array_base.is_empty() || !ctx.storage_array_base.is_empty()
+        || !facts.buffer_pointer_heap_loads.is_empty() || !facts.buffer_pointer_dynamic_field_loads.is_empty()
+        || facts.device_handle_heap_loads.iter().any(|f| !f.sampler)
+    {
+        return false;
+    }
+    let image = |ty: Word| type_def_of(ctx, ty).is_some_and(|def| def.class.opcode == Op::TypeImage);
+    let slots = ctx.module.types_global_values.iter().chain(&ctx.new_globals)
+        .filter(|v| v.class.opcode == Op::Variable && !ctx.bindless_heap_vars.values().any(|heap| Some(*heap) == v.result_id))
+        .filter(|v| v.result_type.and_then(|ty| type_def_of(ctx, ty)).is_some_and(|pointer|
+            matches!(pointer.operands.get(1), Some(Operand::IdRef(ty)) if image(*ty))))
+        .filter_map(|v| descriptor_binding(ctx, v.result_id?))
+        .map(|b| [ctx.descriptor_layout.sampled_textures, ctx.descriptor_layout.storage_textures].into_iter()
+            .find(|range| range.contains(b)).map_or(b, |range| b - range.start))
+        .chain(ctx.heap_image_slots.values().copied())
+        .collect::<std::collections::BTreeSet<_>>();
+    slots.len() <= 1
 }
 
 // Error text only. It walked every operand with no bound, so a loop phi (a value that reaches itself) recursed until
@@ -1026,6 +1049,21 @@ mod tests {
             ),
             Some(load),
         );
+    }
+
+    #[test]
+    fn a_lost_handle_takes_no_other_texture_when_the_shader_has_several() {
+        let recovered = |change: fn(&mut Ctx)| {
+            let (mut ctx, placeholder, load) = diamond_with_one_binding_loaded_on_the_second_arm();
+            ctx.air_call_body = Some(air_call_body(&ctx));
+            ctx.air_call_block = 2;
+            change(&mut ctx);
+            recovered_image_for_private_operand(&ctx, placeholder, "air.sample_texture_2d.v4f32", ImageOperandUse::Sampled)
+                .map(|image| image == load)
+        };
+        assert_eq!(recovered(|_| ()), Some(true));
+        assert_eq!(recovered(|ctx| { ctx.image_array_base.insert(9000, (0, 10)); }), None);
+        assert_eq!(recovered(|ctx| { ctx.heap_image_slots.extend([(9001, 3), (9002, 4)]); }), None);
     }
 
     #[test]

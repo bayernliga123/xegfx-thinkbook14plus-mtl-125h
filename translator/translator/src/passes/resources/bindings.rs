@@ -126,6 +126,98 @@ pub(in crate::passes) fn color_input_resource_binding(
         .ok_or_else(|| format!("Metal color-input index {index} exceeds the descriptor ABI band"))
 }
 
+/// The driver's set layouts give every binding one descriptor. The one exception is the first storage-texture binding,
+/// which holds all storage slots. An array declared at any other binding gets one entry of the hardware's binding table,
+/// and element 1 is then whatever stands in the next entry (a buffer read as a texture: wrong texels, or a sampler that
+/// never answers). So element `i` becomes a variable of its own at `binding + i`, as the driver binds it.
+/// An index that is only known at run time has no such form and is refused.
+pub(in crate::passes) fn one_descriptor_for_each_binding(module: &mut Module, layout: DescriptorLayout) -> Result<(), String> {
+    let decorated = |module: &Module, id: Word, what: Decoration| module.annotations.iter().find_map(|a| match a.operands.as_slice() {
+        [Operand::IdRef(target), Operand::Decoration(d), Operand::LiteralBit32(value)] if *target == id && *d == what => Some(*value),
+        _ => None,
+    });
+    let defs: crate::idmap::Defs = module.types_global_values.iter().filter_map(|i| Some((i.result_id?, i.clone()))).collect();
+    let mut arrays = Vec::new();
+    for variable in module.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable) {
+        let (Some(id), Some(pointer)) = (variable.result_id, variable.result_type.and_then(|ty| defs.get(&ty))) else { continue };
+        let Some(Operand::IdRef(pointee)) = pointer.operands.get(1) else { continue };
+        let (Some((_, length)), Some(set), Some(binding)) = (
+            crate::spirv_module::array_type(&defs, *pointee),
+            decorated(module, id, Decoration::DescriptorSet),
+            decorated(module, id, Decoration::Binding),
+        ) else { continue };
+        if set != crate::reflect::BINDLESS_HEAP_SET && binding != layout.storage_textures.start {
+            arrays.push((id, variable.operands.clone(), set, binding, length));
+        }
+    }
+    for (array, storage, set, binding, length) in arrays {
+        let mut elements = std::collections::BTreeMap::<u32, (Word, Word)>::new();
+        let mut renamed = HashMap::<Word, Word>::default();
+        let mut functions = std::mem::take(&mut module.functions);
+        for inst in functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            if !inst.operands.contains(&Operand::IdRef(array)) {
+                continue;
+            }
+            let element = match (inst.class.opcode, inst.operands.as_slice()) {
+                (Op::AccessChain | Op::InBoundsAccessChain, [Operand::IdRef(_), Operand::IdRef(index)]) => {
+                    defs.get(index).filter(|i| i.class.opcode == Op::Constant).and_then(|i| match i.operands.first() {
+                        Some(Operand::LiteralBit32(value)) => Some(*value),
+                        Some(Operand::LiteralBit64(value)) => u32::try_from(*value).ok(),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            let (Some(element), Some(chain), Some(pointer)) = (element.filter(|&e| e < length), inst.result_id, inst.result_type) else {
+                return Err(format!(
+                    "the descriptor array of {length} at set {set} binding {binding} is indexed at run time, and the driver binds each element on its own"
+                ));
+            };
+            let (variable, _) = *elements.entry(element).or_insert_with(|| (module.fresh_id(), pointer));
+            renamed.insert(chain, variable);
+        }
+        let taken = crate::spirv_module::descriptor_bindings_in_set(module, set);
+        for element in elements.keys().filter(|&&e| e > 0) {
+            if taken.contains(&(binding + element)) {
+                return Err(format!("descriptor set {set} binding {} is wanted by a texture array and by another resource", binding + element));
+            }
+        }
+        for block in functions.iter_mut().flat_map(|f| &mut f.blocks) {
+            block.instructions.retain(|i| i.result_id.is_none_or(|id| !renamed.contains_key(&id)));
+            for operand in block.instructions.iter_mut().flat_map(|i| &mut i.operands) {
+                if let Operand::IdRef(id) = operand {
+                    *id = renamed.get(id).copied().unwrap_or(*id);
+                }
+            }
+        }
+        module.functions = functions;
+        let gone = |inst: &Instruction| matches!(inst.operands.first(), Some(Operand::IdRef(id)) if *id == array || renamed.contains_key(id));
+        let kept = module.annotations.iter().filter(|a| a.operands.first() == Some(&Operand::IdRef(array))
+            && a.operands.get(1) != Some(&Operand::Decoration(Decoration::Binding))).cloned().collect::<Vec<_>>();
+        module.annotations.retain(|a| !gone(a));
+        module.debug_names.retain(|n| !gone(n));
+        module.types_global_values.retain(|i| i.result_id != Some(array));
+        for (&element, &(variable, pointer)) in &elements {
+            module.types_global_values.push(Instruction::new(Op::Variable, Some(pointer), Some(variable), storage.clone()));
+            for mut annotation in kept.iter().cloned() {
+                annotation.operands[0] = Operand::IdRef(variable);
+                module.annotations.push(annotation);
+            }
+            module.annotations.push(Instruction::new(Op::Decorate, None, None, vec![
+                Operand::IdRef(variable), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(binding + element),
+            ]));
+        }
+        for entry in &mut module.entry_points {
+            let before = entry.operands.len();
+            entry.operands.retain(|o| *o != Operand::IdRef(array));
+            if entry.operands.len() != before {
+                entry.operands.extend(elements.values().map(|&(variable, _)| Operand::IdRef(variable)));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorClass {
     StorageBuffer,
@@ -331,6 +423,28 @@ pub(in crate::passes) fn validate_descriptor_binding_classes_with_ray_table(
                 "descriptor variable {} has class {class:?} at set {set} binding {binding}, outside its ABI band",
                 label(id)
             ));
+        }
+        // One descriptor per binding, except the storage slots behind their first binding (one_descriptor_for_each_binding).
+        if is_array && !bindless_heap {
+            let pointee = variable.result_type.and_then(|ty| definitions.get(&ty)).and_then(|pointer| match pointer.operands.get(1) {
+                Some(Operand::IdRef(ty)) => definitions.get(ty),
+                _ => None,
+            });
+            let length = pointee.filter(|ty| ty.class.opcode == Op::TypeArray).and_then(|ty| match ty.operands.get(1) {
+                Some(Operand::IdRef(length)) => definitions.get(length),
+                _ => None,
+            }).and_then(|length| match length.operands.first() {
+                Some(Operand::LiteralBit32(length)) => Some(*length),
+                _ => None,
+            });
+            let room = if binding == layout.storage_textures.start { crate::reflect::TEXTURE_ARGUMENT_COUNT } else { 1 };
+            if length.is_none_or(|length| length > room) {
+                return Err(format!(
+                    "descriptor variable {} is an array of {} at set {set} binding {binding}, where the driver has room for {room}",
+                    label(id),
+                    length.map_or("unknown length".into(), |length| length.to_string())
+                ));
+            }
         }
         if let Some((previous, previous_class, previous_array)) =
             occupied.insert((set, binding), (id, class, is_array))
@@ -558,5 +672,65 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    fn array_module(binding: u32, storage: bool, length: u32, index: &str) -> Module {
+        use spirv_tools::assembler::Assembler;
+        let sampled = if storage { 2 } else { 1 };
+        let read_only = if storage { "OpDecorate %a NonWritable\n" } else { "" };
+        let text = format!(
+            "OpCapability Shader\nOpCapability SampledBuffer\nOpCapability StorageImageReadWithoutFormat\nOpMemoryModel Logical GLSL450\n\
+OpEntryPoint GLCompute %main \"main\" %a %id\nOpExecutionMode %main LocalSize 1 1 1\n\
+OpDecorate %id BuiltIn GlobalInvocationId\nOpDecorate %a DescriptorSet 0\nOpDecorate %a Binding {binding}\n{read_only}\
+%void = OpTypeVoid\n%fn = OpTypeFunction %void\n%float = OpTypeFloat 32\n%uint = OpTypeInt 32 0\n%v3 = OpTypeVector %uint 3\n\
+%image = OpTypeImage %float 2D 0 0 0 {sampled} Unknown\n%n = OpConstant %uint {length}\n%c0 = OpConstant %uint 0\n%c3 = OpConstant %uint 3\n\
+%array = OpTypeArray %image %n\n%parray = OpTypePointer UniformConstant %array\n%pimage = OpTypePointer UniformConstant %image\n\
+%pin = OpTypePointer Input %v3\n%id = OpVariable %pin Input\n%a = OpVariable %parray UniformConstant\n\
+%main = OpFunction %void None %fn\n%l = OpLabel\n%v = OpLoad %v3 %id\n%x = OpCompositeExtract %uint %v 0\n\
+%p = OpAccessChain %pimage %a {index}\n%i = OpLoad %image %p\n%q = OpAccessChain %pimage %a %c0\n%j = OpLoad %image %q\nOpReturn\nOpFunctionEnd\n"
+        );
+        let bytes = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .assemble(&text, Default::default()).expect("assembles").as_bytes().to_vec();
+        crate::spirv_module::load_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn an_array_of_textures_becomes_one_variable_for_each_binding() {
+        let layout = DescriptorLayout::default();
+        let mut module = array_module(40, false, 10, "%c3");
+        let error = validate_descriptor_binding_classes(&module, layout).unwrap_err();
+        assert!(error.contains("array of 10") && error.contains("room for 1"), "{error}");
+
+        one_descriptor_for_each_binding(&mut module, layout).unwrap();
+        validate_descriptor_binding_classes(&module, layout).unwrap();
+        assert_eq!(crate::spirv_module::descriptor_bindings_in_set(&module, layout.set), [40, 43].into_iter().collect());
+        assert!(module.all_inst_iter().all(|i| i.class.opcode != Op::AccessChain));
+        let bytes = module.assemble().iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        crate::tools::spirv_val_bytes(&bytes, &std::env::temp_dir()).unwrap();
+    }
+
+    #[test]
+    fn a_texture_array_indexed_at_run_time_outside_the_heap_is_refused() {
+        let layout = DescriptorLayout::default();
+        for (index, length) in [("%x", 10), ("%c3", 2)] {
+            let error = one_descriptor_for_each_binding(&mut array_module(40, false, length, index), layout).unwrap_err();
+            assert!(error.contains("indexed at run time"), "{error}");
+        }
+        // a texture whose number falls inside the array
+        let mut module = array_module(40, false, 10, "%c3");
+        decorate_binding(&mut module, 9999, layout.set, 43);
+        assert!(one_descriptor_for_each_binding(&mut module, layout).unwrap_err().contains("another resource"));
+    }
+
+    #[test]
+    fn the_storage_slots_stay_one_array() {
+        let layout = DescriptorLayout::default();
+        let start = layout.storage_textures.start;
+        for (length, fits) in [(128, true), (129, false)] {
+            let mut module = array_module(start, true, length, "%x");
+            one_descriptor_for_each_binding(&mut module, layout).unwrap();
+            assert_eq!(validate_descriptor_binding_classes(&module, layout).is_ok(), fits);
+        }
+        assert!(one_descriptor_for_each_binding(&mut array_module(start + 1, true, 8, "%x"), layout).is_err());
     }
 }

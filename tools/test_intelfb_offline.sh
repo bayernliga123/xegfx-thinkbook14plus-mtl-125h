@@ -24,6 +24,7 @@ namespace HdmiB { using ::xr; using ::xw; using ::power; using ::fuse; using ::w
 #include "PowerB.hpp"
 using HdmiB::Wells;
 constexpr uint32_t kExternalSlot0 = 0x10000000u, kExternalSlot1 = 0x14000000u;
+static bool ownScanout(uint32_t v) { v &= ~0xfffu; return v == kExternalSlot0 || v == kExternalSlot1; }
 struct LinkEngine { unsigned hdrExitLeft = 0; int savedAudio = 0; bool stAudioDirty = false, stages = false; uint32_t savedTimers[2]; struct { uint32_t curFrameMs; } plane;
     bool hasActiveStages() const { return stages; } bool tearDown(bool) { return false; } };
 struct Surface { bool pinned = true; bool release(bool keep) { pinned = keep; return !keep; } };
@@ -41,7 +42,7 @@ struct Fb { IOLock l = 0, p = 0, *fStateLock = &l, *fPresentLock = &p; int switc
     bool copyModeAt(unsigned i, Mode &m) { if (i >= fModeCount) return false; m = fModes[i]; return true; }
     bool invokeModeSwitch(unsigned i, const Mode &) { switchedTo = int(i); return true; }
     Mode fModes[2] = {{1920}, {3840}}, fActiveMode{0}; unsigned fModeCount = 2, fCurModeIdx = 0; int timing = 0;
-    bool fAbortFlip = true, fVblNeedResync = false; uint32_t fOnlineAtomic = 0; struct { bool modeSwitching; void markOnline() {} } fGate;
+    bool fHdrTold = true, fResumeHdr = true, fAbortFlip = true, fVblNeedResync = false; uint32_t fOnlineAtomic = 0; struct { bool modeSwitching; void markOnline() {} } fGate;
     void setProperty(const char *, int) {} void setAudioReady(bool) {} void ensureVblArmed() {} void publishTimingPropsLocked(const Mode &m) { timing = m.w; }
 #include "gate.inc"
 };
@@ -78,6 +79,7 @@ int main() {
     static Fb g; beforeLock = [](IOLock *l) { if (l == g.fPresentLock) open = !*g.fStateLock; }; g.markOnlineGate(0, false); beforeLock = nullptr;
     Fb o; const bool later = o.setDisplayMode(2, 0) == kIOReturnSuccess && o.switchedTo == -1 && o.fActiveMode.w == 3840;
     printf("%s mode chosen at the moment of going online\n", set && !open && later ? "PASS" : "FAIL"); bad |= !set || open || !later;
+    printf("%s a mode set while offline is SDR\n", o.fHdrTold || o.fResumeHdr ? "FAIL" : "PASS"); bad |= o.fHdrTold || o.fResumeHdr;
     return bad || f.fActiveMode.w != 1920 || f.timing != 1920;
 }
 E

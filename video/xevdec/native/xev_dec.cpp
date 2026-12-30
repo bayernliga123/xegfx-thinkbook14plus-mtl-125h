@@ -465,6 +465,8 @@ void avcodec_flush_buffers(AVCodecContext *c) {
 
 void xevdec_ff_prepare_nontemporal_packet(AVCodecContext *) {}   // FlushDisplay leaves later, lower POCs displayable
 
+int xevdec_packet_pictures(AVCodecContext *c) { return dec(c) ? dec(c)->pictures : 0; }
+
 int xevdec_ff_flush_nontemporal_frame(AVCodecContext *c, AVFrame *f) {
     Dec *d = dec(c);
     if (!d || !f) return AVERROR(EINVAL);

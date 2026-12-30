@@ -10,13 +10,25 @@ constexpr uint32_t clockB = 0x641e0u, refRequest = 1u << 29, refAck = 1u << 28;
 constexpr uint32_t freqB = 0x64130u, pclkB = 0x641e0u;
 constexpr uint32_t dipCtlB = 0x61200u, dipAviDataB = 0x61220u;
 constexpr uint32_t dipDrmDataB = 0x61440u, dipDrmEnable = 1u << 28;
+constexpr uint32_t dipVsDataB = 0x61260u, dipVsEnable = 1u << 8;
 constexpr uint32_t dipAviEnable = 1u << 12;
 constexpr uint32_t dipEnableMask =
     (1u << 28) | (1u << 23) | (1u << 20) | (1u << 16) | (1u << 12) | (1u << 8) | (1u << 4) | (1u << 0);
 
 // Meteor Lake Display 14 HDMI Audio registers & bitmasks (verified against i915 intel_audio_regs.h & intel_audio.c).
 constexpr uint32_t audTsCdclkM = 0x65ea0u, audTsCdclkMEn = 1u << 31, audTsCdclkN = 0x65ea4u;
-constexpr uint32_t audTsCdclkMVal = 60u, audTsCdclkNVal = 768u; // CDCLK 307200 * 60 / 24000 = 768
+constexpr uint32_t audTsCdclkMVal = 60u;
+constexpr uint32_t cdclkCtl = 0x46000u;
+static inline unsigned cdclkKhz(uint32_t cdclkValue) {
+    // i915 intel_cdclk.c, MTL rates (also EdpStart.hpp): CDCLK_CTL encodes nearest half MHz minus two.
+    constexpr unsigned rates[] = {172800, 192000, 307200, 480000, 556800, 652800};
+    for (unsigned khz : rates)
+        if ((cdclkValue & 0x7ffu) == (khz - 750u) / 500u) return khz;
+    return 0u;
+}
+static inline unsigned pixelLimitKhz(unsigned cdclk) {
+    return 2u * cdclk; // i915 intel_cdclk.c: two pixels per CDCLK cycle on MTL.
+}
 constexpr uint32_t audFreqCntrl = 0x65900u, audFreqGen12 = 0x8010u; // AUD_FREQ_8T | PULLCLKS(0) | BCLK_96M
 constexpr uint32_t audPinBufCtl = 0x48414u, audPinBufEnable = 1u << 31;
 constexpr uint32_t audPinEldCpVld = 0x650c0u;
@@ -116,11 +128,33 @@ static inline uint32_t transDdiFuncValue(const ModeTiming &m, bool hdmiMode = fa
     return v;
 }
 
-static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false) {
-    const uint8_t vic = matchCtaVic(m);
+static inline void programOutputCsc(bool narrow) {
+    if (narrow) {
+        // i915 ilk_csc_matrix_limited_range, packed by icl_update_output_csc.
+        constexpr uint32_t gain = (235u - 16u) << 4, black = 16u << 4;
+        for (unsigned i = 0; i < 3; ++i) xw(0x49168u + 4 * i, 0u);
+        xw(0x49150u, gain << 16); // RY/GY
+        xw(0x49154u, 0u);         // BY
+        xw(0x49158u, gain);       // RU/GU
+        xw(0x4915cu, 0u);         // BU
+        xw(0x49160u, 0u);         // RV/GV
+        xw(0x49164u, gain << 16); // BV
+        for (unsigned i = 0; i < 3; ++i) xw(0x49174u + 4 * i, black);
+    }
+    xw(0x49128u, narrow ? 1u << 30 : 0u); // PIPE_CSC_MODE_B arms the output stage last.
+}
+
+static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool hdr = false,
+                                     bool vendorVic = false, bool hdmi2 = true, uint64_t listedVics = 0u,
+                                     bool narrow = false) {
+    uint8_t vic = vendorVic ? 0u : matchCtaVic(m);
+    // An HDMI 1.4 display knows VIC 1 to 64 and the ones it lists itself (Linux vic_for_avi_infoframe).
+    const bool known = hdmi2 || vic <= 64u || (vic <= 128u && ((listedVics >> (vic - 65u)) & 1u));
+    if (!known || (vic > 64u && hdmiVicFromCta(vic, m.pclkKhz))) vic = 0u;
     uint8_t picAspect = 0u;
     if ((uint32_t)m.hActive * 9u == (uint32_t)m.vActive * 16u) picAspect = 2u;
     else if ((uint32_t)m.hActive * 3u == (uint32_t)m.vActive * 4u) picAspect = 1u;
+    else if (m.hActive == 720u) picAspect = 2u; // VIC 3 and 18
     uint8_t pb[17] = {};
     pb[0] = 0x82u; // AVI InfoFrame type
     pb[1] = 0x02u; // Version 2
@@ -128,13 +162,13 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
     pb[3] = 0x00u; // Checksum placeholder
     pb[4] = 0x12u; // RGB (0<<5) | ActiveFormatPresent (1<<4) | Underscan/NoOverscan (2)
     pb[5] = (uint8_t)((picAspect << 4) | 0x08u); // Colorimetry=Default | PictureAspect | ActiveAspect=Same
-    pb[6] = 0x88u; // ITC=1 | EC=0 | QuantizationRange=Full(2<<2) | SC=0
+    pb[6] = narrow ? 0x84u : 0x88u; // ITC=1, Q=1 (limited) or 2 (full)
     if (hdr) {
         pb[5] |= 3u << 6; // extended colorimetry
         pb[6] |= 6u << 4; // BT.2020 RGB, preserve Q and ITC
     }
     pb[7] = (uint8_t)(vic & 0x7fu);
-    pb[8] = 0x00u; // YQ=0 | CN=0 (Graphics) | PR=0
+    pb[8] = !narrow && hdmi2 ? 0x40u : 0u;
     uint8_t sum = 0u;
     for (unsigned i = 0; i < 17u; ++i) sum = (uint8_t)(sum + pb[i]);
     pb[3] = (uint8_t)(0u - sum);
@@ -147,21 +181,36 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
     out[5] = out[6] = out[7] = 0u;
 }
 
+static inline bool buildVendorInfoFrame(uint8_t hdmiVic, uint32_t out[8]) {
+    if (!hdmiVic || hdmiVic > 4u) {
+        for (unsigned i = 0; i < 8u; ++i) out[i] = 0u;
+        return false;
+    }
+    // HDMI 1.4b extended resolution. As for AVI, DW0's high byte is reserved for ECC.
+    const uint8_t checksum = (uint8_t)(0u - (0x81u + 1u + 5u + 0x03u + 0x0cu + 0x20u + hdmiVic));
+    out[0] = 0x00050181u;
+    out[1] = 0x000c0300u | checksum;
+    out[2] = 0x20u | ((uint32_t)hdmiVic << 8);
+    out[3] = out[4] = out[5] = out[6] = out[7] = 0u;
+    return true;
+}
+
 // Type 0x87, version 1, length 26, ECC hole, checksum and an all-zero SDR payload.
 static constexpr uint32_t sdrExit[8] = {0x001a0187u, 0x5eu};
 
-static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
+static inline void packDrmInfoFrame(const uint16_t xy[8], uint32_t maximum, uint32_t minimum,
+                                    uint16_t maxCLL, uint16_t maxFALL, uint32_t out[8]) {
     // Intel reserves byte 3 for ECC. DB1 = ST 2084, DB2 = metadata type 1 (code 0).
     uint8_t bytes[32] = {0x87, 1, 26, 0, 0, 2};
     auto put = [&](unsigned pos, uint32_t value) {
         bytes[pos] = (uint8_t)value;
         bytes[pos + 1] = (uint8_t)(value >> 8);
     };
-    for (unsigned i = 0; i < 8; ++i) put(7 + 2 * i, caps.chromaticity[i]);
-    put(23, caps.maxNits());
-    uint32_t minimum = caps.minNitsE4();
+    for (unsigned i = 0; i < 8; ++i) put(7 + 2 * i, xy[i]);
+    put(23, maximum > 65535u ? 65535u : maximum);
     put(25, minimum > 65535 ? 65535 : minimum);
-    // No mastering-average field. Sink average is not content MaxFALL. Both CLLs stay unknown.
+    put(27, maxCLL);
+    put(29, maxFALL);
     uint8_t sum = 0;
     for (uint8_t b : bytes) sum += b;
     bytes[4] = (uint8_t)(0u - sum);
@@ -169,6 +218,11 @@ static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
         const uint8_t *b = bytes + 4 * i;
         out[i] = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
     }
+}
+
+static inline void buildDrmInfoFrame(const SinkCaps &caps, uint32_t out[8]) {
+    // Sink average is not content MaxFALL. Both content levels stay unknown.
+    packDrmInfoFrame(caps.chromaticity, caps.maxNits(), caps.minNitsE4(), 0, 0, out);
 }
 
 static inline void writeDip(uint32_t reg, const uint32_t words[8]) {
@@ -196,8 +250,7 @@ static bool waitMask(unsigned reg, unsigned mask, unsigned value, unsigned ms) {
     return false;
 }
 
-static unsigned expectedPower = 0xfc0fu;
-
+// Display 14 DDI B must be idle (bit 7), with no clock route or enabled plane.
 static bool idleBBadReg(uint32_t &regOut, uint32_t &gotOut) {
     uint32_t v;
     if ((v = xr(0x71008u)) & 0xc0000000u) { regOut = 0x71008u; gotOut = v; return true; }
@@ -220,22 +273,44 @@ static unsigned activePlane() {
     return 0u;
 }
 
-// Pipe A eDP 90 Hz invariant: never disturb internal panel power, transcoder, DDI, or CDCLK.
-static bool panelBadReg(uint32_t &regOut, uint32_t &gotOut) {
-    uint32_t v;
-    if ((v = xr(power)) != expectedPower)     { regOut = power;    gotOut = v; return true; }
-    if ((v = xr(0x70008u)) != 0xc0000000u)    { regOut = 0x70008u; gotOut = v; return true; }
-    if ((v = xr(0x60400u)) != 0x8a010006u)    { regOut = 0x60400u; gotOut = v; return true; }
-    if (((v = xr(0x640e0u)) & ~3u) != 0xf0008400u) { regOut = 0x640e0u; gotOut = v; return true; }
-    if ((v = xr(0x46000u)) != 0x380264u)      { regOut = 0x46000u; gotOut = v; return true; }
-    if ((v = xr(0x45504u)) != 0u)             { regOut = 0x45504u; gotOut = v; return true; }
-    return false;
-}
+// Captured under hwLock at every start while the panel is lit, compared until that link is taken down. Never learn from a failed check.
+struct PanelBaseline {
+    unsigned pipe, func, buf, clock, cd, pll, wells;
 
-static bool panelOK() {
-    uint32_t r = 0u, g = 0u;
-    return !panelBadReg(r, g);
-}
+    bool bad(uint32_t &reg, uint32_t &got, unsigned raised = 0) {
+        const unsigned pw = xr(power);
+        // HDMI can release boot PW_2/B/C. All other well pairs belong to firmware.
+        const unsigned fixed = pw & ~0xf00cu;
+        auto fail = [&](unsigned r, unsigned v) { reg = r; got = v; return true; };
+        if ((raised && pw != raised) || (pipe && fixed != wells)) return fail(power, pw);
+        const unsigned dc = xr(0x45504);
+        if (dc) return fail(0x45504, dc);
+        constexpr unsigned psr[] = {0x60800, 0x60900};
+        for (unsigned r : psr) {
+            const unsigned v = xr(r);
+            if (v & 0x80000000u) return fail(r, v);
+        }
+        const unsigned p = xr(0x70008), f = xr(0x60400), b = xr(0x64000);
+        const unsigned c = xr(0x640e0), d = xr(cdclkCtl), l = xr(0x46070);
+        // PIPECONF enabled and active, TRANS_DDI_FUNC_CTL enabled on port A in DP SST mode.
+        if (p == ~0u || (p >> 30) != 3 || (pipe && p != pipe)) return fail(0x70008, p);
+        const unsigned width = f & 14;
+        if (f >> 24 != 0x8a || (width != 0 && width != 2 && width != 6) ||
+            (f & 0x400000) || (pipe && f != func)) return fail(0x60400, f);
+        if (b == ~0u || !(b & 0x80000000u) || (pipe && b != buf))
+            return fail(0x64000, b);
+        const unsigned route = xr(0x46140);
+        if (route != 0x10000000) return fail(0x46140, route);
+        // EdpStart::plan: lane reversal selects the other C10 PLL and reference handshake.
+        const unsigned locked = b & 0x10000 ? 0x0f008500u : 0xf0008400u;
+        if ((c & 0xff00f500u) != locked || (pipe && c != clock)) return fail(0x640e0, c);
+        if (!cdclkKhz(d) || (pipe && d != cd)) return fail(cdclkCtl, d);
+        if ((l & 0xc0c00000u) != 0xc0000000u || !(l & 255) || (pipe && l != pll))
+            return fail(0x46070, l);
+        if (!pipe) *this = {p, f, b, c, d, l, fixed};
+        return false;
+    }
+};
 
 static bool pmIdle() {
     return waitMask(pm1, 1u << 31, 0u, 10u) && waitMask(0x46440u, 1u << 26, 0u, 10u);

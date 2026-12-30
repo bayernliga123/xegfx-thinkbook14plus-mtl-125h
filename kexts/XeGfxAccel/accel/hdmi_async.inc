@@ -17,6 +17,14 @@ static IOLock *hdmiLock;
 static struct thread_call *hdmiCall;
 static NVDisplayPipe *hdmiPipe;
 static IOSurface *hdmiNext;
+// What held when a frame came in: what it was made for. Taken only with boot argument xeintelfb_hdr=1, see nvaccel_hdr(). Without
+// it `taken` stays false and a frame is treated as it was before HDR. hdmiPending belongs to hdmiNext, under hdmiLock; only the
+// worker uses hdmiActive, also while a drain times out.
+struct HdmiFrameStamp {
+    bool taken, changing, hdr10;   // changing: in the middle of a mode change, hdr10: the display showed HDR10
+    uint32_t mode, format;
+};
+static HdmiFrameStamp hdmiPending, hdmiActive;
 static uint64_t hdmiNextAbs, hdmiCurAbs;   // when the queued and the running frame were submitted
 static IOService *hdmiFb;
 static NVAccel *hdmiAccel;
@@ -77,13 +85,17 @@ static void hdmiRun(void *, void *)
             __atomic_sub_fetch(&hdmiInRun, 1, __ATOMIC_ACQ_REL);
             return;
         }
+        hdmiActive = hdmiPending;
         IOLockUnlock(hdmiLock);
-        hdmiPresent(pipe, s, a, fb);
+        if (!hdmiActive.taken || hdmiCopyCurrent(hdmiActive.mode))
+            hdmiPresent(pipe, s, a, fb);
+        else
+            OSAddAtomic64(1, &gHdmiDropped);
         ((OSObject *)s)->release();
     }
 }
 
-static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService *fb)
+static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService *fb, const HdmiFrameStamp &stamp = HdmiFrameStamp())
 {
     if (__atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 || HDMI_MODE_CHANGING()) {
         OSAddAtomic64(1, &gHdmiDropped);
@@ -96,7 +108,9 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
     }
     HDMI_FRAME_COMES();
     IOLockLock(hdmiLock);
-    if (hdmiDrainCount > 0 || __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 || HDMI_MODE_CHANGING()) {
+    // A delayed old submission must never replace the first new-mode frame.
+    if (hdmiDrainCount > 0 || __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 || HDMI_MODE_CHANGING() ||
+        (stamp.taken && !hdmiCopyCurrent(stamp.mode))) {
         IOLockUnlock(hdmiLock);
         OSAddAtomic64(1, &gHdmiDropped);
         return true;
@@ -116,6 +130,7 @@ static bool hdmiSubmit(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService 
     }
     ((OSObject *)s)->retain();
     IOSurface *old = hdmiNext;
+    hdmiPending = stamp;
     if (!old) hdmiNextAbs = mach_absolute_time();
     __atomic_store_n(&hdmiNext, s, __ATOMIC_RELEASE);
     const bool start = (hdmiPipe == nullptr);

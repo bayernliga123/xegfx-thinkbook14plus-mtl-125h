@@ -188,6 +188,7 @@ int avcodec_receive_frame(AVCodecContext *avctx, AVFrame *frame);
 void avcodec_flush_buffers(AVCodecContext *avctx);
 void xevdec_ff_prepare_nontemporal_packet(AVCodecContext *avctx);
 int xevdec_ff_flush_nontemporal_frame(AVCodecContext *avctx, AVFrame *out);
+int xevdec_packet_pictures(AVCodecContext *avctx);   // pictures decoded from the last packet; 0: skipped
 /* The FFmpeg build keeps finished VP9 pictures alive here; the native image pool needs no such hold. */
 static inline void xevdec_ff_hold_vp9(AVCodecContext *ctx, void **slot) { (void)ctx; (void)slot; }
 static inline void av_refstruct_unref(void *slot) { (void)slot; }

@@ -1,7 +1,9 @@
 # xkpi
 
 Overlay for the XeGfx build (`XEGFX_OVERLAY`, see `harness/score.py`): replacements for drm-kmod files
-that are GPL-only, so the kext contains no GPL-only code (Legion I-097), and LinuxKPI fixes not yet in FreeBSD.
+that are GPL-only, so the kext contains no GPL-only code, and LinuxKPI fixes not yet in FreeBSD.
+
+Base revision of drm-kmod: `c16de0f9fa84`.
 
 | Path | Origin | Licence |
 |---|---|---|
@@ -28,6 +30,7 @@ that are GPL-only, so the kext contains no GPL-only code (Legion I-097), and Lin
 | `src/i915/i915_request.c`, `i915_gpu_error.c` | drm-kmod i915 files of the same name. XeGfx tasks are not freed after an RCU grace period, so a waiter stays until its waker is done with the task, and an error capture holds a reference to the task it names | MIT, as the originals |
 | `src/drm/drm_gem.c`, `drm_file.c`, `drm_syncobj.c` | drm-kmod `drivers/gpu/drm/` files of the same name: a handle becomes visible only when it is complete (Linux `bd46cece51a3`), no grace period when another thread uses the file, a stack array and one lock per lookup for up to 8 sync objects | MIT, as the originals |
 | `src/i915/intel_engine_heartbeat.c`, `intel_gsc.c`, `intel_gt.c`, `intel_guc_fw.c`, `intel_guc_slpc.c`, `i915_gem_execbuffer.c`, `i915_gem_shmem.c`, `i915_gem_shrinker.c`, `i915_gem_userptr.c`, `src/dmabuf/dma-resv.c` | drm-kmod files of the same name; `exclude.txt` gives the change in each | MIT, as the originals |
+| `src/i915/intel_tlb.c`, `intel_reset.c`, `intel_gtt.c`, `intel_ppgtt.c`, `i915_gem_pages.c` | drm-kmod i915 files of the same name. These changes track GPU address cache invalidation before reclaiming pages. See `exclude.txt` for the changes and the [changelog](../CHANGELOG.md) for the memory-pressure exception. | MIT, as the originals |
 | `src/lkpi/linux_tasklet.c` | FreeBSD `sys/compat/linuxkpi/common/src/linux_tasklet.c` with FreeBSD commit `f739d9f46c24`: do not wait for a tasklet that is queued and disabled | BSD-2-Clause, as the original |
 | `src/lkpi/linux_idr.c`, `linux_lock.c`, `linux_shmemfs.c`, `include/linux/spinlock.h`, `include/linux/xarray.h` | FreeBSD LinuxKPI files of the same name; `exclude.txt` and the file heads give the change in each | BSD-2-Clause, as the originals |
 

@@ -774,3 +774,101 @@ fn device_and_bound_texture_share_the_read_write_choice() {
         assert_eq!(heap, 1);
     }
 }
+
+fn helper_array_kernel(argument_buffer: bool) -> String {
+    let field = |i: u32| if argument_buffer {
+        format!("getelementptr inbounds %Args, ptr addrspace(2) %a, i64 0, i32 0, i64 {i}, i32 0")
+    } else {
+        format!("getelementptr inbounds [3 x %T], ptr %a, i64 0, i64 {i}, i32 0")
+    };
+    let (space, parameter, metadata) = if argument_buffer {
+        ("ptr addrspace(2)", "ptr addrspace(2) %a", r#"!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !6, !"air.arg_type_name", !"Args", !"air.arg_name", !"a"}
+!6 = !{i32 0, i32 24, i32 0, !"array<texture2d<float, sample>, 3>", !"t", !"air.indirect_argument", !7}
+!7 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 3, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 3>", !"air.arg_name", !"t"}"#)
+    } else {
+        ("ptr", "ptr readonly byval([3 x %T]) %a", r#"!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 3, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 3>", !"air.arg_name", !"a"}"#)
+    };
+    let reads = (0..3).map(|i| format!(
+        "  %p{i} = {}\n  %h{i} = load ptr addrspace(1), {space} %p{i}, align 8\n  \
+%r{i} = call {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1) %h{i}, <2 x i32> %c, i32 0)\n  \
+%v{i} = extractvalue {{ <4 x float>, i8 }} %r{i}, 0\n", field(i))).collect::<String>();
+    format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+%T = type {{ ptr addrspace(1) }}
+%Args = type {{ [3 x %T] }}
+define void @k({parameter}, ptr addrspace(1) %out, i32 %x) {{
+entry:
+  %c0 = insertelement <2 x i32> zeroinitializer, i32 %x, i64 0
+  %c1 = insertelement <2 x i32> zeroinitializer, i32 %x, i64 1
+  %a0 = call fastcc <4 x float> @all({space} %a, <2 x i32> %c0)
+  %a1 = call fastcc <4 x float> @all({space} %a, <2 x i32> %c1)
+  %s = fadd <4 x float> %a0, %a1
+  store <4 x float> %s, ptr addrspace(1) %out, align 16
+  ret void
+}}
+define internal fastcc <4 x float> @all({space} %a, <2 x i32> %c) unnamed_addr {{
+entry:
+{reads}  %s0 = fadd <4 x float> %v0, %v1
+  %s1 = fsub <4 x float> %s0, %v2
+  ret <4 x float> %s1
+}}
+declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, i32)
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+{metadata}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}}
+"#)
+}
+
+// A helper that is called twice stays a function of its own until the module is emitted. The heap slots of the textures it
+// reads were not copied with its body, so the array became ten descriptors at a binding where the driver has one.
+#[test]
+fn a_shared_helper_reads_every_texture_of_an_array_through_the_heap() {
+    for argument_buffer in [true, false] {
+        let ll = helper_array_kernel(argument_buffer);
+        let bytes = crate::translate_sanitized_native(&ll, crate::passes::Stage::Kernel, &std::env::temp_dir()).unwrap();
+        let module = load_bytes(bytes).unwrap();
+        assert_eq!(module.all_inst_iter().filter(|i| i.class.opcode == Op::ImageFetch).count(), 6);
+        assert!(crate::spirv_module::descriptor_bindings_in_set(&module, 2).contains(&0));
+        let fixed = crate::spirv_module::descriptor_bindings_in_set(&module, 0);
+        assert!(!fixed.iter().any(|b| (32..160).contains(b)), "{argument_buffer} {fixed:?}");
+    }
+}
+
+#[test]
+fn an_array_of_texture_buffers_without_a_heap_reads_fixed_elements_only() {
+    let kernel = |index: &str| format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+%T = type {{ ptr addrspace(1) }}
+define void @k(ptr readonly byval([10 x %T]) %a, ptr addrspace(1) %out, i32 %x) {{
+entry:
+  %wide = zext i32 %x to i64
+  %p = getelementptr inbounds [10 x %T], ptr %a, i64 0, i64 {index}, i32 0
+  %h = load ptr addrspace(1), ptr %p, align 8
+  %r = call {{ <4 x i32>, i8 }} @air.read_texture_buffer_1d.u.v4i32(ptr addrspace(1) %h, i32 %x)
+  %v = extractvalue {{ <4 x i32>, i8 }} %r, 0
+  store <4 x i32> %v, ptr addrspace(1) %out, align 16
+  ret void
+}}
+declare {{ <4 x i32>, i8 }} @air.read_texture_buffer_1d.u.v4i32(ptr addrspace(1), i32)
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 4, i32 10, !"air.read", !"air.arg_type_name", !"array<texture_buffer<uint, read>, 10>", !"air.arg_name", !"a"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}}
+!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}}
+"#);
+    let translate = |index: &str, no_bindless_storage: bool| {
+        let options = crate::passes::TransformOptions { no_bindless_storage, ..Default::default() };
+        crate::translate_sanitized_native_with_options(&kernel(index), crate::passes::Stage::Kernel, &std::env::temp_dir(), options)
+            .map(|bytes| crate::spirv_module::descriptor_bindings_in_set(&load_bytes(bytes).unwrap(), 0))
+    };
+    assert!(translate("3", true).unwrap().contains(&39));
+    let error = translate("%wide", true).unwrap_err();
+    assert!(error.contains("indexed at run time"), "{error}");
+    assert!(!translate("%wide", false).unwrap().iter().any(|b| (32..160).contains(b)));
+}

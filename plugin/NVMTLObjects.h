@@ -153,7 +153,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   uint64_t _pinLastUseNs;
   _Atomic uint64_t _uniqueId;
   BOOL _stex;
-  BOOL _rtPoolable, _rtFresh, _isDepthPool; int _rtStale; uint32_t _rtLevels; size_t _rtBytes;   // see nvmtl_rt_claim
+  BOOL _rtPoolable; _Atomic BOOL _rtFresh; BOOL _isDepthPool; int _rtStale; uint32_t _rtLevels; size_t _rtBytes;   // see nvmtl_rt_claim
   uint32_t _depthAspect;
   uint64_t _resid;
   NSUInteger _usage;
@@ -186,10 +186,12 @@ static inline void *nvmtl_cube_token(NVMTLTexture *nt) {
   NSArray *_staticSamplersCached; NSArray *_embeddedPlanCached;
   uint64_t _writeTexMask[2]; int8_t _writeTexState;
   uint8_t _mtlbTypeTag; BOOL _isLinked, _hashSpirv, _emptyBindings, _meshVertex;
+  NSData *_reflKey;   // 32 bytes, see nvmtl_fn_refl_key; nil = its own key
   id _lib; id _fcv; NSString *_specName, *_stageInLayout; BOOL _needsLink; } @end
 NSString *nvmtl_fn_air(NVMTLFunction *fn);
 BOOL nvmtl_fn_bitcode_hash(NVMTLFunction *fn, uint8_t out[32]);
 BOOL nvmtl_fn_stage_key(NVMTLFunction *fn, uint8_t out[32]);
+BOOL nvmtl_fn_refl_key(NVMTLFunction *fn, uint8_t out[32]);
 BOOL nvmtl_fn_ensure_spirv(NVMTLFunction *fn, NSError **error);
 enum { NVMTL_AIRF_KNOWN = 1, NVMTL_AIRF_DYLD_TABLE = 2, NVMTL_AIRF_ISECT_TABLE = 4, NVMTL_AIRF_VFT_TABLE = 8 };
 uint32_t nvmtl_air_bitcode_flags(NSData *air);
@@ -335,18 +337,19 @@ BOOL nvmtl_has_held_queues(void);
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid; uint64_t _hostStartNs, _hostEndNs;
   uint64_t _wsCommitNs;   // <wsmark> commit time, CLOCK_UPTIME_RAW (WindowServer frame breakdown)
-  NSMutableArray *_parts, *_scheduledHandlers, *_rtPending;
+  NSMutableArray *_parts, *_scheduledHandlers, *_cgScheduledHandlers, *_rtPending;
+  NSMutableIndexSet *_cgOrder;   // where the handlers of Core Graphics stand among all scheduled handlers
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
   id _reservation;
   NSCondition *_completionCondition;
   dispatch_group_t _callbackGroup, _scheduledGroup, _presentGroup;
-  BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
+  BOOL _wasScheduled, _executionDone, _completionReady, _deferPresent, _cgWait, _lockArm;
   BOOL _uncappedHostPresent, _earlyPresentInflight, _allPartsForeignMarked, _held;
   NSMutableArray *_signals;
   NSMutableArray *_waits;
   NSMutableArray *_icbRanges;   // [buffer, offset, the bytes used, what they are]: see nvmtlReadNow
-  uint64_t _cbDirtyId;
+  uint64_t _cbDirtyId, _writeOrder;
   nvmtl_cb_dirty_map _dirtyMap;
   os_unfair_lock _foreignLock;
   uint32_t _foreignMarked[NVMTL_FOREIGN_BUF_SIDS];
@@ -361,7 +364,7 @@ BOOL nvmtl_has_held_queues(void);
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value;
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value;
 - (void)nvmtlSubmitWithEvents;
-- (BOOL)nvmtlSubmitInlineAndPump;
+- (void)nvmtlSubmitInlineAndPump;
 - (BOOL)nvmtlAdvancePart;
 - (BOOL)nvmtlSubmitAhead;
 - (void)nvmtlReleaseCapacity;
@@ -578,7 +581,7 @@ void nvmtl_rt_zero_pending(NVMTLCommandBuffer *cb);
 @interface NVMTLCommandQueue () { @public NSString *_label; NSMutableArray<NVMTLResidencySet *> *_sets; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; MTLCommandBufferErrorOption _errorOptions; BOOL _unretained; } @end
-@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end   // _mipsWritten: a submitted command writes a level below level 0
+@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; _Atomic BOOL _mipsWritten; } @end   // _mipsWritten: a submitted command writes a level below level 0
 void nvmtl_mips_owe(NVMTLTexture *t);
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end
@@ -588,10 +591,10 @@ NVMTLSamplerState *nvmtl_sampler_with_clamp(id<MTLSamplerState> s, float lo, flo
 // _sassKernel: machine code that runs before the Vulkan pipeline; _sassOnly: there is no Vulkan pipeline
 @interface NVMTLComputePipelineState () { @public id _sassKernel; BOOL _sassOnly; NSArray *_tableFns;
     NVMTLFunction *_origFunction; MTLLinkedFunctions *_linkedFunctions; NSArray *_preloadedLibraries; NSArray *_archives; id _reflection;
-    NSData *_variantSpirv; MTLComputePipelineDescriptor *_dynDesc; BOOL _requiredKnown; } @end   // the SPIR-V of a sampler or threadgroup-length variant, which is not the function's
+    NSData *_variantSpirv; NSData *(^_variantMake)(void); MTLComputePipelineDescriptor *_dynDesc; BOOL _requiredKnown; } @end   // the SPIR-V of a sampler or threadgroup-length variant, which is not the function's
 @interface NVMTLRenderPipelineState () { @public uint64_t _resid; uint64_t _uniqueId; } @end
 @interface NVMTLDepthStencilState () { @public uint64_t _resid; } @end
-@interface NVMTLHeap () { @public NSHashTable<NVMTLBuffer *> *_buffers; os_unfair_lock _buffersLock; } @end   // not _fl: a buffer that dies inside takes that one
+@interface NVMTLHeap () { @public NSHashTable<NVMTLBuffer *> *_buffers; NSHashTable<NVMTLTexture *> *_heapTextures; os_unfair_lock _buffersLock; } @end   // not _fl: a buffer that dies inside takes that one
 @interface NVMTLRenderCommandEncoder () { @public NSMutableSet *_visWritten; }   // offsets whose results nvmtlResolveVisibility wrote before the end
 - (void)nvmtlResolveVisibility;
 - (void)nvmtlEmptyPass;

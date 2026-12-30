@@ -13,6 +13,7 @@
 #define NVRM_VRAM_FN_SCANOUT         "nvScanoutInfo"
 #define NVRM_VRAM_FN_HDMI_FLIP       "nvHdmiFlip"
 #define NVRM_SCANOUT_FLAG_BACKBUFFER 1u
+#define NVRM_SCANOUT_FLAG_HDR10      2u   /* with BACKBUFFER: the frame holds BT.2020 PQ, without it SDR */
 #define NVRM_HDMI_FLIP_COMMIT        0u
 #define NVRM_HDMI_FLIP_ABORT         1u
 

@@ -24,6 +24,8 @@ static uint64_t nvmtl_resid_assign(id resource, uint64_t tag, uint32_t heapSlot)
         initWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsIntegerPersonality
         valueOptions:NSPointerFunctionsWeakMemory capacity:0];
     uint64_t token = heapSlot ? (NVMTL_RESID_HEAP | heapSlot) : ((++nvmtl_resid_seq) | tag);
+    // On exhaustion keep a unique lookup token, with dummy index zero after the shader mask.
+    if (!heapSlot && !tag && nvmtl_vk_heap_extended()) token <<= 17;
     [nvmtl_resid_map setObject:resource forKey:(__bridge id)(void *)(uintptr_t)token];
     uint64_t censusIssued = 0; NSUInteger censusLive = 0; BOOL doCensus = ((nvmtl_resid_seq & 0xFFF) == 0);
     if (doCensus) { censusIssued = nvmtl_resid_seq & ~NVMTL_RESID_SAMPLER; censusLive = nvmtl_resid_map.count; }
@@ -43,7 +45,7 @@ static id nvmtl_resid_lookup(uint64_t token)
     return resource;
 }
 
-uint64_t nvmtl_resid_for_texture(id t) { return nvmtl_resid_assign(t, 0, nvmtl_vk_bindless_put([(NVMTLTexture *)t nvsampleview])); }
+uint64_t nvmtl_resid_for_texture(id t) { return nvmtl_resid_assign(t, 0, nvmtl_vk_bindless_put(nvmtl_texture_heap_views(t))); }
 // A sampler's gpuResourceID carries its bindless heap slot in the low 32 bits (what a shader reading an argument buffer
 // indexes the sampler heap with) and a sequence number above them, so every sampler object keeps a unique token.
 uint64_t nvmtl_resid_for_sampler(id s)
@@ -234,9 +236,14 @@ static BOOL nvmtl_embedded_info_due(_Atomic uint64_t *counter) {
     return n <= 8 || (n && !(n & (n - 1)));
 }
 static _Atomic uint64_t nvmtl_embedded_empty_count, nvmtl_embedded_bound_count;
+/* Whether the function brings no textures, samplers or static samplers of its own along. NO also when that is not known. */
+BOOL nvmtl_embeds_nothing(NVMTLFunction *fn) {
+    NSArray *plan = nvmtl_embedded_plan(fn);
+    return plan && !plan.count && !nvmtl_static_samplers(fn).count;
+}
 static int nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint32_t slot, BOOL sampler) {
     return sampler ? nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, NULL)
-                   : nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, NULL, NULL, NULL, NULL, 0);
+                   : nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, NULL, NULL, NULL, NULL, 0, 0);
 }
 BOOL nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
@@ -370,10 +377,11 @@ BOOL nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
             }
             void *tb = t->_tbView;
             if (tb && t->_tbStorage) nvmtl_retain_write(cb, t);
-            void *sv = tb ? (t->_tbStorage ? tb : NULL) : nvmtl_storage_view_for(cb, t, plan->storage);
-            if (!tb && sv && !t->_stex) embSurf = YES;   // a twin is copied in and out per encoder: never skip this binding
+            BOOL twin = NO;
+            void *sv = tb ? (t->_tbStorage ? tb : NULL) : nvmtl_storage_view_for(cb, t, plan->storage, &twin);
+            if (twin) embSurf = YES;   // a twin is copied in and out per encoder: never skip this binding
             if (nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, tb ?: [t nvsampleview], tb ? NULL : nvmtl_cube_token(t),
-                                              sv, tb ? NULL : nvmtl_level_token(t), tb != NULL)) {
+                                              sv, tb ? NULL : nvmtl_level_token(t), tb != NULL, twin)) {
                 nvlog("embedded texture slot %u: bind FAILED", slot);
                 embKeyed = NO;
             }

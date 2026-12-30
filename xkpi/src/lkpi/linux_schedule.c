@@ -286,20 +286,21 @@ linux_init_wait_entry(wait_queue_t *wq, int flags)
 }
 
 void
-linux_wake_up(wait_queue_head_t *wqh, unsigned int state, int nr, bool locked)
+linux_wake_up(wait_queue_head_t *wqh, unsigned int state, int nr __unused, bool locked)
 {
 	wait_queue_t *pos, *next;
 
 	if (!locked)
 		spin_lock(&wqh->lock);
 	list_for_each_entry_safe(pos, next, &wqh->task_list, task_list) {
-		if (pos->func == NULL) {
-			if (wake_up_task(pos->private, state) != 0 && --nr == 0)
-				break;
-		} else {
-			if (pos->func(pos, state, 0, NULL) != 0 && --nr == 0)
-				break;
-		}
+		/*
+		 * Linux counts exclusive waiters with nr and wakes all others. There are no exclusive waiters here
+		 * (no WQ_FLAG_EXCLUSIVE), so nobody is counted: with nr = 1 the wrong one of two was woken.
+		 */
+		if (pos->func == NULL)
+			wake_up_task(pos->private, state);
+		else
+			pos->func(pos, state, 0, NULL);
 	}
 	if (!locked)
 		spin_unlock(&wqh->lock);
@@ -408,7 +409,7 @@ static void
 wake_up_sleepers(void *wchan)
 {
 	sleepq_lock(wchan);
-	sleepq_signal(wchan, SLEEPQ_SLEEP, 0, 0);
+	sleepq_broadcast(wchan, SLEEPQ_SLEEP, 0, 0);	/* everyone who waits for this bit */
 	sleepq_release(wchan);
 }
 
@@ -433,7 +434,7 @@ linux_wait_on_bit_timeout(unsigned long *word, int bit, unsigned int state,
 	wchan = bit_to_wchan(word, bit);
 	for (;;) {
 		sleepq_lock(wchan);
-		if ((*word & (1 << bit)) == 0) {
+		if ((*word & (1UL << bit)) == 0) {
 			sleepq_release(wchan);
 			ret = 0;
 			break;

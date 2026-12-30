@@ -55,44 +55,44 @@ unsigned long long xg_i915_userptr_reclaimed_pages(void)
 	return (unsigned long long)atomic64_read(&xg_userptr_reclaimed_total);
 }
 
-static void i915_gem_userptr_maybe_reclaim(struct drm_i915_private *i915)
+/*
+ * r110: giving pages back costs about 1.5 us a page here (macOS wired every one of them), so the thread that takes memory
+ * does not do it for everybody else. It did: with 146 MB just dropped by a browser, taking 3 MB lasted 60 ms, and in
+ * WindowServer the screen stood still meanwhile. The worker that frees closed objects does all of it.
+ */
+void xg_i915_userptr_reclaim(struct drm_i915_private *i915)
 {
-	long long live_signed = xg_vm_x_userptr_pages();
-	unsigned long target = 0;
-	u64 now_ns, last_ns;
+	const uint64_t ram = xg_vm_x_memsize();
+	const long long live = xg_vm_x_userptr_pages();
+	const u64 now_ns = ktime_get_ns();
+	unsigned int flags = I915_SHRINK_UNBOUND;
+	unsigned long target = 0, freed;
 	int mode;
 
-	if (live_signed <= 0)
+	if (live <= 0 || xg_userptr_reclaim_plan((uint64_t)live, ram, 1, now_ns,
+			(u64)atomic64_read(&xg_userptr_last_shrink_ns), &target) == XG_USERPTR_SHRINK_NONE)
 		return;
-	now_ns = ktime_get_ns();
-	last_ns = (u64)atomic64_read(&xg_userptr_last_shrink_ns);
-	mode = xg_userptr_reclaim_plan((uint64_t)live_signed, xg_vm_x_memsize(),
-				       now_ns, last_ns, &target);
+	atomic64_set(&xg_userptr_last_shrink_ns, (s64)now_ns);	/* there is one worker; it looks again in 250 ms at the earliest */
+	mode = xg_userptr_reclaim_plan((uint64_t)live, ram, xg_vm_x_memory_tight(), now_ns, 0, &target);
 	if (mode == XG_USERPTR_SHRINK_NONE)
 		return;
+	if (mode == XG_USERPTR_SHRINK_BOUND)
+		flags |= I915_SHRINK_BOUND;
+	freed = i915_gem_shrink(NULL, i915, target, NULL, flags);
+	if (freed > 0)
+		atomic64_add((s64)freed, &xg_userptr_reclaimed_total);
+}
 
-	/* Drain any closed BOs first; often enough without touching bound VMAs */
-	i915_gem_flush_free_objects(i915);
-	live_signed = xg_vm_x_userptr_pages();
-	if (live_signed <= 0)
-		return;
-	mode = xg_userptr_reclaim_plan((uint64_t)live_signed, xg_vm_x_memsize(),
-				       now_ns, last_ns, &target);
-	if (mode == XG_USERPTR_SHRINK_NONE || target == 0)
-		return;
-	if ((u64)atomic64_cmpxchg(&xg_userptr_last_shrink_ns, (s64)last_ns, (s64)now_ns) != last_ns)
-		return;
+/* before a process pins more: is there something to do for the worker? */
+static void i915_gem_userptr_maybe_reclaim(struct drm_i915_private *i915)
+{
+	const long long live = xg_vm_x_userptr_pages();
+	unsigned long target;
 
-	{
-		unsigned int flags = I915_SHRINK_UNBOUND;
-		unsigned long freed;
-
-		if (mode == XG_USERPTR_SHRINK_BOUND)
-			flags |= I915_SHRINK_BOUND;
-		freed = i915_gem_shrink(NULL, i915, target, NULL, flags);
-		if (freed > 0)
-			atomic64_add((s64)freed, &xg_userptr_reclaimed_total);
-	}
+	if (live > 0 && xg_userptr_reclaim_plan((uint64_t)live, xg_vm_x_memsize(), 1, ktime_get_ns(),
+			(u64)atomic64_read(&xg_userptr_last_shrink_ns), &target) != XG_USERPTR_SHRINK_NONE)
+		queue_work(i915->wq, &i915->mm.free_work);
+	i915_gem_flush_free_objects(i915);	/* waits when the worker is far behind */
 }
 
 #ifdef CONFIG_MMU_NOTIFIER
@@ -142,7 +142,7 @@ static void i915_gem_object_userptr_drop_ref(struct drm_i915_gem_object *obj)
 	if (pvec) {
 		const unsigned long num_pages = obj->base.size >> PAGE_SHIFT;
 
-		unpin_user_pages(pvec, num_pages);
+		xg_vm_unpin_user_pages(pvec, num_pages);
 		kvfree(pvec);
 	}
 }
@@ -275,7 +275,9 @@ static int i915_gem_object_userptr_unbind(struct drm_i915_gem_object *obj)
 	assert_object_held(obj);
 
 	pages = __i915_gem_object_unset_pages(obj);
-	if (!IS_ERR_OR_NULL(pages))
+	if (IS_ERR(pages))
+		return PTR_ERR(pages);	/* a GT may still reach them */
+	if (pages)
 		i915_gem_userptr_put_pages(obj, pages);
 
 	return err;
@@ -287,6 +289,8 @@ int i915_gem_object_userptr_submit_init(struct drm_i915_gem_object *obj)
 	struct page **pvec;
 	unsigned int gup_flags = 0;
 	unsigned long notifier_seq;
+	const long long refused = xg_vm_x_userptr_refused();
+	bool waited = false;
 	int pinned, ret;
 
 	if (obj->userptr.notifier.mm != current->mm)
@@ -334,6 +338,12 @@ int i915_gem_object_userptr_submit_init(struct drm_i915_gem_object *obj)
 		ret = pin_user_pages_fast(obj->userptr.ptr + pinned * PAGE_SIZE,
 					  num_pages - pinned, gup_flags,
 					  &pvec[pinned]);
+		if (ret < 0 && !waited && xg_vm_x_userptr_refused() != refused) {
+			/* refused at the limit: once more when closed objects have given back enough */
+			waited = true;
+			xg_i915_gem_wait_backlog(xg_i915_gem_free_backlog() - (long long)(num_pages - pinned), 500);
+			continue;
+		}
 		if (ret < 0)
 			goto out;
 
@@ -370,7 +380,7 @@ out_unlock:
 
 out:
 	if (pvec) {
-		unpin_user_pages(pvec, pinned);
+		xg_vm_unpin_user_pages(pvec, pinned);
 		kvfree(pvec);
 	}
 
@@ -424,7 +434,7 @@ i915_gem_userptr_release(struct drm_i915_gem_object *obj)
 		const unsigned long num_pages = obj->base.size >> PAGE_SHIFT;
 
 		WRITE_ONCE(obj->userptr.pvec, NULL);
-		unpin_user_pages(pvec, num_pages);
+		xg_vm_unpin_user_pages(pvec, num_pages);
 		kvfree(pvec);
 	}
 
@@ -599,9 +609,6 @@ i915_gem_userptr_ioctl(struct drm_device *dev,
 #endif
 
 #ifdef CONFIG_MMU_NOTIFIER
-	/* r57: flush deferred GEM frees immediately (matching i915_gem_create) so closed userptr BOs unwire promptly */
-	i915_gem_flush_free_objects(i915);
-
 	obj = i915_gem_object_alloc();
 	if (obj == NULL)
 		return -ENOMEM;

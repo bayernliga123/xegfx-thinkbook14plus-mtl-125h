@@ -211,6 +211,9 @@ static void initHardware(bool postDc5, unsigned buf2Init = 0xfc220020u) {
     // Pipe A eDP 90 Hz (must never be written)
     mmio[0x70008u] = 0xc0000000u;
     mmio[0x60400u] = 0x8a010006u;
+    mmio[0x64000u] = 0x80000006u;
+    mmio[0x46140u] = 0x10000000u;
+    mmio[0x46070u] = 0xc0000010u;
     mmio[0x640e0u] = 0xf0008400u;
     mmio[0x46000u] = 0x380264u;
     mmio[0x45504u] = 0u;
@@ -222,6 +225,7 @@ static void initHardware(bool postDc5, unsigned buf2Init = 0xfc220020u) {
     mmio[0x44fe8u] = 0xc040c000u;
     mmio[0x44300u] = postDc5 ? 0u : 0xc040c000u;
     mmio[0x44304u] = postDc5 ? 0u : 0xc040c000u;
+    mmio[0x7027cu] = 0x07ff0000u;
     mmio[0x4438cu] = 0x1c022800u;
 
     // PMDEMAND
@@ -288,7 +292,43 @@ static uint32_t xr(unsigned r) {
     return mmio[r];
 }
 
+static std::vector<unsigned> cscWrites;
+static int expectedQ = -1; // 0 for DVI
+static unsigned expectedYq;
+
+static void checkRangeAtPlaneEnable() {
+    const bool narrow = expectedQ == 1;
+    const unsigned order[] = {0x49168,0x4916c,0x49170, 0x49150,0x49154,0x49158,
+                              0x4915c,0x49160,0x49164, 0x49174,0x49178,0x4917c, 0x49128};
+    const unsigned values[] = {0,0,0, 0x0db00000,0,0x0db0,0,0,0x0db00000, 0x100,0x100,0x100, 0x40000000};
+    assert(cscWrites.size() == (narrow ? 13u : 1u));
+    if (narrow) {
+        for (unsigned i = 0; i < 13; ++i)
+            assert(cscWrites[i] == order[i] && mmio[order[i]] == values[i]);
+    } else {
+        assert(cscWrites[0] == 0x49128 && mmio[0x49128] == 0);
+    }
+    assert(bool(mmio[0x61200] & 0x1000) == (expectedQ != 0));
+    if (expectedQ) {
+        assert(mmio[0x61220] == 0x000d0282);
+        assert(((mmio[0x61224] >> 26) & 3) == unsigned(expectedQ));
+        assert(((mmio[0x61228] >> 14) & 3) == expectedYq);
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 32; ++i) sum += mmio[0x61220 + (i & ~3u)] >> (8 * (i % 4));
+        assert(!sum);
+    }
+    expectedQ = -1;
+}
+
 static void xw(unsigned r, unsigned v) {
+#ifdef HDMI_RECORD_WRITE
+    recordWrite(r, v);
+#endif
+    assert(r < 0x49010 || r > 0x4907c); // no Pipe A CSC writes
+    if (expectedQ >= 0) {
+        if (r >= 0x49110 && r <= 0x4917c) cscWrites.push_back(r);
+        if (r == 0x71180 && (v & 0x80000000)) checkRangeAtPlaneEnable();
+    }
     assert(r != 0x70008u && r != 0x60400u && r != 0x640e0u && r != 0x46000u && r != 0x7003cu);
 
     if (r == 0x65ea0u || r == 0x65ea4u || r == 0x65900u || r == 0x48414u ||
@@ -432,6 +472,8 @@ static void IOSleep(unsigned) {
 #include "../kexts/XeGfxIntelFB/HdmiStateMachine.hpp"
 #include "../kexts/XeGfxIntelFB/HdmiHdcp.hpp"
 #include "../kexts/XeGfxIntelFB/HdmiB.hpp"
+// DirectScan.hpp only has to compile here; it is tested by in/acc/tests/direct_pair.sh
+#include "direct_stubs.h"
 #include "../kexts/XeGfxIntelFB/LinkEngine.hpp"
 
 using namespace HdmiB;
@@ -439,6 +481,51 @@ using namespace HdmiB;
 int main() {
     const ModeTiming m1440 = {241500u, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481, 1, 0, 1, 0, 59951u};
     const ModeTiming m1080 = {148500u, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1, 0, 0, 60000u};
+
+#ifndef QS_TRACE
+    {
+        LinkEngine eng;
+        SinkCaps tv{}, dvi{};
+        tv.hasHdmi = tv.hdmiForum = tv.hasHdmiVsdb = true;
+        SinkCaps selectable = tv;
+        selectable.rgbQuantSelectable = true;
+        ModeTiming vga{}, uhd{};
+        assert(ctaVicTiming(1, vga) && ctaVicTiming(95, uhd));
+        auto up = [&](const SinkCaps &caps, ModeTiming m, int q, unsigned yq) {
+            m.refreshMilliHz = calcRefreshMilliHz(m.pclkKhz, m.hTotal, m.vTotal);
+            expectedQ = q;
+            expectedYq = yq;
+            cscWrites.clear();
+            assert(eng.bringUp(m, kExternalSlot0, caps.hasHdmi, false, &caps));
+            assert(expectedQ == -1 && eng.hwHealthy());
+        };
+        initHardware(false);
+        up(tv, m1080, 1, 0);
+        assert(eng.tearDown(false));
+        up(tv, m1440, 2, 1);
+        assert(eng.tearDown(false));
+        up(tv, m1080, 1, 0);
+        assert(eng.tearDown(true));
+        initHardware(true); // wake with the matrix lost
+        up(tv, m1080, 1, 0);
+        hpdState = false;
+        assert(eng.tearDown(true));
+        hpdState = true;
+        up(selectable, m1080, 2, 1);
+        assert(eng.tearDown(true));
+        initHardware(false);
+        mmio[0x49128] = 0x40000000; // firmware left the output CSC on
+        up(dvi, m1080, 0, 0);
+        assert(eng.tearDown(true));
+        up(tv, vga, 2, 1);
+        assert(eng.tearDown(false));
+        tv.hdmiForum = false;
+        up(tv, uhd, 1, 0);
+        assert((mmio[0x61200] & 0x100) && !(mmio[0x61228] & 0xff) && mmio[0x61268] == 0x120);
+        assert(eng.tearDown(true));
+        puts("PASS RGB range at plane enable, mode changes, wake, replug, DVI, VGA and vendor VIC");
+    }
+#endif
 
     // 1. Cold UEFI GOP boot bringUp + tearDown
     {
@@ -740,6 +827,15 @@ int main() {
             assert(bytes[6] == 0x88u); // ITC=1 + RGB Full
             assert(bytes[7] == expVic);
         };
+        // Linux vic_for_avi_infoframe: an HDMI 1.4 display is told VIC 1 to 64 and the ones it lists itself, a Forum display every one.
+        auto told = [](uint8_t v, bool forum, uint64_t listed) {
+            ModeTiming m{}; uint32_t dw[8] = {};
+            assert(ctaVicTiming(v, m));
+            buildAviInfoFrame(m, dw, false, false, forum, listed);
+            return dw[2] & 0x7fu;
+        };
+        assert(told(97, true, 0) == 97 && told(97, false, 1ull << 32) == 97 && told(97, false, 0) == 0 && told(96, false, 1ull << 32) == 0);
+        assert(told(16, false, 0) == 16 && told(95, true, 1ull << 30) == 0); // 4K 30 Hz goes into the vendor frame
         ModeTiming m4k60{}, m480{};
         assert(ctaVicTiming(97, m4k60));
         assert(ctaVicTiming(1, m480));
@@ -964,6 +1060,7 @@ int main() {
     {
         SinkCaps audCaps = {};
         audCaps.hasHdmi = true;
+        audCaps.rgbQuantSelectable = true;
         audCaps.scdc = true;
         audCaps.hasBasicAudio = true;
         audCaps.ceaRev = 3u;

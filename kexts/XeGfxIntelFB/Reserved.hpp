@@ -130,6 +130,7 @@ struct DoubleSurface {
             pinned = true;
             return false;
         }
+        (void)gDirect.dropAll();   // the output is off; a surface that cannot be let go keeps only its own range
         bool needFlush = false;
         for (unsigned idx = 0; idx < 2u; ++idx) {
             Slot &s = slots[idx];
@@ -365,11 +366,40 @@ struct HdmiManager {
         return fb && fb->noteEvent(ev, (uint8_t)sm.state, a, b, c);
     }
 
+    static const char *refusal(unsigned reg, unsigned code) {
+        switch (reg) {
+        case power: return "panel wells missing, unstable or changed";
+        case fuse: return "well distribution not ready";
+        case 0x45504: return "DC states allowed";
+        case 0x60800: case 0x60900: return "panel PSR enabled";
+        case 0x70008: return "pipe A inactive or changed";
+        case 0x60400: case 0x64000: case 0x46140: return "expected live DP SST on A, unchanged lanes and route";
+        case 0x640e0: return "panel PLL or reference unlocked or changed";
+        case cdclkCtl: case 0x46070: return "invalid, insufficient or changed CDCLK";
+        case pm0: case pm1: case 0x46440: return "invalid or busy PMDEMAND";
+        case clockB: case freqB: case 0x46144: return "B clock or route not idle";
+        case portB: case buf2: return "PHY B not ready or busy";
+        case 0x4438c: return "joined or unreadable MBUS needs panel reallocation";
+        case 0x72008: case 0x73008: return "other pipe may share DBUF";
+        case 0x7027c: return "panel DDB outside bank 0";
+        case 0x45008: case 0x44fe8: case 0x44300: case 0x44304: return "DBUF slice unavailable or unstable";
+        case 0x45780: case 0x4578c: return "watermark cannot cover memory latency";
+        case 0x7119c: case 0x711ac: return "B surface still in use";
+        case 0x71180: return "plane B already enabled";
+        case ddiB: return "DDI B not idle";
+        case pipeB: case funcB: case 0x61404: case 0x71030: case 0x71034: return "active or unsupported B configuration";
+        default: return code == 2 ? "no usable mode within clock and memory limits" :
+                        code == 3 ? "GGTT allocation or panel overlap" :
+                        code == 1 ? "EDID read failed" : "link unavailable or register check failed";
+        }
+    }
+
     void noteFailLocked(unsigned code, uint32_t reg = 0u, uint32_t got = 0u) {
         const unsigned step = code == 4u ? engine.failedStep : 0u;
         if (step) { reg = engine.failedReg; got = engine.failedGot; }
         if (note(HdmiEvent::LinkFail, step << 8 | code, reg, got))
-            IOLog("XeGfxIntelFB: HDMI bring-up failed: code %u step %u reg %#x = %#x, trying again\n", code, step, reg, got);
+            IOLog("XeGfxIntelFB: HDMI refused: %s (code %u step %u reg %#x = %#x)\n",
+                  refusal(reg, code), code, step, reg, got);
     }
 
     void noteDownLocked(DownReason why, uint32_t reg = 0u, uint32_t got = 0u) {
@@ -389,6 +419,7 @@ struct HdmiManager {
         } else if (((pin ^ lastPin) & 0xf0u) || (pin & 0x30u)) {
             (void)note(HdmiEvent::Pin, level, pin);
         }
+        if (pin != 0xffffffffu && (pin & 0x30u)) sm.onPlugPulse();
         // Seen low by one poll only, the link is still up: also a pulse.
         const bool pulse = high && sm.state == LinkState::Connected && (lastHpd == 0 || (pin & 0x30u));
         if (pulse) { sinkWatch.pulse(nowMs(nullptr)); edidTries = 20u; }
@@ -399,6 +430,7 @@ struct HdmiManager {
             xw(shotplug, (pin & ~0x3333u) | 0x80u | (pin & 0x30u));
             pin = xr(shotplug);
         }
+        sinkWatch.pin(high, nowMs(nullptr));
         lastHpd = high;
         lastPin = pin;
     }
@@ -430,31 +462,41 @@ struct HdmiManager {
         return ok;
     }
 
+    SinkSample readSinkLocked() {
+        SinkSample s;
+        IOLockLock(gmbusLock);
+        const bool got20 = scdcRead(0x20u, s.config), got21 = got20 && scdcRead(0x21u, s.scrambler), got40 = got21 && scdcRead(0x40u, s.flags);
+        IOLockUnlock(gmbusLock);
+        if (!got21) s.scrambler = 0u;               // a failed read may leave anything there
+        if (!got40) s.flags = 0u;
+        s.ok = got40 || (got20 && (s.config & 3u) != 3u);     // wrong settings say enough, not every display answers the status registers
+        if (got21 && !s.ok) sinkWatch.status(s.scrambler & 1u, false);
+        return s;
+    }
+
     // Awake, hwLock held, link up. Returns true when the display has lost the link settings.
     bool sinkLostLocked(uint64_t now) {
         if (!scdcActive || engine.activePclkKhz <= 340000u || now < sinkWatch.due) return false;
-        SinkSample s;
-        IOLockLock(gmbusLock);
-        s.ok = scdcRead(0x20u, s.config) && scdcRead(0x21u, s.scrambler) && scdcRead(0x40u, s.flags);
-        IOLockUnlock(gmbusLock);
+        const SinkSample s = readSinkLocked();
         const bool lost = sinkWatch.sample(now, s);
         (void)note(HdmiEvent::Sink, (uint32_t)s.config | (uint32_t)s.scrambler << 8 | (uint32_t)s.flags << 16 | (s.ok ? 1u << 24 : 0u), sinkWatch.relinks);
         noteSourceLocked(!s.ok || sinkWatch.bad || lost);
-        if (sinkWatch.rewrite) (void)note(HdmiEvent::Relink, rewriteScdcLocked() ? 5u : 6u);
+        if (sinkWatch.rewrite) {
+            const bool ok = rewriteScdcLocked();
+            (void)note(HdmiEvent::Relink, ok ? 5u : 6u);
+        }
         return lost;
     }
 
     void unhealthyRegLocked(uint32_t &reg, uint32_t &got) {
         reg = got = 0u;
-        if (!engine.isUp() || panelBadReg(reg, got)) return;
-        reg = xr(pipeB) != 0xc0000000u ? pipeB : xr(0x71180u) != 0x84000008u ? 0x71180u :
+        if (!engine.isUp() || engine.panel.bad(reg, got, engine.wells.expectedPower)) return;
+        reg = xr(pipeB) != 0xc0000000u ? pipeB : xr(0x71180u) != (engine.hdrActive ? Plane::xrgb2101010 : Plane::xrgb8888) ? 0x71180u :
               (xr(pclkB) & 0xc0000000u) != 0xc0000000u ? pclkB : (xr(ddiB) & 0x80000080u) != 0x80000000u ? ddiB : portB;
         got = xr(reg);
     }
 
     void initDefaults() {
-        engine.savedTimers[0] = 0x100u;
-        engine.savedTimers[1] = 0x100u;
         engine.plane.curFrameMs = 17u;
         sm.state = LinkState::Disconnected;
     }
@@ -477,8 +519,7 @@ struct HdmiManager {
             if (!engOk && !mmioBusDead()) {
                 const bool hwAlreadyOff =
                     !(xr(0x71008u) & 0xc0000000u) && !(xr(0x71180u) & 0x80000000u) &&
-                    (xr(0x711acu) & ~0xfffu) != kExternalSlot0 &&
-                    (xr(0x711acu) & ~0xfffu) != kExternalSlot1;
+                    !ownScanout(xr(0x711acu));
                 if (hwAlreadyOff) {
                     const auto audio = engine.savedAudio;
                     const bool dirty = engine.stAudioDirty;
@@ -487,8 +528,6 @@ struct HdmiManager {
                     engine.hdrExitLeft = exitLeft;
                     engine.savedAudio = audio;
                     engine.stAudioDirty = dirty;
-                    engine.savedTimers[0] = 0x100u;
-                    engine.savedTimers[1] = 0x100u;
                     engine.plane.curFrameMs = 17u;
                     engOk = true;
                 }
@@ -496,8 +535,7 @@ struct HdmiManager {
         }
         if (mmioBusDead()) return;
         const bool hwActive = (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u) ||
-                              (xr(0x711acu) & ~0xfffu) == kExternalSlot0 ||
-                              (xr(0x711acu) & ~0xfffu) == kExternalSlot1;
+                              ownScanout(xr(0x711acu));
         const bool keepPinned = !engOk || engine.hasActiveStages() || hwActive;
         const bool surfOk = surface.release(keepPinned);
         d3DeferredCleanup = false;
@@ -603,20 +641,28 @@ struct HdmiManager {
             return false;
         }
 
+        // Lit by the firmware, not by us: a start would fail on it and lock our buffers for the whole boot. It can be gone after a sleep.
+        constexpr unsigned outputs[] = {pipeB, 0x71180u, ddiB};
+        for (unsigned r : outputs) {
+            const unsigned v = xr(r);
+            if (v & (r == pipeB ? 0xc0000000u : 0x80000000u)) {
+                noteFailLocked(5u, r, v);
+                return false;
+            }
+        }
+
+        if (!engine.panelReady()) { releaseIdleBootWellsLocked(); noteFailLocked(4u); return false; }
         uint8_t sink[kMaxEdidBytes] = {};
         unsigned edidLen = 0u;
         IOLockLock(gmbusLock);
-        Result er = readEdid(sink, sizeof(sink), edidLen);
+        const Result er = readEdid(sink, sizeof(sink), edidLen);
         IOLockUnlock(gmbusLock);
-        if ((er == Busy || er == BusError) && connected()) {
-            IOSleep(50);
-            IOLockLock(gmbusLock);
-            er = readEdid(sink, sizeof(sink), edidLen);
-            IOLockUnlock(gmbusLock);
-        }
+        // Retry on the monitor's normal polls, after dropping hwLock.
+        const bool answered = er == Ok && edidLen >= 128u;
+        sm.onEdidRead(answered);
         if (panel) panel->setProperty("XIFBHDMIBStatus", (unsigned long long)er, 32);
         (void)note(HdmiEvent::Edid, (uint32_t)er, edidLen);
-        if (er != Ok || edidLen < 128u) {
+        if (!answered) {
             if (panel) {
                 unsigned gmb[] = {xr(ctl), xr(cmd), xr(status), xr(ctl + 16u), xr(ctl + 32u), xr(gpio)};
                 panel->setProperty("XIFBHDMIBGmbus", gmb, sizeof(gmb));
@@ -631,7 +677,10 @@ struct HdmiManager {
         ModeTiming rawModes[kMaxModes] = {};
         unsigned rawDef = 0u;
         SinkCaps caps = {};
-        const unsigned rawCount = parseEdidModes(sink, edidLen, rawModes, kMaxModes, &rawDef, &caps);
+        const unsigned cdReg = xr(cdclkCtl), cd = cdclkKhz(cdReg);
+        const unsigned rawCount = parseEdidModes(sink, edidLen, rawModes, kMaxModes, &rawDef, &caps, pixelLimitKhz(cd));
+
+        caps.hdrOptIn = xifbHdrEnabled();
 
         // Sleep pauses the countdown. Only the same display can finish it on wake.
         if (engine.hdrExitLeft && (edidLen != lastEdidLen || bcmp(sink, lastEdid, edidLen)))
@@ -651,7 +700,7 @@ struct HdmiManager {
         if (!mcount) {
             releaseIdleBootWellsLocked();
             publishDiagLocked(2u);
-            noteFailLocked(2u);
+            noteFailLocked(2u, cd ? 0u : cdclkCtl, cd ? 0u : cdReg);
             return false;
         }
         if (defIdx >= mcount) defIdx = 0u;
@@ -707,7 +756,11 @@ struct HdmiManager {
         const ModeTiming &chosen = modes[defIdx];
         sinkCaps = caps;
         const uint32_t scrambled = waitScramblingLocked();
-        sinkWatch.linkUp(nowMs(nullptr), true);
+        const uint32_t display = SinkWatch::displayKey(sink);
+        const bool newPlug = sinkWatch.unplugged || sinkWatch.displayId != display;
+        sinkWatch.linkUp(nowMs(nullptr), newPlug, display);
+        if (!newPlug) sinkWatch.acquire(nowMs(nullptr));
+        sinkWatch.status(scrambled && scrambled != 0xffffu, false);
         keepSourceLocked();
         (void)note(HdmiEvent::LinkUp, chosen.hActive << 16 | chosen.vActive, chosen.pclkKhz, scrambled);
         IOLog("XeGfxIntelFB: HDMI link up: %ux%u, %u kHz\n", (unsigned)chosen.hActive, (unsigned)chosen.vActive, (unsigned)chosen.pclkKhz);
@@ -794,8 +847,7 @@ struct HdmiManager {
             return;
         }
         const bool hwActive = (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u) ||
-                              (xr(0x711acu) & ~0xfffu) == kExternalSlot0 ||
-                              (xr(0x711acu) & ~0xfffu) == kExternalSlot1;
+                              ownScanout(xr(0x711acu));
         const bool keepPinned = !engOk || engine.hasActiveStages() || hwActive;
         const bool surfOk = surface.release(keepPinned);
         if (keepPinned || !surfOk) quarantined = true;
@@ -817,6 +869,8 @@ struct HdmiManager {
         if (relink) (void)note(HdmiEvent::Relink, 2u, scrambled);
         sm.onBringUpResult(true, xr(0x71040u));
         sinkWatch.linkUp(nowMs(nullptr), false);
+        if (!relink) sinkWatch.acquire(nowMs(nullptr));
+        sinkWatch.status(scrambled && scrambled != 0xffffu, false);
         keepSourceLocked();
     }
 
@@ -830,7 +884,8 @@ struct HdmiManager {
         const bool endHdr = !relink && newModeIdx < kHdrOffset && engine.hdrActive;
         newModeIdx &= ~kHdrOffset;
         if (relink) newModeIdx = fb->currentModeIdx();   // WindowServer may have switched since the sample
-        if (quarantined || sm.state != LinkState::Connected || newModeIdx >= parsedModeCount) {
+        // shutdown() sets `stopping` without a lock and then waits for this function: a link started now would only be torn down again.
+        if (stopping || quarantined || sm.state != LinkState::Connected || newModeIdx >= parsedModeCount || !connected()) {
             IOLockUnlock(hwLock);
             return false;
         }
@@ -847,7 +902,9 @@ struct HdmiManager {
         stopHdcpLocked();
         wakeMonitor();
         sm.state = LinkState::ModeSwitching;
-        if (!fb->beginModeSwitchDrain()) {
+        // The monitor dropped hwLock and a present may have delayed us. Confirm loss before touching the picture.
+        if (!fb->beginModeSwitchDrain(relink) || stopping ||
+            (relink && (!engine.activeHighTmds || !connected() || !sinkWatch.lostLink(readSinkLocked(), sinkWatch.pendingDark)))) {
             // Nothing has been touched yet: the output goes on as it was. The late frame belongs to the generation before and is not shown.
             fb->cancelModeSwitch(engine.isAudioReady());
             sm.state = LinkState::Connected;
@@ -860,6 +917,18 @@ struct HdmiManager {
         // until something changes on that screen, and cleared buffers would stay black until then.
         const bool keep = relink && engine.activeMode.hActive == target.hActive && engine.activeMode.vActive == target.vActive;
         const unsigned shown = keep && (xr(0x7119cu) & ~0xfffu) == kExternalSlot1 ? kExternalSlot1 : kExternalSlot0;
+        // Relink starts in SDR. Keep the PQ picture for restoreHdrLocked.
+        const unsigned first = keep && engine.hdrActive ? shown ^ kExternalSlot0 ^ kExternalSlot1 : shown;
+        // WindowServer's own surface may be on the screen: it goes into the buffer that is shown after the relink.
+        const DirectScan::Buf *front = keep ? gDirect.front() : nullptr;
+        const uint32_t pictureBytes = modeStride(target.hActive) * target.vActive;
+        if (front && surface.slots[0].map && surface.slots[0].map->getLength() >= pictureBytes &&
+            front->map->getLength() >= pictureBytes) {
+            void *to = (void *)surface.slots[0].map->getVirtualAddress();
+            memcpy(to, (const void *)front->map->getVirtualAddress(), pictureBytes);
+            XifbCache::flushRange(to, pictureBytes);
+        }
+        if (relink) sinkWatch.recordAttempt(nowMs(nullptr));
         const bool engDownOk = engine.tearDown(false);
         if (scdcActive && connected()) (void)setScdcLocked(false);
         const bool keepPinned = !engDownOk || engine.hasActiveStages() ||
@@ -876,11 +945,19 @@ struct HdmiManager {
             return false;
         }
 
+        // If setup fails before bringUp, the fallback can be the first actual start.
+        bool chargeRelink = relink;
+        auto startLink = [&](const ModeTiming &mode, bool highTmds) {
+            if (first != shown && !fb->clearSlot(first == kExternalSlot1)) return false;
+            if (chargeRelink) sinkWatch.relinkStarted();
+            chargeRelink = false;
+            return engine.bringUp(mode, first, sinkCaps.hasHdmi, highTmds, &sinkCaps);
+        };
         if (endHdr) engine.hdrExitLeft = engine.exitPolls;
         const bool wantHighTmds = sinkCaps.hasHdmi && sinkCaps.scdc && target.pclkKhz > 340000u;
         bool ok = ((!wantHighTmds && !scdcActive) || setScdcLocked(wantHighTmds)) &&
                   (keep || surface.prepareAndBind(target, fb)) &&
-                  engine.bringUp(target, shown, sinkCaps.hasHdmi, wantHighTmds, &sinkCaps);
+                  startLink(target, wantHighTmds);
         if (!ok) {
             if (scdcActive && connected()) (void)setScdcLocked(false);
             const bool failPin = engine.hasActiveStages() || (xr(0x71008u) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u);
@@ -899,7 +976,7 @@ struct HdmiManager {
             const bool prevHighTmds = sinkCaps.hasHdmi && sinkCaps.scdc && prevMode.pclkKhz > 340000u;
             if (connected() && ((!prevHighTmds && !scdcActive) || setScdcLocked(prevHighTmds)) &&
                 (keep || surface.prepareAndBind(prevMode, fb)) &&
-                engine.bringUp(prevMode, shown, sinkCaps.hasHdmi, prevHighTmds, &sinkCaps)) {
+                startLink(prevMode, prevHighTmds)) {
                 fb->bindActiveSlots(
                     prevMode,
                     surface.slots[0].mem, surface.slots[0].map,
@@ -943,7 +1020,7 @@ struct HdmiManager {
 
     void relinkUnlocked() {
         IOLog("XeGfxIntelFB: HDMI: the display lost its link settings, bringing the link up again (%u)\n",
-              (unsigned)sinkWatch.relinks);
+              (unsigned)sinkWatch.relinks + 1u);
         (void)note(HdmiEvent::Relink, 1u);
         const bool ok = handleModeSwitch(0u, ModeTiming{}, true);
         if (!ok) (void)note(HdmiEvent::Relink, 3u);

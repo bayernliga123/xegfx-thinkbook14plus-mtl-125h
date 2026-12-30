@@ -105,35 +105,18 @@ static void test_hdmi_events_match_apple(void)
 
 static void test_backlight_lockout_and_pwm_recovery(void)
 {
-    // Exact r56 Display Off -> S0ix -> deferred early wake -> FullWake scenario:
+    // Display off -> S0ix -> early wake with BAR0 still in D3: the level survives, the write is refused and has to come later.
     XifbBlState live = {};
-    xifbBlInitDisplay(live, 700);
-    assert(live.lastNonZeroBl == 700u && !live.blDark);
-
-    // Display Off fade-out: brightness = 300 -> 1 -> 0 (must preserve lastNonZeroBl = 700!)
-    XifbBlState prop = live;
-    auto d = xifbBlApplyIntegerSet(prop, XifbBlKey::Brightness, 300u);
-    assert(d.action == XifbBlAction::SetPwm && d.pwmValue == 300u);
-    xifbBlCommitAfterHw(live, prop, d.action, true);
-    assert(live.lastNonZeroBl == 700u && !live.blDark);
-
-    prop = live;
-    d = xifbBlApplyIntegerSet(prop, XifbBlKey::Brightness, 0u);
-    assert(d.action == XifbBlAction::SetZero);
-    xifbBlCommitAfterHw(live, prop, d.action, true);
-    assert(live.lastNonZeroBl == 700u && live.blDark);
-
-    // Early wake while BAR0 is still D3 / 0xFFFFFFFF:
-    // CoreBrightness sends linear-brightness = 65536 -> hw write FAILS (hwOk = false).
-    // live.blDark MUST stay true so we do NOT lock out subsequent retries!
-    prop = live;
-    d = xifbBlApplyIntegerSet(prop, XifbBlKey::Linear, 65536u);
-    assert(d.action == XifbBlAction::WakeRestorePwm && d.pwmValue == 700u);
+    xifbBlSetKey(live, XifbBlKey::Linear, 44800u);
+    xifbBlSetKey(live, XifbBlKey::Power, 0u);
+    assert(live.level == 44800u && xifbBlOut(live) == 0u);
+    xifbBlSetKey(live, XifbBlKey::Linear, 44800u);
+    assert(xifbBlOut(live) == 0u);
+    xifbBlSetKey(live, XifbBlKey::Power, 2u);
+    assert(xifbBlOut(live) == 44800u);
     bool wf = false, wc = false;
     uint32_t uf = 0u, uc = 0u;
     assert(!XifbWake::computeBlPwmWakeValues(0xFFFFFFFFu, 0xFFFFFFFFu, 0x80000000u, 19200u, &wf, &uf, &wc, &uc));
-    xifbBlCommitAfterHw(live, prop, d.action, false);
-    assert(live.blDark == true && live.lastNonZeroBl == 700u);
 
     // Next wake attempt: BAR0 is alive, but S0ixStandby cleared PWM_CTL bit 31 and DC6 zeroed FREQ.
     assert(XifbWake::computeBlPwmWakeValues(0x00000000u, 0u, 0x80000000u, 19200u, &wf, &uf, &wc, &uc));
@@ -145,18 +128,6 @@ static void test_backlight_lockout_and_pwm_recovery(void)
     assert(newPp == (XifbWake::kPpUnlockKey | 0x0000000Du));
     assert(!XifbWake::computePpControlWakeWrite(0xFFFFFFFFu, 0x0000000Du, &newPp));
     assert(!XifbWake::computePpControlWakeWrite(0x00000005u, 0x0000000Du, &newPp));
-
-    // Retry linear-brightness = 65536 now succeeds -> blDark becomes false!
-    prop = live;
-    d = xifbBlApplyIntegerSet(prop, XifbBlKey::Linear, 65536u);
-    assert(d.action == XifbBlAction::WakeRestorePwm && d.pwmValue == 700u);
-    xifbBlCommitAfterHw(live, prop, d.action, true);
-    assert(!live.blDark && live.lastNonZeroBl == 700u);
-
-    // Subsequent steady-state linear-brightness = 65536 is NoOp (does not stomp user brightness).
-    prop = live;
-    d = xifbBlApplyIntegerSet(prop, XifbBlKey::Linear, 65536u);
-    assert(d.action == XifbBlAction::NoOp);
 
     // Plane 1A wake surface selection (both pre-Stage-4 GOP and post-Stage-4 `xegfx-fbmove` relocated 0x80000000u)
     assert(XifbWake::choosePlane1AWakeSurf(0xB6800000u, 0xFF000000u) == 0xB6800000u);
@@ -226,13 +197,15 @@ static void test_vbl_sleep_s0ix_frmcount_reset_and_rebase(void)
 static void test_r58_source_contracts(void)
 {
     char *fb = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
-    assert(strstr(fb, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.62\"") != nullptr);
+    assert(strstr(fb, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.69\"") != nullptr);
     assert(strstr(fb, "#include \"DisplayWakeLogic.hpp\"") != nullptr);
     assert(strstr(fb, "attribute == kIOPowerStateAttribute || attribute == kIOPowerAttribute") != nullptr);
     assert(strstr(fb, "const bool wasPowerOff = fPipeAPowerOff;") != nullptr);
     assert(strstr(fb, "xifbVerifyAndRestorePipeAOnWake()") != nullptr);
     assert(strstr(fb, "xifbResumePipeAVbl()") != nullptr);
-    assert(strstr(fb, "xifbBlCommitAfterHw(") != nullptr);
+    assert(strstr(fb, "xifbBlSetKey(gBl") != nullptr);
+    assert(strstr(fb, "if (!ok) gBlPendingWakePwm = out;") != nullptr);
+    assert(strstr(fb, "gIODisplayPowerStateKey,             kXifbBlOn") != nullptr);
     assert(strstr(fb, "gBlPresent") != nullptr);
     assert(strstr(fb, "XifbVbl::shouldFireSynthetic(") != nullptr);
     free(fb);
@@ -256,7 +229,7 @@ static void test_r58_source_contracts(void)
     free(hdmi);
 
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.62</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.69</string>") != nullptr);
     free(plist);
 
     printf("PASS: test_r58_source_contracts\n");

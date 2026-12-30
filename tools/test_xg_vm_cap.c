@@ -97,6 +97,7 @@ void xg_unimpl(const char *name) {
 }
 
 int xg_printf(const char *fmt, ...) { (void)fmt; return 0; }
+int xg_snprintf(char *b, size_t n, const char *fmt, ...) { va_list ap; int r; va_start(ap, fmt); r = vsnprintf(b, n, fmt, ap); va_end(ap); return r; }
 
 void *xg_fbsd_malloc(size_t size, void *type, int flags) {
     (void)type;

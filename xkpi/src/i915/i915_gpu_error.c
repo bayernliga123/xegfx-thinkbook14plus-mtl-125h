@@ -59,6 +59,7 @@
 #include "i915_scatterlist.h"
 #include "i915_sysfs.h"
 #include "i915_utils.h"
+#include "xg_error_log.h"
 
 #define ALLOW_FAIL (__GFP_KSWAPD_RECLAIM | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
 #define ATOMIC_MAYFAIL (GFP_ATOMIC | __GFP_NOWARN)
@@ -79,6 +80,12 @@ static bool __i915_error_grow(struct drm_i915_error_state_buf *e, size_t len)
 
 	if (e->bytes + len + 1 <= e->size)
 		return true;
+
+	/* A preallocated log buffer has no scatterlist to grow into. */
+	if (e->buf && !e->sgl) {
+		e->err = -ENOSPC;
+		return false;
+	}
 
 	if (e->bytes) {
 		__sg_set_buf(e->cur++, e->buf, e->bytes, e->iter);
@@ -817,17 +824,31 @@ static void err_print_gt_fences(struct drm_i915_error_state_buf *m,
 		err_printf(m, "  fence[%d] = %08llx\n", i, gt->fence[i]);
 }
 
-static void err_print_gt_engines(struct drm_i915_error_state_buf *m,
-				 struct intel_gt_coredump *gt)
+static void err_print_gt_registers(struct drm_i915_error_state_buf *m,
+				   struct intel_gt_coredump *gt, bool dump_vmas)
 {
 	const struct intel_engine_coredump *ee;
+	bool guc = gt->uc && gt->uc->guc.is_guc_capture;
+	/* If gt_record_uc failed, the capture flag was lost with it. */
+	bool missing_uc = !dump_vmas && !gt->uc && INTEL_INFO(m->i915)->has_gt_uc;
 
-	for (ee = gt->engine; ee; ee = ee->next) {
+	err_print_gt_display(m, gt);
+	err_print_gt_global_nonguc(m, gt);
+	err_print_gt_fences(m, gt);
+
+	/* GuC supplies global registers with the engine node. */
+	if (!guc && !missing_uc)
+		err_print_gt_global(m, gt);
+
+	for (ee = gt->engine; ee && !m->err; ee = ee->next) {
 		const struct i915_vma_coredump *vma;
 
-		if (gt->uc && gt->uc->guc.is_guc_capture) {
+		if (guc || missing_uc) {
 			if (ee->guc_capture_node)
 				intel_guc_capture_print_engine_node(m, ee);
+			else if (missing_uc)
+				err_printf(m, "  Capture source unavailable for %s\n",
+					   ee->engine->name);
 			else
 				err_printf(m, "  Missing GuC capture node for %s\n",
 					   ee->engine->name);
@@ -839,10 +860,41 @@ static void err_print_gt_engines(struct drm_i915_error_state_buf *m,
 		err_printf(m, "  engine reset count: %u\n", ee->reset_count);
 		error_print_context(m, "  Active context: ", &ee->context);
 
+		if (!dump_vmas)
+			continue;
+
 		for (vma = ee->vma; vma; vma = vma->next)
 			intel_gpu_error_print_vma(m, ee->engine, vma);
 	}
+}
 
+static void log_error_line(const char *line, int len)
+{
+	printk("%.*s\n", len, line);
+}
+
+static void log_error_registers(struct i915_gpu_coredump *error)
+{
+	struct drm_i915_error_state_buf m = {
+		.i915 = error->i915,
+		.size = XG_ERROR_LOG_LIMIT + 1,
+	};
+	struct intel_gt_coredump *gt;
+
+	m.buf = kmalloc(m.size, ALLOW_FAIL);
+	if (!m.buf) {
+		printk("i915: GPU register log allocation failed\n");
+		return;
+	}
+
+	for (gt = error->gt; gt && !m.err; gt = gt->next) {
+		err_printf(&m, "GT%u:\n", gt->info.id);
+		err_print_gt_registers(&m, gt, false);
+		if (!m.err)
+			err_print_gt_info(&m, gt);
+	}
+	xg_error_log_lines(m.buf, m.bytes, m.err, log_error_line);
+	kfree(m.buf);
 }
 
 static void __err_print_to_sgl(struct drm_i915_error_state_buf *m,
@@ -891,23 +943,7 @@ static void __err_print_to_sgl(struct drm_i915_error_state_buf *m,
 	err_printf(m, "PM suspended: %s\n", str_yes_no(error->suspended));
 
 	if (error->gt) {
-		bool print_guc_capture = false;
-
-		if (error->gt->uc && error->gt->uc->guc.is_guc_capture)
-			print_guc_capture = true;
-
-		err_print_gt_display(m, error->gt);
-		err_print_gt_global_nonguc(m, error->gt);
-		err_print_gt_fences(m, error->gt);
-
-		/*
-		 * GuC dumped global, eng-class and eng-instance registers together
-		 * as part of engine state dump so we print in err_print_gt_engines
-		 */
-		if (!print_guc_capture)
-			err_print_gt_global(m, error->gt);
-
-		err_print_gt_engines(m, error->gt);
+		err_print_gt_registers(m, error->gt, true);
 
 		if (error->gt->uc)
 			err_print_uc(m, error->gt->uc);
@@ -2210,8 +2246,12 @@ void i915_error_state_store(struct i915_gpu_coredump *error)
 
 	i915_gpu_coredump_get(error);
 
-	if (!xchg(&warned, true) &&
-	    ktime_get_real_seconds() - DRIVER_TIMESTAMP < DAY_AS_SECONDS(180)) {
+	if (xchg(&warned, true))
+		return;
+
+	log_error_registers(error);
+
+	if (ktime_get_real_seconds() - DRIVER_TIMESTAMP < DAY_AS_SECONDS(180)) {
 		pr_info("GPU hangs can indicate a bug anywhere in the entire gfx stack, including userspace.\n");
 		pr_info("Please file a _new_ bug report at https://gitlab.freedesktop.org/drm/intel/issues/new.\n");
 		pr_info("Please see https://drm.pages.freedesktop.org/intel-docs/how-to-file-i915-bugs.html for details.\n");

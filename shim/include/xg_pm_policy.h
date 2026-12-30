@@ -87,31 +87,44 @@ xg_pm_pci_cmd_restore_val(uint16_t cmd, uint16_t required_bits)
 	return (uint16_t)(cmd | required_bits);
 }
 
-/* Soft/high wired-page watermarks for automatic idle userptr shrink on XNU. */
+/*
+ * Soft/high wired-page watermarks for automatic idle userptr shrink on XNU. tight: macOS reports memory pressure (or the
+ * level cannot be read); then the limits have a ceiling. r110: while memory is plentiful they follow the size of the RAM
+ * alone. With the ceiling a 16 GiB machine with a few programs open sat above the high mark all day, and memory in use
+ * was unwired and wired again every 250 ms.
+ */
 static inline uint64_t
-xg_userptr_soft_watermark_pages(uint64_t ram_bytes)
+xg_userptr_soft_watermark_pages(uint64_t ram_bytes, int tight)
 {
-	uint64_t ram_pages = ram_bytes / 4096ull;
-	uint64_t w = ram_pages / 16ull; /* ~1 GiB on 16 GiB, clamped to 768 MiB */
+	uint64_t w = ram_bytes / 4096ull / 16ull; /* 1 GiB on 16 GiB */
 
-	if (w < 65536ull)      /* 256 MiB floor */
+	if (w < 65536ull)               /* 256 MiB floor */
 		w = 65536ull;
-	if (w > 196608ull)     /* 768 MiB ceiling */
+	if (tight && w > 196608ull)     /* 768 MiB ceiling */
 		w = 196608ull;
 	return w;
 }
 
 static inline uint64_t
-xg_userptr_high_watermark_pages(uint64_t ram_bytes)
+xg_userptr_high_watermark_pages(uint64_t ram_bytes, int tight)
 {
-	uint64_t ram_pages = ram_bytes / 4096ull;
-	uint64_t w = ram_pages / 10ull; /* ~1.6 GiB on 16 GiB, clamped to 1.25 GiB */
+	uint64_t w = ram_bytes / 4096ull / (tight ? 10ull : 8ull); /* 2 GiB on 16 GiB, 1.6 GiB when tight */
 
-	if (w < 131072ull)     /* 512 MiB floor */
+	if (w < 131072ull)              /* 512 MiB floor */
 		w = 131072ull;
-	if (w > 327680ull)     /* 1280 MiB ceiling */
+	if (tight && w > 327680ull)     /* 1280 MiB ceiling */
 		w = 327680ull;
 	return w;
+}
+
+/*
+ * Closed memory that waits for the worker: from here on who takes new memory waits a little (512 MiB on 16 GiB; WindowServer
+ * and root from 2 GiB on, because every ms counts there).
+ */
+static inline uint64_t
+xg_userptr_backlog_limit_pages(uint64_t ram_bytes, int privileged)
+{
+	return ram_bytes / 4096ull / (privileged ? 8ull : 32ull);
 }
 
 /*
@@ -120,11 +133,11 @@ xg_userptr_high_watermark_pages(uint64_t ram_bytes)
  * Never requests I915_SHRINK_ACTIVE so in-flight GPU rendering is never stalled.
  */
 static inline int
-xg_userptr_reclaim_plan(uint64_t live_pages, uint64_t ram_bytes,
+xg_userptr_reclaim_plan(uint64_t live_pages, uint64_t ram_bytes, int tight,
     uint64_t now_ns, uint64_t last_shrink_ns, unsigned long *out_target_pages)
 {
-	uint64_t soft_w = xg_userptr_soft_watermark_pages(ram_bytes);
-	uint64_t high_w = xg_userptr_high_watermark_pages(ram_bytes);
+	uint64_t soft_w = xg_userptr_soft_watermark_pages(ram_bytes, tight);
+	uint64_t high_w = xg_userptr_high_watermark_pages(ram_bytes, tight);
 	uint64_t excess;
 
 	if (out_target_pages)

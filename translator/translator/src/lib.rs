@@ -1352,8 +1352,10 @@ fn local_table_bda_retry<T>(
 fn texture_choice_retry<T>(ll: &str, translate: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
     let first = translate(ll);
     if first.as_ref().is_err_and(|e| !needs_the_caller(e)) {
-        if let Some(Ok(done)) = native::texture_slots::rewrite_choices(ll).map(|text| translate(&text)) {
-            return Ok(done);
+        for rewrite in [native::texture_slots::rewrite_choices, native::array_elements::rewrite] {
+            if let Some(Ok(done)) = rewrite(ll).map(|text| translate(&text)) {
+                return Ok(done);
+            }
         }
     }
     first
@@ -1388,7 +1390,7 @@ fn texture_memory_retry<T>(
     let refusals = [
         "has no unique reaching store", "needs distinct access paths", "was not followed to its texture",
         "store cannot write symbolic buffer address placeholder", "index can reach any element",
-        "an unmodeled pointer placeholder",
+        "an unmodeled pointer placeholder", ") is unresolved", "whose store was not forwarded", "is indexed at run time, and the driver binds each element",
     ];
     let retry_error = first.as_ref().err().filter(|e| !needs_the_caller(e))
         .filter(|_| !matches!(std::env::var("NVMTL_NO_BINDLESS_ALL").as_deref(), Ok(v) if !v.is_empty() && v != "0"));
@@ -1905,6 +1907,9 @@ fn finish_module(
     let _ = b78_tcg::state_readonly_psb(&mut out, kern, options.descriptor_layout);
     native::decay_short_access_chains_module(&mut out);
     native::retype_punned_access_chains_module(&mut out);
+    if matches!(stage, passes::Stage::Fragment) {
+        passes::state_gradients_inside_quads(&mut out);
+    }
     if frag.is_some_and(|meta| meta.raster_order_groups) {
         passes::order_raster_groups(&mut out)?;
     }
@@ -1914,6 +1919,7 @@ fn finish_module(
         }
         return Err(failure.into());
     }
+    passes::separate_descriptor_arrays(&mut out, options.descriptor_layout)?;
     passes::validate_descriptor_bindings_with_ray_table(
         &out,
         options.descriptor_layout,

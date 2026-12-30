@@ -624,6 +624,10 @@ static NSArray *nvmtl_gl_cl_bindings(NSString *ll) {
     }
     return out;
 }
+// OpenCL C is compiled without a limit on buffers (module flag -1; Metal writes 31, or no flag at all) or with air.constant arguments
+static BOOL nvmtl_air_is_opencl(NSString *air) {
+    return [air containsString:@"!air.kernel"] && ([air containsString:@"!\"air.max_device_buffers\", i32 -1}"] || [air containsString:@"!\"air.constant\""]);
+}
 @implementation NVMTLFunction (NVMTLGLRefl)
 - (id)reflectionWithOptions:(NSUInteger)o {
     // Apple's OpenCL builds its argument table from this reflection (GLDComputeProgramRec::buildComputeProgram reads
@@ -633,7 +637,12 @@ static NSArray *nvmtl_gl_cl_bindings(NSString *ll) {
     NSString *air = nvmtl_fn_air(self);
     if (getenv("NVMTL_CL_REFL_TRACE")) nvlog("GL: reflectionWithOptions: %s options 0x%lx spirv %lu B air %lu B kernel-list %d", _fname.UTF8String, (unsigned long)o, (unsigned long)_spirv.length, (unsigned long)air.length, [air containsString:@"!air.kernel"]);
     // A kernel is translated when its library entry is made, so _spirv is always set by now; only the AIR decides.
-    if (!air.length || ![air containsString:@"!air.kernel"]) return nil;
+    // Everything that is not an OpenCL kernel gets the same arguments as the pipeline reflection. This answered nil for
+    // vertex and fragment functions, so RealityKit counted 0 of the 4 buffers its shaders must declare and drew nothing.
+    if (!nvmtl_air_is_opencl(air)) {
+        NVMTLGLFunctionReflection *m = [NVMTLGLFunctionReflection new]; m->_args = nvmtl_arguments_for_function(self);
+        return m;
+    }
     NSArray *args = nvmtl_gl_cl_bindings(air);
     if (!args) { nvlog("GL: reflectionWithOptions: %s - no air.kernel argument list in its AIR", _fname.UTF8String); return nil; }
     NVMTLGLFunctionReflection *r = [NVMTLGLFunctionReflection new]; r->_args = args;

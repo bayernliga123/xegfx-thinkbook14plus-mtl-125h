@@ -19,6 +19,7 @@
 
 #include "i915_trace.h"
 #include "xg_pm_policy.h"
+#include "xg_tlb.h"
 
 static bool swap_available(void)
 {
@@ -130,6 +131,9 @@ i915_gem_shrink(struct i915_gem_ww_ctx *ww,
 
 	trace_i915_gem_shrink(i915, target, shrink);
 
+	if (!xg_i915_shrink_helps(i915))
+		return 0;
+
 	/*
 	 * Unbinding of objects will require HW access; Let us not wake the
 	 * device just to recover a little memory. If absolutely necessary,
@@ -238,7 +242,7 @@ i915_gem_shrink(struct i915_gem_ww_ctx *ww,
 			}
 
 			if (drop_pages(obj, shrink, trylock_vm) &&
-			    !__i915_gem_object_put_pages(obj) &&
+			    !xg_i915_shrink_put_pages(obj) &&
 			    !try_to_writeback(obj, shrink))
 				count += obj->base.size >> PAGE_SHIFT;
 

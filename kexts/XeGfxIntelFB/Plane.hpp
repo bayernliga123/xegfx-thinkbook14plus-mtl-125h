@@ -1,5 +1,6 @@
 #pragma once
 #include "HdmiMode.hpp"
+#include "DirectScan.hpp"
 
 // Pipe B, double-buffered linear XRGB8888 plane (Slot 0 = 0x30000000, Slot 1 = 0x32000000).
 // GGTT 64 MiB reservation [0x30000000, 0x34000000) belongs to XeGfx 0.0.53 stage 7.
@@ -116,24 +117,55 @@ struct Plane {
         return false;
     }
 
+    // Unjoined MTL assigns A and B separate two-slice banks. Joining or sharing needs a panel modeset.
+    bool bufferReady(const ModeTiming &m) {
+        auto refuse = [&](unsigned r, unsigned v) { blocked = r; got = v; return false; };
+        const unsigned mbus = xr(0x4438c);
+        if (mbus & 0x80000000u) return refuse(0x4438c, mbus);
+        constexpr unsigned other[] = {0x72008, 0x73008};
+        for (unsigned r : other) {
+            const unsigned v = xr(r);
+            if (v & 0xc0000000u) return refuse(r, v);
+        }
+        const unsigned ddb = xr(0x7027c), start = ddb & 8191, end = (ddb >> 16) & 8191;
+        if (!end || end < start || end >= 2048) return refuse(0x7027c, ddb);
+        constexpr unsigned slices[] = {0x45008, 0x44fe8, 0x44300, 0x44304};
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned v = xr(slices[i]), state = v >> 30;
+            if (v == ~0u || (state && state != 3) ||
+                (i >= start / 1024 && i <= end / 1024 && state != 3))
+                return refuse(slices[i], v);
+        }
+        // A live or pending surface cannot be replaced even if its plane is disabled.
+        constexpr unsigned surfaces[] = {0x7119c, 0x711ac};
+        for (unsigned r : surfaces) {
+            const unsigned v = xr(r);
+            if (v) return refuse(r, v);
+        }
+        // EdpStart::watermarks, linear 32 bpp. Keep the existing margins only if they cover firmware latency.
+        const unsigned base = xr(0x45780), sagv = xr(0x4578c);
+        const unsigned us = (base & 8191) ? base & 8191 : 6;
+        const unsigned stride = modeStride(m.hActive);
+        auto fits = [&](unsigned latency, unsigned lines, unsigned blocks) {
+            const uint64_t pixels = uint64_t(latency) * m.pclkKhz; // microseconds times kHz, in thousandths of a pixel
+            const unsigned line = m.hTotal * 1000u;
+            const unsigned need = (pixels + line - 1) / line;
+            return need <= lines && need * ((stride + 511) / 512 + 1) + 1 <= blocks && blocks + 14 < 2006;
+        };
+        if (!fits(us, 4, planeWm0Blocks(stride))) return refuse(0x45780, base);
+        if (!fits(us + (sagv & 8191), planeWmSagvLines(stride), planeWmSagvBlocks(stride)))
+            return refuse(0x4578c, sagv);
+        return true;
+    }
+
     bool enable(const ModeTiming &m, unsigned initialSurf = kExternalSlot0) {
         blocked = 0; got = 0; live = 0; restored = 0;
         if (count) return false;
         if (initialSurf != kExternalSlot0 && initialSurf != kExternalSlot1) return false;
         if (!modeValid(m, false)) return false;
-        if (xr(0x4438c) & 0x80000000u) { blocked = 0x4438cu; got = xr(0x4438cu); return false; }
+        if (!bufferReady(m)) return false;
         if (xr(0x71008) != 0xc0000000u) { blocked = 0x71008u; got = xr(0x71008u); return false; }
         if (xr(0x71180) & 0x80000000u) { blocked = 0x71180u; got = xr(0x71180u); return false; }
-        if (xr(0x7119c)) { blocked = 0x7119cu; got = xr(0x7119cu); return false; }
-        if (xr(0x711ac)) { blocked = 0x711acu; got = xr(0x711acu); return false; }
-        // S0/S1 belong to Pipe A and must already be active.
-        constexpr unsigned pipeASlices[] = {0x45008u, 0x44fe8u};
-        for (unsigned r : pipeASlices) {
-            const unsigned v = xr(r);
-            if ((v & 0xc0000000u) != 0xc0000000u || v == 0xffffffffu) {
-                blocked = r; got = v; return false;
-            }
-        }
         // S2/S3 may be powered off after S0ix/DC5; enable per i915 gen9_dbuf_slice_set and restore on disable().
         constexpr unsigned extSlices[] = {0x44300u, 0x44304u};
         for (unsigned si = 0; si < 2u; ++si) {
@@ -184,7 +216,13 @@ struct Plane {
                        const volatile bool *abortFlag = nullptr, bool *writtenOut = nullptr) {
         if (writtenOut) *writtenOut = false;
         if (slot > 1u) return false;
-        const unsigned target = (slot == 1u) ? kExternalSlot1 : kExternalSlot0;
+        return flipToAddress((slot == 1u) ? kExternalSlot1 : kExternalSlot0, frameMs, waitLatch, abortFlag, writtenOut);
+    }
+
+    static bool flipToAddress(unsigned target, unsigned frameMs, bool waitLatch,
+                              const volatile bool *abortFlag = nullptr, bool *writtenOut = nullptr) {
+        if (writtenOut) *writtenOut = false;
+        if (!ownScanout(target)) return false;
         if ((xr(0x71008) & 0xc0000000u) != 0xc0000000u) return false;
         if (!(xr(0x71180) & 0x80000000u)) return false;
         const unsigned cur = xr(0x7119c);
@@ -214,8 +252,7 @@ struct Plane {
             xw(0x7119c, 0u);
             if (!frames(curFrameMs)) return false;
             if (xr(0x71180) & 0x80000000u) return false;
-            const unsigned curLive = xr(0x711ac) & ~0xfffu;
-            if (curLive == kExternalSlot0 || curLive == kExternalSlot1) return false;
+            if (ownScanout(xr(0x711ac))) return false;
         }
         bool ok = true;
         while (count) {

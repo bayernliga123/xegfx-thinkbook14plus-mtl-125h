@@ -5,7 +5,7 @@
 #include "C10Read.hpp"
 
 // Symmetric Pipe B + C10 PHY + DDI B + Plane 1B hardware bring-up and tear-down engine.
-// Supports any C10-verified HDMI mode without touching CDCLK (307.2 MHz) or Pipe A eDP (90 Hz).
+// Supports any C10-verified HDMI mode without touching CDCLK or Pipe A eDP.
 namespace HdmiB {
 
 struct LinkEngine {
@@ -15,9 +15,11 @@ struct LinkEngine {
     static constexpr unsigned kTransTimCount = 7u;
 
     Wells wells;
+    PanelBaseline panel{};
     Plane plane;
     ModeTiming activeMode = {};
     uint32_t activePclkKhz = 0u;
+    unsigned linkCdclkKhz = 0u;
 
     // Stage tracking for exact reverse-order tear-down (even on mid-bring-up failure).
     bool stWells    = false;
@@ -43,11 +45,11 @@ struct LinkEngine {
     bool activeHighTmds = false;
 
     // Saved register snapshots
-    uint32_t portBBase = 0x01f09000u;
-    uint32_t savedClockB = 2u;
+    uint32_t portBBase = 0;
+    uint32_t savedClockB = 0;
     uint32_t savedBuf3 = 0u;
     uint32_t savedDipCtl = 0u;
-    uint32_t savedTimers[2] = {0x100u, 0x100u};
+    uint32_t savedTimers[2] = {};
     uint32_t pmBefore0 = 0u, pmBefore1 = 0u, pmReq0 = 0u, pmReq1 = 0u;
     struct AudioSnapshot {
         uint32_t tsN, tsM, freq, pinBuf, pinEld, cfgB, mCtsB, dipEldB;
@@ -71,7 +73,7 @@ struct LinkEngine {
         const uint32_t expPortB = portBBase | 0x30000080u;
         LaneResult st = ReadFailed;
         for (unsigned i = 0; i < 3u && st == ReadFailed; ++i)   // three tries, as i915 __intel_cx0_read and __intel_cx0_write
-            st = message(lane, raw, addr, op, op == Read ? 0u : v, restoring, tx, expPortB);
+            st = message(lane, raw, addr, op, op == Read ? 0u : v, restoring, tx, expPortB, wells.expectedPower);
         if (st != ReadOK) {
             if (!failedReg) { failedReg = (lane << 16) | addr; failedGot = raw; }
             return false;
@@ -209,9 +211,9 @@ struct LinkEngine {
 
         stAudioDirty = true;
 
-        // 1. Display 14 global audio clock & iDisp pin buffer (CDCLK 307.2 MHz, BCLK 96 MHz)
+        // 1. Display 14 global audio clock & iDisp pin buffer (BCLK 96 MHz)
         xw(audTsCdclkM, savedAudio.tsM & ~audTsCdclkMEn);
-        xw(audTsCdclkN, audTsCdclkNVal);
+        xw(audTsCdclkN, linkCdclkKhz * audTsCdclkMVal / 24000u); // i915 get_aud_ts_cdclk_m_n
         xw(audTsCdclkM, audTsCdclkMVal | audTsCdclkMEn);
         xw(audFreqCntrl, audFreqGen12);
         xw(audPinBufCtl, savedAudio.pinBuf | audPinBufEnable);
@@ -373,18 +375,18 @@ struct LinkEngine {
         writeDip(dipDrmDataB, sdrDrm);
     }
 
-    bool programHdr(bool on, const SinkCaps &caps) {
+    bool programHdr(bool on, const SinkCaps &caps, const uint32_t *metadata = nullptr) {
         uint32_t avi[8], drm[8];
-        buildAviInfoFrame(activeMode, avi, on);
-        if (on) buildDrmInfoFrame(caps, drm);
+        const bool narrow = narrowRgb(caps, activeMode);
+        buildAviInfoFrame(activeMode, avi, on, (sdrDip & dipVsEnable) != 0u, caps.isHdmi2(), caps.listedVics, narrow);
+        if (on && !metadata) buildDrmInfoFrame(caps, drm);
         const unsigned left = on ? 0 : hdrActive ? exitPolls : hdrExitLeft;
-        const uint32_t *packet = on ? drm : left ? sdrExit : sdrDrm;
+        const uint32_t *packet = on ? (metadata ? metadata : drm) : left ? sdrExit : sdrDrm;
         const uint32_t planeCtl = on ? Plane::xrgb2101010 : Plane::xrgb8888;
         const uint32_t misc = on ? (sdrMisc & ~ditherMask) | (1u << 4) : sdrMisc;
         const uint32_t dip = on || left ? sdrDip | dipDrmEnable : sdrDip;
         const uint32_t surf = xr(0x7119cu);
-        if (((surf & ~4095u) != kExternalSlot0 && (surf & ~4095u) != kExternalSlot1) ||
-            !waitBlank()) return false;
+        if (!ownScanout(surf) || !waitBlank()) return false;
         hdrDirty = true;
         xw(dipCtlB, dip & ~(dipAviEnable | dipDrmEnable));
         writeDip(dipAviDataB, avi);
@@ -404,12 +406,12 @@ struct LinkEngine {
         return true;
     }
 
-    bool setHdr(bool on, const SinkCaps &caps) {
+    bool setHdr(bool on, const SinkCaps &caps, const uint32_t *metadata = nullptr) {
         if (!isUp() || !activeHdmiMode || !stDip || hdrDirty || (on && !caps.hdr10())) return false;
         if (on == hdrActive) return true;
         // Re-entering HDR during the exit must keep the original SDR snapshot.
         if (on && (xr(0x71180u) != Plane::xrgb8888 || (!hdrExitLeft && !saveSdr(xr(dipCtlB))))) return false;
-        if (programHdr(on, caps)) return true;
+        if (programHdr(on, caps, metadata)) return true;
         if (hdrActive || hdrDirty) {
             hdrDirty = true; // failed recovery must trigger normal unhealthy-link handling
             (void)programHdr(false, caps);
@@ -417,17 +419,27 @@ struct LinkEngine {
         return false;
     }
 
-    // Checks live hardware health while running (Pipe A intact, Pipe B + DDI B + Plane 1B active on Slot 0 or 1).
-    bool hwHealthy() const {
+    // Checks live hardware health while running (Pipe A intact, Pipe B + DDI B + Plane 1B active on an owned surface).
+    bool hwHealthy() {
         if (!isUp()) return false;
-        if (!panelOK()) return false;
+        unsigned reg, got;
+        if (panel.bad(reg, got, wells.expectedPower)) return false;
         if (xr(pipeB) != 0xc0000000u) return false;
         if (xr(portB) != (portBBase | 0x30000006u)) return false;
         if (hdrDirty || xr(0x71180u) != (hdrActive ? Plane::xrgb2101010 : Plane::xrgb8888)) return false;
         // Without these the display reports "no signal" although pipe and plane go on: port PLL on and locked, DDI on and not idle.
         if ((xr(pclkB) & 0xc0000000u) != 0xc0000000u || (xr(ddiB) & 0x80000080u) != 0x80000000u) return false;
-        const unsigned live = xr(0x711acu) & ~0xfffu;
-        return live == kExternalSlot0 || live == kExternalSlot1;
+        return ownScanout(xr(0x711acu));
+    }
+
+    // No link is up here. A new reference for every start: the panel may have changed since the last one.
+    bool panelReady() {
+        panel = {};
+        const unsigned pw = xr(power);
+        if (!Wells::sane(pw)) { failedReg = power; failedGot = pw; }
+        else if (!panel.bad(failedReg, failedGot)) return true;
+        failedStep = 3;
+        return false;
     }
 
     bool bringUp(const ModeTiming &m, unsigned initialSurf = kExternalSlot0,
@@ -439,22 +451,28 @@ struct LinkEngine {
         const C10PllEntry *pll = findC10Pll(m.pclkKhz, false);
         if (!pll || !modeValid(m, false) || (highTmds && !hdmiMode)) { failedStep = 1u; return false; }
 
+        if (!panelReady()) return false;
         // 1. Power Wells (PW_2 + PW_B)
         if (!connected() || !wells.raise()) {
-            failedStep = 1u;
+            failedStep = 1u; failedReg = power; failedGot = xr(power);
             wells.lower(false);
             return false;
         }
         stWells = true;
         if (!poll(fuse, 1u << 25, 1u << 25) || !poll(fuse, 1u << 20, 1u << 20)) {
-            failedStep = 2u; tearDown(true); return false;
+            failedStep = 2u; failedReg = fuse; failedGot = xr(fuse); tearDown(true); return false;
         }
         // A deferred audio snapshot must survive PW_2 loss without pinning scanout.
         if (stAudioDirty) {
             disableAudio();
             if (stAudioDirty) { failedStep = 2u; tearDown(true); return false; }
         }
-        if (panelBadReg(failedReg, failedGot) || idleBBadReg(failedReg, failedGot)) {
+        const unsigned cdclkValue = xr(cdclkCtl);
+        linkCdclkKhz = cdclkKhz(cdclkValue);
+        if (m.pclkKhz > pixelLimitKhz(linkCdclkKhz)) {
+            failedStep = 3u; failedReg = cdclkCtl; failedGot = cdclkValue; tearDown(true); return false;
+        }
+        if (panel.bad(failedReg, failedGot, wells.expectedPower) || idleBBadReg(failedReg, failedGot)) {
             failedStep = 3u; tearDown(true); return false;
         }
         if (unsigned ap = activePlane()) {
@@ -467,20 +485,14 @@ struct LinkEngine {
             (pb1 & ((1u << 29) | (1u << 28) | 0x0eu))) {
             failedStep = 3u; failedReg = portB; failedGot = pb1; tearDown(true); return false;
         }
-        portBBase = pb1 & ~((1u << 29) | (1u << 28) | 0x8eu);
+        portBBase = pb1 & ~0x80u;
 
         uint32_t b2 = xr(buf2);
         if (b2 == 0xffffffffu || (b2 & update)) {
             failedStep = 3u; failedReg = buf2; failedGot = b2; tearDown(true); return false;
         }
-        if ((b2 & (resetBits | laneState)) != (resetBits | laneState)) {
-            xw(buf2, (b2 & ~update) | resetBits);
-            if (!poll(buf2, resetBits | laneState, resetBits | laneState)) {
-                failedStep = 3u; failedReg = buf2; failedGot = xr(buf2); tearDown(true); return false;
-            }
-        }
         const uint32_t clk0 = xr(clockB);
-        if (clk0 == 0xffffffffu || (clk0 & ~3u) != 0u) {
+        if (clk0 & ~3u) {
             failedStep = 3u; failedReg = clockB; failedGot = clk0; tearDown(true); return false;
         }
         savedClockB = clk0 & 3u;
@@ -489,6 +501,45 @@ struct LinkEngine {
             failedStep = 3u; failedReg = freqB; failedGot = fq0; tearDown(true); return false;
         }
 
+        // Only clear and restore understood inactive transcoder fields. Check before any B write.
+        constexpr unsigned cfgRegs[kTransCfgCount]    = {pipeB, funcB, 0x61404u, 0x71030u, 0x71034u};
+        constexpr unsigned cfgAllowed[kTransCfgCount] = {0xe00000u, 0x73000eu, 7u, 0x0db009fcu, 0xc0000000u};
+        constexpr unsigned miscB = 0x71030u;
+
+        unsigned initCfg[kTransCfgCount] = {};
+        for (unsigned i = 0; i < kTransCfgCount; ++i) {
+            initCfg[i] = xr(cfgRegs[i]);
+            if (initCfg[i] & ~cfgAllowed[i]) {
+                failedStep = 26u; failedReg = cfgRegs[i]; failedGot = initCfg[i]; tearDown(true); return false;
+            }
+        }
+        constexpr unsigned readable[] = {0x6410c, timer, timer + 4, m2p, m2p + 4, p2m, p2m + 4, dipCtlB};
+        for (unsigned r : readable) {
+            if (xr(r) == ~0u) {
+                failedStep = 6; failedReg = r; failedGot = ~0u; tearDown(true); return false;
+            }
+        }
+        if (!pmIdle()) {
+            failedStep = 12; failedReg = xr(pm1) >> 31 ? pm1 : 0x46440;
+            failedGot = xr(failedReg); tearDown(true); return false;
+        }
+        const unsigned a = pmBefore0 = xr(pm0), b = pmBefore1 = xr(pm1);
+        const unsigned needMhz = (pll->clockKhz + 999u) / 1000u;
+        // PMDEMAND must describe a live panel (pipe, PHY, DBUF and PLL counts).
+        const bool badA = a == ~0u || !(a & 192u) || !(a & 7u) || !(a & 48u);
+        if (badA || !(b & 7u) || (b >> 31) || needMhz > 600u) {
+            failedStep = 12u; failedReg = badA ? pm0 : pm1; failedGot = badA ? a : b; tearDown(true); return false;
+        }
+        if (!plane.bufferReady(m)) {
+            failedStep = 33; failedReg = plane.blocked; failedGot = plane.got; tearDown(true); return false;
+        }
+        if ((b2 & (resetBits | laneState)) != (resetBits | laneState)) {
+            xw(buf2, (b2 & ~update) | resetBits);
+            if (!poll(buf2, resetBits | laneState, resetBits | laneState)) {
+                failedStep = 3u; failedReg = buf2; failedGot = xr(buf2); tearDown(true); return false;
+            }
+        }
+        // Display 14 B clock states: mux 0x8400, REF request/ack 0x30000000, PLL enable/lock 0xc0000000.
         // 2. Reference clock request on Port B (MAXPCLK, forward clock ungated, no SSC)
         constexpr uint32_t mux = (8u << 12) | (1u << 10);
         xw(clockB, mux);
@@ -556,22 +607,20 @@ struct LinkEngine {
             failedStep = 10u; tearDown(true); return false;
         }
 
-        // 4. PMDEMAND (2 pipes, 2 PHYs, 3 PLLs; CDCLK stays 308 MHz untouched)
-        if (!pmIdle() || !panelOK() || !idleB() || activePlane() || !connected()) {
+        // 4. PMDEMAND (2 pipes, 2 PHYs, 3 PLLs)
+        if (!pmIdle() || panel.bad(failedReg, failedGot, wells.expectedPower) || !idleB() || activePlane() || !connected()) {
             failedStep = 11u; tearDown(true); return false;
-        }
-        const unsigned a = pmBefore0 = xr(pm0), b = pmBefore1 = xr(pm1);
-        const unsigned needMhz = (pll->clockKhz + 999u) / 1000u;
-        if (a == 0xffffffffu || (b >> 31) || needMhz > 600u || (b >> 20) != 308u ||
-            !(a & 192u) || !(a & 7u) || !(b & 7u) || !(a & 48u)) {
-            failedStep = 12u; failedReg = pm1; failedGot = b; tearDown(true); return false;
         }
         unsigned x = ((a & 192u) == 64u) ? (a + 64u) : a;
         if ((a & 7u) == 1u) ++x;
+        x |= 48u; // the plane has all four DBUF slices on; the field ends at 3 (intel_pmdemand_program_dbuf)
         const unsigned curDdiclk = (b >> 8) & 2047u;
         const unsigned reqDdiclk = needMhz > curDdiclk ? needMhz : curDdiclk;
         unsigned y = ((b & 7u) < 3u) ? ((b & ~7u) | 3u) : b;
         y = (y & ~(2047u << 8)) | ((reqDdiclk & 2047u) << 8);
+        // i915 intel_pmdemand.c: round CDCLK up to MHz and keep any higher request.
+        const unsigned cdMhz = (linkCdclkKhz + 999u) / 1000u;
+        if (cdMhz > (b >> 20)) y = (y & ~(2047u << 20)) | (cdMhz << 20);
         pmReq0 = x; pmReq1 = y;
         bool pmSubmitted = false;
         if (!demand(a, b, x, y, &pmSubmitted)) {
@@ -588,7 +637,7 @@ struct LinkEngine {
         stPllSnap = true;
         if (!c10Image(pll, false, false) || !c10Image(pll, false, true) ||
             !checkTx(true, false, false) || !checkTx(false, true, false) || mismatch ||
-            !connected() || xr(power) != expectedPower || xr(portB) != (portBBase | 0x80u)) {
+            !connected() || xr(power) != wells.expectedPower || xr(portB) != (portBBase | 0x80u)) {
             if (!failedReg) { failedReg = portB; failedGot = xr(portB); }
             failedStep = 15u; tearDown(true); return false;
         }
@@ -596,8 +645,8 @@ struct LinkEngine {
         if (!c10Image(pll, true, false)) { failedStep = 16u; tearDown(true); return false; }
 
         if (!idleB() || !connected() || xr(freqB) != 0u || xr(pclkB) != 0x30008400u ||
-            xr(0x46000u) != 0x380264u || (xr(0x640e0u) & ~3u) != 0xf0008400u || xr(0x45504u) != 0u) {
-            failedStep = 17u; failedReg = pclkB; failedGot = xr(pclkB); tearDown(true); return false;
+            panel.bad(failedReg, failedGot, wells.expectedPower)) {
+            failedStep = 17u; if (!failedReg) { failedReg = pclkB; failedGot = xr(pclkB); } tearDown(true); return false;
         }
         xw(freqB, pll->clockKhz);
         if (xr(freqB) != pll->clockKhz) {
@@ -619,7 +668,7 @@ struct LinkEngine {
         const bool p2OK = changeState(0x22u);
         const uint32_t p2v = xr(buf2);
         if (!p0OK || !p2OK || (p0v & 0xf3fffff0u) != 0x20u || (p2v & 0xf3fffff0u) != 0x222220u ||
-            !connected() || !idleB() || xr(power) != expectedPower || xr(pclkB) != 0xf0008400u ||
+            !connected() || !idleB() || xr(power) != wells.expectedPower || xr(pclkB) != 0xf0008400u ||
             xr(portB) != (portBBase | 0x80u)) {
             failedStep = 20u; failedReg = buf2; failedGot = p2v; tearDown(true); return false;
         }
@@ -637,7 +686,7 @@ struct LinkEngine {
         if (!writeTx(false)) {
             failedStep = 22u; tearDown(true); return false;
         }
-        if (!idleB() || !connected() || xr(portB) != (portBBase | 0x30000080u) || xr(power) != expectedPower ||
+        if (!idleB() || !connected() || xr(portB) != (portBBase | 0x30000080u) || xr(power) != wells.expectedPower ||
             xr(pclkB) != 0xf0008400u || xr(0x45504u) != 0u) {
             failedStep = 23u; failedReg = portB; failedGot = xr(portB); tearDown(true); return false;
         }
@@ -656,16 +705,6 @@ struct LinkEngine {
         stRoute = true;
 
         // 7. Transcoder B dynamic timings, TRANS_DDI_FUNC_CTL_B, PIPECONF_B, DDI_BUF_CTL_B
-        constexpr unsigned cfgRegs[kTransCfgCount]    = {pipeB, funcB, 0x61404u, 0x71030u, 0x71034u};
-        constexpr unsigned cfgAllowed[kTransCfgCount] = {0xe00000u, 0x73000eu, 7u, 0x0cb009fcu, 0xc0000000u};
-        constexpr unsigned miscB = 0x71030u, bootMisc = 0x01000080u;
-
-        unsigned initCfg[kTransCfgCount] = {};
-        for (unsigned i = 0; i < kTransCfgCount; ++i) {
-            initCfg[i] = xr(cfgRegs[i]);
-            if (cfgRegs[i] == miscB && initCfg[i] == bootMisc) continue;
-            if (initCfg[i] & ~cfgAllowed[i]) { failedStep = 26u; failedReg = cfgRegs[i]; failedGot = initCfg[i]; tearDown(true); return false; }
-        }
         Timing tim[kTransTimCount];
         buildTranscoderTimings(m, tim);
         savedTransCount = 0u;
@@ -682,7 +721,7 @@ struct LinkEngine {
         for (unsigned i = 0; i < savedTransCount; ++i) {
             const unsigned reg = savedTrans[i].offset;
             unsigned target = (i < kTransTimCount) ? tim[i].value : 0u;
-            if (reg == miscB && savedTrans[i].value == bootMisc) target = bootMisc & ~0xe0u;
+            if (reg == miscB) target = savedTrans[i].value & (1u << 24); // preserve firmware bit, clear old BPC
             xw(reg, target);
             if (xr(reg) != target) {
                 savedTransCount = i + 1u;
@@ -692,6 +731,7 @@ struct LinkEngine {
             }
         }
 
+        bool narrow = false;
         if (!hdmiMode || !audioCaps || !audioCaps->hdr10()) hdrExitLeft = 0;
         if (hdmiMode) {
             savedDipCtl = xr(dipCtlB);
@@ -701,19 +741,29 @@ struct LinkEngine {
                 return false;
             }
             const uint32_t dipBase = savedDipCtl & ~dipEnableMask;
-            if (hdrExitLeft && !saveSdr(dipBase | dipAviEnable)) {
+            const uint8_t hdmiVic = audioCaps && audioCaps->hasHdmiVsdb ? matchHdmiVic(m) : 0u;
+            const uint32_t videoDip = dipBase | dipAviEnable | (hdmiVic ? dipVsEnable : 0u);
+            if (hdrExitLeft && !saveSdr(videoDip)) {
                 failedStep = 29u; tearDown(true); return false;
             }
             xw(dipCtlB, dipBase);
             uint32_t avi[8];
-            buildAviInfoFrame(m, avi);
+            narrow = audioCaps && narrowRgb(*audioCaps, m);
+            buildAviInfoFrame(m, avi, false, hdmiVic != 0u, audioCaps && (audioCaps->hdrOptIn ? audioCaps->isHdmi2() : audioCaps->hdmiForum),
+                              audioCaps ? audioCaps->listedVics : 0u, narrow);
             for (unsigned i = 0; i < 8u; ++i) xw(dipAviDataB + i * 4u, avi[i]);
+            if (hdmiVic) {
+                uint32_t vendor[8];
+                buildVendorInfoFrame(hdmiVic, vendor);
+                writeDip(dipVsDataB, vendor);
+            }
             if (hdrExitLeft) writeDip(dipDrmDataB, sdrExit);
-            xw(dipCtlB, dipBase | dipAviEnable | (hdrExitLeft ? dipDrmEnable : 0u));
+            xw(dipCtlB, videoDip | (hdrExitLeft ? dipDrmEnable : 0u));
             (void)xr(dipCtlB);
             stDip = true;
         }
 
+        programOutputCsc(narrow);
         const uint32_t funcTarget = transDdiFuncValue(m, hdmiMode, highTmds);
         xw(funcB, funcTarget);
         stFunc = true;
@@ -721,7 +771,7 @@ struct LinkEngine {
 
         xw(pipeB, 0x80000000u);
         stPipe = true;
-        if (!waitMask(pipeB, 0xc0000000u, 0xc0000000u, 60u) || !connected() || !panelOK() || activePlane()) {
+        if (!waitMask(pipeB, 0xc0000000u, 0xc0000000u, 60u) || !connected() || panel.bad(failedReg, failedGot, wells.expectedPower) || activePlane()) {
             failedStep = 31u; tearDown(true); return false;
         }
 
@@ -870,10 +920,13 @@ struct LinkEngine {
                 cleanupFlags |= 16384u;
             } else if (pmIdle()) {
                 const unsigned cur0 = xr(pm0), cur1 = xr(pm1);
-                if (cur0 == pmBefore0 && cur1 == pmBefore1) {
+                // Release HDMI resources without lowering a shared CDCLK request.
+                const unsigned restore1 = (cur1 >> 20) > (pmBefore1 >> 20)
+                    ? (pmBefore1 & ~(2047u << 20)) | (cur1 & (2047u << 20)) : pmBefore1;
+                if (cur0 == pmBefore0 && cur1 == restore1) {
                     stPm = false;
-                } else if (demand(cur0, cur1, pmBefore0, pmBefore1) &&
-                           xr(pm0) == pmBefore0 && xr(pm1) == pmBefore1) {
+                } else if (demand(cur0, cur1, pmBefore0, restore1) &&
+                           xr(pm0) == pmBefore0 && xr(pm1) == restore1) {
                     stPm = false;
                 } else {
                     cleanupFlags |= 16384u;
@@ -903,11 +956,10 @@ struct LinkEngine {
             if (xr(clockB) != savedClockB) cleanupFlags |= 131072u;
             else stRef = false;
         }
-        // 1. Power Wells lower -> 0x0c03 (PC10=99%)
+        // 1. Release acquired wells.
         if (stWells && !isClockHeld()) {
             if (!wells.lower(releaseBootWells)) cleanupFlags |= 262144u;
             else stWells = false;
-            expectedPower = xr(power);
         }
         activePclkKhz = 0u;
         activeHdmiMode = false;

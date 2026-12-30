@@ -571,7 +571,7 @@ static void test_r74_source_contracts(void)
     std::free(glue);
 
     char *accel = load_src("XeGfxAccel/accel/nvrm-accel.cpp");
-    assert(std::strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.28\"") != nullptr);
+    assert(std::strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.33\"") != nullptr);
     assert(std::strstr(accel, "systemWillShutdown(IOOptionBits specifier)") != nullptr);
     assert(std::strstr(accel, "nvXeWsDirtyMarkNoArgIfRelevant(") != nullptr);
     assert(std::strstr(accel, "nvXeGtOnUtilSample(delta_acc_ns, delta_wall_ns);") != nullptr);
@@ -599,8 +599,8 @@ static void test_r74_source_contracts(void)
     std::free(acc);
 
     char *plist = load_src("XeGfxAccel/accel/xe/Info.plist");
-    assert(std::strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.28</string>") != nullptr);
-    assert(std::strstr(plist, "<key>CFBundleVersion</key><string>0.9.28</string>") != nullptr);
+    assert(std::strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.33</string>") != nullptr);
+    assert(std::strstr(plist, "<key>CFBundleVersion</key><string>0.9.33</string>") != nullptr);
     std::free(plist);
 
     /* r75 xfWsDirtyHasSid & offscreen no_arg non-eviction invariant */

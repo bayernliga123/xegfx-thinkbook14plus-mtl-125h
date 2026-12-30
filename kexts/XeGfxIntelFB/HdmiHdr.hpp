@@ -4,7 +4,7 @@
 namespace HdmiB {
 constexpr const char *kHdrProperty = "XIFBHDMIHDR10";
 
-// Query the HDMI framebuffer owning the acquired back buffer.
+// Whether the HDMI framebuffer shows HDR10 now. The accelerator reads it when a frame comes in: the frame was made for that.
 static inline bool shownHdr10(IOService *fb) {
     if (!fb) return false;
     OSObject *value = fb->copyProperty(kHdrProperty);

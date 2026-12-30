@@ -2766,7 +2766,6 @@ impl Emitter {
                                     ));
                                     self.emit_sidecar.buffer_pointer_heap_loads.push(
                                         crate::emit_sidecar::BufferPointerHeapLoad {
-                                            nested: false,
                                             id: result,
                                             root,
                                             byte_offset: raw.const_off as u64,
@@ -2795,7 +2794,6 @@ impl Emitter {
                             ));
                             self.emit_sidecar.buffer_pointer_heap_loads.push(
                                 crate::emit_sidecar::BufferPointerHeapLoad {
-                                    nested: self.ir.has_embedded_arrays,
                                     id: result,
                                     root,
                                     byte_offset: raw.const_off as u64,

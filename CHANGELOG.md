@@ -1,5 +1,158 @@
 # Changelog
 
+## ThinkBook r111 — XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33, translator and video decoder
+
+This is the r111 source. The release was installed on the ThinkBook on 31 December 2026.
+
+Checks after the installation:
+
+- The check script reported no fault after two restarts.
+- HDMI: a 3840x2160 TV at 594 MHz came up after a replug and ran for 24 minutes without losing the link. The retry for a display that loses its signal did not run in that time.
+- YouTube in WebKit, on mains: 1080p60 lost 1 of 927 frames. 2160p60 lost 4 of 923 in one run and 1 of 923 in the next.
+
+The core driver can skip the separate media graphics unit. The display driver uses the firmware's port table to decide whether to enable HDMI.
+
+### Translator: textures chosen while the shader runs
+
+- A shader could read past its table of sampled textures. The translator uses the driver's texture table for supported array accesses.
+- The translator tracks which element of an array a shader selects. It rejects unsupported selections that could address the wrong texture.
+- When a shader selects a read/write texture and reads from it, the translator uses the storage image view.
+- A fragment shader can choose different textures within a block of 2×2 pixels. If a sample in that block leaves the level implicit, the translator supplies explicit gradients to select the level.
+
+The repository shader tests check texture selection, rejection and the instructions the translator emits.
+
+### XeGfx 0.0.71: memory, hangs and sleep
+
+Off-machine host tests exercise this code without loading the driver or using the GPU.
+
+- The driver holds freed graphics pages until it has proof that the GPU's address cache (TLB) no longer refers to them. That includes page tables and scratch pages. If a failed graphics unit could not be stopped, the driver can return pages without confirmation when too much memory is held or macOS is short of memory.
+- If the GuC firmware leaves a TLB invalidation unanswered for four seconds plus the longest engine preemption timeout, the driver can reset the graphics unit. It can act sooner if too much memory is held. Sleep time does not count toward the timeout.
+- The first captured GPU hang can write up to 32 KiB of register data to the driver log.
+- Re-enabling the GSC interrupt after sleep preserves a pending firmware request.
+- Writes to `debug.xegfx_env` replace the override text. The driver's environment lookup falls back to startup defaults for keys absent from the new text.
+
+### XeGfxIntelFB 0.9.69: brightness and HDMI
+
+Off-machine host tests model panel brightness and HDMI recovery without a physical display.
+
+- The driver applies the brightness that macOS sets through `linear-brightness`. Automatic brightness requires a separate ambient light sensor driver.
+- A brightness update while the panel is off is saved for when it wakes.
+- Above a 340 MHz pixel clock, the driver checks the display's link status. It can resend the link settings or restart the link. It allows at most three automatic restarts per minute and waits longer after repeated failures. It retries requests for the display's EDID, eventually at two-second intervals.
+- Before a mode change, the driver checks that the display is connected and that shutdown has not begun. It checks again for a connected display before restarting the link.
+- The source includes experimental HDR10 code. It is off by default and has never run on a TV.
+
+Checked on the ThinkBook: when the light sensor went from 0 to 46 lux, the panel level went from 17622 to 36960 (of 65536).
+
+### Video decoder: B frames on web pages
+
+- The decoder responds in decode order for H.264 and HEVC. Holding B frames for display order could stall a caller that waits for each response before sending the next packet.
+- A standalone test submits one packet at a time and compares the decoded pictures with Apple's software decoder. It also tests seeking.
+
+Checked after the installation in a WebKit page that uses MediaSource and `requestVideoFrameCallback`, with one H.264 and one HEVC clip with B frames. Each clip made three seeks, which took 4 to 49 ms, and then gave 60 (H.264) and 61 (HEVC) callbacks in about two seconds. With the decoder of r110 the same clips gave at most 1 callback.
+
+### Tests
+
+`XEGFX_HOST_TESTS_REPO_ONLY=1 bash tools/run-host-tests.sh` selects 60 host tests and skips eight that need external sources. The frame timing test runs on its own. If it fails, the runner retries it with a slower test clock.
+
+## ThinkBook r110 — XeGfx 0.0.69, XeGfxIntelFB 0.9.67, translator and Mesa
+
+Installed on 2026-12-30. The first check after the restart passed: both kexts load, the panel runs at 90 Hz, a television runs at 3840x2160 60 Hz, and no GPU hang was recorded. XeGfxAccel and XeGfxAGDC are unchanged.
+
+One process pins a 3 MB buffer right after another process has dropped 146 MB: 38 to 62 ms with r109, 0.9 to 6.2 ms with r110 (12 runs, most near 1.2 ms). Dropped frames in Safari have not been counted again yet.
+
+### XeGfx 0.0.69: memory and locks
+
+These faults were found while looking for the cause of the panic `pmap_recycle_page: page is referenced` in issue #42. None of them is proven to be that cause.
+
+- A mapping in the kernel now keeps its page until the mapping is gone. Before, a page could go back to macOS while the driver still had it mapped. Test: `tools/test_xg_vm_owner.sh`. It runs eight orders of events that go wrong with the old code, then random ones on several threads.
+- A request to map RAM that the driver does not own is counted, and the first 16 are logged with their caller. `sysctl debug.xegfx_vm` shows the counters. `debug.xegfx_vm_strict=1` refuses such requests. It is off, because it can only be judged on the running system.
+- A TLB flush always gets a new number. Before, the late answer to a flush that had timed out could end the next one too early, and the driver could free memory that the GPU still reached. A flush without an answer is sent a second time.
+- `wake_up` wakes all waiting threads, as in Linux. It woke one.
+- Three or more threads that lock the same buffers in a circle no longer wait for ever. The rule is that of Linux: the younger one gives way. FreeBSD's `ww_mutex` only finds circles of two.
+- A tasklet that is scheduled while it is being enabled is not lost. The old code lost 220 to 380 requests in a stress test on several threads, the new code none.
+
+### XeGfx 0.0.69: a picture that stood still at the start of a video
+
+- A thread that took new graphics memory first gave back everything that any process had closed, and above a limit also unmapped memory that was only idle. In WindowServer the screen stood still meanwhile, for example when Safari changed the quality of a video in its first seconds. Measured on r109: taking 3 MB lasts 1.4 ms, and 39 to 62 ms when another process has just closed 146 MB.
+- One worker thread does this now. Others wait for it only when it is far behind, 50 ms at most, and WindowServer 4 ms at most. Test: `tools/test_xg_userptr_worker.sh`.
+- The limits for idle memory follow the size of the RAM (1/16 and 1/8) while macOS reports no memory pressure. The fixed limit of 1280 MiB was exceeded all day on 16 GB, so memory in use was unmapped and mapped again every 250 ms.
+
+### XeGfxIntelFB 0.9.67: HDMI
+
+- Displays that do not let the source choose the RGB range get the narrow range (16 to 235) in TV modes, and the driver tells them so. Linux does the same. Before, such a TV could lose detail in the darkest and brightest parts of the picture. Tested on a model of the hardware, not on a TV.
+- The EDID parser follows CTA-861 and HDMI more closely: short HDMI Forum blocks, the highest of several data rates, the number of extension blocks (HF-EEODB), and a mode that matches a TV mode only when its sync position and polarity do too.
+- The information sent to the TV now has the picture's aspect ratio and only uses mode numbers above 64 for displays that know them. 4096x2160 at 25 Hz has its number (99) too.
+- A comparison with the old version on 32,000 made-up displays lost no mode.
+
+### Translator
+
+- The same shader gives the same bytes in every run. One table was read in random order, so two runs could number things differently. The result was correct both times, but caches and comparisons depend on equal bytes.
+- Both versions translated 22,656 recorded and generated shaders. 14 results differ, all of them generated tests, and each has the same size as before.
+- The 17 integration tests that needed unpublished shaders now use the samples of the repository. The integration programs of the translator pass 224 of 224 on GitHub's Linux machines, and the unit tests pass 3,121 (1 ignored).
+
+### Mesa patch
+
+- `uint(unpack_unorm2x16_to_float(p).x * 65535.0f)` and similar expressions kept only the low 8 bits of the value. A rule of the optimiser used the wrong width.
+- A 64-bit shift by -32 was removed as if it did nothing.
+
+## ThinkBook r109 — XeGfxIntelFB 0.9.66, XeGfxAccel 0.9.32, NVMTLDriver r109, XeVADriver
+
+Installed on the laptop on 2026-12-30. This entry covers everything since r107, including r108 from 2026-12-29. XeGfx and XeGfxAGDC are unchanged.
+
+### Drawing into shared surfaces
+
+- Safari canvases and other Core Graphics drawings could miss their last strokes, lose their text or stay empty. Core Graphics draws with the GPU and lets the program read the picture as soon as the driver calls the work "scheduled". Our driver said so at submission. For these calls it now waits until the GPU has finished.
+- 103 of 105 canvas tests in WebKit pass with r109. With r108 it was 67. WebKit's own software drawing fails the other two as well, because the test expects a wrong value there.
+- 34 of 34 tests that draw into a shared surface with Core Graphics pass. With r108 it was 4 of 29.
+- Not repaired: a program that draws into a shared surface with Metal itself, and lets another program read it without waiting for the GPU, can still show the old picture. Test: `tools/metal/shared_surface.m`.
+
+### Video
+
+- Hardware video no longer depends on a list of app names. Programs that are not from Apple use our decoder and encoder in their own process. Apple's programs decode in the system's decoder service, as before, and now get our encoder too. This was tested with our own programs and AirPlay, not with every app.
+- AirPlay to a TV stopped at the first picture, because macOS encoded in software. macOS looks for GPU codecs in a bundle that the graphics driver names. `video/xevadriver/` is that bundle, and XeGfxAccel names it (`IOGVACodec`, `IODVDBundleName`). Two sessions with a Samsung TV: macOS dropped 9 to 16 pictures a second in the first one, because its send queue was full. The second reached 51 pictures a second without drops.
+- HEVC with Dolby Vision and B pictures could stop after a few pictures. The decoder now hands out the pictures it holds when no more data comes.
+- Videos of odd sizes such as 853x479 keep their size. With r108, the H.264 decoder and the HEVC encoder made 854x480 of them.
+- The encoder opens the GPU again after it was lost, checks sizes and data rates, and refuses HEVC 4:2:2, which it cannot encode. The Mesa patch brings 14 commits for its video encoder, among them repairs from upstream.
+
+### XeGfxIntelFB 0.9.66
+
+- When the HDMI link is set up again, the picture that arrives at that moment is shown afterwards. Before, the TV kept the old one until something changed. Tested on a model of the hardware only.
+- An HDMI output that the firmware had switched on could block HDMI until the next restart.
+- `xeintelfb_hdmi=1` tries HDMI on other laptops with the GPU `8086:7D55`. Nobody has tested this. The port must be DDI B, and XeGfx reserves the memory for the second display only on this ThinkBook.
+- The display clock is read from the hardware, and a TV that does not answer at once is asked again for 30 seconds.
+
+### XeGfxAccel 0.9.32
+
+- On battery, frames that are late because of the CPU now ask for the minimum CPU clock, also when the video is slower than the display. With the panel at 90 Hz, a 60 fps video in WebKit dropped 15 frames instead of 60 (five pairs of runs). The clock is set by `MeteorLakeTopo`, which is not published here.
+- Not repaired: with the panel at 60 Hz, or at the start of a video, Safari still drops frames on battery. Chrome does not.
+- `debug.nvaccel_lock_wait=1` lets a CPU lock on a surface wait for the GPU in the kernel. It is off and was never tried.
+
+### NVMTLDriver r109
+
+- A shader can write textures that it picks at run time from an argument buffer (`args[i].tex.write()`). Before, the pipeline was refused. Up to 8,192 textures per app can be written this way. Test: `tools/metal/write_chosen.m`, 48 of 48.
+- Core Image kernels with a sampler and a value work, samplers accept an infinite `lodMaxClamp`, and OpenGL logic operations such as XOR are drawn.
+- Reading outside a texture with a transparent border gives alpha 1 for formats without alpha, such as R8 and RG8.
+- Programs compile less at their first draw: no variant for a threadgroup size that nobody runs, and kernels with built-in sampler states are kept in the shader store.
+
+### Translator
+
+- Textures and samplers in arrays of structs inside an argument buffer translate, at constant and computed places.
+- Kernels with an argument such as `threadgroup Struct *g [[threadgroup(0)]]` were refused or read the wrong row. All versions from r100 to r107 had this fault.
+- Members of packed structs, and arrays or vectors inside an array of structs, are read and written at the right place. Test: `tools/metal/packed.m`, 64 of 64.
+- A vertex shader of Firefox lost 2 of its 17 texture reads. A texture that cannot be found is now an error, not a read of zero.
+- 3,119 unit tests and 134 wrapper tests pass, and 222 of 239 integration tests. The others need sample shaders that cannot be published.
+
+### Building
+
+- A fresh clone could not build XeGfx. Two links in `shim/fbsd` pointed into a folder of our laptop, and the build script keeps links that exist. The links are gone from the repository, and `harness/score.py` makes them for your sources.
+
+### Known faults, repaired in r110
+
+- The core kext gives a TLB flush the number of the one before it. When a flush times out, its late answer can end the next flush too early, and memory may be used again while the GPU still reaches it. Linux takes a new number each time. This laptop logged one timeout on 2026-12-30. FreeBSD's `xa_alloc_cyclic` has the same fault.
+- `wake_up` in the core kext wakes one waiting thread instead of all. FreeBSD's version has the same fault.
+- Three threads that lock the same GPU buffers in a circle wait for each other for ever. FreeBSD's `ww_mutex` finds circles of two threads only.
+- A shader that reads a 16-bit `unorm` value and turns it into an integer in one expression, `uint(unpack_unorm2x16_to_float(p).x * 65535.0f)`, keeps only the low 8 bits. A rule in Mesa's optimiser takes the wrong width.
+
 ## ThinkBook r107 — XeGfxIntelFB 0.9.62, XeGfxAccel 0.9.28, NVMTLDriver r107
 
 Installed on the laptop on 2026-12-29. This entry covers everything since r106. XeGfx and XeGfxAGDC are unchanged.

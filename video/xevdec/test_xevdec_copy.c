@@ -763,6 +763,14 @@ static void test_degenerate_guards(void) {
 }
 
 int main(void) {
+    assert(xevdec_format_size_fits_420_crop(854, 480, 853, 479));
+    assert(xevdec_format_size_fits_420_crop(854, 480, 853, 480));
+    assert(xevdec_format_size_fits_420_crop(854, 480, 854, 480));
+    assert(!xevdec_format_size_fits_420_crop(854, 480, 855, 479));
+    assert(!xevdec_format_size_fits_420_crop(854, 480, 853, 481));
+    assert(!xevdec_format_size_fits_420_crop(854, 480, 852, 479));
+    assert(!xevdec_format_size_fits_420_crop(854, 480, 853, 478));
+    assert(!xevdec_format_size_fits_420_crop(854, 480, 0, 480));
     printf("Running xevdec_copy AVX2 ASan+UBSan suite...\n");
     test_degenerate_guards();
     test_all_32x32_alignments();

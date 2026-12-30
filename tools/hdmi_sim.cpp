@@ -17,12 +17,12 @@ using std::min;
 using std::max;
 
 enum Kind { Plug, Unplug, Pulse, Reset, Restart, Standby, Zeros, Away, Ready,
-            Fail, Mode, Sleep, Wake, Off, On };
+            Fail, Swap, ReceiverDrop, Mode, Sleep, Wake, Off, On };
 constexpr const char *names[] = {"plug","unplug","pulse","reset","restart","standby",
-                                "zeros","away","ready","fail","mode","sleep","wake","off","on"};
+                                "zeros","away","ready","fail","swap","receiver-drop","mode","sleep","wake","off","on"};
 struct Event { int at; Kind kind; int arg = 0; };
 using Events = std::vector<Event>;
-struct Options { bool no21, no40, drop; int delay; };
+struct Options { bool no21, no40, drop; int delay; unsigned miss = 0, seed = 1; int tvDelay = 0; };
 
 static void printEvent(FILE *f, Event e) {
     fprintf(f, " %d:%s", e.at, names[e.kind]);
@@ -93,6 +93,23 @@ static Events generate(unsigned seed, Options &opt) {
     if (!on) add(100, On);
     if (!ready) add(200+pick(4000), Ready);
     if (!cable) add(100+pick(2000), Plug);
+    // Keep the original event stream reproducible. This kind always reports at least one bit.
+    constexpr unsigned rates[] = {0,1,3};
+    opt.miss = rates[pick(3)];
+    opt.seed = rng(); // Reusing seed would tie the first miss to the no21 draw.
+    if (opt.miss && opt.no21) opt.no40 = false;
+    // Isolate losses after successful acquisition. Keep the first draw and all restart draws intact.
+    if (!(opt.no21 && opt.no40) && pick(6)==0 && std::mt19937(opt.seed)()%4 >= opt.miss) {
+        if (pick(3)==0) opt.tvDelay = 200+pick(1801);
+        events = {{1,Plug}};
+        t = 0;
+        int n = 2+pick(3);
+        while (n--) {
+            int duration = pick(2) ? 100+pick(5000) : 30000+pick(570000);
+            add(120000+pick(120000), ReceiverDrop, duration);
+            t += duration;
+        }
+    }
     return events;
 }
 
@@ -112,7 +129,8 @@ template<class T> bool idle(const T &, ...) { return true; }
 constexpr int never = 1000000000;
 constexpr unsigned rule(int r) { return 1u << (r-1); }
 struct Sim {
-    Options opt;
+    Options opt, other;
+    uint32_t display = 1;
     bool trace;
     HotplugStateMachine sm;
     SinkWatch watch;
@@ -121,12 +139,22 @@ struct Sim {
     int uptime() const { return (sleepStart < 0 ? now : sleepStart) - slept; }
 
     // Physical truth is independent of both the driver's Connected bit and SCDC reporting.
-    bool cable = false, powered = true, signal = false, scdcActive = false;
+    bool cable = false, powered = true, signal = false, scdcActive = false, nak40 = false;
     Kind sink = Ready;
+    std::mt19937 draws;
+    bool missed = false;
+    int receiverUntil = 0, receiverDeadline = 0, receiverAttempts = 0, statusAt = 0;
+    unsigned quietWrites = 0;
+    unsigned starts = 0, misses = 0, plugRestarts = 0, muteRestarts = 0;
+    int extra = 0, blinkUntil = 0;
+    bool mute() const { return opt.no21 && opt.no40; }
     int lowUntil = 0, answersAt = 0, failures = 0, config = 0;
     int lastHpd = -1, latch = 0;
     bool high() const { return cable && now >= lowUntil; }
-    bool lock() const { return cable && signal && sink == Ready && config == 3; }
+    bool lock() const { return cable && signal && !missed && !receiverUntil && sink == Ready && config == 3; }
+    bool scrambling() const {
+        return (opt.tvDelay || !opt.no21) && signal && !missed && !receiverUntil && config == 3 && now >= statusAt;
+    }
     bool answers() const {
         return cable && now >= answersAt && sink != Standby && sink != Restart;
     }
@@ -158,10 +186,19 @@ struct Sim {
             if (now < outSince+1500) next = outSince+1500;
             else if (connected() || online) fail(2);
         }
+        if (receiverUntil) {
+            quiet = -1;
+            if (now >= receiverDeadline) fail(1);
+            else next = receiverDeadline;
+            return next;
+        }
         if (!high() || sink != Ready || sleepStart >= 0 || !powered) quiet = -1;
         else {
             if (quiet < 0) quiet = now;
-            int deadline = quiet + (silent ? 15000 : 5000);
+            // Only bring-up needs DDC before the five-second clock starts. Silent resets keep the original deadline.
+            int deadline = (opt.miss || silent) ? quiet + 15000 + extra : max(quiet,answersAt) + 5000;
+            // Only a permitted mute restart can interrupt a working picture.
+            deadline = max(deadline,blinkUntil);
             if (now < deadline) next = deadline;
             else if (!restored()) fail(1);
         }
@@ -180,10 +217,10 @@ struct Sim {
     void access() { if (sleepStart >= 0) fail(5); }
     bool read(int reg, uint8_t &value) {
         access();
-        if (!answers()) return false;
+        if (!answers() || (nak40 && reg == 0x40)) return false;
         if (reg == 0x20) value = config;
-        if (reg == 0x21) value = !opt.no21 && signal && config == 3;
-        if (reg == 0x40) value = !opt.no40 && lock() ? 15 : 0;
+        if (reg == 0x21) value = scrambling();
+        if (reg == 0x40) value = lock() && now >= statusAt ? (opt.tvDelay ? 3 : opt.no40 ? 0 : 15) : 0;
         return true;
     }
     bool write(bool enable) {
@@ -192,14 +229,51 @@ struct Sim {
         scdcActive = enable || !ok;
         // Zero-reading standby ACKs the transfer but discards the setting.
         if (ok && sink != Zeros) config = enable ? 3 : 0;
+        // Each live write gives the running receiver a fresh 50% chance of acquiring the signal.
+        if (ok && enable && signal && missed && !receiverUntil && config == 3 && draws()%2) missed = false;
         return ok;
+    }
+    void startSignal(bool retry) {
+        signal = ok;
+        if (!ok) return;
+        const bool again = missed;
+        missed = config == 3 && opt.miss && draws()%4 < opt.miss;
+        // Completion includes the 200 ms scrambling check (Reserved.hpp, waitScramblingLocked).
+        statusAt = now + max(0,opt.tvDelay-200);
+        if (receiverUntil) {
+            if (!missed) receiverUntil = 0;
+            else {
+                // Independent R1 clock: a failed draw earns another chance only after the timed limits.
+                int next = max(now,attempts[0]+60000);
+                if (receiverAttempts >= 3) {
+                    constexpr int waits[] = {1,2,4,8,10};
+                    next = max(next,attempts[2]+60000*waits[min(receiverAttempts-3,4)]);
+                }
+                receiverDeadline = next+15000;
+            }
+        }
+        if (missed) {
+            ++misses;
+            if (!receiverUntil && again && (retry || (!plugRestarts && now-attempts[0] >= 60000))) extra += 15000;
+        }
+        ++starts;
+        if (trace) fprintf(stderr,"%d start missed=%d\n",now,missed);
     }
     void cleanup() {
         access();
         if (scdcActive && high()) write(false);
     }
+    bool chargeRelink = false, silentRestart = false;
     bool train() {
-        if (!write(true)) return false;
+        if (!high() || !write(true)) return false;
+        if (chargeRelink) {
+            watch.relinkStarted();
+            if (silentRestart) {
+                ++plugRestarts;
+                if (mute() && (++muteRestarts > 2 || plugRestarts > 1)) fail(6);
+            }
+        }
+        chargeRelink = false;
         if (!failures) return true;
         --failures;
         cleanup();
@@ -208,8 +282,27 @@ struct Sim {
     void external(Event e) {
         bool h = high();
         switch (e.kind) {
+        case ReceiverDrop:
+            if (!restored() || mute()) break;
+            receiverUntil = now+e.arg;
+            receiverDeadline = max(now,attempts[0]+60000)+15000;
+            receiverAttempts = 0;
+            break;
+        case Swap:
+            assert(!cable);
+            ++display;
+            opt = other;
+            draws.seed(opt.seed);
+            muteRestarts = 0;
+            answersAt = now;
+            sink = Ready;
+            break;
         case Plug:
-            if (!cable) { cable = true; lowUntil = now+e.arg; }
+            if (!cable) {
+                cable = true; lowUntil = now+e.arg;
+                starts = plugRestarts = 0;
+                missed = false;
+            }
             break;
         case Unplug:
             if (cable) outSince = now;
@@ -267,10 +360,18 @@ struct Sim {
         schedule(power ? PowerDown : Down,100);
     }
     void switchMode(bool automatic) {
-        if (!connected()) return;
+        if (!connected() || !high()) return;
         relink = automatic;
+        chargeRelink = relink;
         if (relink) {
-            if (lock()) fail(6);
+            watch.recordAttempt(uptime());
+            if (receiverUntil) ++receiverAttempts;
+            silentRestart = config == 3 && (receiverUntil || mute() || missed || (opt.no21 && !lock()));
+            if (lock()) {
+                if (!mute() || muteRestarts >= 2 || plugRestarts) fail(6);
+                // Forced target and rollback failures also require two high ticks and a fresh start.
+                else blinkUntil = now + 1200 + (failures >= 2 && !opt.drop ? 800 : 0);
+            }
             if (now-attempts[0] < 60000) fail(4);
             attempts = {attempts[1],attempts[2],now};
             note(HdmiEvent::Relink,1);
@@ -314,9 +415,12 @@ struct Sim {
             if (suspending) suspend(); // Reserved.hpp:931 publishes before monitor sleep.
             break;
         case Up:
-            signal = ok;
+            startSignal(false);
             if (ok) {
-                watch.linkUp(uptime(),true);
+                const bool newPlug = watch.unplugged || watch.displayId != display;
+                watch.linkUp(uptime(),newPlug,display);
+                if (!newPlug) watch.acquire(uptime());
+                watch.status(scrambling(), false);
                 note(HdmiEvent::LinkUp,uint32_t(mode.hActive)<<16 | mode.vActive,mode.pclkKhz);
             } else note(HdmiEvent::LinkFail,4);
             sm.onBringUpResult(ok,ok ? frame() : 0);
@@ -339,11 +443,17 @@ struct Sim {
             schedule(Finish,600);
             break;
         case Finish:
-            signal = ok;
+            chargeRelink = false;
+            // An established receiver can now have several eligible silent retries in the same plug.
+            startSignal(relink && silentRestart);
             if (!ok) cleanup();
             else if (!rollback) mode = target;
             sm.onBringUpResult(ok,ok ? frame() : 0);
-            if (ok && !rollback) watch.linkUp(uptime(),false);
+            if (ok) {
+                watch.linkUp(uptime(),false);
+                if (!relink) watch.acquire(uptime());
+                watch.status(scrambling(), false);
+            }
             if (!ok) notify(false);
             if (relink) note(HdmiEvent::Relink,ok && !rollback ? 2 : 3);
             if (trace) fprintf(stderr,"%d switch ok=%d rollback=%d cfg=%d lock=%d\n",
@@ -356,13 +466,21 @@ struct Sim {
         uint64_t t = uptime();
         if (!scdcActive || mode.pclkKhz <= 340000 || t < watch.due) return false;
         SinkSample s{};
-        s.ok = read(0x20,s.config) && read(0x21,s.scrambler) && read(0x40,s.flags);
+        const bool got20 = read(0x20,s.config);
+        s.ok = (got20 && read(0x21,s.scrambler) && read(0x40,s.flags)) || (got20 && (s.config & 3) != 3);
         bool lost = watch.sample(t,s);
         note(HdmiEvent::Sink,s.config | s.scrambler<<8 | s.flags<<16 | s.ok<<24,budget(watch,0));
         if (trace) fprintf(stderr,"%d sample ok=%d %d/%d/%d budget-used=%d due=%llu\n",
                            now,s.ok,s.config,s.scrambler,s.flags,int(budget(watch,0)),
                            (unsigned long long)watch.due);
-        if (wantsRewrite(watch,0) && answers() && sink != Zeros) config = 3;
+        if (wantsRewrite(watch,0)) {
+            assert(job == Idle && connected() && signal && high() && sleepStart < 0 && mode.pclkKhz > 340000);
+            if (s.config == 3) {
+                assert(s.ok && !(s.scrambler & 1) && (s.flags & 15) != 15);
+                ++quietWrites;
+            }
+            write(true);
+        }
         return lost;
     }
     void poll() {
@@ -371,18 +489,22 @@ struct Sim {
         uint32_t fc = signal ? frame() : 0;
         if (int(h) != lastHpd) note(h ? HdmiEvent::HpdHigh : HdmiEvent::HpdLow,h<<17,latch|128);
         else if (latch) note(HdmiEvent::Pin,h<<17,latch|128);
-        if (h && lastHpd == 1 && latch) pulse(watch,uptime(),0);
+        if (latch) sm.onPlugPulse();
+        if (h && connected() && (lastHpd == 0 || latch)) pulse(watch,uptime(),0);
         if (trace && (int(h) != lastHpd || latch))
             fprintf(stderr,"%d HPD=%d latch=%x\n",now,h,latch);
         lastHpd = h;
         latch = 0;
         StateAction a = sm.onPoll(h,signal,fc);
+        watch.pin(h,uptime());
         if (a.doTearDown) down(a.notifyDisconnect,false);
         else if (a.doBringUp) {
             note(HdmiEvent::Attempt);
             if (trace) fprintf(stderr,"%d attempt\n",now);
             ctaVicTiming(97,mode);
-            ok = h && train();
+            const bool answered = answers();
+            sm.onEdidRead(answered);
+            ok = answered && train();
             schedule(Up,600);
         } else {
             bool lost = h && signal && connected() && sinkLost();
@@ -393,6 +515,7 @@ struct Sim {
 
     // Jump between observable changes, including rule deadlines while hwLock is held.
     unsigned run(const Events &events) {
+        draws.seed(opt.seed);
         std::vector<Kind> pending;
         bool awakeRequested = true;
         size_t i = 0, handled = 0;
@@ -401,13 +524,18 @@ struct Sim {
             while (i < events.size() && events[i].at == now) {
                 Event e = events[i++];
                 if (trace) { printEvent(stderr,e); fputc('\n',stderr); }
+                extra = 0;
                 quiet = -1;
                 if (e.kind == Off || e.kind == On) powered = e.kind == On;
                 if (e.kind == Sleep || e.kind == Wake) awakeRequested = e.kind == Wake;
                 if (e.kind >= Mode) pending.push_back(e.kind);
                 else external(e);
-                if (e.kind == Plug || e.kind == Pulse || e.kind == Reset)
+                if (e.kind == Plug || e.kind == Pulse || e.kind == Reset || e.kind == ReceiverDrop)
                     end = max(end,now+e.arg+70000);
+            }
+            if (receiverUntil && now >= receiverUntil && signal) {
+                receiverUntil = 0;
+                missed = false;
             }
             if (due == now) complete();
             while (job == Idle && handled < pending.size()) callback(pending[handled++]);
@@ -422,6 +550,7 @@ struct Sim {
                 return broken;
             }
             if (i < events.size()) next = min(next,events[i].at);
+            if (receiverUntil > now) next = min(next,receiverUntil);
             if (lowUntil > now) next = min(next,lowUntil);
             if (job != Idle) next = min(next,due);
             else if (sm.state != LinkState::Sleeping) next = min(next,pollAt);
@@ -463,7 +592,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,"usage: hdmi_sim [seed0] [count]\n");
         return 2;
     }
-    unsigned shown[8]{}, broken = 0;
+    unsigned counts[8]{}, broken = 0;
     bool trace = getenv("HDMI_TRACE") != nullptr;
     for (unsigned i = 0; i < count; ++i) {
         unsigned seed = start+i;
@@ -472,17 +601,19 @@ int main(int argc, char **argv) {
         unsigned mask = replay(events,opt);
         if (mask) ++broken;
         for (int r = 1; r <= 7; ++r) {
-            if (!(mask & rule(r)) || shown[r] >= 10) continue;
-            ++shown[r];
+            if (!(mask & rule(r))) continue;
+            if (++counts[r] > 10) continue;
             Events small = shorten(events,opt,r);
             unsigned reproduced = replay(small,opt,trace);
             assert(reproduced & rule(r));
-            printf("seed=%u R%d delay=%d%s%s%s",seed,r,opt.delay,opt.no21?" no21":"",
+            printf("seed=%u R%d delay=%d miss=%u/4%s%s%s",seed,r,opt.delay,opt.miss,opt.no21?" no21":"",
                    opt.no40?" no40":"",opt.drop?" drop":"");
+            if (opt.tvDelay) printf(" tv=%d",opt.tvDelay);
             for (auto e : small) printEvent(stdout,e);
             putchar('\n');
         }
     }
+    for (int r = 1; r <= 7; ++r) printf("R%d %u\n",r,counts[r]);
     printf("DONE %u sequences, %u broken\n",count,broken);
     return broken != 0;
 }

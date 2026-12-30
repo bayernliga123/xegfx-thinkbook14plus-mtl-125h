@@ -89,7 +89,7 @@ static SInt64 gCntXfClwbLines,gCntXfClwbFull,gCntXfClwbPartial,gCntXfFlips,gCntX
 static int gXfReadyUs,gXfCacheUs,gXfFlipUs,gXeFlipClwb=0,gXeWsReadyEmaUs; static uint64_t gXfLastFlip;
 static volatile uint32_t gXfPendingRebindInvalidate,gXfForceSurfProgram;
 static void nvXeGtRecordReady(int){} static void xfFlushPendingRebindInvalidate(){} static IOService*xfSwapFbLocked(IOService*){return nullptr;}
-static void xfDrainRetiredLocked(xf_u32,bool,bool=false){} static bool xfNo(int){return false;} static void xfPostLatchHousekeep(bool,SInt64,int,int,int,bool,uint32_t){}
+static void xfDrainRetiredLocked(xf_u32,bool,bool=false){} static bool xfNo(int){return false;} static void xfPostLatchHousekeep(bool,SInt64,int,int,int,uint64_t,bool,uint32_t){}
 static void xfTimingAdd(volatile SInt64*t,volatile SInt64*m,uint64_t u){*t+=(SInt64)u; if((SInt64)u>*m)*m=(SInt64)u;}
 ''' + run + r'''
 alignas(8) static xf_u8 bar[0x1000000]; static NVDisplayPipe pipe_; static IOService fb_; static NVAccel acc_;

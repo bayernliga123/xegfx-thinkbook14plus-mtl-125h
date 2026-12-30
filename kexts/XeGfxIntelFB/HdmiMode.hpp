@@ -4,6 +4,7 @@
 
 namespace HdmiB {
 
+inline uint32_t gSourceTmdsKhz = 0; // Set before publishing XIFBHDMIRequested. Zero means platform limit.
 static constexpr uint32_t kMaxPclkKhz = 594000u;
 static constexpr uint32_t kMaxEdidBlocks = 4u;
 static constexpr uint32_t kMaxEdidBytes = kMaxEdidBlocks * 128u;
@@ -162,10 +163,11 @@ struct SinkCaps {
     uint16_t chromaticity[8] = {}; // R, G, B, white x/y in units of 0.00002
     uint32_t linkLimitKhz() const {
         if (!hasHdmi) return 165000u;   // DVI 1.0: one link carries no more (i915 hdmi_port_clock_limit)
-        const uint32_t limit = scdc ? kMaxPclkKhz : 340000u;
+        uint32_t limit = scdc ? kMaxPclkKhz : 340000u;
+        if (gSourceTmdsKhz && gSourceTmdsKhz < limit) limit = gSourceTmdsKhz;
         return maxTmdsKhz < limit ? maxTmdsKhz : limit;
     }
-    bool hdr10() const { return hasHdmi && (eotf & 4u); }
+    bool hdr10() const { return hasHdmi && (eotf & 4u) && (staticMetadata & 1u) && bt2020Rgb; }   // we send BT.2020 as RGB
     uint32_t maxNits() const { return (uint32_t)((luminanceQ24(maxCode) + (1u << 23)) >> 24); }
     uint32_t avgNits() const { return (uint32_t)((luminanceQ24(avgCode) + (1u << 23)) >> 24); }
     uint32_t minNitsE4() const {
@@ -174,6 +176,13 @@ struct SinkCaps {
         return (luminanceQ24(maxCode) * minCode * minCode * 100 + div / 2) / div;
     }
     bool hasHdmi = false;
+    bool hdmiForum = false;
+    bool y420 = false;
+    bool isHdmi2() const { return scdc || y420 || dc420; }
+    bool hdrOptIn = false; // Preserve legacy SDR AVI bytes unless HDR was requested.
+    bool rgbQuantSelectable = false;
+    uint64_t listedVics = 0; // VIC 65 (bit 0) to 128 in the video data blocks
+    bool hasHdmiVsdb = false; // HDMI Licensing OUI 00-0C-03, and the display knows vendor InfoFrames.
     bool scdc = false;
     uint32_t maxTmdsKhz = 300000u;
     bool hasBasicAudio = false;
@@ -248,6 +257,16 @@ static inline bool validEdid(const uint8_t *e, unsigned len, unsigned *validBloc
         if (!validEdidBlockChecksum(e + b * 128u)) return false;
         ++good;
     }
+    if (good > 1u && good < availBlocks) {
+        // Only the first data block of CTA extension one can extend the count.
+        const uint8_t *cta = e + 128u;
+        const unsigned cnt = cta[4] & 31u;
+        if (cta[0] == 2u && cta[1] >= 3u && cta[2] <= 127u && cta[2] >= 5u + cnt &&
+            (cta[4] >> 5) == 7u && cnt >= 2u && cta[5] == 0x78u) {
+            while (good <= cta[6] && good < availBlocks && validEdidBlockChecksum(e + good * 128u))
+                ++good;
+        }
+    }
     if (validBlocksOut) *validBlocksOut = good;
     return true;
 }
@@ -269,8 +288,8 @@ static inline bool modeValid(const ModeTiming &m, bool allowDtdQuant = false) {
     if (m.hSyncStart <= m.hActive || m.hSyncEnd <= m.hSyncStart || m.hTotal <= m.hSyncEnd) return false;
     if (m.vSyncStart <= m.vActive || m.vSyncEnd <= m.vSyncStart || m.vTotal <= m.vSyncEnd) return false;
     if (!modeFrameBytes(m.hActive, m.vActive)) return false;
-    if (!findC10Pll(m.pclkKhz, allowDtdQuant)) return false;
-    return true;
+    const C10PllEntry *pll = findC10Pll(m.pclkKhz, allowDtdQuant);
+    return pll && (!gSourceTmdsKhz || pll->clockKhz <= gSourceTmdsKhz);
 }
 
 static inline bool addModeUnique(ModeTiming *out, unsigned &count, unsigned maxModes,
@@ -367,6 +386,8 @@ static inline bool ctaVicTiming(uint8_t vic, ModeTiming &m) {
         m = {594000u, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     case 98:  // 4096x2160@24
         m = {297000u, 4096, 5116, 5204, 5500, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
+    case 99:  // 4096x2160@25
+        m = {297000u, 4096, 5064, 5152, 5280, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     case 100: // 4096x2160@30
         m = {297000u, 4096, 4184, 4272, 4400, 2160, 2168, 2178, 2250, 1, 1, 0, 0, 0}; return true;
     case 101: // 4096x2160@50
@@ -379,8 +400,9 @@ static inline bool ctaVicTiming(uint8_t vic, ModeTiming &m) {
 }
 
 static inline uint8_t matchCtaVic(const ModeTiming &m) {
+    if (!m.pclkKhz) return 0u;
     static constexpr uint8_t kVics[] = {
-        1, 3, 4, 16, 18, 19, 31, 32, 33, 34, 63, 64, 90, 93, 94, 95, 96, 97, 98, 100, 101, 102
+        1, 3, 4, 16, 18, 19, 31, 32, 33, 34, 63, 64, 90, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102
     };
     for (uint8_t vic : kVics) {
         ModeTiming ref;
@@ -388,18 +410,45 @@ static inline uint8_t matchCtaVic(const ModeTiming &m) {
             ref.hActive != m.hActive || ref.hTotal != m.hTotal ||
             ref.vActive != m.vActive || ref.vTotal != m.vTotal)
             continue;
-        // The VIC of 24, 30, 60 and 120 Hz stands for 1000/1001 of it too; the 480 line clocks are the lower ones (cea_mode_alternate_clock).
-        const uint32_t hz = calcRefreshMilliHz(ref.pclkKhz, ref.hTotal, ref.vTotal);
-        const uint32_t other = (hz + 500u) / 1000u % 6u ? ref.pclkKhz :
-                               ref.vActive == 480u ? (ref.pclkKhz * 1001u + 500u) / 1000u : (ref.pclkKhz * 1000u + 500u) / 1001u;
-        if (m.pclkKhz == ref.pclkKhz || m.pclkKhz == other) return vic;
+        if (ref.hSyncStart != m.hSyncStart || ref.hSyncEnd != m.hSyncEnd ||
+            ref.vSyncStart != m.vSyncStart || ref.vSyncEnd != m.vSyncEnd ||
+            ref.hSyncPos != m.hSyncPos || ref.vSyncPos != m.vSyncPos)
+            continue;
+        const uint32_t period = 1000000000u / m.pclkKhz;
+        if (period == 1000000000u / ref.pclkKhz) return vic;
+        const uint32_t total = (uint32_t)ref.hTotal * ref.vTotal;
+        const uint32_t hz = ref.pclkKhz * 1000u;
+        if (((hz + total / 2u) / total) % 6u) continue;
+        // Only 720x480 is listed at the lower of the two rates.
+        const uint32_t other = hz % total ? (ref.pclkKhz * 1001u + 500u) / 1000u : (hz + 500u) / 1001u;
+        if (period == 1000000000u / other) return vic;
     }
     return 0u;
 }
 
+static inline bool narrowRgb(const SinkCaps &caps, const ModeTiming &m) {
+    return caps.hasHdmi && !caps.rgbQuantSelectable && matchCtaVic(m) > 1u;
+}
+
+static inline uint8_t hdmiVicFromCta(uint8_t vic, uint32_t khz) {
+    // HDMI 1.4b extended resolutions: only UHD 24 and 30 have fractional variants.
+    switch (vic) {
+    case 93: return 3u;
+    case 94: return 2u;
+    case 95: return 1u;
+    case 98: return khz && 1000000000u / khz == 1000000000u / 297000u ? 4u : 0u;
+    default: return 0u;
+    }
+}
+
+static inline uint8_t matchHdmiVic(const ModeTiming &m) {
+    return hdmiVicFromCta(matchCtaVic(m), m.pclkKhz);
+}
+
 static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
     SinkCaps caps = {};
-    uint32_t hfMaxKhz = 0u;
+    uint32_t hfMaxKhz = 0u, legacyMaxKhz = 0u;
+    bool video = false;
     unsigned validBlocks = 0u;
     if (!validEdid(e, len, &validBlocks)) return caps;
     for (unsigned i = 0; i < 8; ++i) {
@@ -440,12 +489,18 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
             ++i;
             if (cnt > dtdOff - i) break;
             const uint8_t *p = ext + i;
-            if ((tag == 3u && cnt >= 6u && p[0] == 0xd8u && p[1] == 0x5du && p[2] == 0xc4u) || (tag == 7u && cnt >= 7u && p[0] == 0x79u)) {
+            if ((tag == 3u && cnt >= 6u && p[0] == 0xd8u && p[1] == 0x5du && p[2] == 0xc4u) ||
+                (tag == 7u && cnt >= 7u && p[0] == 0x79u)) {
                 // HDMI Forum: a vendor block or the data block 0x79 (HDMI 2.1), the same fields after three bytes (Linux 115fcf5899f7)
-                caps.hasHdmi = true;
+                caps.hasHdmi = caps.hdmiForum = true;
                 if (cnt >= 7u) caps.dc420 |= p[6] & 7u;
                 if (p[5] & 0x80u) caps.scdc = true;
-                if (p[4]) hfMaxKhz = (uint32_t)p[4] * 5000u;
+                // The rate counts above 340 MHz only (Linux drm_parse_hdmi_forum_scds); up to there the HDMI 1.4 block has it.
+                if (p[4] * 5000u > 340000u && p[4] * 5000u > hfMaxKhz) hfMaxKhz = p[4] * 5000u;
+            } else if (tag == 7u && cnt && (p[0] == 0x0eu || p[0] == 0x0fu)) {
+                // Y420VDB lists VICs. A Y420 capability map without a bitmap covers all SVDs.
+                if (p[0] == 0x0fu && cnt == 1u) caps.y420 = true;
+                for (unsigned j = 1; j < cnt; ++j) caps.y420 |= p[j] != 0;
             } else if (tag == 7u && cnt >= 3 && cnt <= 6 && p[0] == 6) {
                 // Merge capabilities, but keep luminance codes from a single PQ descriptor.
                 if (((p[1] & 4) > (caps.eotf & 4)) ||
@@ -461,6 +516,11 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
                 caps.bt2020Rgb |= (p[1] & 0x80) != 0;
                 caps.bt2020Ycc |= (p[1] & 0x40) != 0;
                 caps.bt2020Cycc |= (p[1] & 0x20) != 0;
+            } else if (tag == 7u && cnt == 2u && p[0] == 0u) {
+                caps.rgbQuantSelectable |= (p[1] & 0x40u) != 0u; // VCDB QS
+            } else if (tag == 2u) {
+                for (unsigned j = 0u; j < cnt; ++j) // 129 to 192 are VIC 1 to 64 with the native flag
+                    if (p[j] >= 65u && p[j] <= 128u) caps.listedVics |= 1ull << (p[j] - 65u);
             } else if (tag == 1u) {
                 // CTA-861 Audio Data Block: 3-byte Short Audio Descriptors (up to 15B / 5 SADs).
                 for (unsigned j = 0u; j + 3u <= cnt; j += 3u) {
@@ -481,15 +541,18 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
                 const uint8_t *pay = ext + i;
                 if (cnt >= 3u && pay[0] == 0x03u && pay[1] == 0x0cu && pay[2] == 0x00u) {
                     caps.hasHdmi = true;
-                    if (cnt >= 7u && pay[6]) {
-                        caps.maxTmdsKhz = (uint32_t)pay[6] * 5000u;
-                    }
+                    // Linux drm_parse_hdmi_vsdb_video: from HDMI 1.4 on, told by HDMI_Video_present or the Forum block.
+                    if (cnt >= 8u && (pay[7] & 0x20u)) video = true;
+                    caps.hasHdmiVsdb = true;
+                    if (cnt >= 7u && pay[6] * 5000u > legacyMaxKhz) legacyMaxKhz = pay[6] * 5000u;
                 }
             }
             i += cnt;
         }
     }
+    caps.hasHdmiVsdb = caps.hasHdmiVsdb && (caps.hdmiForum || video);
     if (hfMaxKhz) caps.maxTmdsKhz = hfMaxKhz; // Forum limit supersedes legacy VSDB in either order.
+    else if (legacyMaxKhz) caps.maxTmdsKhz = legacyMaxKhz;
     return caps;
 }
 
@@ -547,7 +610,7 @@ static inline bool standardTimingLookup(uint16_t w, uint16_t h, uint8_t hz, Mode
 static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
                                       ModeTiming *out, unsigned maxModes,
                                       unsigned *defaultIdxOut = nullptr,
-                                      SinkCaps *capsOut = nullptr) {
+                                      SinkCaps *capsOut = nullptr, uint32_t sourceLimitKhz = kMaxPclkKhz) {
     if (defaultIdxOut) *defaultIdxOut = 0u;
     if (capsOut) *capsOut = {};
     if (!out || !maxModes) return 0u;
@@ -556,7 +619,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
 
     const SinkCaps caps = parseSinkCaps(e, len);
     if (capsOut) *capsOut = caps;
-    const uint32_t maxAllowedPclkKhz = caps.linkLimitKhz();
+    const uint32_t maxAllowedPclkKhz = sourceLimitKhz < caps.linkLimitKhz() ? sourceLimitKhz : caps.linkLimitKhz();
 
     unsigned count = 0u;
     // 1. Base EDID Detailed Timing Descriptors (bytes 54..125, 4 slots)
@@ -569,7 +632,8 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
     // 2. CTA-861 Extension block(s): DTDs first, then SVD VICs
     for (unsigned b = 1u; b < validBlocks; ++b) {
         const uint8_t *ext = e + b * 128u;
-        if (ext[0] != 0x02u || ext[1] < 3u) continue;
+        // CTA-861: DTDs start in revision 1, the Data Block Collection in revision 3.
+        if (ext[0] != 0x02u || !ext[1]) continue;
         const unsigned dtdOff = ext[2];
         if (dtdOff < 4u || dtdOff > 127u) continue;
         for (unsigned off = dtdOff; off + 18u <= 127u; off += 18u) {
@@ -577,6 +641,7 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
             if (parseDtd(ext + off, m))
                 addModeUnique(out, count, maxModes, m, true, maxAllowedPclkKhz);
         }
+        if (ext[1] < 3u) continue;
         for (unsigned i = 4u; i < dtdOff;) {
             const unsigned tag = ext[i] >> 5;
             const unsigned cnt = ext[i] & 31u;
@@ -625,7 +690,8 @@ static inline unsigned parseEdidModes(const uint8_t *e, unsigned len,
     if ((est1 & 0x20u) && standardTimingLookup(640, 480, 60, m))   addModeUnique(out, count, maxModes, m, false, maxAllowedPclkKhz);
 
     // No HDMI block and nothing that a single link carries: the display's own timing after all, better than no picture.
-    if (!count && !caps.hasHdmi && parseDtd(e + 54u, m)) addModeUnique(out, count, maxModes, m, true, 300000u);
+    if (!count && !caps.hasHdmi && parseDtd(e + 54u, m))
+        addModeUnique(out, count, maxModes, m, true, sourceLimitKhz < 300000u ? sourceLimitKhz : 300000u);
     if (!count) return 0u;
 
     // Pick startup default: prefer first DTD if >= 50 Hz; else highest-pixel >= 50 Hz mode; else index 0.

@@ -12,6 +12,8 @@
 #include <linux/timekeeping.h>
 
 #include "i915_drv.h"
+/* xegfx: count GuC events separately from engine completions. */
+#include "xg_i915.h"
 #include "gt/intel_gt.h"
 #include "gt/uc/intel_guc_ct.h"
 #include "gt/uc/intel_guc_print.h"
@@ -320,6 +322,13 @@ void intel_guc_ct_fini(struct intel_guc_ct *ct)
 	GEM_BUG_ON(ct->enabled);
 
 	tasklet_kill(&ct->receive_tasklet);
+	/* xegfx: a failed media GT can lose its CT while the rest of i915 stays live. */
+	if (guc_to_gt(ct_to_guc(ct))->type == GT_MEDIA) {
+		flush_work(&ct->requests.worker);
+#if IS_ENABLED(CONFIG_DRM_I915_DEBUG_GUC)
+		cancel_work_sync(&ct->dead_ct_worker);
+#endif
+	}
 	i915_vma_unpin_and_release(&ct->vma, I915_VMA_RELEASE_MAP);
 	memset(ct, 0, sizeof(*ct));
 }
@@ -1422,6 +1431,10 @@ static void ct_receive_tasklet_func(struct tasklet_struct *t)
  */
 void intel_guc_ct_event_handler(struct intel_guc_ct *ct)
 {
+	/* xegfx: count routed events, including unexpected ones with CT disabled. */
+	if (READ_ONCE(xg_init_gt) == guc_to_gt(ct_to_guc(ct)))
+		__atomic_fetch_add(&xg_init_ct_events, 1, __ATOMIC_RELAXED);
+
 	if (unlikely(!ct->enabled)) {
 		WARN(1, "Unexpected GuC event received while CT disabled!\n");
 		return;

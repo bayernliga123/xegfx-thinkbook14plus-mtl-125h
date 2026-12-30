@@ -33,7 +33,7 @@ static Result sink(bool answers, bool heals, bool reportsLock, bool takes = fals
 #endif
     for (uint64_t ms = 0; ms < 120000; ms += 100) { if (ms == 20000) cfg = 0; h.poll(true); black += cfg != 3;
 #ifdef WATCH
-        if (ms >= w.due && w.sample(ms, SinkSample{answers, cfg, uint8_t(cfg & 1), uint8_t(reportsLock && cfg == 3 ? 15 : 0)})) { ++n; if (heals) cfg = 3; w.linkUp(ms, false); }
+        if (ms >= w.due && w.sample(ms, SinkSample{answers, cfg, uint8_t(cfg & 1), uint8_t(reportsLock && cfg == 3 ? 15 : 0)})) { ++n; if (heals) cfg = 3; w.relinkStarted(ms); w.linkUp(ms, false); }
         else if (takes && wants(w, 0)) cfg = 3;
 #endif
     } return {black / 10.0, n}; }
@@ -64,13 +64,13 @@ int main() { int bad = 0;
     // loses the link every 15 s, eight times, without a pulse; then stays: the picture must be back, and it must not blink for ever
     { SinkWatch v; v.linkUp(1000000, true); uint8_t cfg = 3; int again = 0, lostTimes = 0; uint64_t up = 1000000, back = 0;
       for (uint64_t t = 1000000; t < 2200000; t += 100) { if (cfg == 3 && lostTimes < 8 && t - up >= 15000) { cfg = 0; ++lostTimes; back = 0; }
-        if (t >= v.due && v.sample(t, SinkSample{true, cfg, uint8_t(cfg & 1), uint8_t(cfg == 3 ? 15 : 0)})) { ++again; cfg = 3; up = t; back = t; v.linkUp(t, false); } }
+        if (t >= v.due && v.sample(t, SinkSample{true, cfg, uint8_t(cfg & 1), uint8_t(cfg == 3 ? 15 : 0)})) { ++again; cfg = 3; up = t; back = t; v.relinkStarted(t); v.linkUp(t, false); } }
       const bool ok = cfg == 3 && lostTimes >= 5; printf("%s one that loses the link again and again: %d losses, %d relinks, picture %s after 20 minutes\n", ok ? "PASS" : "FAIL", lostTimes, again, cfg == 3 ? "there" : "GONE"); bad |= !ok; (void)back; }
-    { SinkWatch v; v.linkUp(1000000, true); int hour = 0; for (uint64_t t = 1000000; t < 4600000; t += 100) if (t >= v.due && v.sample(t, SinkSample{true, 0, 0, 0})) { ++hour; v.linkUp(t, false); }
+    { SinkWatch v; v.linkUp(1000000, true); int hour = 0; for (uint64_t t = 1000000; t < 4600000; t += 100) if (t >= v.due && v.sample(t, SinkSample{true, 0, 0, 0})) { ++hour; v.relinkStarted(t); v.linkUp(t, false); }
       printf("%s one that never had the settings since the plug: %d relinks in an hour\n", hour <= 3 ? "PASS" : "FAIL", hour); bad |= hour > 3; }
-    SinkWatch w; w.linkUp(0, true); int silly = 0; for (uint64_t t = 0; t < 600000; t += 100) if (t >= w.due) silly += w.sample(t, SinkSample{true, 3, 0, 0});
+    SinkWatch w; w.linkUp(0, true); int silly = 0; for (uint64_t t = 0; t < 600000; t += 100) if (t >= w.due && w.sample(t, SinkSample{true, 3, 0, 0})) { ++silly; w.relinkStarted(t); }
     SinkWatch p; p.linkUp(0, true); p.sample(2000, SinkSample{true, 3, 1, 15}); p.pulse(4000);
-    SinkWatch k; k.linkUp(1000000, true); int early = 0, dark = 0; for (uint64_t t = 1000000; t < 1600000; t += 100) if (t >= k.due && k.sample(t, SinkSample{true, 3, 0, 0})) { (t < 1008000 ? early : dark)++; k.linkUp(t, false); }
+    SinkWatch k; k.linkUp(1000000, true); int early = 0, dark = 0; for (uint64_t t = 1000000; t < 1600000; t += 100) if (t >= k.due && k.sample(t, SinkSample{true, 3, 0, 0})) { (t < 1008000 ? early : dark)++; k.relinkStarted(t); k.linkUp(t, false); }
     SinkWatch q; q.linkUp(1000000, true); int fine = 0; for (uint64_t t = 1000000; t < 1600000; t += 100) if (t >= q.due) fine += q.sample(t, SinkSample{true, 3, uint8_t(t > 1005000), uint8_t(t > 1005000 ? 15 : 0)});
     printf("%s a display that never saw the signal since the plug: %d relinks; one that needs 5 s to find it: %d\n", !early && dark == 1 && !fine ? "PASS" : "FAIL", early + dark, fine); bad |= early || dark != 1 || fine;
     printf("%s settings right, status never reported: %d relinks; a pulse asks at once: %d ms\n", silly <= 1 && p.due == 4200 ? "PASS" : "FAIL", silly, int(p.due - 4000)); bad |= silly > 1 || p.due != 4200;
@@ -117,6 +117,9 @@ int main(int argc, char **v) { HdmiEventLog l; uint32_t out[HdmiEventLog::kBytes
     assert(l.dirty && l.write(out, 5000) == 16 + 7 * 24 && !l.dirty && out[1] == (24 | 7 << 16));
     HdmiEventLog m; for (unsigned i = 0; i < 40; ++i) m.add(i, E::Power, 2, i, 0, 0);
     assert(m.write(out, 40) == HdmiEventLog::kBytes && out[2] == 40 && out[4] == 8 && out[4 + 31 * 6] == 39);              // the last 32, oldest first
+    HdmiEventLog q; q.add(1, E::HpdHigh, 0, 0x20000, 0x80, 0); q.add(2, E::LinkUp, 2, 0, 594000, 0xffff);                    // a display that reports nothing, for an hour
+    for (unsigned i = 0; i < 360; ++i) { q.add(10000 * i, E::Sink, 2, 0x01000003, 0, 0); q.add(10000 * i + 1, E::Relink, 2, 5, 0, 0); } assert(q.total == 4 && q.ring[3].count == 360);
+    assert(q.add(9, E::Relink, 2, 1, 0, 0) && q.add(9, E::Relink, 2, 1, 0, 0));                                               // a restart is always an entry of its own
     HdmiEventLog r; r.add(1000, E::HpdHigh, 0, 0x20000, 0xa0, 0); r.add(1300, E::LinkFail, 1, 3 << 8 | 4, 0x46000, 0x1234); r.add(3100, E::LinkFail, 1, 3 << 8 | 4, 0x46000, 0x1234);
     r.add(4000, E::LinkDown, 0, 2, 0x45504, 1); r.add(5000, E::LinkDown, 0, 3, 0x71040, 77); r.add(6000, E::LinkDown, 0, 1, 0, 0);
     r.add(7000, E::Sink, 2, 0x01000000, 1, 0); r.add(7001, E::Source, 2, 0x801, 0x641e0, 0x30008400); r.add(7002, E::Relink, 2, 2, 0xffff, 0); if (argc > 2) r.add(7003, (E)28, 2, 1, 0, 0); r.add(8000, E::Source, 2, 0, 0, 0);

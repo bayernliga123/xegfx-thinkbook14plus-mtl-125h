@@ -156,7 +156,6 @@ pub(crate) struct BdaPointerAddress {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BufferPointerHeapLoad {
-    pub(crate) nested: bool,
     pub(crate) id: Word,
     pub(crate) root: Word,
     pub(crate) byte_offset: u64,
@@ -522,7 +521,6 @@ impl EmitSidecar {
         self.buffer_pointer_dynamic_field_loads.extend(clones);
         // A strided handle can have only a heap fact. Clone its slot with the helper body.
         let clones = self.buffer_pointer_heap_loads.iter()
-            .filter(|fact| fact.nested)
             .filter_map(|fact| {
                 Some(BufferPointerHeapLoad {
                     id: *remap.get(&fact.id)?,
@@ -900,7 +898,6 @@ mod tests {
                 index: 15,
             }],
             buffer_pointer_heap_loads: vec![BufferPointerHeapLoad {
-                nested: false,
                 id: 60,
                 root: 61,
                 byte_offset: 0,

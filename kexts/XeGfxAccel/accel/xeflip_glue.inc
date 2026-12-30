@@ -428,6 +428,8 @@ static bool gXeGtBoostValid = false;
 static bool gXeGtIdleArmed = false;
 static struct xf_autogt gXeGtState = {};
 static struct xf_lift gXeLift[2] = {};      // 0 the panel, 1 the second display; under gXeGtLock
+static struct xf_lift gXeCpuLift[2] = {};   // the same for the CPU clock floor; under gXeGtLock
+static SInt64 gCntXeCpuLift = 0;            // frames that asked for the CPU clock floor because their display missed refreshes
 static int gXeGtLiftApplied = 0;            // part of the floor and the boost written last
 static IOLock *gXeGtLock = nullptr;
 static IOLock *gXeGtApplyLock = nullptr;
@@ -440,7 +442,7 @@ static int gXeCpuFloorMhz = 3000;
 static const OSSymbol *gXeSymCpuFlip = nullptr;
 static IOService *gXeCpuTopo = nullptr; // MeteorLakeTopo: up since early boot, never unloads
 static void nvXeGtScheduleApply(void);
-static inline void nvXeLiftResetLocked(void) { xf_lift_reset(&gXeLift[0]); xf_lift_reset(&gXeLift[1]); }
+static inline void nvXeLiftResetLocked(void) { for (int d = 0; d < 2; d++) { xf_lift_reset(&gXeLift[d]); xf_lift_reset(&gXeCpuLift[d]); } }
 #endif
 static void xfArmIdle(void);
 // switching on (0 -> 1) places the slots again: scan the GGTT for ranges that hold only scratch (xf_place). Here, in
@@ -510,7 +512,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_pipe, CTLFLAG_RW | CTLFLAG_LOCKED | 
            "completion only while there is none (default); 1 = early completion; 0 = phase-locked post-VBlank");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_surfaces, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXfSurfaces, 0,
            "different surfaces among the last 8 presents (3 = WindowServer draws ahead)");
-SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_missed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfMissed, "refreshes missed: a frame latched more than one refresh after the last although WindowServer was drawing");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_missed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfMissed, "refreshes missed: a frame reached the panel a refresh later than it could (xfMissedVblank)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_cpu_lift, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gCntXeCpuLift, "frames that asked for nvaccel_cpu_floor_mhz because their display missed refreshes");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_no_third, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfNoThird, "presents under early completion in mode 2 because no third surface was seen");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_hold_max_us, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipHoldMaxUs, 0,
            "max wait for frontbuffer scanout barrier, us (default 60000, clamped 1000..100000)");
@@ -749,7 +752,7 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_high_mhz);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_batt_max_mhz);
     sysctl_register_oid(&sysctl__debug_nvaccel_auto_gt_idle_mhz);
-    sysctl_register_oid(&sysctl__debug_nvaccel_cpu_floor_mhz);
+    sysctl_register_oid(&sysctl__debug_nvaccel_cpu_floor_mhz); sysctl_register_oid(&sysctl__debug_nvaccel_cpu_lift);
     if (!gXeSymCpuFlip) gXeSymCpuFlip = OSSymbol::withCStringNoCopy("mtlDisplayFlip");
     if (OSDictionary *m = gXeCpuTopo || !gXeSymCpuFlip ? nullptr : IOService::serviceMatching("MeteorLakeTopo")) {
         gXeCpuTopo = IOService::copyMatchingService(m);
@@ -1089,8 +1092,8 @@ static IOService *xfSwapFbLocked(IOService *fb)
     gXfFb = fb;
     return old;
 }
-static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, bool missed, uint32_t frameUs);
-static inline void xfPostLatchHousekeep(bool ok, SInt64 flipNum, int slot, int flipUs, int readyUs, bool missed, uint32_t frameUs)
+static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, uint64_t cpuUs, bool missed, uint32_t frameUs);
+static inline void xfPostLatchHousekeep(bool ok, SInt64 flipNum, int slot, int flipUs, int readyUs, uint64_t cpuUs, bool missed, uint32_t frameUs)
 {
     if (!ok) return;
     if (flipNum < 3 || flipNum == 600) ALOG("xeflip: async frame #%lld on panel (slot %d, %d us to latch, boot 0x%08x)",
@@ -1099,7 +1102,7 @@ static inline void xfPostLatchHousekeep(bool ok, SInt64 flipNum, int slot, int f
         !__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE)) xfArmIdle();
 #ifdef NMX_XEGFX
     nvXeGtPromoteAfterReady();
-    nvXeLiftFrame(0u, (uint64_t)readyUs, missed, frameUs);
+    nvXeLiftFrame(0u, (uint64_t)readyUs, cpuUs, missed, frameUs);
 #endif
 }
 // Called after xfAsyncRun clears gXfAs.busy=0 and unlocks al: if wake rebind or shutdown deferred
@@ -1351,6 +1354,7 @@ static void xfAsyncRun(void *, void *)
             0;
 #endif
         const uint32_t frameUsNow = nvXeHeadFrameUs(4u);
+        const uint64_t cpuUsNow = prevLatchAbs ? xfCpuPartUs(nvXeUsBetween(prevLatchAbs, subAbs), frameUsNow) : 0;
         bool missed = false;
         if (ok) {
             xfAheadLatch(&gXfAhead, curEarlyDone ? 1 : 0, nvXeUsBetween(subAbs, latchAbs), frameUsNow);
@@ -1408,7 +1412,7 @@ static void xfAsyncRun(void *, void *)
                 _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(pipe, nullptr);
             }
             ((OSObject *)prevS)->release();
-            xfPostLatchHousekeep(postLatchHousekeep, flipNum, prevSlot, prevFlipUs, readyUsNow, missed, frameUsNow);
+            xfPostLatchHousekeep(postLatchHousekeep, flipNum, prevSlot, prevFlipUs, readyUsNow, cpuUsNow, missed, frameUsNow);
             if (prevPipe) ((OSObject *)prevPipe)->release();
             if (prevFb) prevFb->release();
             goto again;
@@ -1435,7 +1439,7 @@ static void xfAsyncRun(void *, void *)
         if (plan.signalDroppedNext && dropPipe)
             _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(dropPipe, nullptr);
         ((OSObject *)s)->release();
-        xfPostLatchHousekeep(postLatchHousekeep, flipNum, slot, gXfFlipUs, readyUsNow, missed, frameUsNow);
+        xfPostLatchHousekeep(postLatchHousekeep, flipNum, slot, gXfFlipUs, readyUsNow, cpuUsNow, missed, frameUsNow);
         if (dropS) { OSAddAtomic64(1, &gCntXfAsyncDrops); ((OSObject *)dropS)->release(); }
         if (dropPipe) ((OSObject *)dropPipe)->release();
         if (dropFb) dropFb->release();
@@ -2044,10 +2048,10 @@ static void nvXeGtSyncFloor(void)
     }
     IOLockUnlock(al);
 }
+static void nvXeCpuFloorOnFlip(void);
 /* One frame reached display d (0 the panel, 1 the second one); see xeflip_lift.h. Thread context, no lock held. */
-static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, bool missed, uint32_t frameUs)
+static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, uint64_t cpuUs, bool missed, uint32_t frameUs)
 {
-    if (!gXeAutoGtBoost) return;
     IOLock *l = nvXeGtLock();
     if (!l) return;
     uint64_t nowNs = 0;
@@ -2056,12 +2060,17 @@ static void nvXeLiftFrame(unsigned d, uint64_t gpuUs, bool missed, uint32_t fram
     const int top = userMax < XF_AUTOGT_T3_BATT_MHZ ? userMax : xf_autogt_tier_mhz(3, 1, 0, gXeAutoGtHighMhz, 0, 0);
     bool changed = false;
     IOLockLock(l);
+    const int cpuFloor = xf_cpu_lift_frame(&gXeCpuLift[d], nowNs, cpuUs, missed ? 1 : 0, frameUs, gXeCpuFloorMhz);
     const int base = gXeGtDesiredMhz > 0 ? gXeGtDesiredMhz : XF_AUTOGT_T1_BATT_MHZ;   // what the tiers ask for now
-    if (__atomic_load_n(&gXeOnAC, __ATOMIC_ACQUIRE) != 0)
+    if (!gXeAutoGtBoost || __atomic_load_n(&gXeOnAC, __ATOMIC_ACQUIRE) != 0)
         xf_lift_reset(&gXeLift[d]);
     else
         changed = xf_lift_frame(&gXeLift[d], nowNs, gpuUs > 1000000ull ? 1000000u : (unsigned)gpuUs, missed ? 1 : 0, frameUs, base, top) != 0;
     IOLockUnlock(l);
+    if (cpuFloor) {   // three calls arm it for 100 ms, as for the second display below; without the lock, it is another kext
+        OSAddAtomic64(1, &gCntXeCpuLift);
+        for (int i = 0; i < 3; i++) nvXeCpuFloorOnFlip();
+    }
     if (changed) nvXeGtScheduleApply();
 }
 static void nvXeGtIdleFire(void *, void *)
@@ -2947,13 +2956,30 @@ static void nvXeForeignSurfClientClose(uint64_t clientToken)
     IOLock *l = gForeignSurfLock;
     if (!l) return;
     IOLockLock(l);
-    const uint32_t purged = xfForeignPurgeOwner(&gForeignTable, clientToken);
-    if (purged > 0u) {
+    const uint32_t dropped = xfForeignOwnerGone(&gForeignTable, clientToken);
+    if (dropped > 0u) {
         __atomic_store_n(&gForeignSurfActive, gForeignTable.activeTotal, __ATOMIC_RELEASE);
         if (gForeignTable.activeWaiters > 0u)
             IOLockWakeup(l, (event_t)&gForeignTable, false);
     }
     IOLockUnlock(l);
+}
+// gForeignSurfLock held: end the holds of owners that are dead or stuck, and tell whoever waits for them.
+static uint32_t nvXeForeignExpireLocked(IOLock *l, uint64_t nowNs, uint64_t staleNs)
+{
+    const uint32_t expired = xfForeignExpireStale(&gForeignTable, nowNs, staleNs);
+    if (expired > 0u) {
+        __atomic_store_n(&gForeignSurfActive, gForeignTable.activeTotal, __ATOMIC_RELEASE);
+        if (gForeignTable.activeWaiters > 0u)
+            IOLockWakeup(l, (event_t)&gForeignTable, false);
+    }
+    return expired;
+}
+static bool nvXeSelfIsWindowServer(void)
+{
+    char nm[32] = { 0 };
+    proc_selfname(nm, sizeof nm);
+    return strcmp(nm, "WindowServer") == 0;
 }
 static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t clientToken, uint64_t ownerTaskKey)
 {
@@ -3016,6 +3042,11 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
         uint64_t t0 = 0ull, waitStartNs = 0ull, deadline = 0ull;
         uint32_t expired = 0u;
         bool waited = false, timedOut = false, deadlocked = false, modeAborted = false, disabledMidWait = false;
+        /* WindowServer gives a frame up after 0.85 of a refresh. Any other reader has nothing to gain from an old picture:
+         * it waits for the writes pending now while their writer is alive, 2 s at most (xfForeignTicketsTake). */
+        struct XfForeignTicket tickets[XF_FOREIGN_MAX_TICKETS];
+        const bool patient = !nvXeSelfIsWindowServer();
+        uint32_t nTickets = 0u;
         IOLockLock(l);
         /* WAIT_READY waits ONLY on foreign writeCount > 0 (concurrent readers never block each other). */
         if (__atomic_load_n(&gForeignSurfOn, __ATOMIC_ACQUIRE) &&
@@ -3033,7 +3064,11 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
                     if (gForeignTable.activeWaiters > 0u)
                         IOLockWakeup(l, (event_t)&gForeignTable, false);
                 }
+                nTickets = patient ? xfForeignTicketsTake(&gForeignTable, sids, count, clientToken, ownerTaskKey, tickets) : 0u;
+                const bool ticketed = patient && nTickets <= XF_FOREIGN_MAX_TICKETS;
                 while (__atomic_load_n(&gForeignSurfOn, __ATOMIC_ACQUIRE)) {
+                    if (ticketed && xfForeignTicketsDone(&gForeignTable, tickets, nTickets))
+                        break;
                     if (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 ||
                         __atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) != 0u ||
                         __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE) != startEpoch) {
@@ -3058,6 +3093,11 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
                     if (mach_absolute_time() >= deadline) {
                         uint64_t timeoutNs = 0ull;
                         absolutetime_to_nanoseconds(mach_absolute_time(), &timeoutNs);
+                        if (ticketed && timeoutNs < waitStartNs + XF_FOREIGN_TICKET_CAP_NS) {
+                            expired += nvXeForeignExpireLocked(l, timeoutNs, staleNs);
+                            clock_interval_to_deadline(maxUs, kMicrosecondScale, &deadline);
+                            continue;
+                        }
                         const uint32_t purged = xfForeignPurgeTimeoutAtEx(&gForeignTable, sids, count,
                                                                           clientToken, ownerTaskKey, 1,
                                                                           timeoutNs, staleNs, frameUs);
@@ -3078,7 +3118,9 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
                         break;
                     }
                     gForeignTable.activeWaiters++;
+                    if (ticketed) gForeignTable.ticketWaiters++;
                     IOLockSleepDeadline(l, (event_t)&gForeignTable, deadline, THREAD_UNINT);
+                    if (ticketed) gForeignTable.ticketWaiters--;
                     gForeignTable.activeWaiters--;
                     if (xfForeignWaiterLeaveEx(&gForeignTable, wIdx) && gForeignTable.activeWaiters > 0u)
                         IOLockWakeup(l, (event_t)&gForeignTable, false);

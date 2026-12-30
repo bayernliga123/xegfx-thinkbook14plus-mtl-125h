@@ -13,6 +13,7 @@
 cpuset_t all_cpus;
 struct mtx xg_thread_lock_mtx;
 char xg_env[64];
+const char *xg_env_default = "";
 unsigned int real_ncpus = 4;
 int xg_spin_panic = 0;
 
