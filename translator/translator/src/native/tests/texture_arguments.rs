@@ -9,6 +9,52 @@ fn translate(air: &str, stage: Stage) -> Module {
     load_bytes(bytes).unwrap()
 }
 
+#[test]
+fn integer_copy_of_a_selected_texture_is_a_pointer_load() {
+    let ll = r#"
+%T = type { ptr addrspace(1) }
+%A = type { [3 x %T] }
+define void @k(ptr addrspace(1) %x, ptr addrspace(1) %y, ptr addrspace(1) %z, ptr addrspace(1) %out) {
+entry:
+  %a = alloca %A, align 8
+  %p = getelementptr inbounds %A, ptr %a, i64 0, i32 0, i64 0, i32 0
+  %q = getelementptr inbounds %A, ptr %a, i64 0, i32 0, i64 1, i32 0
+  %r = getelementptr inbounds %A, ptr %a, i64 0, i32 0, i64 2, i32 0
+  store ptr addrspace(1) %x, ptr %p, align 8
+  store ptr addrspace(1) %y, ptr %q, align 8
+  store ptr addrspace(1) %z, ptr %r, align 8
+  %input = load i32, ptr addrspace(1) %out, align 4
+  %idx = urem i32 %input, 3
+  %at = getelementptr inbounds %A, ptr %a, i64 0, i32 0, i32 %idx
+  %slot = bitcast ptr %at to ptr
+  %bits = load i64, ptr %slot, align 8
+  %h = inttoptr i64 %bits to ptr addrspace(1)
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %v = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %h, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %color = extractvalue { <4 x i32>, i8 } %v, 0
+  %red = extractelement <4 x i32> %color, i32 0
+  store i32 %red, ptr addrspace(1) %out, align 4
+  ret void
+}
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>", !"air.arg_name", !"x"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 4, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>", !"air.arg_name", !"y"}
+!5 = !{i32 2, !"air.texture", !"air.location_index", i32 5, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<uint, sample>", !"air.arg_name", !"z"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let fixed = crate::native::texture_slots::canonical_handle_loads(ll).unwrap().unwrap();
+    assert!(fixed.contains("%h = load ptr addrspace(1), ptr %slot, align 8"));
+    assert!(!fixed.contains("%bits"));
+    let m = translate(ll, Stage::Kernel);
+    assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageFetch).count(), 3);
+    assert!(crate::native::texture_slots::canonical_handle_loads(&ll.replace("  %h = inttoptr", "  %raw = add i64 %bits, 1\n  %h = inttoptr")).is_err());
+}
+
 fn find(m: &Module, op: Op) -> &Instruction {
     m.all_inst_iter().find(|i| i.class.opcode == op)
         .unwrap_or_else(|| panic!("missing {op:?}\n{}", m.disassemble()))
@@ -655,7 +701,7 @@ fn image_accesses(air: &str, fetches: usize, reads: usize, writes: usize) -> Mod
 #[test]
 fn copied_null_texture_skips_the_write() {
     let air = include_str!("../../../tests/fixtures/texture_arguments/t02.ll");
-    let lowered = crate::texture_slots::rewrite_indirect(air).unwrap();
+    let lowered = crate::native::texture_slots::rewrite_indirect(air).unwrap();
     assert!(lowered.contains(&format!("store i64 {},", crate::reflect::TEXTURE_ARGUMENT_COUNT)));
     assert!(!lowered.contains("%view.ptr."));
     let m = image_accesses(air, 0, 1, 2);
@@ -669,7 +715,7 @@ fn copied_null_texture_skips_the_write() {
 #[test]
 fn local_texture_references_follow_reassignments() {
     let air = include_str!("../../../tests/fixtures/texture_arguments/t06.ll");
-    let lowered = crate::texture_slots::rewrite_indirect(air).unwrap();
+    let lowered = crate::native::texture_slots::rewrite_indirect(air).unwrap();
     assert!(lowered.contains("store i64 0, ptr %p0"));
     assert!(lowered.contains("store i64 1, ptr %p0"));
     assert!(lowered.contains("ptr %view.objects, i64 0, i64 %view.object."));
@@ -683,7 +729,7 @@ fn local_texture_references_follow_reassignments() {
 #[test]
 fn texture_and_buffer_fields_keep_separate_sources() {
     let air = include_str!("../../../tests/fixtures/texture_arguments/t07.ll");
-    let lowered = crate::texture_slots::rewrite_indirect(air).unwrap();
+    let lowered = crate::native::texture_slots::rewrite_indirect(air).unwrap();
     assert!(!lowered.contains("store ptr addrspace(1)"));
     assert!(lowered.contains("getelementptr inbounds i32, ptr addrspace(1) %spec.select,"));
     assert!(lowered.contains("getelementptr inbounds i32, ptr addrspace(1) %b,"));

@@ -3,6 +3,7 @@ mod arena;
 pub(crate) use arena::number_pointers;
 mod async_copy;
 mod byte_locals;
+pub(crate) mod texture_slots;
 mod constant_reads;
 pub(crate) use constant_reads::constant_reads;
 mod matrix_memory;
