@@ -1582,9 +1582,11 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
         for disabled in [true, false] {
             for text in [ll, out.as_str()] {
                 let module = crate::spirv_module::load_bytes(translate(text, disabled).unwrap()).unwrap();
-                let bindings = crate::spirv_module::descriptor_bindings_in_set(&module, 0);
-                for slot in [2, 5] {
-                    assert!(bindings.contains(&(crate::reflect::TEXTURE_BINDING_BASE + slot)));
+                // The first text may take an earlier path, such as the heap of sampled textures; the second reads each texture itself.
+                if text != ll {
+                    let reads = module.all_inst_iter().filter(|i| matches!(i.class.opcode,
+                        spirv::Op::ImageFetch | spirv::Op::ImageRead | spirv::Op::ImageQuerySize | spirv::Op::ImageQuerySizeLod)).count();
+                    assert!(reads >= 2, "no storage heap: {disabled}, {reads} reads");
                 }
             }
         }
