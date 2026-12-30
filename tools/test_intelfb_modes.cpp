@@ -119,6 +119,11 @@ static void compareModes() {
 }
 #endif
 int main() {
+    { Screen s; gSourceTmdsKhz = 297000;
+      s.dtd(vic(16)).cta({0x42, 95, 97, 0xe7, 0x79, 0, 0, 1, 120, 0x80, 5}).read();
+      say(s.c.linkLimitKhz() == 297000 && s.has(3840,2160,30000) && !s.has(3840,2160,60000),
+          "VBT limit caps the published range and mode list", &s);
+      gSourceTmdsKhz = 0; }
     { Screen s; s.cta({0x41, 97, 0xe7, 0x79, 0, 0, 1, 120, 0x80, 5}).read();
       say(s.c.hasHdmi && s.c.scdc && s.c.dc420 == 5 && s.c.maxTmdsKhz == 600000 &&
           s.c.linkLimitKhz() == 594000 && s.has(3840, 2160, 60000), "1 SCDB alone offers 4K60", &s);

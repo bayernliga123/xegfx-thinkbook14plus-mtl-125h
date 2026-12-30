@@ -99,7 +99,7 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.67", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.68", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
@@ -115,6 +115,8 @@ static void xw(uint32_t o, uint32_t v) { gRegs[o / 4] = v; }
 #include "HdmiHdcp.hpp"
 #include "HdmiB.hpp"
 #include "PipeB.hpp"
+#include "HdmiPort.hpp"
+static bool xifbVbtMap(IOPCIDevice *pci, IOMemoryMap *&op, IOMemoryMap *&raw, const uint8_t *&v, size_t &n);
 static bool xifbHdmiRequested(IOPCIDevice *pci, IOByteCount length)
 {
     int arg = -1;
@@ -125,14 +127,19 @@ static bool xifbHdmiRequested(IOPCIDevice *pci, IOByteCount length)
         why = "unsupported GPU";
     else if (supplied && arg == 0)
         why = "xeintelfb_hdmi=0";
-    else if (arg != 1 && (pci->configRead16(kIOPCIConfigSubSystemVendorID) != 0x17aa ||
-                         pci->configRead16(kIOPCIConfigSubSystemID) != 0x384c))
-        why = "subsystem requires xeintelfb_hdmi=1";
     else if (!gRegs || length < 0xc5124)
         why = "MMIO unavailable";
-    else {      // an output that the firmware lit, or an invalid CDCLK, is refused at every link start: it can be gone after a sleep
-        on = true;
-        why = arg == 1 ? "xeintelfb_hdmi=1" : "default subsystem";
+    else {
+        IOMemoryMap *op, *raw;
+        const uint8_t *v;
+        size_t n;
+        unsigned limit = 0;
+        const char *error = xifbVbtMap(pci, op, raw, v, n) ? XifbHdmi::port(v, n, limit) : "VBT unavailable";
+        OSSafeReleaseNULL(raw); OSSafeReleaseNULL(op);
+        HdmiB::gSourceTmdsKhz = limit;
+        on = !error || arg == 1;
+        if (error && on) XIFBLOG("HDMI: xeintelfb_hdmi=1 overrides VBT (%s)", error);
+        why = error ? error : "VBT HDMI-B on pin 2";
     }
     XIFBLOG("HDMI %s: %s", on ? "on" : "off", why);
     return on;
@@ -760,8 +767,9 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         const uint32_t curCtl = rd(XIFB_CUR_CTL);
         const uint32_t p1Surf = rd(XIFB_P1_SURF);
         const uint32_t p1Buf = rd(XIFB_P1_BUF);
+        // The fixed cursor GGTT pages and last 32 DDB blocks are safe only with this GOP layout.
         if (curCtl || p1Surf != 0xff000000u || p1Buf != 0x07ff0000u) {
-            XIFBLOG("hw cursor off: display not as the GOP left it (cur %08x surf %08x buf %08x)", curCtl, p1Surf, p1Buf);
+            XIFBLOG("hw cursor off: need idle cursor, GGTT ff000000 and DDB 0..2047 (cur %08x surf %08x buf %08x)", curCtl, p1Surf, p1Buf);
             return false;
         }
         volatile uint64_t *g = (volatile uint64_t *)((volatile uint8_t *)fR + XIFB_GSM) + (XIFB_CUR_GGTT >> 12);

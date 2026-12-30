@@ -211,6 +211,9 @@ static void initHardware(bool postDc5, unsigned buf2Init = 0xfc220020u) {
     // Pipe A eDP 90 Hz (must never be written)
     mmio[0x70008u] = 0xc0000000u;
     mmio[0x60400u] = 0x8a010006u;
+    mmio[0x64000u] = 0x80000006u;
+    mmio[0x46140u] = 0x10000000u;
+    mmio[0x46070u] = 0xc0000010u;
     mmio[0x640e0u] = 0xf0008400u;
     mmio[0x46000u] = 0x380264u;
     mmio[0x45504u] = 0u;
@@ -222,6 +225,7 @@ static void initHardware(bool postDc5, unsigned buf2Init = 0xfc220020u) {
     mmio[0x44fe8u] = 0xc040c000u;
     mmio[0x44300u] = postDc5 ? 0u : 0xc040c000u;
     mmio[0x44304u] = postDc5 ? 0u : 0xc040c000u;
+    mmio[0x7027cu] = 0x07ff0000u;
     mmio[0x4438cu] = 0x1c022800u;
 
     // PMDEMAND
@@ -317,6 +321,9 @@ static void checkRangeAtPlaneEnable() {
 }
 
 static void xw(unsigned r, unsigned v) {
+#ifdef HDMI_RECORD_WRITE
+    recordWrite(r, v);
+#endif
     assert(r < 0x49010 || r > 0x4907c); // no Pipe A CSC writes
     if (expectedQ >= 0) {
         if (r >= 0x49110 && r <= 0x4917c) cscWrites.push_back(r);

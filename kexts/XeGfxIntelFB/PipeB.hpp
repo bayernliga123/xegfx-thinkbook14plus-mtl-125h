@@ -245,8 +245,7 @@ static bool waitMask(unsigned reg, unsigned mask, unsigned value, unsigned ms) {
     return false;
 }
 
-static unsigned expectedPower = 0xfc0fu;
-
+// Display 14 DDI B must be idle (bit 7), with no clock route or enabled plane.
 static bool idleBBadReg(uint32_t &regOut, uint32_t &gotOut) {
     uint32_t v;
     if ((v = xr(0x71008u)) & 0xc0000000u) { regOut = 0x71008u; gotOut = v; return true; }
@@ -269,24 +268,44 @@ static unsigned activePlane() {
     return 0u;
 }
 
-// Pipe A eDP 90 Hz invariant: never disturb internal panel power, transcoder, DDI, or CDCLK.
-static bool panelBadReg(uint32_t &regOut, uint32_t &gotOut, unsigned expectedKhz = 0u) {
-    uint32_t v;
-    if ((v = xr(power)) != expectedPower)     { regOut = power;    gotOut = v; return true; }
-    if ((v = xr(0x70008u)) != 0xc0000000u)    { regOut = 0x70008u; gotOut = v; return true; }
-    // On, port A, DP SST. Lanes, colour depth and sync polarity (the low bits) belong to the panel that is built in.
-    if (((v = xr(0x60400u)) >> 24) != 0x8au)  { regOut = 0x60400u; gotOut = v; return true; }
-    if (((v = xr(0x640e0u)) & ~3u) != 0xf0008400u) { regOut = 0x640e0u; gotOut = v; return true; }
-    const unsigned khz = cdclkKhz(v = xr(cdclkCtl));
-    if (!khz || (expectedKhz && khz != expectedKhz)) { regOut = cdclkCtl; gotOut = v; return true; }
-    if ((v = xr(0x45504u)) != 0u)             { regOut = 0x45504u; gotOut = v; return true; }
-    return false;
-}
+// Captured under hwLock at every start while the panel is lit, compared until that link is taken down. Never learn from a failed check.
+struct PanelBaseline {
+    unsigned pipe, func, buf, clock, cd, pll, wells;
 
-static bool panelOK(unsigned expectedKhz = 0u) {
-    uint32_t r = 0u, g = 0u;
-    return !panelBadReg(r, g, expectedKhz);
-}
+    bool bad(uint32_t &reg, uint32_t &got, unsigned raised = 0) {
+        const unsigned pw = xr(power);
+        // HDMI can release boot PW_2/B/C. All other well pairs belong to firmware.
+        const unsigned fixed = pw & ~0xf00cu;
+        auto fail = [&](unsigned r, unsigned v) { reg = r; got = v; return true; };
+        if ((raised && pw != raised) || (pipe && fixed != wells)) return fail(power, pw);
+        const unsigned dc = xr(0x45504);
+        if (dc) return fail(0x45504, dc);
+        constexpr unsigned psr[] = {0x60800, 0x60900};
+        for (unsigned r : psr) {
+            const unsigned v = xr(r);
+            if (v & 0x80000000u) return fail(r, v);
+        }
+        const unsigned p = xr(0x70008), f = xr(0x60400), b = xr(0x64000);
+        const unsigned c = xr(0x640e0), d = xr(cdclkCtl), l = xr(0x46070);
+        // PIPECONF enabled and active, TRANS_DDI_FUNC_CTL enabled on port A in DP SST mode.
+        if (p == ~0u || (p >> 30) != 3 || (pipe && p != pipe)) return fail(0x70008, p);
+        const unsigned width = f & 14;
+        if (f >> 24 != 0x8a || (width != 0 && width != 2 && width != 6) ||
+            (f & 0x400000) || (pipe && f != func)) return fail(0x60400, f);
+        if (b == ~0u || !(b & 0x80000000u) || (pipe && b != buf))
+            return fail(0x64000, b);
+        const unsigned route = xr(0x46140);
+        if (route != 0x10000000) return fail(0x46140, route);
+        // EdpStart::plan: lane reversal selects the other C10 PLL and reference handshake.
+        const unsigned locked = b & 0x10000 ? 0x0f008500u : 0xf0008400u;
+        if ((c & 0xff00f500u) != locked || (pipe && c != clock)) return fail(0x640e0, c);
+        if (!cdclkKhz(d) || (pipe && d != cd)) return fail(cdclkCtl, d);
+        if ((l & 0xc0c00000u) != 0xc0000000u || !(l & 255) || (pipe && l != pll))
+            return fail(0x46070, l);
+        if (!pipe) *this = {p, f, b, c, d, l, fixed};
+        return false;
+    }
+};
 
 static bool pmIdle() {
     return waitMask(pm1, 1u << 31, 0u, 10u) && waitMask(0x46440u, 1u << 26, 0u, 10u);

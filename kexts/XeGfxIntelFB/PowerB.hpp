@@ -3,31 +3,38 @@ namespace HdmiB {
 struct Wells {
     unsigned initial = 0, acquired = 0, finalState = 0;
 
+    unsigned expectedPower = 0;
+
+    static bool sane(unsigned v) {
+        // PW_1 and PW_A must be up. Each well has adjacent state/request bits.
+        return v != ~0u && (v & 0xc03u) == 0xc03u && !((v ^ (v >> 1)) & 0x55555555u) &&
+               (!(v & 0xf000u) || (v & 8u));
+    }
+
     bool raise() {
         initial = xr(power);
         acquired = 0;
-        if (initial == 0x3c0fu || initial == 0xfc0fu) {
-            expectedPower = initial;
-            return true;
+        if (!sane(initial) || !connected() || xr(0x45504)) return false;
+        // PW_2 before PW_B. Preserve all other requests, including wells unknown to HDMI.
+        expectedPower = initial;
+        constexpr unsigned order[] = {8u, 0x2000u};
+        for (unsigned bit : order) {
+            const unsigned ready = bit == 8u ? 1u << 25 : 1u << 20;
+            if (expectedPower & bit) {
+                if (!waitMask(fuse, ready, ready, 10)) return false;
+                continue;
+            }
+            if (!connected() || xr(power) != expectedPower) return false;
+            xw(power, expectedPower | bit);
+            acquired |= bit;
+            expectedPower |= bit | (bit >> 1);
+            if (!waitMask(power, ~0u, expectedPower, 10) || !waitMask(fuse, ready, ready, 10)) return false;
         }
-        if ((initial != 0xc03u && initial != 0xc0fu) || !connected() || xr(0x45504)) return false;
-        // PW2 (if not already up in 0x0c0f) then PW_B, wait for state and distribution fuse at each step.
-        if (initial == 0xc03u) {
-            xw(power, initial | 8u);
-            acquired = 8u;
-            if (!waitMask(power, ~0u, 0xc0fu, 10) || !waitMask(fuse, 1u << 25, 1u << 25, 10)) return false;
-        } else {
-            if (!waitMask(fuse, 1u << 25, 1u << 25, 10)) return false;
-        }
-        if (xr(power) != 0xc0fu || !connected()) return false;
-        xw(power, 0x2c0fu);
-        acquired |= 0x2000u;
-        expectedPower = 0x3c0fu;
-        return waitMask(power, ~0u, expectedPower, 10) && waitMask(fuse, 1u << 20, 1u << 20, 10);
+        return true;
     }
 
     // releaseBootWells: on unplug/sleep, also clear boot-leftover PW_B/PW_C/PW_2 when Pipes B/C/D are all off,
-    // returning 0x45404 cleanly to 0x0c03 (PW_1 + PW_A only) to protect PC10=99%.
+    // but leave firmware requests intact when another well may depend on them.
     bool lower(bool releaseBootWells = false) {
         for (unsigned bit = 0x2000u; bit; bit = (bit == 0x2000u ? 8u : 0u)) {
             if (!(acquired & bit)) continue;
@@ -46,7 +53,7 @@ struct Wells {
                 !(xr(0x73008) & 0xc0000000u);
             if (otherPipesIdle) {
                 unsigned v = xr(power);
-                if (v == 0xfc0fu || v == 0x3c0fu || v == 0x0c0fu) {
+                if (sane(v) && !(v & ~0xfc0fu)) {
                     const unsigned dropOrder[] = {0x8000u, 0x2000u, 0x0008u};
                     for (unsigned bit : dropOrder) {
                         v = xr(power);
@@ -58,7 +65,9 @@ struct Wells {
                 }
             }
             finalState = xr(power);
-            return finalState == 0xc03u;
+            // Another pipe or an unknown request keeps its wells: then unchanged is right.
+            return finalState == 0xc03u ||
+                   (sane(initial) && finalState == initial && (!otherPipesIdle || (initial & ~0xfc0fu)));
         }
         finalState = xr(power);
         return finalState == initial;

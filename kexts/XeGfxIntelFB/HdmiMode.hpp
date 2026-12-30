@@ -4,6 +4,7 @@
 
 namespace HdmiB {
 
+inline uint32_t gSourceTmdsKhz = 0; // Set before publishing XIFBHDMIRequested. Zero means platform limit.
 static constexpr uint32_t kMaxPclkKhz = 594000u;
 static constexpr uint32_t kMaxEdidBlocks = 4u;
 static constexpr uint32_t kMaxEdidBytes = kMaxEdidBlocks * 128u;
@@ -162,7 +163,8 @@ struct SinkCaps {
     uint16_t chromaticity[8] = {}; // R, G, B, white x/y in units of 0.00002
     uint32_t linkLimitKhz() const {
         if (!hasHdmi) return 165000u;   // DVI 1.0: one link carries no more (i915 hdmi_port_clock_limit)
-        const uint32_t limit = scdc ? kMaxPclkKhz : 340000u;
+        uint32_t limit = scdc ? kMaxPclkKhz : 340000u;
+        if (gSourceTmdsKhz && gSourceTmdsKhz < limit) limit = gSourceTmdsKhz;
         return maxTmdsKhz < limit ? maxTmdsKhz : limit;
     }
     bool hdr10() const { return hasHdmi && (eotf & 4u); }
@@ -283,8 +285,8 @@ static inline bool modeValid(const ModeTiming &m, bool allowDtdQuant = false) {
     if (m.hSyncStart <= m.hActive || m.hSyncEnd <= m.hSyncStart || m.hTotal <= m.hSyncEnd) return false;
     if (m.vSyncStart <= m.vActive || m.vSyncEnd <= m.vSyncStart || m.vTotal <= m.vSyncEnd) return false;
     if (!modeFrameBytes(m.hActive, m.vActive)) return false;
-    if (!findC10Pll(m.pclkKhz, allowDtdQuant)) return false;
-    return true;
+    const C10PllEntry *pll = findC10Pll(m.pclkKhz, allowDtdQuant);
+    return pll && (!gSourceTmdsKhz || pll->clockKhz <= gSourceTmdsKhz);
 }
 
 static inline bool addModeUnique(ModeTiming *out, unsigned &count, unsigned maxModes,

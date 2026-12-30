@@ -366,11 +366,40 @@ struct HdmiManager {
         return fb && fb->noteEvent(ev, (uint8_t)sm.state, a, b, c);
     }
 
+    static const char *refusal(unsigned reg, unsigned code) {
+        switch (reg) {
+        case power: return "panel wells missing, unstable or changed";
+        case fuse: return "well distribution not ready";
+        case 0x45504: return "DC states allowed";
+        case 0x60800: case 0x60900: return "panel PSR enabled";
+        case 0x70008: return "pipe A inactive or changed";
+        case 0x60400: case 0x64000: case 0x46140: return "expected live DP SST on A, unchanged lanes and route";
+        case 0x640e0: return "panel PLL or reference unlocked or changed";
+        case cdclkCtl: case 0x46070: return "invalid, insufficient or changed CDCLK";
+        case pm0: case pm1: case 0x46440: return "invalid or busy PMDEMAND";
+        case clockB: case freqB: case 0x46144: return "B clock or route not idle";
+        case portB: case buf2: return "PHY B not ready or busy";
+        case 0x4438c: return "joined or unreadable MBUS needs panel reallocation";
+        case 0x72008: case 0x73008: return "other pipe may share DBUF";
+        case 0x7027c: return "panel DDB outside bank 0";
+        case 0x45008: case 0x44fe8: case 0x44300: case 0x44304: return "DBUF slice unavailable or unstable";
+        case 0x45780: case 0x4578c: return "watermark cannot cover memory latency";
+        case 0x7119c: case 0x711ac: return "B surface still in use";
+        case 0x71180: return "plane B already enabled";
+        case ddiB: return "DDI B not idle";
+        case pipeB: case funcB: case 0x61404: case 0x71030: case 0x71034: return "active or unsupported B configuration";
+        default: return code == 2 ? "no usable mode within clock and memory limits" :
+                        code == 3 ? "GGTT allocation or panel overlap" :
+                        code == 1 ? "EDID read failed" : "link unavailable or register check failed";
+        }
+    }
+
     void noteFailLocked(unsigned code, uint32_t reg = 0u, uint32_t got = 0u) {
         const unsigned step = code == 4u ? engine.failedStep : 0u;
         if (step) { reg = engine.failedReg; got = engine.failedGot; }
         if (note(HdmiEvent::LinkFail, step << 8 | code, reg, got))
-            IOLog("XeGfxIntelFB: HDMI bring-up failed: code %u step %u reg %#x = %#x, trying again\n", code, step, reg, got);
+            IOLog("XeGfxIntelFB: HDMI refused: %s (code %u step %u reg %#x = %#x)\n",
+                  refusal(reg, code), code, step, reg, got);
     }
 
     void noteDownLocked(DownReason why, uint32_t reg = 0u, uint32_t got = 0u) {
@@ -453,15 +482,13 @@ struct HdmiManager {
 
     void unhealthyRegLocked(uint32_t &reg, uint32_t &got) {
         reg = got = 0u;
-        if (!engine.isUp() || panelBadReg(reg, got, engine.linkCdclkKhz)) return;
+        if (!engine.isUp() || engine.panel.bad(reg, got, engine.wells.expectedPower)) return;
         reg = xr(pipeB) != 0xc0000000u ? pipeB : xr(0x71180u) != 0x84000008u ? 0x71180u :
               (xr(pclkB) & 0xc0000000u) != 0xc0000000u ? pclkB : (xr(ddiB) & 0x80000080u) != 0x80000000u ? ddiB : portB;
         got = xr(reg);
     }
 
     void initDefaults() {
-        engine.savedTimers[0] = 0x100u;
-        engine.savedTimers[1] = 0x100u;
         engine.plane.curFrameMs = 17u;
         sm.state = LinkState::Disconnected;
     }
@@ -493,8 +520,6 @@ struct HdmiManager {
                     engine.hdrExitLeft = exitLeft;
                     engine.savedAudio = audio;
                     engine.stAudioDirty = dirty;
-                    engine.savedTimers[0] = 0x100u;
-                    engine.savedTimers[1] = 0x100u;
                     engine.plane.curFrameMs = 17u;
                     engOk = true;
                 }
@@ -609,11 +634,16 @@ struct HdmiManager {
         }
 
         // Lit by the firmware, not by us: a start would fail on it and lock our buffers for the whole boot. It can be gone after a sleep.
-        if ((xr(pipeB) & 0xc0000000u) || (xr(0x71180u) & 0x80000000u) || (xr(ddiB) & 0x80000000u)) {
-            noteFailLocked(5u, ddiB, xr(ddiB));
-            return false;
+        constexpr unsigned outputs[] = {pipeB, 0x71180u, ddiB};
+        for (unsigned r : outputs) {
+            const unsigned v = xr(r);
+            if (v & (r == pipeB ? 0xc0000000u : 0x80000000u)) {
+                noteFailLocked(5u, r, v);
+                return false;
+            }
         }
 
+        if (!engine.panelReady()) { releaseIdleBootWellsLocked(); noteFailLocked(4u); return false; }
         uint8_t sink[kMaxEdidBytes] = {};
         unsigned edidLen = 0u;
         IOLockLock(gmbusLock);

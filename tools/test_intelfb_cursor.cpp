@@ -374,7 +374,7 @@ static void test_intelfb_source_invariants(void)
     char *src = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
     assert(strstr(src, "#include \"CursorLogic.hpp\"") != nullptr);
     assert(strstr(src, "#include \"DisplayScaleLogic.hpp\"") != nullptr);
-    assert(strstr(src, "\"0.9.67\"") != nullptr);
+    assert(strstr(src, "\"0.9.68\"") != nullptr);
     assert(strstr(src, "kIOMapDefaultCache") != nullptr);
     assert(strstr(src, "XifbCache::flushRange") != nullptr);
     char *flush = read_file_all("kexts/XeGfxIntelFB/CacheFlush.hpp");
@@ -402,7 +402,7 @@ static void test_intelfb_source_invariants(void)
     free(src);
 
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.67</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.68</string>") != nullptr);
     free(plist);
 
     printf("PASS: test_intelfb_source_invariants\n");

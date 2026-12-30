@@ -56,7 +56,7 @@ enum Op : uint32_t { Read = 0x98000000u, Write = 0x90000000u, Stage = 0x88000000
 
 static inline LaneResult message(unsigned lane, uint32_t &response, unsigned addr = 0xc70u,
                                  Op op = Read, uint8_t byte = 0u, bool restore = false, bool tx = false,
-                                 uint32_t expectedPortB = 0x31f09080u) {
+                                 uint32_t expectedPortB = 0, uint32_t expectedPower = 0) {
     if (lane > 1u || !busReady() || (!restore && !connected()) || !laneMatches(xr(buf2), 0u) ||
         !idleB() || xr(0x45504u) || xr(clockB) != (tx ? 0xf0008400u : 0x30008400u) ||
         (tx && (xr(power) != expectedPower || xr(portB) != expectedPortB)))
