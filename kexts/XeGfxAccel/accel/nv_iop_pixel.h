@@ -13,6 +13,19 @@
 #define NV_IOP_FMT_BGRA 0x42475241u   /* 'BGRA' */
 #define NV_IOP_FMT_L10R 0x6c313072u   /* 'l10r' */
 
+// Finished BT.2020 PQ codes. Only change packing and precision.
+static inline unsigned nv_iop_pq_expand(unsigned c)
+{
+    return (c * 1023u + 127u) / 255u;
+}
+
+static inline unsigned nv_iop_pq_bgra_to_l10r(unsigned v)
+{
+    return (nv_iop_pq_expand((v >> 16) & 255u) << 20) |
+           (nv_iop_pq_expand((v >> 8) & 255u) << 10) |
+            nv_iop_pq_expand(v & 255u);
+}
+
 static inline unsigned nv_iop_l10r_to_x8r8g8b8(unsigned v)
 {
     return 0xff000000u | ((v >> 6) & 0x00ff0000u) | ((v >> 4) & 0x0000ff00u) | ((v >> 2) & 0x000000ffu);

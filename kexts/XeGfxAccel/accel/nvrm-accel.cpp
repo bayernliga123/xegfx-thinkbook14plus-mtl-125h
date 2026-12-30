@@ -63,18 +63,34 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 static bool nvaccel_autoarm() { static int v = -1; if (v < 0) { int x = 0; v = PE_parse_boot_argn("nvaccel_autoarm", &x, sizeof x) && x ? 1 : 0; } return v == 1; }
 static void nvApplyAutoIop(void);
 static void nvApplyAutoMarks(void);
+static bool nvaccel_hdr() {
+    static int enabled = -1;
+    int on = __atomic_load_n(&enabled, __ATOMIC_ACQUIRE);
+    if (on < 0) {
+        int x = 0;
+        on = PE_parse_boot_argn("xeintelfb_hdr", &x, sizeof x) && x == 1;
+        __atomic_store_n(&enabled, on, __ATOMIC_RELEASE);
+    }
+    return on != 0;
+}
 #define ALOGV(fmt, ...) do { if (nvaccel_verbose()) ALOG(fmt, ##__VA_ARGS__); } while (0)
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
+#if !defined(NMX_XEGFX) || __has_include("nvkms-kapi.h")
 #include "nvkms-kapi.h"
+#define NVACCEL_HAS_CRC 1
+#endif
 #include <sys/sysctl.h>
 #include <sys/kauth.h>
 #include <libkern/OSAtomic.h>
 #include "nvrm_caller_policy.h"
 #include "nv_iop_pixel.h"
+#ifdef NMX_XEGFX
+#include "../../XeGfxIntelFB/HdmiHdr.hpp"
+#endif
 
 // ---- GPU core temperature, published into PerformanceStatistics -------------
 // Same register the out-of-tree NvidiaSensor.kext reads. nouveau's gp100_temp_get() reads
@@ -172,7 +188,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.32", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.33", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -2518,6 +2534,28 @@ static void hdmiPresent(NVDisplayPipe *pipe, IOSurface *s, NVAccel *a, IOService
     }
     live->release();
 }
+// In this order: a mode change that begins later raises the number, one that is under way is seen.
+static void hdmiStampNow(HdmiFrameStamp &t, IOService *fb)
+{
+    t.taken = true;
+    t.mode = __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE);
+    t.changing = HDMI_MODE_CHANGING();
+    t.hdr10 = HdmiB::shownHdr10(fb);
+}
+// Validate the selected packing before replacing a queued frame.
+static bool hdmiStampFits(HdmiFrameStamp &t, IOSurface *s, IOService *fb)
+{
+    t.format = s->getPixelFormat();
+    unsigned fmt = t.format;
+    if (IOSurface *alt = nvXeScaleLookup(s->getSurfaceID())) {
+        if (alt->getWidth() == s->getWidth() && alt->getHeight() == s->getHeight())
+            fmt = alt->getPixelFormat();
+        ((OSObject *)alt)->release();
+    }
+    const bool ok = fmt == NV_IOP_FMT_BGRA || fmt == NV_IOP_FMT_L10R;
+    if (!ok) ALOG("HDMI refusing surface 0x%x format 0x%08x, need BGRA or l10r", s->getSurfaceID(), fmt);
+    return ok && t.hdr10 == HdmiB::shownHdr10(fb);
+}
 #endif
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
@@ -2529,6 +2567,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     unsigned head = 0;
     IOService *fb = a ? a->pipeFramebuffer(this, &head) : nullptr;
     if (!fb) NVIOP_FAIL(kIOReturnNotAttached, "no accelerator, or pipe %p drives a framebuffer that is none of ours", this);
+#ifdef NMX_XEGFX
+    // The display can change the curve on its own at any time: read it before anything else of the frame.
+    HdmiFrameStamp stamp = {};
+    if (head == 3 && nvaccel_hdr()) hdmiStampNow(stamp, fb);
+#endif
 
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
@@ -2545,8 +2588,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (chkBar && xf_pipe_on(chkBar, 0)) {
             uint64_t nowNs = 0ull;
             absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-            if (xfPipeModeChangeStale(1, nowNs, __atomic_load_n(&gDisplayModeChangeStartNs, __ATOMIC_ACQUIRE), 1))
+            if (xfPipeModeChangeStale(1, nowNs, __atomic_load_n(&gDisplayModeChangeStartNs, __ATOMIC_ACQUIRE), 1)) {
                 nvXeAccelDidWake(a, "staleDisplayModeChangeRecovery", true, true);
+                if (stamp.taken) hdmiStampNow(stamp, fb);   // nothing was changing: this frame counts
+            }
         }
     }
 #endif
@@ -2555,14 +2600,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         const bool onlineNow = hdmiFbOnline(fb);
         if (!onlineNow)
             __atomic_store_n(&gXeHdmiOnline, 0u, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 ||
+        if (stamp.changing || __atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) != 0 ||
             __atomic_load_n(&hdmiStopped, __ATOMIC_ACQUIRE) != 0 ||
             !onlineNow) {
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
         }
         if (s) {
-            if (!hdmiSubmit(this, s, a, fb)) OSAddAtomic64(1, &gHdmiDropped);
+            if ((stamp.taken && !hdmiStampFits(stamp, s, fb)) || !hdmiSubmit(this, s, a, fb, stamp)) OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
         }
         // Resource-only HDMI path: reserve hdmiPipe/hdmiInRun under hdmiLock so drain/shutdown tracks it.
@@ -2580,6 +2625,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
 #ifdef NMX_XEGFX
     const uint32_t copyEpoch = __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE);
     const uint32_t enableEpoch = __atomic_load_n(&gSurfEnableEpoch, __ATOMIC_ACQUIRE);
+    IOSurface *submitted = s;
     // Resource-only transactions can reach hdmiSyncEnter, but expose no SID or completion fence.
     // Keep the previous HDMI frame instead of sampling an unfenced vm->fKva.
     if (head == 3 && fb->metaCast("XeGfxHDMIFramebuffer") &&
@@ -2674,7 +2720,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
         }
-        q.flags = NVRM_SCANOUT_FLAG_BACKBUFFER;
+        q.flags = NVRM_SCANOUT_FLAG_BACKBUFFER | (hdmiActive.hdr10 ? NVRM_SCANOUT_FLAG_HDR10 : 0u);
     }
 #endif
     IOReturn ret = a->askFramebufferForScanout(&q, fb);
@@ -2703,12 +2749,28 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
             a->flipHdmiScanout(q, fb);
         }
     } hdmiGuard = { a, fb, &q, hdmiDoubleBuf };
+    // The display gave this buffer for the frame's curve, and changes it only after the cookie is back.
+    const bool hdmiHdr10 = hdmiDoubleBuf && hdmiActive.hdr10;
+    // A same-size stand-in can have different packing. Validate each
+    // surface against its own snapshot, including after the copy.
+    const auto hdmiFormatsCurrent = [&]() {
+        return !hdmiActive.taken || (submitted && submitted->getPixelFormat() == hdmiActive.format &&
+                                     s && s->getPixelFormat() == (from10 ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA));
+    };
+#else
+    const bool hdmiHdr10 = false;
 #endif
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height || !q.width) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
 #ifdef NMX_XEGFX
     if (hdmiHead) {
         // A direct front-buffer copy cannot be rolled back after a failed verification.
         if (!hdmiDoubleBuf) {
+            OSAddAtomic64(1, &gHdmiDropped);
+            return kIOReturnSuccess;
+        }
+        if (hdmiActive.taken && (HdmiB::shownHdr10(fb) != hdmiHdr10 || copyEpoch != hdmiActive.mode ||
+                                 !hdmiCopyCurrent(copyEpoch) || !hdmiFormatsCurrent())) {
+            OSAddAtomic64(1, &gCntHdmiCopyRaced);
             OSAddAtomic64(1, &gHdmiDropped);
             return kIOReturnSuccess;
         }
@@ -2758,16 +2820,30 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
             const unsigned sy = (unsigned)(((unsigned long long)y * h) / q.height);
             const volatile unsigned int *sp = src + (unsigned long)sy * spr;
             volatile unsigned int *dp = d + (unsigned long)y * dpr;
-            if (from10)
+            if (from10 && !hdmiHdr10)
                 for (unsigned x = 0; x < q.width; x++)
                     dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[(unsigned)(((unsigned long long)x * w) / q.width)]);
+            else if (hdmiHdr10 && !from10)
+                for (unsigned x = 0; x < q.width; x++)
+                    dp[x] = nv_iop_pq_bgra_to_l10r(sp[(unsigned)(((unsigned long long)x * w) / q.width)]);
             else
                 for (unsigned x = 0; x < q.width; x++)
                     dp[x] = sp[(unsigned)(((unsigned long long)x * w) / q.width)];
         }
     } else
 #ifdef NMX_XEGFX
-    if (head == 3 && !from10) {
+    if (hdmiHdr10) {
+        hdmiStart = mach_absolute_time();
+        for (unsigned y = 0; y < h; ++y) {
+            const volatile unsigned *sp = src + (unsigned long)y * spr;
+            volatile unsigned *dp = d + (unsigned long)y * dpr;
+            if (from10)
+                memcpy((void *)dp, (const void *)sp, (size_t)w * 4u);
+            else
+                for (unsigned x = 0; x < w; ++x)
+                    dp[x] = nv_iop_pq_bgra_to_l10r(sp[x]);
+        }
+    } else if (head == 3 && !from10) {
         hdmiStart = mach_absolute_time();
         if (pitch == q.pitch) {
             memcpy((void *)d, (const void *)src, (size_t)h * pitch);
@@ -2817,7 +2893,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         }
     }
     if (hdmiDoubleBuf) {
-        if (!nvSurfGpuIsOn() ||
+        if (!hdmiFormatsCurrent() || !nvSurfGpuIsOn() ||
             __atomic_load_n(&gSurfEnableEpoch, __ATOMIC_ACQUIRE) != enableEpoch ||
             !hdmiCopyCurrent(copyEpoch)) {
             OSAddAtomic64(1, &gCntHdmiCopyRaced);
@@ -4545,6 +4621,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
 static int nvaccel_crc_sysctl SYSCTL_HANDLER_ARGS
 {
     unsigned v = 0;
+#ifdef NVACCEL_HAS_CRC
     NVAccel *a = NVAccel::retainLive();
     IOService *fb = a ? a->fFB : nullptr;
     IOService *nub = fb ? fb->getProvider() : nullptr;
@@ -4557,6 +4634,7 @@ static int nvaccel_crc_sysctl SYSCTL_HANDLER_ARGS
             v = c.compositorCrc32.supported ? c.compositorCrc32.value : (c.outputCrc32.supported ? c.outputCrc32.value : 0);
     }
     if (a) a->release();
+#endif
     int out = (int)v;
     return sysctl_handle_int(oidp, &out, 0, req);
 }
