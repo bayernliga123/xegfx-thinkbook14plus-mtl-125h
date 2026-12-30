@@ -30,7 +30,7 @@ one() {
   kexts/tests/frames_test.py) python3 "$1" kexts || SLOW=5 python3 "$1" kexts || SLOW=20 python3 "$1" kexts ;;
   *.py) python3 "$1" kexts ;;
   *) clang++ -std=c++17 -O1 -w -fsanitize=address,undefined -Ikexts/XeGfxIntelFB -Ikexts/XeGfxAccel/accel -Itools -o "$LOG/$n.bin" "$1" && "$LOG/$n.bin" ;;
-  esac > "$LOG/$n.txt" 2>&1 < /dev/null && echo "ok   $n" || echo "FAIL $n, see out/host-tests/$n.txt"
+  esac > "$LOG/$n.txt" 2>&1 < /dev/null && echo "ok   $n" || { echo "FAIL $n, see out/host-tests/$n.txt"; tail -n 12 "$LOG/$n.txt"; }
 }
 export -f one
 TESTS=$(ls tools/test_xg_*.sh tools/test_fbmove.sh tools/test_fmt_star.sh tools/test_installers.sh tools/test_desktop_guard.sh tools/test_intelfb_*.sh \
