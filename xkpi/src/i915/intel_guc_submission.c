@@ -5115,7 +5115,17 @@ out:
 /* Send a H2G command to invalidate the TLBs at engine level and beyond. */
 int intel_guc_invalidate_tlb_engines(struct intel_guc *guc)
 {
-	return guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
+	int err = guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
+
+	/*
+	 * The caller frees the pages whatever comes back from here, so ask once more, with a new number, when no
+	 * answer came in time. A GuC that is not ready is being reset, and that empties the TLBs too.
+	 */
+	if (err == -ETIME && intel_guc_is_ready(guc)) {
+		err = guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
+		guc_notice(guc, "TLB invalidation repeated: %s\n", err ? "no answer again" : "done");
+	}
+	return err;
 }
 
 /* Send a H2G command to invalidate the GuC's internal TLB. */

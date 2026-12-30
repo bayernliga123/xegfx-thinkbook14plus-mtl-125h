@@ -51,6 +51,7 @@ int *xg_test_td_pinned(void *td) { return (int *)&((struct thread *)td)->td_pinn
 uintptr_t *xg_test_mtx_lockp(void *m) { return (uintptr_t *)&((struct mtx *)m)->mtx_lock; }
 uintptr_t *xg_test_rw_lockp(void *rw) { return (uintptr_t *)&((struct rwlock *)rw)->rw_lock; }
 static struct ww_class xg_test_ww_cls = { .mutex_name = "test_ww" };
+void xg_test_ww_ctx_init(void *x) { ww_acquire_init((struct ww_acquire_ctx *)x, &xg_test_ww_cls); }
 void xg_test_ww_init(void *ww) { ww_mutex_init((struct ww_mutex *)ww, &xg_test_ww_cls); }
 void xg_test_ww_destroy(void *ww) { ww_mutex_destroy((struct ww_mutex *)ww); }
 int xg_test_ww_lock(void *ww, void *ctx, int catch_sig) {

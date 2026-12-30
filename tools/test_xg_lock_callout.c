@@ -61,6 +61,7 @@ struct xg_spin { unsigned long long t0; unsigned int n, counted; };
 extern void xg_spin_note(struct xg_spin *s, const char *kind, const char *name, const char *file, int line, unsigned long owner);
 extern const size_t xg_test_sz_ww_mutex;
 extern void xg_test_ww_init(void *ww);
+extern void xg_test_ww_ctx_init(void *ctx);
 extern void xg_test_ww_destroy(void *ww);
 extern int xg_test_ww_lock(void *ww, void *ctx, int catch_sig);
 extern void xg_test_ww_unlock(void *ww);
@@ -826,8 +827,10 @@ struct ww_stress_ctx {
 
 static void *ww_stress_worker(void *p) {
     struct ww_stress_ctx *ctx = (struct ww_stress_ctx *)p;
+    _Alignas(16) uint8_t acq[64];
     for (int i = 0; i < 8000; i++) {
-        int r = xg_test_ww_lock(ctx->ww, (void *)(uintptr_t)0x1234, 0);
+        xg_test_ww_ctx_init(acq);
+        int r = xg_test_ww_lock(ctx->ww, acq, 0);
         assert(r == 0);
         int prev = atomic_fetch_add(&ctx->in_cs, 1);
         assert(prev == 0);
@@ -849,11 +852,13 @@ struct ww_deadlock_ctx {
 
 static void *ww_deadlock_t1(void *p) {
     struct ww_deadlock_ctx *ctx = (struct ww_deadlock_ctx *)p;
-    assert(xg_test_ww_lock(ctx->a, NULL, 0) == 0);
+    _Alignas(16) uint8_t acq[64];
+    xg_test_ww_ctx_init(acq);
+    assert(xg_test_ww_lock(ctx->a, acq, 0) == 0);
     atomic_fetch_add(&ctx->ready, 1);
     while (atomic_load(&ctx->ready) < 2)
         sched_yield();
-    int r = xg_test_ww_lock(ctx->b, NULL, 0);
+    int r = xg_test_ww_lock(ctx->b, acq, 0);
     if (r == -EDEADLK) {
         atomic_fetch_add(&ctx->deadlocks, 1);
         xg_test_ww_unlock(ctx->a);
@@ -868,11 +873,13 @@ static void *ww_deadlock_t1(void *p) {
 
 static void *ww_deadlock_t2(void *p) {
     struct ww_deadlock_ctx *ctx = (struct ww_deadlock_ctx *)p;
-    assert(xg_test_ww_lock(ctx->b, NULL, 0) == 0);
+    _Alignas(16) uint8_t acq[64];
+    xg_test_ww_ctx_init(acq);
+    assert(xg_test_ww_lock(ctx->b, acq, 0) == 0);
     atomic_fetch_add(&ctx->ready, 1);
     while (atomic_load(&ctx->ready) < 2)
         sched_yield();
-    int r = xg_test_ww_lock(ctx->a, NULL, 0);
+    int r = xg_test_ww_lock(ctx->a, acq, 0);
     if (r == -EDEADLK) {
         atomic_fetch_add(&ctx->deadlocks, 1);
         xg_test_ww_unlock(ctx->b);
@@ -914,14 +921,54 @@ static void ww_stale_next_owner(void) {
 
 static void *ww_stale_backoff(void *p) {
     atomic_int *held = (atomic_int *)p;
-    assert(xg_test_ww_lock(ww_stale_b, NULL, 0) == 0);
+    _Alignas(16) uint8_t younger[64];
+    xg_test_ww_ctx_init(younger);
+    assert(xg_test_ww_lock(ww_stale_b, younger, 0) == 0);
     atomic_store(held, 1);
     while (!xg_test_ww_contended(ww_stale_b))
         sched_yield();
-    /* The owner of a waits for b: this must back off, and it leaves the waiters bit on a with nobody waiting. */
-    assert(xg_test_ww_lock(ww_stale_a, NULL, 0) == -EDEADLK);
+    /* The older owner of a waits for b: this must back off, and it leaves the waiters bit on a with nobody waiting. */
+    assert(xg_test_ww_lock(ww_stale_a, younger, 0) == -EDEADLK);
     xg_test_ww_unlock(ww_stale_b);
     return NULL;
+}
+
+/* Three threads, each holds one lock and wants the next one: the old code saw only circles of two and slept for ever. */
+struct ww_ring { _Alignas(16) uint8_t l[3][256]; atomic_int held, backed_off, id; };
+static void *ww_ring_worker(void *p) {
+    struct ww_ring *g = (struct ww_ring *)p;
+    _Alignas(16) uint8_t acq[64];
+    int me = atomic_fetch_add(&g->id, 1), next = (me + 1) % 3;
+    xg_test_ww_ctx_init(acq);
+    assert(xg_test_ww_lock(g->l[me], acq, 0) == 0);
+    atomic_fetch_add(&g->held, 1);
+    while (atomic_load(&g->held) < 3)
+        sched_yield();
+    int r = xg_test_ww_lock(g->l[next], acq, 0);
+    assert(r == 0 || r == -EDEADLK);
+    if (r == 0)
+        xg_test_ww_unlock(g->l[next]);
+    else
+        atomic_fetch_add(&g->backed_off, 1);
+    xg_test_ww_unlock(g->l[me]);
+    return NULL;
+}
+static void test_ww_ring_of_three(void) {
+    for (int n = 0; n < 200; n++) {
+        struct ww_ring g;
+        pthread_t t[3];
+        memset(&g, 0, sizeof(g));
+        for (int i = 0; i < 3; i++)
+            xg_test_ww_init(g.l[i]);
+        for (int i = 0; i < 3; i++)
+            assert(pthread_create(&t[i], NULL, ww_ring_worker, &g) == 0);
+        for (int i = 0; i < 3; i++)
+            pthread_join(t[i], NULL);
+        assert(atomic_load(&g.backed_off) >= 1 && atomic_load(&g.backed_off) <= 2);
+        for (int i = 0; i < 3; i++)
+            xg_test_ww_destroy(g.l[i]);
+    }
+    printf("  [PASS] ww_mutex: a circle of three threads ends with a back-off (200 rounds)\n");
 }
 
 static void test_ww_unlock_after_backoff(void) {
@@ -932,11 +979,13 @@ static void test_ww_unlock_after_backoff(void) {
     assert(ww_stale_a && ww_stale_b);
     xg_test_ww_init(ww_stale_a);
     xg_test_ww_init(ww_stale_b);
-    assert(xg_test_ww_lock(ww_stale_a, NULL, 0) == 0);
+    _Alignas(16) uint8_t older[64];
+    xg_test_ww_ctx_init(older);
+    assert(xg_test_ww_lock(ww_stale_a, older, 0) == 0);
     assert(pthread_create(&t, NULL, ww_stale_backoff, &held) == 0);
     while (!atomic_load(&held))
         sched_yield();
-    assert(xg_test_ww_lock(ww_stale_b, NULL, 0) == 0);
+    assert(xg_test_ww_lock(ww_stale_b, older, 0) == 0);
     pthread_join(t, NULL);
     assert(xg_test_ww_contended(ww_stale_a));
     xg_test_after_release = ww_stale_next_owner;
@@ -1090,6 +1139,7 @@ int main(void) {
     test_xe4_callouts();
     test_r53_lnxspin_no_preempt_window();
     test_r56_spin_diag_xarray_and_ww_mutex();
+    test_ww_ring_of_three();
     test_ww_unlock_after_backoff();
     test_r58_crit_spin_over5ms_diag();
     printf("TEST_XG_LOCK_CALLOUT_PASSED: XE-2 + XE-3 + XE-4 + XE-7 + R53 + R56 + R58 all OK under ASan+UBSan\n");

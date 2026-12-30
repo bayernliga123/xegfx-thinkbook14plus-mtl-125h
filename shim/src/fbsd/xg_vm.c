@@ -102,6 +102,8 @@ struct xg_vm_run {
 	u_long		npages;
 	volatile u_long	nlive;		/* pages not freed yet */
 	int		kind;
+	u_int		pins;
+	bool		dying;
 	xg_vm_xmem_t	xm;
 	char		*kva;		/* the IOKit allocation's kernel mapping */
 	struct xg_vm_hold *hold;	/* USER */
@@ -130,6 +132,7 @@ struct xg_vm_kmap {
 	xg_vm_xmem_t	xm;		/* allocation, mapping or reservation */
 	struct xg_vm_run *run;		/* KMEM */
 	vm_paddr_t	*pas;		/* KVA: page entered in each slot, 0 when empty */
+	struct xg_vm_run **runs;	/* KVA: pinned run per slot */
 	struct xg_vm_sub *subs;		/* KVA */
 };
 
@@ -182,36 +185,6 @@ xg_vm_mag_count(void)
 	return (atomic_load_acq_int(&xg_vm_mag_cnt));
 }
 
-void
-xg_vm_mag_drain(void)
-{
-	struct xg_vm_mag_slot batch[XG_VM_MAG_BATCH];
-
-	if (atomic_load_acq_int(&xg_vm_state) != 2 ||
-	    atomic_load_acq_int(&xg_vm_mag_cnt) == 0)
-		return;
-	for (;;) {
-		u_int n = 0;
-
-		mtx_lock(&xg_vm_mtx);
-		while (n < XG_VM_MAG_BATCH && xg_vm_mag_cnt > 0) {
-			u_int next = xg_vm_mag_cnt - 1;
-
-			batch[n++] = xg_vm_mag[next];
-			atomic_store_rel_int(&xg_vm_mag_cnt, next);
-		}
-		mtx_unlock(&xg_vm_mtx);
-		if (n == 0)
-			break;
-		for (u_int i = 0; i < n; i++) {
-			xg_vm_x_release(batch[i].r->xm);
-			free(batch[i].pk, M_XGVM);
-			free(batch[i].r, M_XGVM);
-		}
-		atomic_subtract_long(&xg_vm_npages, n);
-	}
-}
-
 static void *
 xg_vm_node_alloc(struct pctrie *ptree)
 {
@@ -236,10 +209,80 @@ struct xg_vm_pmap {
 	uint64_t	pa;		/* trie key, page aligned */
 	void		*kva;
 	xg_vm_xmem_t	xm;
+	struct xg_vm_kmap *k;
+	struct xg_vm_pmap *next;
+	bool		unowned;	/* RAM that no run had when it was mapped */
 };
 PCTRIE_DEFINE(XG_VM_PMAP, xg_vm_pmap, pa, xg_vm_node_alloc, xg_vm_node_free);
 static struct pctrie xg_vm_pmaps;
 static volatile u_int xg_vm_pmap_count;
+static u_int xg_vm_pmaps_unowned;	/* xg_vm_mtx */
+
+/* takes the lazy mapping of a page out of the tables and puts it on the list; xg_vm_mtx is held */
+static struct xg_vm_pmap *
+xg_vm_pmap_take(vm_paddr_t pa, struct xg_vm_pmap *dead)
+{
+	struct xg_vm_pmap *pm = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, pa);
+
+	if (pm == NULL)
+		return (dead);
+	XG_VM_PMAP_PCTRIE_REMOVE(&xg_vm_pmaps, pm->pa);
+	atomic_subtract_int(&xg_vm_pmap_count, 1);
+	xg_vm_pmaps_unowned -= pm->unowned;
+	if (pm->k != NULL)
+		XG_VM_KMAP_PCTRIE_REMOVE(&xg_vm_kmaps, (vm_offset_t)pm->kva);
+	pm->next = dead;
+	return (pm);
+}
+
+static void
+xg_vm_pmaps_release(struct xg_vm_pmap *pm)
+{
+	struct xg_vm_pmap *next;
+
+	for (; pm != NULL; pm = next) {
+		next = pm->next;
+		xg_vm_x_release(pm->xm);
+		free(pm->k, M_XGVM);
+		free(pm, M_XGVM);
+	}
+}
+
+void
+xg_vm_mag_drain(void)
+{
+	struct xg_vm_mag_slot batch[XG_VM_MAG_BATCH];
+
+	if (atomic_load_acq_int(&xg_vm_state) != 2 ||
+	    atomic_load_acq_int(&xg_vm_mag_cnt) == 0)
+		return;
+	for (;;) {
+		struct xg_vm_pmap *dead = NULL;
+		u_int n = 0;
+
+		mtx_lock(&xg_vm_mtx);
+		while (n < XG_VM_MAG_BATCH && xg_vm_mag_cnt > 0) {
+			u_int next = xg_vm_mag_cnt - 1;
+
+			batch[n] = xg_vm_mag[next];
+			atomic_store_rel_int(&xg_vm_mag_cnt, next);
+			/* a page in here has no owner, so it can have been mapped without one */
+			if (xg_vm_pmaps_unowned != 0)
+				dead = xg_vm_pmap_take(batch[n].r->pa, dead);
+			n++;
+		}
+		mtx_unlock(&xg_vm_mtx);
+		if (n == 0)
+			break;
+		xg_vm_pmaps_release(dead);
+		for (u_int i = 0; i < n; i++) {
+			xg_vm_x_release(batch[i].r->xm);
+			free(batch[i].pk, M_XGVM);
+			free(batch[i].r, M_XGVM);
+		}
+		atomic_subtract_long(&xg_vm_npages, n);
+	}
+}
 bool xg_in_atomic(void);
 static int xg_vm_kmap_insert(struct xg_vm_kmap *k);
 static struct xg_vm_kmap *xg_vm_kmap_find_locked(vm_offset_t va);
@@ -305,6 +348,12 @@ xg_vm_setup(void)
 	kva_layout.kva_min = XG_VM_KM_LOW;
 	kva_layout.kva_max = XG_VM_KM_HIGH;
 	physmem = (long)atop(xg_vm_x_memsize());
+	{
+		uint64_t mem = xg_vm_x_memsize();
+		uint64_t high = ((mem + ((1ull << 30) - 1)) & ~((1ull << 30) - 1)) + (4ull << 30);
+
+		xg_vm_add_dev_range(high, ~0ull - high + 1);
+	}
 	xg_vm_object_init(&kernel_object_store, OBJT_PHYS, atop(XG_VM_KM_HIGH - XG_VM_KM_LOW));
 }
 
@@ -593,11 +642,233 @@ xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_ov
 		*out_overlaps = (unsigned long long)atomic_load_acq_long(&xg_vm_userptr_overlaps);
 }
 
+int xg_vm_strict;
+
+#define	XG_VM_DEV_MAX	16
+struct xg_vm_dev_range {
+	vm_paddr_t	start;
+	vm_paddr_t	last;
+};
+static struct xg_vm_dev_range xg_vm_dev_ranges[XG_VM_DEV_MAX];
+static volatile u_int xg_vm_ndev_ranges;
+static volatile u_int xg_vm_dev_lock;
+
+void
+xg_vm_add_dev_range(unsigned long long pa, unsigned long long size)
+{
+	vm_paddr_t start, last;
+	u_int n;
+
+	if (size == 0)
+		return;
+	start = trunc_page((vm_paddr_t)pa);
+	if ((vm_paddr_t)pa > ~(vm_paddr_t)0 - (vm_paddr_t)(size - 1))
+		last = ~(vm_paddr_t)0;
+	else
+		last = ((vm_paddr_t)pa + (vm_paddr_t)(size - 1)) | (vm_paddr_t)PAGE_MASK;
+	while (!atomic_cmpset_acq_int(&xg_vm_dev_lock, 0, 1))
+		cpu_spinwait();
+	n = xg_vm_ndev_ranges;
+	for (u_int i = 0; i < n; i++) {
+		if (start >= xg_vm_dev_ranges[i].start && last <= xg_vm_dev_ranges[i].last) {
+			atomic_store_rel_int(&xg_vm_dev_lock, 0);
+			return;
+		}
+	}
+	if (n < XG_VM_DEV_MAX) {
+		xg_vm_dev_ranges[n].start = start;
+		xg_vm_dev_ranges[n].last = last;
+		atomic_store_rel_int(&xg_vm_ndev_ranges, n + 1);
+	}
+	atomic_store_rel_int(&xg_vm_dev_lock, 0);
+	if (n >= XG_VM_DEV_MAX)
+		printf("xegfx: vm: no room for the device range 0x%lx-0x%lx\n", (u_long)start, (u_long)last);
+}
+
+/*
+ * The part of the RAM that the firmware gave to the GPU: macOS never owns it, and on Meteor Lake i915 maps it by its
+ * address (i915_direct_stolen_access). Takes the values of the registers DSMBASE, GSMBASE and GGC.
+ */
+bool
+xg_vm_add_stolen(unsigned long long dsm, unsigned long long gsm, unsigned int ggc)
+{
+	unsigned int gms = (ggc >> 8) & 0xff, ggms = (ggc >> 6) & 3;
+
+	if ((unsigned int)dsm == ~0u || (unsigned int)gsm == ~0u || ggc == ~0u)
+		return (false);		/* the GPU does not answer */
+	dsm &= ~0xfffffull;
+	gsm &= ~0xfffffull;
+	if (dsm != 0)
+		xg_vm_add_dev_range(dsm, (unsigned long long)(gms < 0xf0 ? gms * 32 : (gms - 0xf0 + 1) * 4) << 20);
+	if (gsm != 0 && ggms != 0)
+		xg_vm_add_dev_range(gsm, 1ull << (20 + ggms));
+	return (true);
+}
+
+void
+xg_vm_add_opregion(unsigned long long asls)
+{
+	unsigned long long base, off, map_len;
+	xg_vm_xmem_t xm;
+	void *kva = NULL;
+
+	if (asls == 0 || asls == ~0u)
+		return;
+	xg_vm_add_dev_range(asls, 2 * PAGE_SIZE);
+	base = trunc_page((vm_paddr_t)asls);
+	off = asls - base;
+	map_len = round_page(off + 2 * PAGE_SIZE);
+	xm = xg_vm_x_map_phys(base, map_len, XG_VM_CACHE_DEFAULT, &kva);
+	if (xm == NULL)
+		return;
+	if (kva != NULL) {
+		const uint8_t *p = (const uint8_t *)kva + off;
+		uint32_t kb, mboxes, rvds;
+		uint64_t rvda;
+
+		if (memcmp(p, "IntelGraphicsMem", 16) == 0) {
+			uint8_t minor = p[0x16], major = p[0x17];
+
+			memcpy(&kb, p + 0x10, sizeof(kb));
+			if (kb > 8 && kb <= 1024)
+				xg_vm_add_dev_range(asls, (unsigned long long)kb << 10);
+			memcpy(&mboxes, p + 0x58, sizeof(mboxes));
+			if ((mboxes & (1u << 2)) != 0 && major >= 2) {
+				memcpy(&rvda, p + 0x3ba, sizeof(rvda));
+				memcpy(&rvds, p + 0x3c2, sizeof(rvds));
+				if (rvda != 0 && rvds != 0 && rvds <= (1u << 20)) {
+					if (major > 2 || (major == 2 && minor >= 1))
+						rvda += asls;
+					xg_vm_add_dev_range(rvda, rvds);
+				}
+			}
+		}
+	}
+	xg_vm_x_release(xm);
+}
+
+enum { XG_REF_PHYS, XG_REF_LOST, XG_REF_QENTER, XG_REF_VMAP, XG_REF_MAPDEV, XG_REF_N };
+static const char *const xg_vm_refuse_name[XG_REF_N] = {
+	"PHYS_TO_DMAP without owner", "PHYS_TO_DMAP lost its owner", "pmap_qenter", "vmap", "pmap_mapdev"
+};
+static volatile u_long xg_vm_refused[XG_REF_N];
+static char xg_vm_zero_page[PAGE_SIZE] __aligned(PAGE_SIZE);
+
+static bool
+xg_vm_is_ram(vm_paddr_t pa)
+{
+	u_int n = atomic_load_acq_int(&xg_vm_ndev_ranges);
+
+	for (u_int i = 0; i < n; i++)
+		if (pa >= xg_vm_dev_ranges[i].start && pa <= xg_vm_dev_ranges[i].last)
+			return (false);
+	return (true);
+}
+
+static void
+xg_vm_refuse(int why, vm_paddr_t pa, void *caller)
+{
+	if (atomic_fetchadd_long(&xg_vm_refused[why], 1) < 16)
+		printf("xegfx: vm: %s: page 0x%lx not mapped (caller %p)\n", xg_vm_refuse_name[why],
+		    (u_long)trunc_page(pa), caller);
+}
+
+static void
+xg_vm_note_unowned(int why, vm_paddr_t pa, void *caller)
+{
+	if (atomic_fetchadd_long(&xg_vm_refused[XG_REF_PHYS], 1) < 16)
+		printf("xegfx: vm: %s: page 0x%lx mapped without owner (caller %p)\n",
+		    why == XG_REF_PHYS ? "PHYS_TO_DMAP" : xg_vm_refuse_name[why], (u_long)trunc_page(pa), caller);
+}
+
+void
+xg_vm_diag(char *buf, unsigned long len)
+{
+	snprintf(buf, len, "pmaps %u without_owner %lu lost_owner %lu qenter %lu vmap %lu mapdev %lu",
+	    atomic_load_acq_int(&xg_vm_pmap_count),
+	    atomic_load_acq_long(&xg_vm_refused[XG_REF_PHYS]),
+	    atomic_load_acq_long(&xg_vm_refused[XG_REF_LOST]),
+	    atomic_load_acq_long(&xg_vm_refused[XG_REF_QENTER]),
+	    atomic_load_acq_long(&xg_vm_refused[XG_REF_VMAP]),
+	    atomic_load_acq_long(&xg_vm_refused[XG_REF_MAPDEV]));
+}
+
+/* Drops one pin; the last one of a destroyed run gives its pages back. May sleep. */
+static void
+xg_vm_run_unpin(struct xg_vm_run *r)
+{
+	bool last;
+
+	if (r == NULL)
+		return;
+	mtx_lock(&xg_vm_mtx);
+	last = (--r->pins == 0 && r->dying);
+	mtx_unlock(&xg_vm_mtx);
+	if (!last)
+		return;
+	if (r->kind == XG_RUN_USER) {
+		xg_vm_hold_put((struct xg_vm_hold *)atomic_load_acq_ptr((volatile uintptr_t *)&r->hold));
+	} else {
+		xg_vm_x_release(r->xm);
+		if (r->kind != XG_RUN_FICT)
+			atomic_subtract_long(&xg_vm_npages, (long)r->npages);
+	}
+	free(r, M_XGVM);
+}
+
+/*
+ * With xg_vm_mtx held: the run that keeps this page, NULL for device memory and for RAM that no run has (*unowned).
+ * A run counts whatever the table of device ranges says about its address.
+ */
+static struct xg_vm_run *
+xg_vm_owner(vm_paddr_t pa, bool *unowned)
+{
+	struct xg_vm_run *r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+
+	if (r != NULL && pa >= r->pa + ptoa(r->npages))
+		r = NULL;
+	*unowned = (r == NULL && xg_vm_is_ram(pa));
+	return (r != NULL && r->kind == XG_RUN_FICT ? NULL : r);
+}
+
+/* Pins the live run of every RAM page, all or none. Device pages need no owner: runs[i] is NULL. */
+static bool
+xg_vm_pin_pages(const unsigned long long *pa, int n, struct xg_vm_run **runs, int why, void *caller)
+{
+	vm_paddr_t unowned_pa = 0;
+	bool strict = atomic_load_acq_int((volatile u_int *)&xg_vm_strict) != 0;
+	bool none, unowned = false;
+	int i;
+
+	mtx_lock(&xg_vm_mtx);
+	for (i = 0; i < n; i++) {
+		runs[i] = xg_vm_owner(pa[i], &none);
+		if (none && strict)
+			break;
+		if (none && !unowned) {
+			unowned = true;
+			unowned_pa = pa[i];
+		}
+		if (runs[i] != NULL)
+			runs[i]->pins++;
+	}
+	mtx_unlock(&xg_vm_mtx);
+	if (i == n) {
+		if (unowned)
+			xg_vm_note_unowned(why, unowned_pa, caller);
+		return (true);
+	}
+	xg_vm_refuse(why, pa[i], caller);
+	while (--i >= 0)
+		xg_vm_run_unpin(runs[i]);
+	return (false);
+}
+
 static void
 xg_vm_run_destroy(struct xg_vm_run *r)
 {
 	struct xg_vm_kmap *k = NULL;
-	struct xg_vm_pmap *pm = NULL;
+	struct xg_vm_pmap *dead = NULL;
 	bool drain = false;
 
 	mtx_lock(&xg_vm_mtx);
@@ -607,21 +878,18 @@ xg_vm_run_destroy(struct xg_vm_run *r)
 			XG_VM_KMAP_PCTRIE_REMOVE(&xg_vm_kmaps, (vm_offset_t)r->kva);
 		else
 			k = NULL;
-	} else if (r->kind == XG_RUN_USER) {
-		/* Unmap any lazy PHYS_TO_DMAP mapping of this user page atomically before unwiring */
-		pm = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, r->pa);
-		if (pm != NULL) {
-			XG_VM_PMAP_PCTRIE_REMOVE(&xg_vm_pmaps, r->pa);
-			atomic_subtract_int(&xg_vm_pmap_count, 1);
-			k = XG_VM_KMAP_PCTRIE_LOOKUP(&xg_vm_kmaps, (vm_offset_t)pm->kva);
-			if (k != NULL && k->kind == XG_KM_PMAP)
-				XG_VM_KMAP_PCTRIE_REMOVE(&xg_vm_kmaps, (vm_offset_t)pm->kva);
-			else
-				k = NULL;
-		}
+	}
+	/*
+	 * A run without its own mapping can have lazy ones, and any run can have one that was made before the page had
+	 * an owner. Those of device memory stay.
+	 */
+	if (r->kind != XG_RUN_FICT && (r->kva == NULL || xg_vm_pmaps_unowned != 0)) {
+		for (u_long i = 0; i < r->npages; i++)
+			dead = xg_vm_pmap_take(r->pa + ptoa(i), dead);
 	}
 	XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
-	if (r->kind == XG_RUN_PAGES && r->npages == 1 && k != NULL && r->xm != NULL && r->kva != NULL) {
+	if (r->kind == XG_RUN_PAGES && r->npages == 1 && k != NULL && r->xm != NULL && r->kva != NULL &&
+	    r->pins == 0 && dead == NULL) {
 		u_int mcap = xg_vm_mag_cap();
 		long cap = xg_vm_max_obj_pages();
 		long held = (long)atomic_load_acq_long(&xg_vm_npages);
@@ -638,23 +906,12 @@ xg_vm_run_destroy(struct xg_vm_run *r)
 			drain = true;
 		}
 	}
+	r->dying = true;
+	r->pins++;	/* our own, until the lazy mappings are gone */
 	mtx_unlock(&xg_vm_mtx);
-	if (k != NULL)
-		free(k, M_XGVM);
-	if (pm != NULL) {
-		xg_vm_x_release(pm->xm);
-		free(pm, M_XGVM);
-	}
-	if (r->kind == XG_RUN_USER) {
-		struct xg_vm_hold *h = (struct xg_vm_hold *)atomic_load_acq_ptr((volatile uintptr_t *)&r->hold);
-		xg_vm_hold_put(h);
-		free(r, M_XGVM);
-		return;
-	}
-	xg_vm_x_release(r->xm);
-	if (r->kind != XG_RUN_FICT)
-		atomic_subtract_long(&xg_vm_npages, r->npages);
-	free(r, M_XGVM);
+	free(k, M_XGVM);
+	xg_vm_pmaps_release(dead);
+	xg_vm_run_unpin(r);
 	if (drain)
 		xg_vm_mag_drain();
 }
@@ -1672,11 +1929,33 @@ void *
 pmap_mapdev_attr(vm_paddr_t pa, vm_size_t size, int mode)
 {
 	struct xg_vm_kmap *k;
-	vm_paddr_t base = trunc_page(pa);
+	vm_paddr_t base = trunc_page(pa), unowned_pa = 0;
 	vm_size_t len = round_page(pa + size) - base;
+	bool strict, unowned = false;
 	void *kva;
 
 	xg_vm_init();
+	strict = atomic_load_acq_int((volatile u_int *)&xg_vm_strict) != 0;
+	for (vm_size_t o = 0; o < len; o += PAGE_SIZE) {
+		vm_paddr_t p = base + o;
+		struct xg_vm_run *r;
+		bool none;
+
+		mtx_lock(&xg_vm_mtx);
+		r = xg_vm_owner(p, &none);
+		mtx_unlock(&xg_vm_mtx);
+		/* never a page of a run: nothing would keep it */
+		if (r != NULL || (none && strict)) {
+			xg_vm_refuse(XG_REF_MAPDEV, p, __builtin_return_address(0));
+			return (NULL);
+		}
+		if (none && !unowned) {
+			unowned = true;
+			unowned_pa = p;
+		}
+	}
+	if (unowned)
+		xg_vm_note_unowned(XG_REF_MAPDEV, unowned_pa, __builtin_return_address(0));
 	if ((k = malloc(sizeof(*k), M_XGVM, M_WAITOK | M_ZERO)) == NULL)
 		return (NULL);
 	k->xm = xg_vm_x_map_phys(base, len, xg_vm_cache((vm_memattr_t)mode), &kva);
@@ -1684,7 +1963,7 @@ pmap_mapdev_attr(vm_paddr_t pa, vm_size_t size, int mode)
 		free(k, M_XGVM);
 		return (NULL);
 	}
-	k->kva = (uint64_t)kva;
+	k->kva = (vm_offset_t)kva;
 	k->size = len;
 	k->kind = XG_KM_DEV;
 	k->pa = base;
@@ -1720,9 +1999,10 @@ kva_alloc(vm_size_t size)
 	if (size == 0 || (k = malloc(sizeof(*k), M_XGVM, M_NOWAIT | M_ZERO)) == NULL)
 		return (NULL);
 	k->pas = malloc(atop(size) * sizeof(vm_paddr_t), M_XGVM, M_NOWAIT | M_ZERO);
-	if (k->pas == NULL || (k->xm = xg_vm_x_reserve(size, &kva)) == NULL)
+	k->runs = malloc(atop(size) * sizeof(*k->runs), M_XGVM, M_NOWAIT | M_ZERO);
+	if (k->pas == NULL || k->runs == NULL || (k->xm = xg_vm_x_reserve(size, &kva)) == NULL)
 		goto fail;
-	k->kva = (uint64_t)kva;
+	k->kva = (vm_offset_t)kva;
 	k->size = size;
 	k->kind = XG_KM_KVA;
 	if (xg_vm_kmap_insert(k) != 0) {
@@ -1731,6 +2011,7 @@ kva_alloc(vm_size_t size)
 	}
 	return (kva);
 fail:
+	free(k->runs, M_XGVM);
 	free(k->pas, M_XGVM);
 	free(k, M_XGVM);
 	return (NULL);
@@ -1760,7 +2041,7 @@ xg_vm_subs_drop(struct xg_vm_kmap *k, vm_offset_t va, int n)
 }
 
 void
-kva_free(void *addr, vm_size_t size)
+kva_free(void *addr, vm_size_t size __unused)
 {
 	struct xg_vm_kmap *k;
 
@@ -1768,8 +2049,11 @@ kva_free(void *addr, vm_size_t size)
 		return;
 	if ((k = xg_vm_kmap_take((vm_offset_t)addr, XG_KM_KVA)) == NULL)
 		panic("xegfx: vm: kva_free(%p) of an address kva_alloc did not return", addr);
-	xg_vm_subs_drop(k, k->kva, atop(k->size));
+	xg_vm_subs_drop(k, k->kva, (int)atop(k->size));
 	xg_vm_x_release(k->xm);		/* unmaps the whole range, entered pages included */
+	for (u_long i = 0; i < atop(k->size); i++)
+		xg_vm_run_unpin(k->runs[i]);
+	free(k->runs, M_XGVM);
 	free(k->pas, M_XGVM);
 	free(k, M_XGVM);
 }
@@ -1795,19 +2079,27 @@ struct xg_vm_vmap {
 	LIST_ENTRY(xg_vm_vmap)	link;
 	void			*va;
 	xg_vm_xmem_t		xm;
+	struct xg_vm_run	**runs;
+	unsigned int		n;
 };
 static LIST_HEAD(, xg_vm_vmap) xg_vm_vmaps = LIST_HEAD_INITIALIZER(xg_vm_vmaps);
 
-void *
+__noinline void *
 xg_vm_vmap_pa(const unsigned long long *pa, unsigned int n, int memattr)
 {
 	unsigned long long *rp, *rl;
+	struct xg_vm_run **runs;
 	struct xg_vm_vmap *v;
 	unsigned int i, nr = 0;
 	void *va = NULL;
 
 	if (n == 0)
 		return (NULL);
+	runs = malloc(n * sizeof(*runs), M_XGVM, M_WAITOK | M_ZERO);
+	if (!xg_vm_pin_pages(pa, (int)n, runs, XG_REF_VMAP, __builtin_return_address(0))) {
+		free(runs, M_XGVM);
+		return (NULL);
+	}
 	rp = malloc(n * sizeof(*rp), M_XGVM, M_WAITOK);
 	rl = malloc(n * sizeof(*rl), M_XGVM, M_WAITOK);
 	for (i = 0; i < n; i++) {
@@ -1823,15 +2115,19 @@ xg_vm_vmap_pa(const unsigned long long *pa, unsigned int n, int memattr)
 	free(rp, M_XGVM);
 	free(rl, M_XGVM);
 	if (v->xm == NULL) {
+		for (i = 0; i < n; i++)
+			xg_vm_run_unpin(runs[i]);
+		free(runs, M_XGVM);
 		free(v, M_XGVM);
 		return (NULL);
 	}
-	/* IOKit enters only the first page of each range of a split mapping; the others fault on first touch, which
-	 * panics under a spinlock. Touch them here, where a fault is allowed. */
+	/* IOKit enters only the first page of each range of a split mapping; touch all where a fault is allowed */
 	if (nr > 1)
 		for (i = 0; i < n; i++)
 			(void)*(volatile uint8_t *)((char *)va + ptoa(i));
 	v->va = va;
+	v->runs = runs;
+	v->n = n;
 	mtx_lock(&xg_vm_mtx);
 	LIST_INSERT_HEAD(&xg_vm_vmaps, v, link);
 	mtx_unlock(&xg_vm_mtx);
@@ -1853,6 +2149,9 @@ xg_vm_vunmap(void *va)
 	if (v == NULL)
 		return (-1);
 	xg_vm_x_release(v->xm);
+	for (unsigned int i = 0; i < v->n; i++)
+		xg_vm_run_unpin(v->runs[i]);
+	free(v->runs, M_XGVM);
 	free(v, M_XGVM);
 	return (0);
 }
@@ -1888,12 +2187,40 @@ xg_vm_vmap_selftest(void)
 	return (rc);
 }
 
-/* maps each group of pages with the same memattr in one IOKit mapping over the reserved VA; may block */
 void
+pmap_qremove(void *va, int count)
+{
+	struct xg_vm_kmap *k;
+	u_long first;
+
+	if (count <= 0)
+		return;
+	k = xg_vm_kva_range(va, count, "pmap_qremove");
+	first = atop((vm_offset_t)va - k->kva);
+	if (xg_vm_x_unmap_at(k->xm, va, ptoa(count)) != 0)
+		panic("xegfx: vm: pmap_qremove could not unmap %d pages at %p", count, va);
+	mtx_lock(&xg_vm_mtx);
+	memset(&k->pas[first], 0, (size_t)count * sizeof(vm_paddr_t));
+	mtx_unlock(&xg_vm_mtx);
+	xg_vm_subs_drop(k, (vm_offset_t)va, count);
+	for (int i = 0; i < count; i++) {
+		struct xg_vm_run *r;
+
+		mtx_lock(&xg_vm_mtx);
+		r = k->runs[first + (u_long)i];
+		k->runs[first + (u_long)i] = NULL;
+		mtx_unlock(&xg_vm_mtx);
+		xg_vm_run_unpin(r);
+	}
+}
+
+/* maps each group of pages with the same memattr in one IOKit mapping over the reserved VA; may block */
+__noinline void
 pmap_qenter(void *va, vm_page_t *ma, int count)
 {
 	struct xg_vm_kmap *k;
 	struct xg_vm_sub *s;
+	struct xg_vm_run **runs;
 	unsigned long long *pa;
 	vm_offset_t base = (vm_offset_t)va;
 	int i, j;
@@ -1901,9 +2228,17 @@ pmap_qenter(void *va, vm_page_t *ma, int count)
 	if (count <= 0)
 		return;
 	k = xg_vm_kva_range(va, count, "pmap_qenter");
-	pa = malloc(count * sizeof(*pa), M_XGVM, M_WAITOK);
+	pa = malloc((size_t)count * sizeof(*pa), M_XGVM, M_WAITOK);
+	runs = malloc((size_t)count * sizeof(*runs), M_XGVM, M_WAITOK | M_ZERO);
 	for (i = 0; i < count; i++)
 		pa[i] = VM_PAGE_TO_PHYS(ma[i]);
+	if (!xg_vm_pin_pages(pa, count, runs, XG_REF_QENTER, __builtin_return_address(0))) {
+		free(runs, M_XGVM);
+		free(pa, M_XGVM);
+		pmap_qremove(va, count);	/* only the reservation's own backing stays */
+		return;
+	}
+	/* the entries of the old subs stay until they are overwritten; k->runs still pins their pages */
 	xg_vm_subs_drop(k, base, count);
 	for (i = 0; i < count; i = j) {
 		for (j = i + 1; j < count && ma[j]->md.pat_mode == ma[i]->md.pat_mode; j++)
@@ -1911,32 +2246,27 @@ pmap_qenter(void *va, vm_page_t *ma, int count)
 		s = malloc(sizeof(*s), M_XGVM, M_WAITOK | M_ZERO);
 		s->va = base + ptoa(i);
 		s->npages = j - i;
-		s->xm = xg_vm_x_map_at(k->xm, (void *)s->va, &pa[i], j - i, xg_vm_cache((vm_memattr_t)ma[i]->md.pat_mode));
+		s->xm = xg_vm_x_map_at(k->xm, (void *)s->va, &pa[i], (unsigned int)(j - i),
+		    xg_vm_cache((vm_memattr_t)ma[i]->md.pat_mode));
 		if (s->xm == NULL)
 			panic("xegfx: vm: pmap_qenter could not map %d pages at %p", j - i, (void *)s->va);
 		mtx_lock(&xg_vm_mtx);
-		memcpy(&k->pas[atop(s->va - k->kva)], &pa[i], (j - i) * sizeof(vm_paddr_t));
+		for (int n = i; n < j; n++) {
+			u_long slot = atop(base - k->kva) + (u_long)n;
+			struct xg_vm_run *was = k->runs[slot];
+
+			k->pas[slot] = pa[n];
+			k->runs[slot] = runs[n];
+			runs[n] = was;
+		}
 		s->next = k->subs;
 		k->subs = s;
 		mtx_unlock(&xg_vm_mtx);
 	}
+	for (i = 0; i < count; i++)
+		xg_vm_run_unpin(runs[i]);	/* the replaced pages */
+	free(runs, M_XGVM);
 	free(pa, M_XGVM);
-}
-
-void
-pmap_qremove(void *va, int count)
-{
-	struct xg_vm_kmap *k;
-
-	if (count <= 0)
-		return;
-	k = xg_vm_kva_range(va, count, "pmap_qremove");
-	if (xg_vm_x_unmap_at(k->xm, va, ptoa(count)) != 0)
-		panic("xegfx: vm: pmap_qremove could not unmap %d pages at %p", count, va);
-	mtx_lock(&xg_vm_mtx);
-	memset(&k->pas[atop((vm_offset_t)va - k->kva)], 0, count * sizeof(vm_paddr_t));
-	mtx_unlock(&xg_vm_mtx);
-	xg_vm_subs_drop(k, (vm_offset_t)va, count);
 }
 
 /* the DMAP is arithmetic, the shim's own ranges are looked up, anything else asks IOKit (which may block) */
@@ -2268,23 +2598,22 @@ uma_zcache_create(const char *name, int size, uma_ctor ctor, uma_dtor dtor, uma_
 
 /* ---- the FreeBSD DMAP as lookups: XNU gives kexts no direct map of RAM ---- */
 
-void *
+__noinline void *
 xg_vm_phys_to_kva(vm_paddr_t pa)
 {
 	struct xg_vm_run *r;
 	struct xg_vm_pmap *p, *n;
 	struct xg_vm_kmap *k;
 	vm_paddr_t page = trunc_page(pa);
-	bool from_user;
+	bool had_owner, lost, strict, unowned;
 	void *kva, *ret = NULL;
 
-	/* copy what we need under the lock: xg_vm_run_destroy frees the run and the pmap entry once it is dropped */
 	xg_vm_init();
 	mtx_lock(&xg_vm_mtx);
 	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
 	if (r != NULL && pa >= r->pa + ptoa(r->npages))
 		r = NULL;
-	from_user = (r != NULL && r->kind == XG_RUN_USER);
+	had_owner = (r != NULL);
 	if (r != NULL && r->kva != NULL)
 		ret = r->kva + (pa - r->pa);
 	else if ((p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page)) != NULL)
@@ -2292,61 +2621,88 @@ xg_vm_phys_to_kva(vm_paddr_t pa)
 	mtx_unlock(&xg_vm_mtx);
 	if (ret != NULL)
 		return (ret);
-	/* Never sleep (M_WAITOK / IOKit map) when inside a critical section or atomic context */
+	strict = atomic_load_acq_int((volatile u_int *)&xg_vm_strict) != 0;
+	if (!had_owner && strict && xg_vm_is_ram(page)) {
+		xg_vm_refuse(XG_REF_PHYS, pa, __builtin_return_address(0));
+		return (xg_vm_zero_page + (pa & PAGE_MASK));
+	}
 	if (curthread->td_critnest != 0 || xg_in_atomic()) {
 		static volatile u_int crit_logs;
 		if (atomic_fetchadd_int(&crit_logs, 1) < 8)
-			printf("xegfx: vm: PHYS_TO_DMAP(0x%lx) skipped new map in critical/atomic context\n",
-			    (u_long)pa);
+			printf("xegfx: vm: PHYS_TO_DMAP(0x%lx) skipped new map in critical/atomic context (caller %p)\n",
+			    (u_long)pa, __builtin_return_address(0));
 		return (NULL);
+	}
+	/* the lock was dropped: look the owner up again and keep the page until the mapping is recorded or gone */
+	mtx_lock(&xg_vm_mtx);
+	r = xg_vm_owner(page, &unowned);
+	if (r != NULL)
+		r->pins++;
+	mtx_unlock(&xg_vm_mtx);
+	if (unowned && (had_owner || strict)) {
+		xg_vm_refuse(had_owner ? XG_REF_LOST : XG_REF_PHYS, pa, __builtin_return_address(0));
+		return (xg_vm_zero_page + (pa & PAGE_MASK));
+	}
+	if (unowned)
+		xg_vm_note_unowned(XG_REF_PHYS, pa, __builtin_return_address(0));
+	if (r != NULL && r->kva != NULL) {	/* a new run with its own mapping */
+		ret = r->kva + (pa - r->pa);
+		xg_vm_run_unpin(r);
+		return (ret);
 	}
 	n = malloc(sizeof(*n), M_XGVM, M_WAITOK | M_ZERO);
 	k = malloc(sizeof(*k), M_XGVM, M_WAITOK | M_ZERO);
 	if (n == NULL || k == NULL) {
 		free(n, M_XGVM);
 		free(k, M_XGVM);
+		xg_vm_run_unpin(r);
 		return (NULL);
 	}
 	if ((n->xm = xg_vm_x_map_phys(page, PAGE_SIZE, XG_VM_CACHE_DEFAULT, &kva)) == NULL) {
 		free(n, M_XGVM);
 		free(k, M_XGVM);
+		xg_vm_run_unpin(r);
 		panic("xegfx: vm: cannot map physical page 0x%lx", (u_long)page);
 	}
 	n->pa = page;
 	n->kva = kva;
-	k->kva = (uint64_t)kva;
+	n->unowned = unowned;
+	k->kva = (vm_offset_t)kva;
 	k->size = PAGE_SIZE;
 	k->kind = XG_KM_PMAP;
 	k->pa = page;
 	k->xm = NULL;		/* owned by the pmap entry */
 	mtx_lock(&xg_vm_mtx);
-	p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
-	if (p == NULL) {
-		/* If this was a userptr page, verify the run is still live so destroy never races with insert */
-		bool still_alive = !from_user;
-		if (from_user) {
-			struct xg_vm_run *ur = XG_VM_RUN_PCTRIE_LOOKUP(&xg_vm_runs, page);
-			still_alive = (ur != NULL && ur->kind == XG_RUN_USER);
-		}
-		if (still_alive && XG_VM_PMAP_PCTRIE_INSERT(&xg_vm_pmaps, n) == 0) {
+	/* check the pinned owner first: a mapping found now may belong to a replacement owner of the same page */
+	lost = (r != NULL && r->dying);
+	if (!lost) {
+		p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
+		if (p == NULL && XG_VM_PMAP_PCTRIE_INSERT(&xg_vm_pmaps, n) == 0) {
 			atomic_add_int(&xg_vm_pmap_count, 1);
-			/* same hold as the pmap insert, so destroy removes both or finds neither */
-			if (XG_VM_KMAP_PCTRIE_INSERT(&xg_vm_kmaps, k) == 0)
+			xg_vm_pmaps_unowned += n->unowned;
+			if (XG_VM_KMAP_PCTRIE_INSERT(&xg_vm_kmaps, k) == 0) {
+				n->k = k;
 				k = NULL;
+			}
 			p = n;
 			n = NULL;
 		}
+		if (p != NULL)
+			ret = (char *)p->kva + (pa & PAGE_MASK);
 	}
-	if (p != NULL)
-		ret = (char *)p->kva + (pa & PAGE_MASK);
 	mtx_unlock(&xg_vm_mtx);
-	free(k, M_XGVM);	/* NULL once recorded; without it only DMAP_TO_PHYS falls back to IOKit */
-	if (n != NULL) {	/* raced with another mapper, user run destroyed, or no trie node */
+	free(k, M_XGVM);
+	if (n != NULL) {	/* lost owner, raced with another mapper, or no trie node */
 		xg_vm_x_release(n->xm);
 		free(n, M_XGVM);
-		if (ret == NULL && !from_user)
-			panic("xegfx: vm: no memory to record the mapping of 0x%lx", (u_long)page);
 	}
+	xg_vm_run_unpin(r);	/* after the mapping is recorded or released: this may give the page back */
+	if (lost) {
+		xg_vm_refuse(XG_REF_LOST, pa, __builtin_return_address(0));
+		return (xg_vm_zero_page + (pa & PAGE_MASK));
+	}
+	if (ret == NULL)
+		panic("xegfx: vm: no memory to record the mapping of 0x%lx", (u_long)page);
 	return (ret);
 }
 

@@ -216,29 +216,20 @@ tasklet_enqueue(struct tasklet_struct *ts)
 void
 tasklet_schedule(struct tasklet_struct *ts)
 {
+	u_int s;
 
-	/* tasklet is paused */
-	if (atomic_read(&ts->count))
-		return;
-
-	if (TASKLET_ST_CMPSET(ts, TASKLET_ST_EXEC, TASKLET_ST_LOOP)) {
-		/* tasklet_handler() will loop */
-	} else if (TASKLET_ST_CMPSET(ts, TASKLET_ST_IDLE, TASKLET_ST_BUSY) ||
-	    TASKLET_ST_CMPSET(ts, TASKLET_ST_PARKED, TASKLET_ST_BUSY)) {
-		tasklet_enqueue(ts);
-	} else {
-		/*
-		 * tasklet_handler() is already executing
-		 *
-		 * If the state is neither EXEC nor IDLE, it is either
-		 * LOOP or BUSY. If the state changed between the two
-		 * CMPSET's above the only possible transitions by
-		 * elimination are LOOP->EXEC and BUSY->EXEC. If a
-		 * EXEC->LOOP transition was missed that is not a
-		 * problem because the callback function is then
-		 * already about to be called again.
-		 */
-	}
+	/* also while it is disabled: the handler parks it until it is enabled, as Linux keeps it pending */
+	do {
+		if (TASKLET_ST_CMPSET(ts, TASKLET_ST_EXEC, TASKLET_ST_LOOP))
+			return;		/* tasklet_handler() or tasklet_unlock() goes round again */
+		if (TASKLET_ST_CMPSET(ts, TASKLET_ST_IDLE, TASKLET_ST_BUSY) ||
+		    TASKLET_ST_CMPSET(ts, TASKLET_ST_PARKED, TASKLET_ST_BUSY)) {
+			tasklet_enqueue(ts);
+			return;
+		}
+		/* BUSY, LOOP: the callback has yet to start; anything else: the state moved between the checks */
+		s = TASKLET_ST_GET(ts);
+	} while (s != TASKLET_ST_BUSY && s != TASKLET_ST_LOOP);
 }
 
 void

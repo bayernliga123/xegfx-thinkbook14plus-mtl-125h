@@ -63,28 +63,38 @@ static void test_userptr_reclaim_policy(void)
 	unsigned long target = 999;
 
 	/* Watermark clamps */
-	assert(xg_userptr_soft_watermark_pages(ram16) == 196608ULL); /* 768 MiB */
-	assert(xg_userptr_high_watermark_pages(ram16) == 327680ULL); /* 1280 MiB */
-	assert(xg_userptr_soft_watermark_pages(ram8)  == 131072ULL); /* 512 MiB */
-	assert(xg_userptr_high_watermark_pages(ram8)  == 209715ULL); /* ~819 MiB */
-	assert(xg_userptr_soft_watermark_pages(ram64) == 196608ULL); /* clamped 768 MiB */
-	assert(xg_userptr_high_watermark_pages(ram64) == 327680ULL); /* clamped 1280 MiB */
+	assert(xg_userptr_soft_watermark_pages(ram16, 1) == 196608ULL); /* 768 MiB */
+	assert(xg_userptr_high_watermark_pages(ram16, 1) == 327680ULL); /* 1280 MiB */
+	assert(xg_userptr_soft_watermark_pages(ram8, 1)  == 131072ULL); /* 512 MiB */
+	assert(xg_userptr_high_watermark_pages(ram8, 1)  == 209715ULL); /* ~819 MiB */
+	assert(xg_userptr_soft_watermark_pages(ram64, 1) == 196608ULL); /* clamped 768 MiB */
+	assert(xg_userptr_high_watermark_pages(ram64, 1) == 327680ULL); /* clamped 1280 MiB */
+
+	/* r110: with memory to spare the limits follow the RAM; 331,589 pages is what a 16 GiB machine held with some programs open */
+	assert(xg_userptr_soft_watermark_pages(ram16, 0) == 262144ULL); /* 1 GiB */
+	assert(xg_userptr_high_watermark_pages(ram16, 0) == 524288ULL); /* 2 GiB */
+	assert(xg_userptr_high_watermark_pages(ram8, 0)  == 262144ULL); /* 1 GiB */
+	assert(xg_userptr_high_watermark_pages(ram64, 0) == 2097152ULL); /* 8 GiB */
+	assert(xg_userptr_reclaim_plan(331589ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_BOUND);
+	assert(xg_userptr_reclaim_plan(331589ULL, ram16, 0, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
+	assert(xg_userptr_reclaim_plan(524289ULL, ram16, 0, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_BOUND);
+	assert(xg_userptr_backlog_limit_pages(ram16, 0) == 131072ULL && xg_userptr_backlog_limit_pages(ram16, 1) == 524288ULL); /* 512 MiB, 2 GiB */
 
 	/* Below soft watermark -> NONE */
-	assert(xg_userptr_reclaim_plan(100000ULL, ram16, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_NONE);
+	assert(xg_userptr_reclaim_plan(100000ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_NONE);
 	assert(target == 0);
-	assert(xg_userptr_reclaim_plan(196608ULL, ram16, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_NONE);
+	assert(xg_userptr_reclaim_plan(196608ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_NONE);
 
 	/* Between soft and high watermark -> UNBOUND, target = min(excess, 16384) */
-	assert(xg_userptr_reclaim_plan(196608ULL + 5000ULL, ram16, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
+	assert(xg_userptr_reclaim_plan(196608ULL + 5000ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
 	assert(target == 5000UL);
-	assert(xg_userptr_reclaim_plan(196608ULL + 50000ULL, ram16, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
+	assert(xg_userptr_reclaim_plan(196608ULL + 50000ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
 	assert(target == XG_USERPTR_SHRINK_BATCH_MAX);
 
 	/* Cooldown enforcement (< 250ms skipped, >= 250ms allowed) */
-	assert(xg_userptr_reclaim_plan(400000ULL, ram16, 1200000000ULL, 1000000000ULL, &target) == XG_USERPTR_SHRINK_NONE);
+	assert(xg_userptr_reclaim_plan(400000ULL, ram16, 1, 1200000000ULL, 1000000000ULL, &target) == XG_USERPTR_SHRINK_NONE);
 	assert(target == 0);
-	assert(xg_userptr_reclaim_plan(400000ULL, ram16, 1250000000ULL, 1000000000ULL, &target) == XG_USERPTR_SHRINK_BOUND);
+	assert(xg_userptr_reclaim_plan(400000ULL, ram16, 1, 1250000000ULL, 1000000000ULL, &target) == XG_USERPTR_SHRINK_BOUND);
 	assert(target == XG_USERPTR_SHRINK_BATCH_MAX);
 
 	/* Round 58 (r58) P0-1: userptr shrinker eligibility without FreeBSD swap + active/pinned safety */
@@ -324,10 +334,10 @@ static void test_source_contracts(const char *root)
 	char p[512];
 
 	snprintf(p, sizeof(p), "%s/kext/Info.plist", root);
-	assert_file_contains(p, "<string>0.0.67</string>");
+	assert_file_contains(p, "<string>0.0.69</string>");
 
 	snprintf(p, sizeof(p), "%s/shim/src/xnu/xg_kext.cpp", root);
-	assert_file_contains(p, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, \"0.0.67\"");
+	assert_file_contains(p, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, \"0.0.69\"");
 	assert_file_contains(p, "kIOMessageSystemWillPowerOn");
 	assert_file_contains(p, "xg_i915_pm_suspend");
 	assert_file_contains(p, "xg_i915_pm_resume");
@@ -342,7 +352,7 @@ static void test_source_contracts(const char *root)
 	assert_file_contains(p, "xg_i915_pm_resume(");
 	assert_file_contains(p, "xg_pm_guc_needs_reload(");
 	assert_file_contains(p, "intel_gt_handle_error(");
-	assert_file_contains(p, "i915_gem_flush_free_objects(i915)");
+	assert_file_contains(p, "flush_workqueue(i915->wq)");
 
 	snprintf(p, sizeof(p), "%s/xkpi/src/i915/i915_gem_shrinker.c", root);
 	assert_file_contains(p, "xg_shrinker_can_release_pages(");

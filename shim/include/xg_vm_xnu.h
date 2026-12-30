@@ -43,9 +43,20 @@ xg_vm_xmem_t xg_vm_x_map_user(const unsigned long long *pa, const unsigned long 
 unsigned long long xg_vm_x_kextract(const void *va);
 unsigned long long xg_vm_x_memsize(void);
 long long xg_vm_x_userptr_pages(void);
+int xg_vm_x_memory_tight(void);	/* does macOS report memory pressure? */
+int xg_vm_x_privileged(void);	/* is the caller WindowServer or root? */
+void xg_i915_gem_wait_backlog(long long pages, unsigned int ms);
+long long xg_i915_gem_free_backlog(void);	/* i915_gem_object.c: pages of closed objects not given back yet */
+struct drm_i915_private;
+void xg_i915_userptr_reclaim(struct drm_i915_private *i915);	/* i915_gem_userptr.c, for the worker */
 long long xg_vm_x_userptr_refused(void);
 /* write back and invalidate CPU caches for a kernel range */
 void xg_vm_x_flush(void *va, unsigned long long len);
+
+extern int xg_vm_strict;
+void xg_vm_add_dev_range(unsigned long long pa, unsigned long long size);
+void xg_vm_add_opregion(unsigned long long asls);
+bool xg_vm_add_stolen(unsigned long long dsm, unsigned long long gsm, unsigned int ggc);
 
 #ifdef __cplusplus
 }

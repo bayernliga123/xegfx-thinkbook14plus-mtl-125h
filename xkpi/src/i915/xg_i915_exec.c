@@ -566,12 +566,12 @@ xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info)
 	}
 
 	intel_pxp_suspend(i915->pxp);
-	i915_gem_flush_free_objects(i915);
 	{
 		unsigned long shrunk = i915_gem_shrink(NULL, i915, 65536, NULL, I915_SHRINK_UNBOUND);
 		if (info != NULL)
 			info->shrunk_pages = shrunk;
 	}
+	flush_workqueue(i915->wq);	/* frees closed objects, contexts and address spaces; nothing of it may run when the GPU goes */
 
 	pci_dev_put(pdev);
 	return (0);

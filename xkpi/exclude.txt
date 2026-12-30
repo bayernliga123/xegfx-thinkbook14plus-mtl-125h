@@ -7,6 +7,7 @@ drm_writeback.c               # GPL-2.0; writeback connectors, unused by i915
 drm_panel_backlight_quirks.c  # GPL-2.0; panel quirks for the display code
 intel_uncore_trace.c          # GPL-2.0; tracepoints, no-ops here
 linux_schedule.c              # FreeBSD BSD-2; replaced by src/lkpi/linux_schedule.c (woken_wake_function lost wakeup, found by VedCloud)
+linux_xarray.c                # FreeBSD BSD-2; replaced by src/lkpi/linux_xarray.c (xa_alloc_cyclic gave an index out again at once: a late GuC answer ended the wrong TLB invalidation)
 intel_breadcrumbs.c           # MIT; replaced by src/i915/intel_breadcrumbs.c (signal_irq_work takes the next signaler before the last context put)
 i915_gem_stolen.c             # MIT; replaced by src/i915/i915_gem_stolen.c (stolen allocator starts after the firmware console image)
 linux_page.c                  # FreeBSD BSD-2; replaced by src/lkpi/linux_page.c (vmap family maps at an address IOKit picks, N-221)

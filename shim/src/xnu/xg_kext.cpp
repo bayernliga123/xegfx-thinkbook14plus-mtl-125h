@@ -30,6 +30,7 @@
 #include "xg_hdcp.h"
 #include "xg_fd.h"
 #include "xg_vmap.h"
+#include "xg_vm_xnu.h"
 #include "xg_fbreloc.h"
 #include "xg_pm_policy.h"
 #include "xg_wait.h"
@@ -52,7 +53,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.67", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.69", _start, _stop)
 char xg_env[512];
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
 extern unsigned int xg_pci_irqs;
@@ -559,6 +560,45 @@ xg_find_igpu(void)
 	return gpu ? gpu : xg_find_pci(0x8086, 0x03, 0x80);
 }
 
+static bool gGpuRangesAdded;
+
+static void
+xg_kext_add_gpu_ranges(void)
+{
+	if (gGpuRangesAdded)
+		return;
+	IOPCIDevice *gpu = xg_find_igpu();
+	if (!gpu)
+		return;
+	for (int i = 0; i < 6; i++) {
+		UInt8 reg = (UInt8)(kIOPCIConfigBaseAddress0 + i * 4);
+		uint32_t bar = gpu->configRead32(reg);
+
+		if (bar & 1)
+			continue;
+		IODeviceMemory *m = gpu->getDeviceMemoryWithRegister(reg);
+		if (m && m->getLength() != 0)
+			xg_vm_add_dev_range(m->getPhysicalAddress(), m->getLength());
+		if (((bar >> 1) & 3) == 2)
+			i++;
+	}
+	uint32_t asls = gpu->configRead32(0xfc);
+	if (asls != 0 && asls != ~0u)
+		xg_vm_add_opregion(asls);
+	IOMemoryMap *mmio = gpu->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+	if (mmio && mmio->getLength() >= 0x108108) {
+		volatile uint32_t *r = (volatile uint32_t *)mmio->getVirtualAddress();
+		/* i915: GEN6_DSMBASE, GEN6_GSMBASE, GGC */
+		uint64_t dsm = r[0x1080c0 / 4] | (uint64_t)r[0x1080c4 / 4] << 32;
+		uint64_t gsm = r[0x108100 / 4] | (uint64_t)r[0x108104 / 4] << 32;
+		gGpuRangesAdded = xg_vm_add_stolen(dsm, gsm, r[0x108040 / 4]);
+	}
+	if (!gGpuRangesAdded)	/* the start of the service tries again */
+		IOLog("xegfx: the GPU does not say where its own memory is\n");
+	OSSafeReleaseNULL(mmio);
+	OSSafeReleaseNULL(gpu);
+}
+
 static int
 xg_probe(void)
 {
@@ -988,6 +1028,8 @@ xg_run_stage(int s)
 {
 	int rc = 1;
 
+	if (!gGpuRangesAdded)
+		xg_kext_add_gpu_ranges();
 	gRunning = s;
 	xg_progress = s * 10;
 	gTraceOn = xg_env_has("xegfx.nvram_trace=1");
@@ -1265,6 +1307,15 @@ xegfx_mem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	xg_mem_diag(b, sizeof(b));
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
+extern "C" void xg_vm_diag(char *buf, unsigned long len);
+static int
+xegfx_vm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[256];
+
+	xg_vm_diag(b, sizeof(b));
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
 extern "C" void xg_td_diag(char *buf, unsigned long len);
 static int
 xegfx_td_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1276,6 +1327,8 @@ xegfx_td_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_mem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_mem_sysctl, "A",
     "XeGfx M_NOWAIT reserve per size class and its misses");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_vm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_vm_sysctl, "A",
+    "XeGfx single mappings, mappings without owner, lost owner and refused mappings");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_td, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_td_sysctl, "A",
     "XeGfx thread shadows: live, allocated, reclaimed and max slots");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_fd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_fd_sysctl, "A",
@@ -1363,6 +1416,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_max, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 SYSCTL_INT(_debug, OID_AUTO, xegfx_running, CTLFLAG_RD | CTLFLAG_LOCKED, &gRunning, 0, "stage in progress");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_progress, CTLFLAG_RD | CTLFLAG_LOCKED, &xg_progress, 0, "last breadcrumb");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_wdog, CTLFLAG_RW | CTLFLAG_LOCKED, &gWdog, 0, "stage stall panic, seconds");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_vm_strict, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_vm_strict, 0,
+    "1 = refuse mappings of pages without an owner, 0 = map, count and log");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_hold_sysctl,
     "I", "panic unless reset to 0 within this many seconds (0 disarms)");
 static int xegfx_log_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
@@ -1413,8 +1468,9 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_wake_epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFL
 
 static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem,
-	&sysctl__debug_xegfx_td, &sysctl__debug_xegfx_running,
-	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
+	&sysctl__debug_xegfx_vm, &sysctl__debug_xegfx_td, &sysctl__debug_xegfx_running,
+	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_vm_strict,
+	&sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin, &sysctl__debug_xegfx_mei,
@@ -1733,6 +1789,7 @@ _start(kmod_info_t *ki, void *)
 	int32_t vram_mb = 0;
 	if (PE_parse_boot_argn("xegfx_vram_mb", &vram_mb, sizeof(vram_mb)) && vram_mb > 0)
 		xg_vm_override_max_pages = (long)(((uint64_t)vram_mb << 20) / PAGE_SIZE);
+	xg_kext_add_gpu_ranges();
 	for (auto *o : gOids)
 		sysctl_register_oid(o);
 	IOService::publishResource("XeGfxArm");

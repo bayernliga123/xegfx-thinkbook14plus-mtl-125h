@@ -41,6 +41,8 @@
 #include "gem/i915_gem_ttm.h"
 #include "i915_memcpy.h"
 #include "i915_trace.h"
+#include "xg_pm_policy.h"
+#include "xg_vm_xnu.h"
 
 static struct kmem_cache *slab_objects;
 
@@ -403,10 +405,25 @@ void __i915_gem_free_object(struct drm_i915_gem_object *obj)
 	__i915_gem_object_fini(obj);
 }
 
+/* pages of closed objects that the worker has still to give back */
+static atomic64_t xg_gem_free_backlog;
+
+/* what a closed object counts there; its pages cannot change any more, because nobody can take a reference */
+static long long xg_gem_free_pages(struct drm_i915_gem_object *obj)
+{
+	return !obj->ops->delayed_free && i915_gem_object_has_pages(obj) ? obj->base.size >> PAGE_SHIFT : 0;
+}
+
+long long xg_i915_gem_free_backlog(void)
+{
+	return atomic64_read(&xg_gem_free_backlog);
+}
+
 static void __i915_gem_free_objects(struct drm_i915_private *i915,
 				    struct llist_node *freed)
 {
 	struct drm_i915_gem_object *obj, *on;
+	long long pages;
 
 	llist_for_each_entry_safe(obj, on, freed, freed) {
 		might_sleep();
@@ -415,7 +432,9 @@ static void __i915_gem_free_objects(struct drm_i915_private *i915,
 			continue;
 		}
 
+		pages = xg_gem_free_pages(obj);
 		__i915_gem_object_pages_fini(obj);
+		atomic64_sub(pages, &xg_gem_free_backlog);
 		__i915_gem_free_object(obj);
 
 		/* But keep the pointer alive for RCU-protected lookups */
@@ -424,20 +443,38 @@ static void __i915_gem_free_objects(struct drm_i915_private *i915,
 	}
 }
 
+/* wait until the worker has brought closed memory down to this many pages, ms milliseconds at the most */
+void xg_i915_gem_wait_backlog(long long pages, unsigned int ms)
+{
+	const u64 end = ktime_get_ns() + ms * 1000000ull;
+
+	if (pages < 0)
+		pages = 0;
+	while (xg_i915_gem_free_backlog() > pages && ktime_get_ns() < end)
+		usleep_range(200, 500);
+}
+
+/*
+ * r110: Linux frees here what all processes have closed, in the thread that happens to create a buffer. macOS needs 1.5 us
+ * for every page it gets back, so WindowServer stood still for 60 ms when a browser had just dropped 146 MB. The worker
+ * does it. A caller only waits, and not for long, when the worker is far behind; WindowServer later and shorter than others.
+ */
 void i915_gem_flush_free_objects(struct drm_i915_private *i915)
 {
-	struct llist_node *freed = llist_del_all(&i915->mm.free_list);
+	const int privileged = xg_vm_x_privileged();
 
-	if (unlikely(freed))
-		__i915_gem_free_objects(i915, freed);
+	xg_i915_gem_wait_backlog(xg_userptr_backlog_limit_pages(xg_vm_x_memsize(), privileged), privileged ? 4 : 50);
 }
 
 static void __i915_gem_free_work(struct work_struct *work)
 {
 	struct drm_i915_private *i915 =
 		container_of(work, struct drm_i915_private, mm.free_work);
+	struct llist_node *freed = llist_del_all(&i915->mm.free_list);
 
-	i915_gem_flush_free_objects(i915);
+	if (freed)
+		__i915_gem_free_objects(i915, freed);
+	xg_i915_userptr_reclaim(i915);
 }
 
 static void i915_gem_free_object(struct drm_gem_object *gem_obj)
@@ -456,6 +493,7 @@ static void i915_gem_free_object(struct drm_gem_object *gem_obj)
 	 * lookup see i915_gem_object_lookup_rcu().
 	 */
 	atomic_inc(&i915->mm.free_count);
+	atomic64_add(xg_gem_free_pages(obj), &xg_gem_free_backlog);
 
 	/*
 	 * Since we require blocking on struct_mutex to unbind the freed

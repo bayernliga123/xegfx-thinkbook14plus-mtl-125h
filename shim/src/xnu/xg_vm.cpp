@@ -13,6 +13,7 @@ IOMemoryDescriptor *xg_seg_descriptor(IOAddressRange *r, unsigned int n);	/* xg_
 #include <libkern/OSAtomic.h>
 #include <sys/kauth.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 extern "C" int xg_printf(const char *, ...) __attribute__((__format__(__printf__, 1, 2)));
 static SInt32 xg_vm_hold_logs;
 static SInt32 xg_vm_cap_logs;
@@ -291,6 +292,21 @@ xg_vm_x_release(xg_vm_xmem_t xm)
 		xm->md->release();
 	}
 	IOFree(xm, sizeof(*xm));
+}
+
+extern "C" int
+xg_vm_x_memory_tight(void)
+{
+	int level = 0;	/* 1 normal, 2 warning, 4 critical */
+	size_t len = sizeof(level);
+
+	return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) != 0 || level != 1;
+}
+
+extern "C" int
+xg_vm_x_privileged(void)
+{
+	return xg_uid_privileged((uint32_t)kauth_getuid());
 }
 
 /*
