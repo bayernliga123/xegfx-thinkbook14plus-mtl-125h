@@ -22,13 +22,16 @@ src = r'''
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #define NMX_XEGFX 1
 using SInt32=int32_t; using SInt64=int64_t; using event_t=void*;
-static uint64_t mach_absolute_time(){ return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-static void IODelay(unsigned us){ std::this_thread::sleep_for(std::chrono::microseconds(us)); }
+// SLOW=4: every clock and every wait of this program runs four times slower, so a loaded machine keeps the limits in milliseconds
+static const unsigned kSlow=getenv("SLOW")?(unsigned)atoi(getenv("SLOW")):1u;
+static uint64_t mach_absolute_time(){ return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()/kSlow; }
+static void IODelay(unsigned us){ std::this_thread::sleep_for(std::chrono::microseconds((uint64_t)us*kSlow)); }
 static void IOSleep(unsigned ms){ IODelay(ms*1000); }
 #define XF_PAUSE(n) IODelay(200)
 #include "xeflip_core.h"
@@ -41,7 +44,7 @@ static void IOLockWakeup(IOLock*l,event_t,bool){l->cv.notify_all();}
 static const uint32_t kMicrosecondScale=1000u,kMillisecondScale=1000000u; static const int THREAD_UNINT=0;
 static void clock_interval_to_deadline(uint32_t n,uint32_t s,uint64_t*r){*r=mach_absolute_time()+(uint64_t)n*s;}
 static void absolutetime_to_nanoseconds(uint64_t a,uint64_t*n){*n=a;}
-static void IOLockSleepDeadline(IOLock*l,event_t,uint64_t dl,int){ std::unique_lock<std::mutex> u(l->m,std::adopt_lock); uint64_t n=mach_absolute_time(); if(dl>n)l->cv.wait_for(u,std::chrono::nanoseconds(dl-n)); u.release(); }
+static void IOLockSleepDeadline(IOLock*l,event_t,uint64_t dl,int){ std::unique_lock<std::mutex> u(l->m,std::adopt_lock); uint64_t n=mach_absolute_time(); if(dl>n)l->cv.wait_for(u,std::chrono::nanoseconds((dl-n)*kSlow)); u.release(); }
 static bool OSCompareAndSwapPtr(void*o,void*n,void*volatile*a){return __sync_bool_compare_and_swap(a,o,n);}
 static SInt64 OSAddAtomic64(SInt64 d,volatile SInt64*a){return __sync_fetch_and_add(a,d);}
 struct OSObject{ std::atomic<int> ref{1}; void retain(){ref++;} void release(){int p=ref--;assert(p>=2);} };
