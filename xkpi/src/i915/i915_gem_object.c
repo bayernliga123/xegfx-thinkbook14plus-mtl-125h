@@ -39,9 +39,14 @@
 #include "gem/i915_gem_object.h"
 #include "gem/i915_gem_object_frontbuffer.h"
 #include "gem/i915_gem_ttm.h"
+#include "gt/intel_gt.h"
+#include "gt/intel_reset.h"
+#include "gt/intel_tlb.h"
 #include "i915_memcpy.h"
 #include "i915_trace.h"
+#include "xg_i915.h"
 #include "xg_pm_policy.h"
+#include "xg_tlb.h"
 #include "xg_vm_xnu.h"
 
 static struct kmem_cache *slab_objects;
@@ -332,6 +337,26 @@ static void __i915_gem_object_free_mmaps(struct drm_i915_gem_object *obj)
 	}
 }
 
+/*
+ * Closed objects whose pages a GT may still reach (xg_tlb.h). They keep the pages until every GT has confirmed that it
+ * forgot them. The list needs no memory: obj->freed is unused once an object has left mm.free_list. What waits here
+ * counts neither in mm.free_count, which i915_gem_drain_freed_objects() waits for, nor in the backlog, which everybody
+ * waits for who creates a buffer. There is one i915 device, so there is one of these.
+ */
+static struct {
+	struct delayed_work work;	/* on i915->unordered_wq: i915->wq runs one thing at a time and must not wait */
+	struct drm_i915_private *i915;
+	struct llist_head held;		/* newest first */
+	atomic64_t pages, peak;
+	atomic64_t given_up;		/* pages given back without a confirmation */
+	atomic_t rounds, silent, resets;
+	unsigned int pause_ms;		/* these three belong to the worker */
+	unsigned int resets_in_a_row;
+	unsigned long mute_since;	/* jiffies when a GuC first left its question unanswered, 0: none does */
+	bool asleep;			/* the Mac sleeps: the GPU may be off, so no reset */
+	bool stopped;			/* the driver goes */
+} xg_tlb = { .stopped = true };
+
 /**
  * __i915_gem_object_pages_fini - Clean up pages use of a gem object
  * @obj: The gem object to clean up
@@ -340,6 +365,9 @@ static void __i915_gem_object_free_mmaps(struct drm_i915_gem_object *obj)
  * is intended for backends that need to clean up a gem object in
  * separate steps and needs to be called when the object is idle before
  * the object's backing memory is freed.
+ *
+ * The object still has its pages afterwards when a GT may still reach them.
+ * It must not be freed then, but this can be called again later.
  */
 void __i915_gem_object_pages_fini(struct drm_i915_gem_object *obj)
 {
@@ -375,12 +403,15 @@ void __i915_gem_object_pages_fini(struct drm_i915_gem_object *obj)
 	if (obj->base.import_attach)
 		i915_gem_object_lock(obj, NULL);
 
-	__i915_gem_object_put_pages(obj);
+	if (__i915_gem_object_put_pages(obj) && obj->ops->delayed_free) {
+		/* TTM (cards with memory of their own) reuses the memory right after this and cannot wait: as upstream */
+		atomic64_add(obj->base.size >> PAGE_SHIFT, &xg_tlb.given_up);
+		memset(obj->mm.tlb, 0, sizeof(obj->mm.tlb));
+		__i915_gem_object_put_pages(obj);
+	}
 
 	if (obj->base.import_attach)
 		i915_gem_object_unlock(obj);
-
-	GEM_BUG_ON(i915_gem_object_has_pages(obj));
 }
 
 void __i915_gem_free_object(struct drm_i915_gem_object *obj)
@@ -419,6 +450,261 @@ long long xg_i915_gem_free_backlog(void)
 	return atomic64_read(&xg_gem_free_backlog);
 }
 
+static void xg_gem_queue_free(struct drm_i915_private *i915, struct drm_i915_gem_object *obj)
+{
+	atomic_inc(&i915->mm.free_count);
+	atomic64_add(xg_gem_free_pages(obj), &xg_gem_free_backlog);
+	if (llist_add(&obj->freed, &i915->mm.free_list))
+		queue_work(i915->wq, &i915->mm.free_work);
+}
+
+static void xg_gem_hold(struct drm_i915_private *i915, struct drm_i915_gem_object *obj)
+{
+	const long long pages = atomic64_add_return(xg_gem_free_pages(obj), &xg_tlb.pages);
+
+	if (pages > atomic64_read(&xg_tlb.peak))
+		atomic64_set(&xg_tlb.peak, pages);
+	llist_add(&obj->freed, &xg_tlb.held);	/* from here on the worker may free it */
+	atomic_dec(&i915->mm.free_count);
+	xg_i915_tlb_retry(i915, false);
+}
+
+/*
+ * Has the worker ask the GTs that owe an answer. now: something has changed (a reset has finished, the Mac is awake
+ * again), so do not wait for the end of its pause.
+ */
+void xg_i915_tlb_retry(struct drm_i915_private *i915, int now)
+{
+	if (READ_ONCE(xg_tlb.stopped))
+		return;
+	if (now)
+		mod_delayed_work(i915->unordered_wq, &xg_tlb.work, 0);
+	else
+		queue_delayed_work(i915->unordered_wq, &xg_tlb.work, 0);
+}
+
+/* wedged, and its engines did not stop: it will never confirm anything */
+static bool xg_gt_dead(struct intel_gt *gt)
+{
+	return intel_gt_is_wedged(gt) && !test_bit(XG_GT_STOPPED, &gt->reset.flags);
+}
+
+/*
+ * Is it any use to take idle buffers away from their owners? With a dead GT their pages stay where they are, and
+ * unbinding them only costs time, unless macOS is short of memory: then xg_i915_shrink_put_pages() gives them back.
+ */
+bool xg_i915_shrink_helps(struct drm_i915_private *i915)
+{
+	struct intel_gt *gt;
+	unsigned int id;
+
+	for_each_gt(gt, i915, id)
+		if (xg_gt_dead(gt))
+			return xg_vm_x_memory_tight();
+	return true;
+}
+
+/* For the shrinker, with the object locked. What only dead GTs owe goes back unconfirmed when macOS is short of memory. */
+int xg_i915_shrink_put_pages(struct drm_i915_gem_object *obj)
+{
+	int err = __i915_gem_object_put_pages(obj);
+	struct intel_gt *gt;
+	unsigned int id;
+
+	if (err != -EAGAIN || !xg_vm_x_memory_tight())
+		return err;
+	for_each_gt(gt, to_i915(obj->base.dev), id)
+		if (obj->mm.tlb[id] && !xg_gt_dead(gt))
+			return err;
+	memset(obj->mm.tlb, 0, sizeof(obj->mm.tlb));
+	atomic64_add(obj->base.size >> PAGE_SHIFT, &xg_tlb.given_up);
+	return __i915_gem_object_put_pages(obj);
+}
+
+/*
+ * One round: asks every GT that owes an answer and lets go what all of them have confirmed. Everything on the list was
+ * unbound before the question is put, so one answer counts for all of it. Returns the GTs that did not answer; *mute are
+ * those that got the question (the others had no memory for it).
+ */
+static unsigned int xg_tlb_round(struct drm_i915_private *i915, long wait, long long limit, unsigned int *mute)
+{
+	struct llist_node *node = llist_del_all(&xg_tlb.held), *held = NULL;
+	struct drm_i915_gem_object *obj, *on;
+	unsigned int silent = 0, dead = 0;
+	struct intel_gt *gt;
+	unsigned int id;
+	int err;
+
+	*mute = 0;
+	while (node) {		/* turned round: oldest first */
+		struct llist_node *next = node->next;
+
+		node->next = held;
+		held = node;
+		node = next;
+	}
+
+	for_each_gt(gt, i915, id) {
+		bool owed = test_bit(XG_TLB_OWED, &gt->reset.flags);
+
+		llist_for_each_entry(obj, held, freed) {
+			if (owed)
+				break;
+			owed = obj->mm.tlb[id];
+		}
+		if (!owed)
+			continue;
+
+		err = xg_gt_invalidate_tlb(gt, intel_gt_next_invalidate_tlb_full(gt), wait, true);
+		if (!err) {
+			clear_bit(XG_TLB_OWED, &gt->reset.flags);
+			continue;
+		}
+		silent |= BIT(id);
+		if (err != -ENOMEM)
+			*mute |= BIT(id);
+		if (xg_gt_dead(gt))
+			dead |= BIT(id);
+	}
+
+	llist_for_each_entry_safe(obj, on, held, freed) {
+		const long long pages = xg_gem_free_pages(obj);
+		unsigned int owes = 0;
+
+		for_each_gt(gt, i915, id) {
+			if (!(silent & BIT(id)))
+				obj->mm.tlb[id] = 0;
+			else if (obj->mm.tlb[id])
+				owes |= BIT(id);
+		}
+
+		/*
+		 * A GT that is wedged and did not stop will never answer. Its pages wait too, but not without a limit:
+		 * the other GT works on, and with every closed buffer kept the Mac would run out of memory in minutes.
+		 */
+		if (owes && ((owes & ~dead) || atomic64_read(&xg_tlb.pages) <= limit)) {
+			llist_add(&obj->freed, &xg_tlb.held);
+			continue;
+		}
+		if (owes) {
+			memset(obj->mm.tlb, 0, sizeof(obj->mm.tlb));
+			atomic64_add(pages, &xg_tlb.given_up);
+		}
+
+		atomic64_sub(pages, &xg_tlb.pages);
+		xg_gem_queue_free(i915, obj);
+	}
+
+	return silent;
+}
+
+static void xg_tlb_work(struct work_struct *work)
+{
+	struct drm_i915_private *i915 = xg_tlb.i915;
+	const long long limit = xg_tlb_held_limit_pages(xg_vm_x_memsize(), xg_vm_x_memory_tight());
+	unsigned int silent, mute, id, patience = 0;
+	struct intel_engine_cs *engine;
+	enum intel_engine_id eid;
+	struct intel_gt *gt;
+
+	if (READ_ONCE(xg_tlb.stopped))
+		return;
+
+	atomic_inc(&xg_tlb.rounds);
+	silent = xg_tlb_round(i915, intel_guc_ct_max_queue_time_jiffies(), limit, &mute);
+	if (!mute)
+		xg_tlb.mute_since = 0;
+	else if (!xg_tlb.mute_since)
+		xg_tlb.mute_since = jiffies | 1;
+	if (!silent) {
+		xg_tlb.pause_ms = 0;
+		xg_tlb.resets_in_a_row = 0;
+		return;
+	}
+	atomic_inc(&xg_tlb.silent);
+
+	/*
+	 * An engine that hangs can keep the GuC from answering (seen on Meteor Lake). The GuC finds the program at fault
+	 * after the engine's own time and resets that one alone; a reset from here would hit every program.
+	 */
+	for_each_gt(gt, i915, id)
+		for_each_engine(engine, gt, eid)
+			patience = max_t(unsigned int, patience, READ_ONCE(engine->props.preempt_timeout_ms));
+
+	/* mute leaves out a GT that was not asked because there was no memory for the question: a reset does not give any */
+	if (atomic64_read(&xg_tlb.pages) <= limit &&
+	    (!mute || time_before(jiffies, xg_tlb.mute_since + msecs_to_jiffies(xg_tlb_silent_limit_ms() + patience))))
+		mute = 0;
+
+	/*
+	 * Too much waits, or a GuC says nothing for seconds. A reset empties the TLBs and restarts the GuC; if that does not
+	 * help either, the GT is wedged.
+	 */
+	if (mute && !READ_ONCE(xg_tlb.asleep) && !READ_ONCE(xg_tlb.stopped)) {
+		for_each_gt(gt, i915, id) {
+			if (!(mute & BIT(id)) || intel_gt_is_wedged(gt))
+				continue;
+			atomic_inc(&xg_tlb.resets);
+			if (xg_tlb.resets_in_a_row < 2)
+				intel_gt_handle_error(gt, ALL_ENGINES, 0, "a silent TLB invalidation, %lld pages wait",
+						      (long long)atomic64_read(&xg_tlb.pages));
+			else
+				intel_gt_set_wedged(gt);
+		}
+		xg_tlb.resets_in_a_row++;
+		xg_tlb.mute_since = 0;
+	}
+
+	xg_tlb.pause_ms = xg_tlb_pause_ms(xg_tlb.pause_ms);
+	if (!READ_ONCE(xg_tlb.stopped))
+		queue_delayed_work(i915->unordered_wq, &xg_tlb.work, msecs_to_jiffies(xg_tlb.pause_ms));
+}
+
+/*
+ * The Mac goes to sleep: waits for the round that runs, at most 2 s for each GT, or for its reset. If something is held
+ * during the sleep, the worker still asks, because the GPU also works in a dark wake; it never wakes a GT for that.
+ */
+void xg_i915_tlb_sleep(struct drm_i915_private *i915)
+{
+	WRITE_ONCE(xg_tlb.asleep, true);
+	cancel_delayed_work_sync(&xg_tlb.work);
+	xg_tlb.mute_since = 0;		/* the time asleep is not a silence */
+}
+
+void xg_i915_tlb_wake(struct drm_i915_private *i915)
+{
+	WRITE_ONCE(xg_tlb.asleep, false);
+	xg_i915_tlb_retry(i915, true);
+}
+
+/*
+ * The driver goes, and its engines have been stopped: the last round. An object that was refused just before that may
+ * still be on its way to the list, so the closed objects are drained first. The caller drains them again afterwards.
+ */
+void xg_i915_tlb_finish(struct drm_i915_private *i915)
+{
+	unsigned int mute;
+
+	WRITE_ONCE(xg_tlb.stopped, true);
+	cancel_delayed_work_sync(&xg_tlb.work);
+	i915_gem_drain_freed_objects(i915);
+	if (xg_tlb_round(i915, 1, LLONG_MAX, &mute))
+		drm_err(&i915->drm, "%lld pages are not given back, the GPU did not stop\n",
+			(long long)atomic64_read(&xg_tlb.pages));
+}
+
+/* for sysctl debug.xegfx_vm */
+void xg_i915_tlb_diag(char *buf, unsigned long len)
+{
+	unsigned long asked, slowest_us;
+
+	xg_guc_tlb_stat(&asked, &slowest_us);
+	snprintf(buf, len, " tlb asked %lu slowest_us %lu held %lld peak %lld given_up %lld rounds %d silent %d resets %d",
+		 asked, slowest_us, (long long)atomic64_read(&xg_tlb.pages), (long long)atomic64_read(&xg_tlb.peak),
+		 (long long)atomic64_read(&xg_tlb.given_up), atomic_read(&xg_tlb.rounds), atomic_read(&xg_tlb.silent),
+		 atomic_read(&xg_tlb.resets));
+}
+
 static void __i915_gem_free_objects(struct drm_i915_private *i915,
 				    struct llist_node *freed)
 {
@@ -435,6 +721,10 @@ static void __i915_gem_free_objects(struct drm_i915_private *i915,
 		pages = xg_gem_free_pages(obj);
 		__i915_gem_object_pages_fini(obj);
 		atomic64_sub(pages, &xg_gem_free_backlog);
+		if (i915_gem_object_has_pages(obj)) {
+			xg_gem_hold(i915, obj);
+			continue;
+		}
 		__i915_gem_free_object(obj);
 
 		/* But keep the pointer alive for RCU-protected lookups */
@@ -491,11 +781,7 @@ static void i915_gem_free_object(struct drm_gem_object *gem_obj)
 	 * read-side critical sections are complete, e.g.
 	 * i915_gem_busy_ioctl(). For the corresponding synchronized
 	 * lookup see i915_gem_object_lookup_rcu().
-	 */
-	atomic_inc(&i915->mm.free_count);
-	atomic64_add(xg_gem_free_pages(obj), &xg_gem_free_backlog);
-
-	/*
+	 *
 	 * Since we require blocking on struct_mutex to unbind the freed
 	 * object from the GPU before releasing resources back to the
 	 * system, we can not do that directly from the RCU callback (which may
@@ -505,9 +791,7 @@ static void i915_gem_free_object(struct drm_gem_object *gem_obj)
 	 * worker and performing frees directly from subsequent allocations for
 	 * crude but effective memory throttling.
 	 */
-
-	if (llist_add(&obj->freed, &i915->mm.free_list))
-		queue_work(i915->wq, &i915->mm.free_work);
+	xg_gem_queue_free(i915, obj);
 }
 
 void __i915_gem_object_flush_frontbuffer(struct drm_i915_gem_object *obj,
@@ -914,6 +1198,9 @@ bool i915_gem_object_needs_ccs_pages(struct drm_i915_gem_object *obj)
 void i915_gem_init__objects(struct drm_i915_private *i915)
 {
 	INIT_WORK(&i915->mm.free_work, __i915_gem_free_work);
+	INIT_DELAYED_WORK(&xg_tlb.work, xg_tlb_work);
+	xg_tlb.i915 = i915;
+	xg_tlb.stopped = false;
 }
 
 void i915_objects_module_exit(void)

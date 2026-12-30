@@ -42,6 +42,7 @@
 #include "gt/intel_tlb.h"
 #include "intel_uncore.h"
 #include "gt/shmem_utils.h"
+#include "xg_tlb.h"
 
 void intel_gt_common_init_early(struct intel_gt *gt)
 {
@@ -1028,6 +1029,7 @@ int intel_gt_init(struct intel_gt *gt)
 void intel_gt_driver_remove(struct intel_gt *gt)
 {
 	__intel_gt_disable(gt);
+	xg_i915_tlb_finish(gt->i915);	/* every GT is wedged since intel_gt_driver_unregister() */
 
 	intel_migrate_fini(&gt->migrate);
 	intel_uc_driver_remove(&gt->uc);

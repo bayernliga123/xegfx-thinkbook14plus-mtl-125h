@@ -819,14 +819,15 @@ xg_tunable(const char *name)
 
 /*
  * debug.xegfx_env (set by the xe-guard before a stage) overrides boot-args, so one boot can try several settings:
- * space-separated name=value pairs under the same names as the boot-args.
+ * space-separated name=value pairs under the same names as the boot-args. A write replaces the whole text, so a name it
+ * leaves out keeps the kext's own setting: without enable_guc=3 there would be no submission and no graphics at all.
  */
 extern char xg_env[];
+extern const char *xg_env_default;
 
 static int
-xg_env_lookup(const char *name, char *buf, size_t len)
+xg_env_find(const char *p, const char *key, char *buf, size_t len)
 {
-	const char *key = xg_tunable(name), *p = xg_env;
 	size_t kl = strlen(key), n;
 
 	while (*p) {
@@ -843,6 +844,14 @@ xg_env_lookup(const char *name, char *buf, size_t len)
 			p++;
 	}
 	return (0);
+}
+
+static int
+xg_env_lookup(const char *name, char *buf, size_t len)
+{
+	const char *key = xg_tunable(name);
+
+	return (xg_env_find(xg_env, key, buf, len) || xg_env_find(xg_env_default, key, buf, len));
 }
 
 int

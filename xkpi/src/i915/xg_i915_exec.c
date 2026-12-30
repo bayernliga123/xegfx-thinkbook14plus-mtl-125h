@@ -30,6 +30,7 @@
 
 #include "xg_i915.h"
 #include "xg_pm_policy.h"
+#include "xg_tlb.h"
 
 static struct drm_i915_private *
 xg_i915_find(struct pci_dev **pdevp)
@@ -567,6 +568,7 @@ xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info)
 			info->idle_err = err;
 	}
 
+	xg_i915_tlb_sleep(i915);	/* it may be asking a GT, or resetting one */
 	intel_pxp_suspend(i915->pxp);
 	{
 		unsigned long shrunk = i915_gem_shrink(NULL, i915, 65536, NULL, I915_SHRINK_UNBOUND);
@@ -642,21 +644,25 @@ xg_i915_pm_resume(struct xg_i915_pm_resume_info *info)
 		with_intel_runtime_pm(&i915->runtime_pm, wf) {
 			bool survived = intel_gsc_uc_fw_init_done(gsc);
 
-			if (READ_ONCE(gsc->proxy.component))
+			if (READ_ONCE(gsc->proxy.component)) {
+				/* not the status bit: written back as 1 it is cleared, and the request below would be lost */
 				intel_uncore_rmw(mgt->uncore, HECI_H_CSR(MTL_GSC_HECI2_BASE),
-				    HECI_H_CSR_RST | HECI_H_CSR_IG, HECI_H_CSR_IE);
+				    HECI_H_CSR_RST | HECI_H_CSR_IG | HECI_H_CSR_IS, HECI_H_CSR_IE);
+			}
 			if (!survived || (info->reloaded_mask & BIT(1)))
 				intel_gsc_uc_load_start(gsc);
 			/*
 			 * load_start skips a surviving GSC, but GT1 may have lost its HuC auth
-			 * or missed a proxy IRQ during suspend.
+			 * or missed a proxy IRQ during suspend. The status bit says whether the GSC
+			 * asked: a query without a request gets an empty reply (-ENOEXEC in the log).
 			 */
 			if (survived && gsc->wq) {
 				u32 actions = 0;
 
 				if (info->reloaded_mask & BIT(1))
 					actions |= XG_GSC_ACTION_HUC_AUTH;
-				if (READ_ONCE(gsc->proxy.component))
+				if (READ_ONCE(gsc->proxy.component) &&
+				    (intel_uncore_read(mgt->uncore, HECI_H_CSR(MTL_GSC_HECI2_BASE)) & HECI_H_CSR_IS))
 					actions |= GSC_ACTION_SW_PROXY;
 				if (actions) {
 					spin_lock_irq(mgt->irq_lock);
@@ -668,6 +674,7 @@ xg_i915_pm_resume(struct xg_i915_pm_resume_info *info)
 		}
 	}
 
+	xg_i915_tlb_wake(i915);
 	intel_pxp_resume_complete(i915->pxp);
 	pci_dev_put(pdev);
 	return (0);

@@ -53,8 +53,9 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.70", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.71", _start, _stop)
 char xg_env[512];
+const char *xg_env_default = "";	/* what xg_env starts with */
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
 extern unsigned int xg_pci_irqs;
 extern "C" unsigned int xg_pci_handled;
@@ -1312,9 +1313,10 @@ extern "C" void xg_vm_diag(char *buf, unsigned long len);
 static int
 xegfx_vm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	char b[256];
+	char b[512];
 
-	xg_vm_diag(b, sizeof(b));
+	xg_vm_diag(b, 256);
+	xg_i915_tlb_diag(b + strlen(b), 256);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
 extern "C" void xg_td_diag(char *buf, unsigned long len);
@@ -1329,7 +1331,7 @@ xegfx_td_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_mem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_mem_sysctl, "A",
     "XeGfx M_NOWAIT reserve per size class and its misses");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_vm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_vm_sysctl, "A",
-    "XeGfx single mappings, mappings without owner, lost owner and refused mappings");
+    "XeGfx single mappings, mappings without owner, lost owner and refused mappings; pages that wait for the TLBs");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_td, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_td_sysctl, "A",
     "XeGfx thread shadows: live, allocated, reclaimed and max slots");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_fd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_fd_sysctl, "A",
@@ -1597,8 +1599,23 @@ xg_fmt(char *out, size_t len, const char *fmt, va_list *ap)
 					}
 				}
 			}
+		} else if (q[0] == 'p' && q[1] == 'b' && star) {
+			/* "%*pb": a bitmap of that many bits, 32 to a group, the highest first */
+			int bits = va_arg(*ap, int);
+			const uint32_t *map = va_arg(*ap, const uint32_t *);	/* little endian: unsigned long = two groups */
+
+			p = q + 2;
+			for (int g = bits > 0 ? (bits - 1) / 32 : -1; g >= 0 && map && o + 1 < len; g--) {
+				uint32_t v = map[g];
+
+				if (bits % 32 && g == (bits - 1) / 32)
+					v &= (1u << bits % 32) - 1;
+				n = snprintf(out + o, len - o, "%08x%s", v, g ? "," : "");
+				o += n > 0 ? MIN((size_t)n, len - o - 1) : 0;
+			}
+			n = 0;
 		} else if (q[0] == 'p' && ((q[1] >= 'A' && q[1] <= 'Z') || (q[1] >= 'a' && q[1] <= 'z')) && q[1] != 'V') {
-			/* other Linux pointer extensions (%ps, %pI4, %*pb...): the pointer, and skip the letters */
+			/* other Linux pointer extensions (%ps, %pI4...): the pointer, and skip the letters */
 			if (star)	/* consume the width, or every later argument is off by one */
 				(void)va_arg(*ap, int);
 			n = snprintf(out + o, len - o, "%p", va_arg(*ap, void *));
@@ -1782,11 +1799,10 @@ _start(kmod_info_t *ki, void *)
 	 * FreeBSD ("GuC is known to be broken"), which on Meteor/Arrow Lake means no submission at all and a wedged GT
 	 * (Legion N-225 to N-227). The guard can override both per experiment.
 	 */
-	strlcpy(xg_env,
-	    PE_parse_boot_argn("-xegfxnohuc", nullptr, 0)
-		? "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=1"
-		: "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3",
-	    sizeof(xg_env));
+	xg_env_default = PE_parse_boot_argn("-xegfxnohuc", nullptr, 0)
+	    ? "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=1"
+	    : "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3";
+	strlcpy(xg_env, xg_env_default, sizeof(xg_env));
 	int32_t vram_mb = 0;
 	if (PE_parse_boot_argn("xegfx_vram_mb", &vram_mb, sizeof(vram_mb)) && vram_mb > 0)
 		xg_vm_override_max_pages = (long)(((uint64_t)vram_mb << 20) / PAGE_SIZE);

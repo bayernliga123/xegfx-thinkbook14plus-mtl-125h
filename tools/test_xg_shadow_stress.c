@@ -114,6 +114,7 @@ void taskqueue_drain(void *q, void *t) { (void)q; (void)t; }
 void uma_zdestroy(void *z) { (void)z; }
 char sysctl___compat_linuxkpi[256];
 char xg_env[512];
+const char *xg_env_default = "";
 int xg_bsd_sysctl_handle_int(void) { return 0; }
 int xg_vsnprintf(char *b, size_t n, const char *f, va_list a) { return vsnprintf(b, n, f, a); }
 int xg_snprintf(char *b, size_t n, const char *f, ...) { va_list a; va_start(a, f); int r = vsnprintf(b, n, f, a); va_end(a); return r; }

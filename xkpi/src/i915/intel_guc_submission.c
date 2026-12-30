@@ -36,6 +36,7 @@
 #include "i915_reg.h"
 #include "i915_irq.h"
 #include "i915_trace.h"
+#include "xg_tlb.h"
 /* xegfx: share the defaults probe with interrupt and reset handling. */
 #include "xg_i915.h"
 
@@ -4999,9 +5000,12 @@ static void wait_wake_outstanding_tlb_g2h(struct intel_guc *guc, u32 seqno)
 	xa_lock_irqsave(&guc->tlb_lookup, flags);
 	wait = xa_load(&guc->tlb_lookup, seqno);
 
-	if (wait)
+	if (wait) {
+		/* answered; wake_up_all_tlb_invalidate() does not say so. The serial slot is busy until its user is done */
+		if (seqno != guc->serial_slot)
+			WRITE_ONCE(wait->busy, false);
 		wake_up(&wait->wq);
-	else
+	} else
 		guc_dbg(guc,
 			"Stale TLB invalidation response with seqno %d\n", seqno);
 
@@ -5050,12 +5054,28 @@ static bool intel_gt_is_enabled(const struct intel_gt *gt)
 	return true;
 }
 
-static int guc_send_invalidate_tlb(struct intel_guc *guc,
-				   enum intel_guc_tlb_invalidation_type type)
+static atomic_long_t xg_tlb_asked;	/* invalidations requested from a GuC */
+static unsigned long xg_tlb_slowest_us;	/* the longest time an answer took */
+
+void xg_guc_tlb_stat(unsigned long *asked, unsigned long *slowest_us)
 {
-	struct intel_guc_tlb_wait _wq, *wq = &_wq;
+	*asked = (unsigned long)atomic_long_read(&xg_tlb_asked);
+	*slowest_us = READ_ONCE(xg_tlb_slowest_us);
+}
+
+/*
+ * 0 only when the GuC has answered this very request. Upstream also returns 0 when the wait was merely released by a
+ * reset, a wedge or a suspend, and that is no reason to give memory back.
+ */
+static int guc_send_invalidate_tlb(struct intel_guc *guc,
+				   enum intel_guc_tlb_invalidation_type type, long timeout)
+{
+	struct intel_guc_tlb_wait _wq = { .busy = true }, *wq = &_wq;
 	struct intel_gt *gt = guc_to_gt(guc);
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
+	const unsigned long end = jiffies + timeout;
+	const u64 start = ktime_get_ns();
+	long left;
 	int err;
 	u32 seqno;
 	u32 action[] = {
@@ -5080,6 +5100,13 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 	if (xa_alloc_cyclic_irq(&guc->tlb_lookup, &seqno, wq,
 				xa_limit_32b, &guc->next_seqno,
 				GFP_ATOMIC | __GFP_NOWARN) < 0) {
+		/*
+		 * The one number of the serial slot cannot tell a late answer from the right one. Pages can stay
+		 * where they are and be asked for again; a GGTT update cannot.
+		 */
+		if (type == INTEL_GUC_TLB_INVAL_ENGINES)
+			return -ENOMEM;
+
 		/* Under severe memory pressure? Serialise TLB allocations */
 		xa_lock_irq(&guc->tlb_lookup);
 		wq = xa_load(&guc->tlb_lookup, guc->serial_slot);
@@ -5102,51 +5129,69 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 
 	add_wait_queue(&wq->wq, &wait);
 
-	/* This is a critical reclaim path and thus we must loop here. */
-	err = intel_guc_send_busy_loop(guc, action, size, G2H_LEN_DW_INVALIDATE_TLB, true);
+	/*
+	 * This is a critical reclaim path and thus we must loop here. Not with intel_guc_send_busy_loop(): that one
+	 * gives up as soon as the caller has a signal pending, and it does not know how long the caller may wait.
+	 */
+	while ((err = intel_guc_send_nb(guc, action, size, G2H_LEN_DW_INVALIDATE_TLB)) == -EBUSY &&
+	       time_before(jiffies, end))
+		usleep_range(100, 200);
 	if (err)
 		goto out;
+	atomic_long_inc(&xg_tlb_asked);
 
-	/*
-	 * Late guard against GT enablement.  It is not an error for the TLB
-	 * invalidation to time out if the GT is disabled during the process
-	 * due to suspend/wedge.  In fact, the TLB invalidation is cancelled
-	 * in this case.
-	 */
-	if (!must_wait_woken(&wait, intel_guc_ct_max_queue_time_jiffies()) &&
-	    intel_gt_is_enabled(gt)) {
-		guc_err(guc,
-			"TLB invalidation response timed out for seqno %u\n", seqno);
-		err = -ETIME;
+	left = (long)(end - jiffies);
+	left = must_wait_woken(&wait, left > 0 ? left : 1);
+	if (seqno != guc->serial_slot ? READ_ONCE(wq->busy) : !left) {
+		/*
+		 * Late guard against GT enablement.  It is not an error for the TLB
+		 * invalidation to time out if the GT is disabled during the process
+		 * due to suspend/wedge.  In fact, the TLB invalidation is cancelled
+		 * in this case.
+		 */
+		err = left ? -ECANCELED : -ETIME;
+		if (!left && intel_gt_is_enabled(gt) && timeout >= intel_guc_ct_max_queue_time_jiffies())
+			guc_err(guc,
+				"TLB invalidation response timed out for seqno %u\n", seqno);
+	} else {
+		const unsigned long us = (unsigned long)div_u64(ktime_get_ns() - start, 1000);
+
+		if (us > READ_ONCE(xg_tlb_slowest_us))
+			WRITE_ONCE(xg_tlb_slowest_us, us);
 	}
 out:
 	remove_wait_queue(&wq->wq, &wait);
-	if (seqno != guc->serial_slot)
+	if (seqno != guc->serial_slot) {
 		xa_erase_irq(&guc->tlb_lookup, seqno);
+	} else {
+		/* upstream never frees the slot, so the second user waits for ever */
+		xa_lock_irq(&guc->tlb_lookup);
+		WRITE_ONCE(wq->busy, false);
+		wake_up(&wq->wq);
+		xa_unlock_irq(&guc->tlb_lookup);
+	}
 
 	return err;
 }
 
-/* Send a H2G command to invalidate the TLBs at engine level and beyond. */
+/*
+ * Send a H2G command to invalidate the TLBs at engine level and beyond, and wait for the answer for so many jiffies.
+ * Anything but 0 proves nothing: xg_gt_invalidate_tlb() keeps the pages, and its worker asks again.
+ */
+int xg_guc_invalidate_tlb_engines(struct intel_guc *guc, long wait)
+{
+	return guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES, wait);
+}
+
 int intel_guc_invalidate_tlb_engines(struct intel_guc *guc)
 {
-	int err = guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
-
-	/*
-	 * The caller frees the pages whatever comes back from here, so ask once more, with a new number, when no
-	 * answer came in time. A GuC that is not ready is being reset, and that empties the TLBs too.
-	 */
-	if (err == -ETIME && intel_guc_is_ready(guc)) {
-		err = guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
-		guc_notice(guc, "TLB invalidation repeated: %s\n", err ? "no answer again" : "done");
-	}
-	return err;
+	return xg_guc_invalidate_tlb_engines(guc, intel_guc_ct_max_queue_time_jiffies());
 }
 
 /* Send a H2G command to invalidate the GuC's internal TLB. */
 int intel_guc_invalidate_tlb_guc(struct intel_guc *guc)
 {
-	return guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_GUC);
+	return guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_GUC, intel_guc_ct_max_queue_time_jiffies());
 }
 
 int intel_guc_deregister_done_process_msg(struct intel_guc *guc,

@@ -82,8 +82,8 @@ struct vt_device *main_vd = &xg_vm_vd;
 
 /*
  * Physical page runs. Every page the shim hands out lives in a run: one IOKit allocation (or a registered fictitious
- * range) with its struct vm_page array, so m + i is the next physical page as FreeBSD callers expect. Runs sit in a
- * pctrie keyed by physical address; PHYS_TO_VM_PAGE is a less-or-equal lookup.
+ * range) with its struct vm_page array, so m + i is the next physical page as FreeBSD callers expect. Single-page USER runs
+ * use an exact hash lookup, other runs use the physical range trie.
  */
 #define	XG_RUN_PAGES	1	/* vm_page_alloc*: CPU access through the DMAP */
 #define	XG_RUN_KMEM	2	/* kmem_alloc_contig: also has a kernel mapping */
@@ -100,13 +100,17 @@ struct xg_vm_hold {
 struct xg_vm_run {
 	uint64_t	pa;		/* trie key */
 	u_long		npages;
-	volatile u_long	nlive;		/* pages not freed yet */
+	volatile u_long	nlive;		/* pages, or USER runs left in the block (first run only) */
 	int		kind;
 	u_int		pins;
 	bool		dying;
-	xg_vm_xmem_t	xm;
+	union {
+		xg_vm_xmem_t xm;
+		struct xg_vm_run *block;	/* USER: independent of the hold after compaction */
+	};
 	char		*kva;		/* the IOKit allocation's kernel mapping */
 	struct xg_vm_hold *hold;	/* USER */
+	struct xg_vm_run *next;	/* USER hash chain */
 	struct vm_page	pages[];
 };
 
@@ -332,6 +336,10 @@ xg_vm_object_init(vm_object_t obj, objtype_t type, vm_pindex_t size)
 	}
 }
 
+/* USER runs are always singletons. Keep them out of the range trie. Both use xg_vm_mtx. */
+static struct xg_vm_run *xg_vm_user_none[1], **xg_vm_users = xg_vm_user_none;
+static u_int xg_vm_user_shift;
+
 static void
 xg_vm_setup(void)
 {
@@ -348,6 +356,18 @@ xg_vm_setup(void)
 	kva_layout.kva_min = XG_VM_KM_LOW;
 	kva_layout.kva_max = XG_VM_KM_HIGH;
 	physmem = (long)atop(xg_vm_x_memsize());
+	{
+		/* One bucket for 16 pages of RAM: neighbouring pages never share one. Without memory for it, one list does. */
+		u_int shift = 12;
+		struct xg_vm_run **table;
+
+		while ((1l << shift) < physmem / 16)
+			shift++;
+		if ((table = malloc(sizeof(*table) << shift, M_XGVM, M_WAITOK | M_ZERO)) != NULL) {
+			xg_vm_users = table;
+			xg_vm_user_shift = shift;
+		}
+	}
 	{
 		uint64_t mem = xg_vm_x_memsize();
 		uint64_t high = ((mem + ((1ull << 30) - 1)) & ~((1ull << 30) - 1)) + (4ull << 30);
@@ -556,6 +576,36 @@ xg_vm_run_new(u_long npages, int kind)
 	return (r);
 }
 
+
+static inline struct xg_vm_run **
+xg_vm_user_bucket(vm_paddr_t pa)
+{
+	u_long pfn = atop(pa);
+
+	return (&xg_vm_users[(pfn ^ (pfn >> xg_vm_user_shift)) & ((1ul << xg_vm_user_shift) - 1)]);
+}
+
+static struct xg_vm_run **
+xg_vm_user_slot(vm_paddr_t pa)
+{
+	struct xg_vm_run **slot = xg_vm_user_bucket(pa);
+
+	while (*slot != NULL && (*slot)->pa != pa)
+		slot = &(*slot)->next;
+	return (slot);
+}
+
+static struct xg_vm_run *
+xg_vm_lookup(vm_paddr_t pa)
+{
+	struct xg_vm_run *r = *xg_vm_user_slot(trunc_page(pa));
+
+	if (r != NULL)
+		return (r);
+	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+	return (r != NULL && pa < r->pa + ptoa(r->npages) ? r : NULL);
+}
+
 static int
 xg_vm_run_insert(struct xg_vm_run *r)
 {
@@ -568,6 +618,16 @@ xg_vm_run_insert(struct xg_vm_run *r)
 		error = EBUSY;
 	else
 		error = XG_VM_RUN_PCTRIE_INSERT(&xg_vm_runs, r);
+	/* From here on a pinner refuses these pages, so one pass finds every older user entry. */
+	for (u_long i = 0; error == 0 && i < r->npages; ) {
+		if (*xg_vm_user_slot(r->pa + ptoa(i)) != NULL) {
+			XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
+			error = EBUSY;
+		} else if (++i % XG_VM_HOLD_CHUNK_PAGES == 0 && i < r->npages) {
+			mtx_unlock(&xg_vm_mtx);
+			mtx_lock(&xg_vm_mtx);
+		}
+	}
 	mtx_unlock(&xg_vm_mtx);
 	return (error);
 }
@@ -579,46 +639,7 @@ xg_vm_run_find(vm_paddr_t pa)
 
 	xg_vm_init();
 	mtx_lock(&xg_vm_mtx);
-	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
-	if (r != NULL && pa >= r->pa + ptoa(r->npages))
-		r = NULL;
-	mtx_unlock(&xg_vm_mtx);
-	return (r);
-}
-
-/*
- * The user page run at pa with a new wiring, NULL when there is none. A run whose last wiring is gone is being freed
- * (vm_page_unwire drops the count before vm_page_free removes the run), so it must not be wired again: *dying says to
- * wait for it to leave the table. If pa belongs to a non-user shim run (GEM/kmem/fictitious), *nonuser_kind receives
- * its kind and NULL is returned so the caller refuses the userptr instead of returning an unwired shim page.
- */
-static struct xg_vm_run *
-xg_vm_run_wire_user(vm_paddr_t pa, bool *dying, int *nonuser_kind)
-{
-	struct xg_vm_run *r;
-	u_int x;
-
-	*dying = false;
-	*nonuser_kind = -1;
-	mtx_lock(&xg_vm_mtx);
-	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
-	if (r != NULL && pa >= r->pa + ptoa(r->npages))
-		r = NULL;
-	if (r != NULL) {
-		if (r->kind != XG_RUN_USER) {
-			*nonuser_kind = (int)r->kind;
-			r = NULL;
-		} else {
-			x = atomic_load_int(&r->pages[0].ref_count);
-			do {
-				if (VPRC_WIRE_COUNT(x) == 0) {
-					*dying = true;
-					r = NULL;
-					break;
-				}
-			} while (!atomic_fcmpset_int(&r->pages[0].ref_count, &x, x + 1));
-		}
-	}
+	r = xg_vm_lookup(pa);
 	mtx_unlock(&xg_vm_mtx);
 	return (r);
 }
@@ -793,6 +814,16 @@ xg_vm_diag(char *buf, unsigned long len)
 	    atomic_load_acq_long(&xg_vm_refused[XG_REF_MAPDEV]));
 }
 
+static void
+xg_vm_user_put(struct xg_vm_run *r)
+{
+	struct xg_vm_run *block = r->block;
+
+	xg_vm_hold_put((struct xg_vm_hold *)atomic_load_acq_ptr((volatile uintptr_t *)&r->hold));
+	if (atomic_fetchadd_long(&block->nlive, -1) == 1)
+		free(block, M_XGVM);
+}
+
 /* Drops one pin; the last one of a destroyed run gives its pages back. May sleep. */
 static void
 xg_vm_run_unpin(struct xg_vm_run *r)
@@ -807,12 +838,12 @@ xg_vm_run_unpin(struct xg_vm_run *r)
 	if (!last)
 		return;
 	if (r->kind == XG_RUN_USER) {
-		xg_vm_hold_put((struct xg_vm_hold *)atomic_load_acq_ptr((volatile uintptr_t *)&r->hold));
-	} else {
-		xg_vm_x_release(r->xm);
-		if (r->kind != XG_RUN_FICT)
-			atomic_subtract_long(&xg_vm_npages, (long)r->npages);
+		xg_vm_user_put(r);
+		return;
 	}
+	xg_vm_x_release(r->xm);
+	if (r->kind != XG_RUN_FICT)
+		atomic_subtract_long(&xg_vm_npages, (long)r->npages);
 	free(r, M_XGVM);
 }
 
@@ -823,10 +854,8 @@ xg_vm_run_unpin(struct xg_vm_run *r)
 static struct xg_vm_run *
 xg_vm_owner(vm_paddr_t pa, bool *unowned)
 {
-	struct xg_vm_run *r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+	struct xg_vm_run *r = xg_vm_lookup(pa);
 
-	if (r != NULL && pa >= r->pa + ptoa(r->npages))
-		r = NULL;
 	*unowned = (r == NULL && xg_vm_is_ram(pa));
 	return (r != NULL && r->kind == XG_RUN_FICT ? NULL : r);
 }
@@ -887,7 +916,10 @@ xg_vm_run_destroy(struct xg_vm_run *r)
 		for (u_long i = 0; i < r->npages; i++)
 			dead = xg_vm_pmap_take(r->pa + ptoa(i), dead);
 	}
-	XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
+	if (r->kind == XG_RUN_USER)
+		*xg_vm_user_slot(r->pa) = r->next;
+	else
+		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
 	if (r->kind == XG_RUN_PAGES && r->npages == 1 && k != NULL && r->xm != NULL && r->kva != NULL &&
 	    r->pins == 0 && dead == NULL) {
 		u_int mcap = xg_vm_mag_cap();
@@ -960,7 +992,7 @@ xg_vm_run_alloc(u_long npages, vm_paddr_t low, vm_paddr_t high, u_long alignment
 			memset(&s.r->pages[0], 0, sizeof(s.r->pages[0]));
 			s.r->nlive = 1;
 			xg_vm_page_init(&s.r->pages[0], s.r->pa, VM_MEMATTR_DEFAULT);
-			if (XG_VM_RUN_PCTRIE_INSERT(&xg_vm_runs, s.r) != 0) {
+			if (*xg_vm_user_slot(s.r->pa) != NULL || XG_VM_RUN_PCTRIE_INSERT(&xg_vm_runs, s.r) != 0) {
 				xg_vm_mag[xg_vm_mag_cnt] = s;
 				atomic_store_rel_int(&xg_vm_mag_cnt, xg_vm_mag_cnt + 1);
 				s.r = NULL;
@@ -1038,7 +1070,7 @@ xg_vm_page_release(vm_page_t m)
 		panic("xegfx: vm: free of page %p (pa 0x%lx) the shim does not own", m, (u_long)m->phys_addr);
 	if (r->kind == XG_RUN_FICT)
 		return;
-	if (atomic_fetchadd_long(&r->nlive, -1) == 1)
+	if (r->kind == XG_RUN_USER || atomic_fetchadd_long(&r->nlive, -1) == 1)
 		xg_vm_run_destroy(r);
 }
 
@@ -1379,8 +1411,8 @@ vm_page_replace(vm_page_t mnew, vm_object_t object, vm_pindex_t pindex, vm_page_
 		vm_page_free(mold);
 }
 
-void
-vm_page_free(vm_page_t m)
+static bool
+xg_vm_page_free_prep(vm_page_t m)
 {
 	m->flags &= ~PG_ZERO;
 	if (m->object != NULL) {
@@ -1393,7 +1425,7 @@ vm_page_free(vm_page_t m)
 	if ((m->flags & PG_FICTITIOUS) != 0) {
 		if (m->busy_lock != VPB_UNBUSIED)
 			vm_page_xunbusy(m);
-		return;
+		return (false);
 	}
 	if (VPRC_WIRE_COUNT(m->ref_count) != 0)
 		panic("xegfx: vm: freeing wired page %p (ref 0x%x)", m, m->ref_count);
@@ -1404,7 +1436,14 @@ vm_page_free(vm_page_t m)
 	m->a.flags = 0;
 	m->valid = 0;
 	m->dirty = 0;
-	xg_vm_page_release(m);
+	return (true);
+}
+
+void
+vm_page_free(vm_page_t m)
+{
+	if (xg_vm_page_free_prep(m))
+		xg_vm_page_release(m);
 }
 
 bool
@@ -2361,6 +2400,50 @@ pmap_extract_and_hold(pmap_t pmap, vm_offset_t va, vm_prot_t prot)
 	return (NULL);
 }
 
+/* Only for vectors returned by quick_hold: each page is the first and only page of its run. */
+void
+xg_vm_unpin_user_pages(vm_page_t *ma, unsigned long count)
+{
+	struct xg_vm_run *runs[XG_VM_HOLD_CHUNK_PAGES];
+
+	while (count != 0) {
+		u_int chunk = MIN(count, XG_VM_HOLD_CHUNK_PAGES), n = 0;
+		struct xg_vm_pmap *dead = NULL;
+
+		for (u_int i = 0; i < chunk; i++) {
+			vm_page_t m = ma[i];
+
+			if (vm_page_unwire_noq(m) && xg_vm_page_free_prep(m)) {
+				__builtin_prefetch(xg_vm_user_bucket(m->phys_addr));
+				runs[n++] = __containerof(m, struct xg_vm_run, pages[0]);
+			}
+		}
+		if (n != 0) {
+			mtx_lock(&xg_vm_mtx);
+			for (u_int i = 0; i < n; i++) {
+				struct xg_vm_run *r = runs[i];
+
+				dead = xg_vm_pmap_take(r->pa, dead);
+				*xg_vm_user_slot(r->pa) = r->next;
+				r->dying = true;
+				r->pins++;
+			}
+			mtx_unlock(&xg_vm_mtx);
+			xg_vm_pmaps_release(dead);
+			mtx_lock(&xg_vm_mtx);
+			for (u_int i = 0; i < n; i++)
+				if (--runs[i]->pins != 0)
+					runs[i] = NULL;
+			mtx_unlock(&xg_vm_mtx);
+			for (u_int i = 0; i < n; i++)
+				if (runs[i] != NULL)
+					xg_vm_user_put(runs[i]);
+		}
+		ma += chunk;
+		count -= chunk;
+	}
+}
+
 /*
  * X5 user page holds for i915 userptr (ANV's VK_EXT_external_memory_host): the range of the calling process is wired
  * through IOKit (the map argument is the shim's proc0 for every process, so the task comes from the thread), and each
@@ -2396,10 +2479,9 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 
 	for (off = 0; off < total; ) {
 		int chunk = total - off;
-		int new_count = 0, overlap_count = 0;
+		int new_count = 0, overlap_count = 0, nonuser_kind = -1;
 		struct xg_vm_hold *h;
-		struct xg_vm_run *runs[XG_VM_HOLD_CHUNK_PAGES];
-		uint8_t is_new[XG_VM_HOLD_CHUNK_PAGES];
+		struct xg_vm_run *runs[XG_VM_HOLD_CHUNK_PAGES] = { NULL };
 
 		if (chunk > (int)XG_VM_HOLD_CHUNK_PAGES)
 			chunk = (int)XG_VM_HOLD_CHUNK_PAGES;
@@ -2415,59 +2497,82 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 		}
 		atomic_add_long(&xg_vm_userptr_holds_live, 1);
 
-		for (int j = 0; j < chunk; j++) {
-			struct xg_vm_run *r;
-			uint8_t newly_inserted = 0;
-			int error;
+		const size_t stride = sizeof(struct xg_vm_run) + sizeof(struct vm_page);
+		struct xg_vm_run *block = NULL;
+		int j = 0;
 
-			for (;;) {
-				bool dying;
-				int nonuser_kind;
+		for (int i = 0; i < chunk; i++)
+			__builtin_prefetch(xg_vm_user_bucket(pa[i]));
+		mtx_lock(&xg_vm_mtx);
+		for (int i = 0; i < chunk; i++)
+			__builtin_prefetch(*xg_vm_user_bucket(pa[i]));
+		while (j < chunk) {
+			struct xg_vm_run **slot = xg_vm_user_slot(pa[j]);
+			struct xg_vm_run *r = *slot;
+			u_int x;
 
-				if ((r = xg_vm_run_wire_user(pa[j], &dying, &nonuser_kind)) != NULL) {
-					atomic_add_long(&xg_vm_userptr_overlaps, 1);
-					overlap_count++;
+			if (r == NULL && block == NULL) {
+				/* A fully shared chunk needs no page storage. Recheck after sleeping. */
+				mtx_unlock(&xg_vm_mtx);
+				block = malloc((chunk - j) * stride, M_XGVM, M_WAITOK | M_ZERO);
+				mtx_lock(&xg_vm_mtx);
+				if (block == NULL)
+					break;
+				continue;
+			}
+			if (r == NULL) {
+				r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa[j]);
+				if (r != NULL && pa[j] < r->pa + ptoa(r->npages)) {
+					nonuser_kind = r->kind;
 					break;
 				}
-				if (nonuser_kind >= 0) {
-					/* a shim page mapped into a process (a GEM buffer's own pages): i915 refuses such userptrs too */
-					static volatile u_int logs;
-					if (atomic_fetchadd_int(&logs, 1) < 8)
-						printf("xegfx: userptr hold: page %d of 0x%lx (+%d) is a shim page (run kind %d), not user memory\n",
-						    off + j, (unsigned long)start, total, nonuser_kind);
-					xg_vm_hold_put(h);
-					goto fail;
-				}
-				if (dying) {
-					pause("xgvmusr", 1);
-					continue;
-				}
-				if ((r = xg_vm_run_new(1, XG_RUN_USER)) == NULL) {
-					xg_vm_hold_put(h);
-					goto fail;
-				}
+				r = (struct xg_vm_run *)((char *)block + new_count * stride);
 				r->pa = pa[j];
+				r->kind = XG_RUN_USER;
+				r->npages = 1;
+				r->block = block;
 				r->hold = h;
 				xg_vm_page_init(&r->pages[0], pa[j], VM_MEMATTR_DEFAULT);
 				r->pages[0].ref_count = 1;
-				atomic_add_int(&h->refs, 1);
-				if ((error = xg_vm_run_insert(r)) == 0) {
-					newly_inserted = 1;
-					new_count++;
-					break;
-				}
-				atomic_subtract_int(&h->refs, 1);
-				free(r, M_XGVM);
-				/* EBUSY: another hold inserted this page first, wire that one. Other errors would repeat. */
-				if (error != EBUSY) {
-					xg_vm_hold_put(h);
-					goto fail;
-				}
+				*slot = r;
+				runs[j++] = r;
+				ma[wired++] = &r->pages[0];
+				new_count++;
+				continue;
 			}
-			runs[j] = r;
-			is_new[j] = newly_inserted;
+			x = atomic_load_int(&r->pages[0].ref_count);
+			while (VPRC_WIRE_COUNT(x) != 0 &&
+			    !atomic_fcmpset_int(&r->pages[0].ref_count, &x, x + 1))
+				;
+			if (VPRC_WIRE_COUNT(x) == 0) {
+				/* Let the last unwire remove the owner. Never resurrect it. */
+				mtx_unlock(&xg_vm_mtx);
+				pause("xgvmusr", 1);
+				mtx_lock(&xg_vm_mtx);
+				continue;
+			}
+			j++;
 			ma[wired++] = &r->pages[0];
+			overlap_count++;
 		}
+		mtx_unlock(&xg_vm_mtx);
+		/* Our wire on every new run keeps it alive through compaction or rollback. */
+		if (new_count != 0) {
+			block->nlive = new_count;
+			h->refs += new_count;
+		} else
+			free(block, M_XGVM);
+		if (j != chunk) {
+			/* a shim page mapped into a process (a GEM buffer's own pages): i915 refuses such userptrs too */
+			static volatile u_int logs;
+			if (nonuser_kind >= 0 && atomic_fetchadd_int(&logs, 1) < 8)
+				printf("xegfx: userptr hold: page %d of 0x%lx (+%d) is a shim page (run kind %d), not user memory\n",
+				    off + j, (unsigned long)start, total, nonuser_kind);
+			xg_vm_hold_put(h);
+			goto fail;
+		}
+		if (overlap_count != 0)
+			atomic_add_long(&xg_vm_userptr_overlaps, overlap_count);
 
 		/*
 		 * Round 58 (r58): Partial-overlap compaction. When a 64-page chunk has both
@@ -2483,12 +2588,12 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 				int sub_start, sub_len;
 				struct xg_vm_hold *sh;
 
-				if (!is_new[j]) {
+				if (runs[j] == NULL) {
 					j++;
 					continue;
 				}
 				sub_start = j;
-				while (j < chunk && is_new[j])
+				while (j < chunk && runs[j] != NULL)
 					j++;
 				sub_len = j - sub_start;
 				sh = malloc(sizeof(*sh), M_XGVM, M_WAITOK | M_ZERO);
@@ -2518,8 +2623,7 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 	}
 	return (total);
 fail:
-	while (--wired >= 0)
-		vm_page_unwire(ma[wired], PQ_NONE);
+	xg_vm_unpin_user_pages(ma, wired);
 	return (-1);
 }
 
@@ -2610,9 +2714,7 @@ xg_vm_phys_to_kva(vm_paddr_t pa)
 
 	xg_vm_init();
 	mtx_lock(&xg_vm_mtx);
-	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
-	if (r != NULL && pa >= r->pa + ptoa(r->npages))
-		r = NULL;
+	r = xg_vm_lookup(pa);
 	had_owner = (r != NULL);
 	if (r != NULL && r->kva != NULL)
 		ret = r->kva + (pa - r->pa);

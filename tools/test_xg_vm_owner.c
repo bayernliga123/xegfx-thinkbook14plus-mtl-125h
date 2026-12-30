@@ -515,6 +515,7 @@ struct xg_vm_run {
 	u_int nlive;
 	xg_vm_xmem_t xm;
 	struct xg_vm_hold *hold;
+	struct xg_vm_run *block, *next;
 	u_int pins;		/* new */
 	bool dying;		/* new */
 	struct vm_page pages[];
@@ -634,6 +635,8 @@ kmap_tab_remove(vm_offset_t kva)
 		*pp = (*pp)->hnext;
 }
 #define XG_VM_RUN_PCTRIE_LOOKUP_LE(t, pa) run_lookup_le(pa)
+/* The model already has a direct slot per physical page for both kinds. */
+#define xg_vm_user_slot(pa) (&xg_vm_runs[atop(pa)])
 #define XG_VM_RUN_PCTRIE_LOOKUP(t, pa) (xg_vm_runs[atop(pa)])
 #define XG_VM_RUN_PCTRIE_INSERT(t, r) run_tab_insert(r)
 #define XG_VM_RUN_PCTRIE_REMOVE(t, pa) (xg_vm_runs[atop(pa)] = NULL)
@@ -792,6 +795,7 @@ run_hold(int p)
 	r = xg_vm_run_new(1, XG_RUN_USER);
 	r->pa = ptoa(p);
 	r->hold = h;
+	r->block = r;
 	r->pages[0].phys_addr = r->pa;
 	r->pages[0].ref_count = 1;
 	if (xg_vm_run_insert(r) != 0) {

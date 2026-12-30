@@ -6,6 +6,7 @@
 #include <string.h>
 
 static char xg_env[128];
+static const char *xg_env_default = "";
 static int boot_arg;
 #define PE_parse_boot_argn(key, p, size) (boot_arg && (*(p) = boot_arg))
 #include "media_env.inc"
@@ -94,6 +95,21 @@ int main(void)
 	assert(xegfx_no_media());
 	strcpy(xg_env, "compat.linuxkpi.i915_xegfx_no_media=0");
 	assert(!xegfx_no_media());
+
+	/* a write to debug.xegfx_env replaces the text: the kext's own settings hold for every name it leaves out */
+	int guc = -1;
+	xg_env_default = "compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3";
+	strcpy(xg_env, "compat.linuxkpi.i915_xegfx_no_media=1");
+	boot_arg = 9;
+	assert(getenv_int("compat.linuxkpi.i915_enable_guc", &guc) && guc == 3);
+	strcpy(xg_env, "compat.linuxkpi.i915_enable_guc=1");
+	assert(getenv_int("compat.linuxkpi.i915_enable_guc", &guc) && guc == 1);
+	assert(getenv_int("compat.linuxkpi.i915_disable_display", &guc) && guc == 1);
+	assert(getenv_int("compat.linuxkpi.i915_enable_gu", &guc) && guc == 9);
+	boot_arg = 0;
+	assert(!getenv_int("compat.linuxkpi.i915_enable_gu", &guc));
+	xg_env[0] = 0;
+	xg_env_default = "";
 
 	dev.gt[0] = &root;
 	dev.media_gt = dev.gt[1] = &media;

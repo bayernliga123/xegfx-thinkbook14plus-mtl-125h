@@ -142,7 +142,7 @@ static void i915_gem_object_userptr_drop_ref(struct drm_i915_gem_object *obj)
 	if (pvec) {
 		const unsigned long num_pages = obj->base.size >> PAGE_SHIFT;
 
-		unpin_user_pages(pvec, num_pages);
+		xg_vm_unpin_user_pages(pvec, num_pages);
 		kvfree(pvec);
 	}
 }
@@ -275,7 +275,9 @@ static int i915_gem_object_userptr_unbind(struct drm_i915_gem_object *obj)
 	assert_object_held(obj);
 
 	pages = __i915_gem_object_unset_pages(obj);
-	if (!IS_ERR_OR_NULL(pages))
+	if (IS_ERR(pages))
+		return PTR_ERR(pages);	/* a GT may still reach them */
+	if (pages)
 		i915_gem_userptr_put_pages(obj, pages);
 
 	return err;
@@ -378,7 +380,7 @@ out_unlock:
 
 out:
 	if (pvec) {
-		unpin_user_pages(pvec, pinned);
+		xg_vm_unpin_user_pages(pvec, pinned);
 		kvfree(pvec);
 	}
 
@@ -432,7 +434,7 @@ i915_gem_userptr_release(struct drm_i915_gem_object *obj)
 		const unsigned long num_pages = obj->base.size >> PAGE_SHIFT;
 
 		WRITE_ONCE(obj->userptr.pvec, NULL);
-		unpin_user_pages(pvec, num_pages);
+		xg_vm_unpin_user_pages(pvec, num_pages);
 		kvfree(pvec);
 	}
 
