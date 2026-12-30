@@ -2,7 +2,9 @@
 
 ## ThinkBook r110 — XeGfx 0.0.69, XeGfxIntelFB 0.9.67, translator and Mesa
 
-Built and tested on 2026-12-30, **not installed yet**. The laptop still runs r109, and nothing here has been loaded into a real kernel. XeGfxAccel and XeGfxAGDC are unchanged.
+Installed on 2026-12-30. The first check after the restart passed: both kexts load, the panel runs at 90 Hz, a television runs at 3840x2160 60 Hz, and no GPU hang was recorded. XeGfxAccel and XeGfxAGDC are unchanged.
+
+One process pins a 3 MB buffer right after another process has dropped 146 MB: 38 to 62 ms with r109, 0.9 to 6.2 ms with r110 (12 runs, most near 1.2 ms). Dropped frames in Safari have not been counted again yet.
 
 ### XeGfx 0.0.69: memory and locks
 

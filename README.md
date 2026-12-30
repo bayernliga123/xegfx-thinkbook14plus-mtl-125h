@@ -4,7 +4,7 @@
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`) running on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
-The sources here are r110 (XeGfx 0.0.69, XeGfxIntelFB 0.9.67). r110 is **not installed yet**: the laptop still runs r109, and the measurements below were made with the versions they name.
+The sources here are r110 (XeGfx 0.0.69, XeGfxIntelFB 0.9.67). r110 has been installed since 30 December 2026. The measurements below were made with the versions they name.
 
 Tracked in [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42).
 

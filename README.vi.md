@@ -4,7 +4,7 @@
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Bản này chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Mã nguồn ở đây là r110 (XeGfx 0.0.69, XeGfxIntelFB 0.9.67). r110 **chưa được cài**: máy vẫn đang chạy r109, và các số đo bên dưới lấy từ những phiên bản ghi kèm.
+Mã nguồn ở đây là r110 (XeGfx 0.0.69, XeGfxIntelFB 0.9.67). r110 đã được cài từ ngày 30/12/2026. Các số đo bên dưới lấy từ những phiên bản ghi kèm.
 
 Theo dõi tại [WTLIntelGfx#42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42).
 
