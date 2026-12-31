@@ -4,7 +4,7 @@
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Earlier builds ran on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
-This is the r112 source (XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34). It has passed the host tests and has run on the ThinkBook since 31 December 2026. Sleep with this version has not been tried yet. See the [changelog](CHANGELOG.md) for the changes and test scope.
+This is the r112 source (XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34). It has passed the host tests and has run on the ThinkBook since 31 December 2026. It has also slept and woken three times on battery, each time with the lid closed. See the [changelog](CHANGELOG.md) for the changes and test scope.
 
 > **Warning:** This is an experimental personal fork. Expect hangs or panics when testing on other hardware. Keep a working rescue EFI and a Safe Mode entry before installing any kext. This repository contains source code and patches only: no Apple files, no Intel firmware blobs, and no prebuilt binaries.
 

@@ -4,7 +4,7 @@
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Các bản trước đã chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Đây là mã nguồn r112 (XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ 31/12/2026. Chưa thử cho máy ngủ với bản này. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
+Đây là mã nguồn r112 (XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ 31/12/2026. Máy cũng đã ngủ và thức lại ba lần khi dùng pin, lần nào cũng gập nắp. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
 > **Cảnh báo:** Đây là bản fork thử nghiệm. Trên phần cứng khác, máy có thể treo hoặc panic. Hãy chuẩn bị EFI cứu hộ chạy được và một mục khởi động Safe Mode trước khi cài kext. Repo chỉ chứa mã nguồn và bản vá: không có tệp của Apple, không có firmware Intel, không có bản dựng sẵn.
 

@@ -7,8 +7,9 @@ This is the r112 source. It has passed the host tests and has run on the ThinkBo
 - The four kexts run, and both class checks report `fits`.
 - The frame test shows 90 frames per second on the panel and 60 on a 4K TV over HDMI, on battery.
 - The TV was unplugged and plugged in again. The link was up about a second later.
+- The machine slept and woke three times on battery, each time with the lid closed.
 
-Not tried with this version yet: sleep and wake, a change of the refresh rate, and GT0 only.
+Not tried with this version yet: sleep by itself when idle, a change of the refresh rate, and GT0 only.
 
 The changes come from a review of every kext in this repository. The Metal plugin, the translator and the video components are the same as in r111.
 
