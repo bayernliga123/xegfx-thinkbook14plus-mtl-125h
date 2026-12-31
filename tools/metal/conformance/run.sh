@@ -5,7 +5,7 @@
 #   generated/          one program per set, 16 kernels with four inputs each, "DONE 64 checks, n bad"
 #   shaders/            kernels (.metal) with the expected value of every thread as a Python function (.py)
 # MSL_RECORD=<dir> keeps the source of every shader, MSL_LIBRARY=<dir> runs with the libraries offline.sh made from them (see source_hook.m).
-# Results: out/metal/. Exit 1 when something differs.
+# Results: out/metal/. Exit 1 when something differs that is not in known/.
 cd "$(dirname "$0")" || exit 1; J=${1:-3}; O=${OUT:-$PWD/../../../out/metal}; mkdir -p "$O"/{bin,log,shaders} && O=$(cd "$O" && pwd); export O
 build() { n=$(basename "$1" .m); clang -fobjc-arc -O1 -w -mmacosx-version-min=26.0 "$1" -framework Metal -framework Foundation -framework CoreImage -framework MetalPerformanceShaders -framework QuartzCore -framework CoreGraphics -framework IOSurface -o "$O/bin/$n" 2> "$O/log/$n.build" || echo "BUILD $n: $(grep -m1 error: "$O/log/$n.build" | cut -c1-160)"; }
 # perl sets the variable itself: macOS removes it from the environment of its own programs
@@ -33,4 +33,8 @@ L=$O/log; {
   grep -hE 'WRONG|REFUSED|COMPILE|ERROR' "$L"/shaders-*.txt | cut -c1-200 | head -40
   for f in api/*.m language/mslconf.m; do n=$(basename "$f" .m); grep -q '^END rc=[01]$' "$L/$n.txt" 2> /dev/null || echo "$n did not finish: $(tail -1 "$L/$n.txt" 2> /dev/null)"; done
   echo '```'; } > "$O/summary.md"
-cat "$O/summary.md"; [ "$(grep -cE '^\| .* \| [0-9]+ \| 0 \|$' "$O/summary.md")" = 3 ]
+cat "$O/summary.md"
+# What Apple's own driver on this kind of Mac is known to answer differently stands in known/: only something else is a failure.
+K=known/$(sysctl -n machdep.cpu.brand_string | grep -q Intel && echo intel || echo apple).txt
+got() { sed -n '/^```$/,/^```$/p' "$O/summary.md" | grep -vE '^```|^SKIP' | sed -E 's/^(FAIL [^ ]+).*/\1/; s/^([^ ]+) (WRONG|REFUSED|COMPILE|ERROR).*/\1 \2/; s/^([^ :]+): DONE .*/\1 differs/; s/^([^ :]+)(:| did not finish).*/\1 stopped/' | LC_ALL=C sort; }
+if new=$(LC_ALL=C comm -23 <(got) <(grep -v '^#' "$K" | LC_ALL=C sort)) && [ -z "$new" ]; then echo "nothing new against $K"; else echo "NEW against $K:"; echo "$new"; exit 1; fi
