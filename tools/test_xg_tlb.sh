@@ -34,6 +34,7 @@ fn(pt, 'put_px', 'free_px', 'release_pd_entry', 'i915_vm_free_pt_stash')
 P
 cat > "$T/t.c" <<'C'
 #include <pthread.h>
+#include <sched.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -119,7 +120,8 @@ typedef pthread_mutex_t mutex_t; typedef mutex_t spinlock_t;
 #define mutex_unlock pthread_mutex_unlock
 #define spin_lock pthread_mutex_lock
 #define spin_unlock pthread_mutex_unlock
-static void timed(pthread_cond_t *c, mutex_t *m, long ms) { struct timespec t = { ms / 1000, ms % 1000 * 1000000 }; if (ms > 0) pthread_cond_timedwait_relative_np(c, m, &t); }
+/* A few ms are waited by watching the clock: a timer can be late by more than that. */
+static void timed(pthread_cond_t *c, mutex_t *m, long ms) { if (ms > 0 && ms < 5) { pthread_mutex_unlock(m); sched_yield(); pthread_mutex_lock(m); return; } struct timespec t = { ms / 1000, ms % 1000 * 1000000 }; if (ms > 0) pthread_cond_timedwait_relative_np(c, m, &t); }
 struct wait_queue_entry { bool woken; pthread_cond_t c; mutex_t *m; struct wait_queue_entry *next; };
 struct wait_queue_head { mutex_t m; struct wait_queue_entry *first; };
 #define DEFINE_WAIT_FUNC(w, f) struct wait_queue_entry w = { .c = PTHREAD_COND_INITIALIZER }
