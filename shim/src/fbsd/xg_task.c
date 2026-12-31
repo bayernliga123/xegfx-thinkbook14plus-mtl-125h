@@ -188,8 +188,10 @@ taskqueue_cancel(struct taskqueue *tq, struct task *t, u_int *pendp)
 	int busy;
 
 	mtx_lock(&tq->tq_mutex);
-	if (t->ta_pending != 0)
+	if (t->ta_pending != 0) {
 		STAILQ_REMOVE(&tq->tq_queue, t, task, ta_link);
+		cv_broadcast(&tq->tq_idle);	/* a drain may wait for just this task, and it never ends now */
+	}
 	if (pendp != NULL)
 		*pendp = t->ta_pending;
 	t->ta_pending = 0;
@@ -477,17 +479,20 @@ _callout_stop_safe(struct callout *c, int flags)
 	} else if (xg_co_dispatching == c) {
 		xg_co_dispatching = NULL;
 		was = 1;
-	}
+	} else if (xg_co_running != c)
+		was = -1;
 	c->c_flags &= ~CALLOUT_ACTIVE;
 	c->c_precision++;
 	if (flags & CS_DRAIN) {
 		while ((c->c_iflags & CALLOUT_PENDING) || xg_co_running == c) {
 			if (c->c_iflags & CALLOUT_PENDING) {
+				was = 1;
 				TAILQ_REMOVE(&xg_co_q, c, c_links.tqe);
 				c->c_iflags &= ~CALLOUT_PENDING;
 				c->c_flags &= ~CALLOUT_ACTIVE;
 				c->c_precision++;
 			} else if (xg_co_dispatching == c) {
+				was = 1;
 				xg_co_dispatching = NULL;
 				c->c_flags &= ~CALLOUT_ACTIVE;
 				c->c_precision++;

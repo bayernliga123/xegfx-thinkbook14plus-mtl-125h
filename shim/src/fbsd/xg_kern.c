@@ -33,7 +33,7 @@ static unsigned long long xg_boot_abs;
 static xg_lck_grp_t *xg_lck_grp;
 
 /*
- * Thread shadows: 4096-bucket chained hash table backed by a pool of XG_TD_SLOTS (16384) reusable slots.
+ * Thread shadows: 4096-bucket chained hash table backed by a pool of XG_TD_SLOTS (32768) reusable slots.
  * Each slot tracks both the XNU thread_t pointer and its unique 64-bit thread_tid(k), so:
  *  - When XNU reuses a freed thread_t address, the xtid mismatch cleanly recycles the shadow.
  *  - kthread_exit() detaches & recycles its slot immediately.
@@ -46,7 +46,7 @@ static xg_lck_grp_t *xg_lck_grp;
  * than XG_TD_SOFT_LIM are live (below that they are kept, which is faster), so any number of threads and processes can come and go;
  * XG_TD_SLOTS only bounds how many are inside the driver at the same moment, out of all the threads XNU allows (kern.num_threads).
  */
-#define XG_TD_BITS		14
+#define XG_TD_BITS		15	/* more slots than macOS allows threads in the whole system (kern.num_threads 20480) */
 #define XG_TD_SLOTS		(1u << XG_TD_BITS)
 #define XG_TD_BUCKET_BITS	12
 #define XG_TD_BUCKETS		(1u << XG_TD_BUCKET_BITS)
@@ -157,7 +157,7 @@ xg_td_slot_reclaimable(const struct xg_td_slot *s, bool user_only)
 /* Reclaim the oldest idle unpinned slot when all XG_TD_SLOTS are allocated and the free list is empty.
  * Pass 0 prefers user slots with fd_depth == 0; Pass 1 falls back to non-user unpinned slots.
  * shortcut: XNU exposes no safe kext KPI to test whether an unreferenced thread_t exited; non-shim external
- * threads sleeping outside xg_fd remain reclaimable in Pass 1 if all 16384 slots fill with no user slots left. */
+ * threads sleeping outside xg_fd remain reclaimable in Pass 1 if all slots fill with no user slots left. */
 static struct xg_td_slot *
 xg_td_reclaim_idle(void)
 {

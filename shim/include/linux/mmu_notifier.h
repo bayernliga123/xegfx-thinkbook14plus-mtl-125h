@@ -35,6 +35,10 @@ struct mmu_interval_notifier {
 	unsigned long start;
 	unsigned long length;
 	unsigned long invalidate_seq;
+	/* XeGfx, i915_gem_userptr.c: what the worker that gives idle memory back keeps in each userptr object */
+	struct list_head xg_idle;	/* the wired surfaces */
+	uint64_t xg_wired_at;		/* ns */
+	bool xg_surface;		/* all of it is memory of an IOSurface */
 };
 
 static inline int

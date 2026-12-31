@@ -1,7 +1,7 @@
 /*
  * Host unit test (ASan+UBSan, -Wall -Wextra -Werror) for XeGfx Round 57 (r57):
  *  1. Sleep/Wake GT floor idempotency, PCI CMD restore, and GuC health/reload policy (xg_pm_policy.h)
- *  2. Automatic userptr soft/high watermark reclaim policy & rate limiting (xg_pm_policy.h)
+ *  2. Limits for giving back memory of programs (xg_pm_policy.h)
  *  3. Lock-free 8-slot exec2_list scratch pool concurrency stress (16 threads x 20,000 ops)
  *  4. Lock-free userptr.pvec release/acquire fast-path & concurrent shrinker -EAGAIN handoff stress
  *  5. Production source contract assertions across xg_kext.cpp, xg_i915_exec.c, i915_gem_userptr.c,
@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "xg_pm_policy.h"
 
@@ -54,69 +55,19 @@ static void test_pm_policy(void)
 	assert(xg_pm_pci_cmd_restore_val(0x0404u, req) == 0x0406u);
 }
 
-/* ---- 2. Userptr reclaim watermark & cooldown policy tests ---- */
+/* ---- 2. Limits for giving back memory of programs ---- */
 static void test_userptr_reclaim_policy(void)
 {
 	const uint64_t ram16 = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-	const uint64_t ram8  =  8ULL * 1024ULL * 1024ULL * 1024ULL;
-	const uint64_t ram64 = 64ULL * 1024ULL * 1024ULL * 1024ULL;
-	unsigned long target = 999;
 
-	/* Watermark clamps */
-	assert(xg_userptr_soft_watermark_pages(ram16, 1) == 196608ULL); /* 768 MiB */
-	assert(xg_userptr_high_watermark_pages(ram16, 1) == 327680ULL); /* 1280 MiB */
-	assert(xg_userptr_soft_watermark_pages(ram8, 1)  == 131072ULL); /* 512 MiB */
-	assert(xg_userptr_high_watermark_pages(ram8, 1)  == 209715ULL); /* ~819 MiB */
-	assert(xg_userptr_soft_watermark_pages(ram64, 1) == 196608ULL); /* clamped 768 MiB */
-	assert(xg_userptr_high_watermark_pages(ram64, 1) == 327680ULL); /* clamped 1280 MiB */
-
-	/* r110: with memory to spare the limits follow the RAM; 331,589 pages is what a 16 GiB machine held with some programs open */
-	assert(xg_userptr_soft_watermark_pages(ram16, 0) == 262144ULL); /* 1 GiB */
-	assert(xg_userptr_high_watermark_pages(ram16, 0) == 524288ULL); /* 2 GiB */
-	assert(xg_userptr_high_watermark_pages(ram8, 0)  == 262144ULL); /* 1 GiB */
-	assert(xg_userptr_high_watermark_pages(ram64, 0) == 2097152ULL); /* 8 GiB */
-	assert(xg_userptr_reclaim_plan(331589ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_BOUND);
-	assert(xg_userptr_reclaim_plan(331589ULL, ram16, 0, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
-	assert(xg_userptr_reclaim_plan(524289ULL, ram16, 0, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_BOUND);
 	assert(xg_userptr_backlog_limit_pages(ram16, 0) == 131072ULL && xg_userptr_backlog_limit_pages(ram16, 1) == 524288ULL); /* 512 MiB, 2 GiB */
 
-	/* Below soft watermark -> NONE */
-	assert(xg_userptr_reclaim_plan(100000ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_NONE);
-	assert(target == 0);
-	assert(xg_userptr_reclaim_plan(196608ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_NONE);
-
-	/* Between soft and high watermark -> UNBOUND, target = min(excess, 16384) */
-	assert(xg_userptr_reclaim_plan(196608ULL + 5000ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
-	assert(target == 5000UL);
-	assert(xg_userptr_reclaim_plan(196608ULL + 50000ULL, ram16, 1, 1000000000ULL, 0, &target) == XG_USERPTR_SHRINK_UNBOUND);
-	assert(target == XG_USERPTR_SHRINK_BATCH_MAX);
-
-	/* Cooldown enforcement (< 250ms skipped, >= 250ms allowed) */
-	assert(xg_userptr_reclaim_plan(400000ULL, ram16, 1, 1200000000ULL, 1000000000ULL, &target) == XG_USERPTR_SHRINK_NONE);
-	assert(target == 0);
-	assert(xg_userptr_reclaim_plan(400000ULL, ram16, 1, 1250000000ULL, 1000000000ULL, &target) == XG_USERPTR_SHRINK_BOUND);
-	assert(target == XG_USERPTR_SHRINK_BATCH_MAX);
-
-	/* Round 58 (r58) P0-1: userptr shrinker eligibility without FreeBSD swap + active/pinned safety */
-	/* 1. Shrinkable userptr with WILLNEED and NO swap -> ELIGIBLE (fixes permanently dead reclaimed=0!) */
-	assert(xg_shrinker_can_release_pages(1, 1, 0, 0) == 1);
-	/* 2. Non-shrinkable userptr -> NOT eligible */
-	assert(xg_shrinker_can_release_pages(0, 1, 0, 0) == 0);
-	assert(xg_shrinker_can_release_pages(0, 1, 1, 1) == 0);
-	/* 3. Regular shmem WILLNEED without swap -> NOT eligible; DONTNEED or with swap -> eligible */
-	assert(xg_shrinker_can_release_pages(1, 0, 0, 0) == 0);
-	assert(xg_shrinker_can_release_pages(1, 0, 0, 1) == 1);
-	assert(xg_shrinker_can_release_pages(1, 0, 1, 0) == 1);
-	/* 4. Idle/unpinned/fence-complete safety for userptr reclaim:
-	 *    - idle, unpinned, resv signaled -> SAFE (1)
-	 *    - pinned pages -> NEVER shrink (0), even with allow_active=1
-	 *    - active/unsignaled resv with allow_active=0 -> NEVER shrink (0)
-	 *    - active/unsignaled resv with allow_active=1 and unpinned -> allowed (1; unbind waits for active) */
-	assert(xg_shrinker_userptr_idle_safe(0, 0, 1) == 1);
-	assert(xg_shrinker_userptr_idle_safe(0, 1, 1) == 0);
-	assert(xg_shrinker_userptr_idle_safe(1, 1, 1) == 0);
-	assert(xg_shrinker_userptr_idle_safe(0, 0, 0) == 0);
-	assert(xg_shrinker_userptr_idle_safe(1, 0, 0) == 1);
+	/* idle surfaces in a shortage: nobody loses what was in use a moment ago, and the worker has a limit (test_xg_userptr_idle.sh runs it) */
+	for (int level = 0; level <= 4; level++) {
+		assert(xg_userptr_idle_ms(level) >= 5000u && xg_userptr_pause_ms(level) >= 250u);
+		assert(xg_userptr_work_ms(level) * 4u <= xg_userptr_pause_ms(level));
+	}
+	assert(xg_userptr_idle_ms(2) > xg_userptr_idle_ms(4) && xg_userptr_pause_ms(1) > xg_userptr_pause_ms(2));
 }
 
 /* ---- 3. Multi-threaded stress of 8-slot lock-free exec2_list pool algorithm ---- */
@@ -334,10 +285,10 @@ static void test_source_contracts(const char *root)
 	char p[512];
 
 	snprintf(p, sizeof(p), "%s/kext/Info.plist", root);
-	assert_file_contains(p, "<string>0.0.72</string>");
+	assert_file_contains(p, "<string>0.0.74</string>");
 
 	snprintf(p, sizeof(p), "%s/shim/src/xnu/xg_kext.cpp", root);
-	assert_file_contains(p, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, \"0.0.72\"");
+	assert_file_contains(p, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, \"0.0.74\"");
 	assert_file_contains(p, "kIOMessageSystemWillPowerOn");
 	assert_file_contains(p, "xg_i915_pm_suspend");
 	assert_file_contains(p, "xg_i915_pm_resume");
@@ -347,6 +298,12 @@ static void test_source_contracts(const char *root)
 	assert_file_contains(p, "xegfx_userptr_holds");
 	assert_file_contains(p, "xg_spin_crit_over5ms");
 
+	const char *repo_only = getenv("XEGFX_HOST_TESTS_REPO_ONLY");
+	snprintf(p, sizeof(p), "%s/xkpi", root);
+	if (repo_only && !strcmp(repo_only, "1") && access(p, F_OK) != 0) {
+		puts("Not compared: xkpi/ source contracts missing");
+		goto shim;
+	}
 	snprintf(p, sizeof(p), "%s/xkpi/src/i915/xg_i915_exec.c", root);
 	assert_file_contains(p, "xg_i915_pm_suspend(");
 	assert_file_contains(p, "xg_i915_pm_resume(");
@@ -354,20 +311,13 @@ static void test_source_contracts(const char *root)
 	assert_file_contains(p, "intel_gt_handle_error(");
 	assert_file_contains(p, "flush_workqueue(i915->wq)");
 
-	snprintf(p, sizeof(p), "%s/xkpi/src/i915/i915_gem_shrinker.c", root);
-	assert_file_contains(p, "xg_shrinker_can_release_pages(");
-	assert_file_contains(p, "xg_shrinker_userptr_idle_safe(");
-	assert_file_contains(p, "i915_gem_object_is_userptr(obj)");
-	assert_file_contains(p, "dma_resv_test_signaled(");
-
 	snprintf(p, sizeof(p), "%s/xkpi/exclude.txt", root);
 	assert_file_contains(p, "i915_gem_shrinker.c");
 
 	snprintf(p, sizeof(p), "%s/xkpi/src/i915/i915_gem_userptr.c", root);
 	assert_file_contains(p, "smp_load_acquire(&obj->userptr.pvec)");
 	assert_file_contains(p, "smp_store_release(&obj->userptr.pvec, pvec)");
-	assert_file_contains(p, "i915_gem_flush_free_objects(i915);");
-	assert_file_contains(p, "i915_gem_userptr_maybe_reclaim(");
+	assert_file_contains(p, "i915_gem_flush_free_objects(to_i915(obj->base.dev));");
 	assert_file_contains(p, "if (!obj->userptr.page_ref && obj->userptr.pvec)");
 
 	snprintf(p, sizeof(p), "%s/xkpi/src/i915/i915_gem_execbuffer.c", root);
@@ -380,6 +330,7 @@ static void test_source_contracts(const char *root)
 	snprintf(p, sizeof(p), "%s/xkpi/src/dmabuf/dma-resv.c", root);
 	assert_file_contains(p, "max = max(8ul, roundup_pow_of_two(num_fences));");
 
+shim:
 	snprintf(p, sizeof(p), "%s/shim/src/fbsd/xg_vm.c", root);
 	assert_file_contains(p, "XG_VM_HOLD_CHUNK_PAGES");
 	assert_file_contains(p, "xg_vm_get_userptr_diag(");
@@ -400,7 +351,7 @@ int main(int argc, char **argv)
 	test_userptr_fastpath_stress();
 	test_source_contracts(root);
 
-	printf("TEST_XG_R57_PM_USERPTR_PASSED: PM/GuC/PCI policy + userptr watermark/cooldown + "
+	printf("TEST_XG_R57_PM_USERPTR_PASSED: PM/GuC/PCI policy + userptr limits + "
 	       "12-thr exec2_list pool (hits=%llu fb=%llu) + 4-thr userptr fastpath/shrinker "
 	       "(hits=%llu retries=%llu shrinks=%llu) + source contracts OK\n",
 	       (unsigned long long)atomic_load(&g_pool_hits),

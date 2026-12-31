@@ -46,53 +46,226 @@
 #include "i915_scatterlist.h"
 #include "xg_vm_xnu.h"
 #include "xg_pm_policy.h"
+#include "xg_tlb.h"
 
-static atomic64_t xg_userptr_reclaimed_total;
-static atomic64_t xg_userptr_last_shrink_ns;
+/*
+ * r115: surfaces that the GPU has not used for a while do not stay wired when macOS is short of memory.
+ *
+ * Linux calls the shrinker of i915 for that. XNU tells a kext nothing, so a worker looks at the pressure level, and only
+ * while surfaces are wired. The shrinker could not help anyway: the pages of a bound object are pinned, and memory of a
+ * program that is wired but not bound belongs to a submission that has wired it a moment ago.
+ *
+ * Only IOSurface memory goes back. The Metal driver keeps the surface as long as the object lives and lists it only with
+ * work that uses it, so it can always be wired again. Other memory of a program is listed with every submission; if the
+ * program has freed it meanwhile, the next submission would fail and take the GPU away from the program.
+ */
+static DEFINE_MUTEX(xg_idle_lock);	/* the list. Taken with an object locked, so who holds it may only try to lock one */
+static LIST_HEAD(xg_idle_list);
+static struct {
+	struct drm_i915_private *i915;
+	struct delayed_work work;
+	unsigned int count;		/* objects in the list */
+	bool on;			/* not while the Mac sleeps, not when the driver goes */
+	u64 cut;			/* ns; what has been idle for longer goes back now. 0: no shortage */
+	atomic64_t released;		/* pages, since the start */
+} xg_idle;
+int xg_i915_reclaim = 1;		/* sysctl debug.xegfx_reclaim */
 
 unsigned long long xg_i915_userptr_reclaimed_pages(void)
 {
-	return (unsigned long long)atomic64_read(&xg_userptr_reclaimed_total);
+	return (unsigned long long)atomic64_read(&xg_idle.released);
 }
 
 /*
- * r110: giving pages back costs about 1.5 us a page here (macOS wired every one of them), so the thread that takes memory
- * does not do it for everybody else. It did: with 146 MB just dropped by a browser, taking 3 MB lasted 60 ms, and in
- * WindowServer the screen stood still meanwhile. The worker that frees closed objects does all of it.
+ * The next look, if there is something to look at. With the lock, so that nobody starts it after xg_i915_userptr_watch(0).
+ * sooner: also if a submission has asked for a later one while the worker ran.
  */
-void xg_i915_userptr_reclaim(struct drm_i915_private *i915)
+static void xg_userptr_arm(int level, bool sooner)
 {
-	const uint64_t ram = xg_vm_x_memsize();
-	const long long live = xg_vm_x_userptr_pages();
-	const u64 now_ns = ktime_get_ns();
-	unsigned int flags = I915_SHRINK_UNBOUND;
-	unsigned long target = 0, freed;
-	int mode;
+	const unsigned long wait = msecs_to_jiffies(xg_userptr_pause_ms(level));
 
-	if (live <= 0 || xg_userptr_reclaim_plan((uint64_t)live, ram, 1, now_ns,
-			(u64)atomic64_read(&xg_userptr_last_shrink_ns), &target) == XG_USERPTR_SHRINK_NONE)
-		return;
-	atomic64_set(&xg_userptr_last_shrink_ns, (s64)now_ns);	/* there is one worker; it looks again in 250 ms at the earliest */
-	mode = xg_userptr_reclaim_plan((uint64_t)live, ram, xg_vm_x_memory_tight(), now_ns, 0, &target);
-	if (mode == XG_USERPTR_SHRINK_NONE)
-		return;
-	if (mode == XG_USERPTR_SHRINK_BOUND)
-		flags |= I915_SHRINK_BOUND;
-	freed = i915_gem_shrink(NULL, i915, target, NULL, flags);
-	if (freed > 0)
-		atomic64_add((s64)freed, &xg_userptr_reclaimed_total);
+	mutex_lock(&xg_idle_lock);
+	if (xg_idle.on && xg_idle.count) {
+		if (sooner)
+			mod_delayed_work(xg_idle.i915->unordered_wq, &xg_idle.work, wait);
+		else
+			queue_delayed_work(xg_idle.i915->unordered_wq, &xg_idle.work, wait);
+	}
+	mutex_unlock(&xg_idle_lock);
 }
 
-/* before a process pins more: is there something to do for the worker? */
-static void i915_gem_userptr_maybe_reclaim(struct drm_i915_private *i915)
+/* The object, which is locked, has been wired, or its pages are about to go. */
+static void xg_userptr_list(struct drm_i915_gem_object *obj, bool wired)
 {
-	const long long live = xg_vm_x_userptr_pages();
-	unsigned long target;
+	if (!obj->userptr.notifier.xg_surface)
+		return;
+	mutex_lock(&xg_idle_lock);
+	if (wired) {
+		obj->userptr.notifier.xg_wired_at = ktime_get_ns();
+		list_add_tail(&obj->userptr.notifier.xg_idle, &xg_idle_list);
+	} else {
+		list_del(&obj->userptr.notifier.xg_idle);
+	}
+	xg_idle.count += wired ? 1 : -1;
+	mutex_unlock(&xg_idle_lock);
+	if (wired)
+		xg_userptr_arm(1, false);
+}
 
-	if (live > 0 && xg_userptr_reclaim_plan((uint64_t)live, xg_vm_x_memsize(), 1, ktime_get_ns(),
-			(u64)atomic64_read(&xg_userptr_last_shrink_ns), &target) != XG_USERPTR_SHRINK_NONE)
-		queue_work(i915->wq, &i915->mm.free_work);
-	i915_gem_flush_free_objects(i915);	/* waits when the worker is far behind */
+/*
+ * For how long the GPU has been done with a locked object. 0 while it works with it, and before the first time. Not longer
+ * than it has been wired: who has wired it again is about to submit, and the fences are still the old ones.
+ */
+static u64 xg_userptr_idle_ns(struct drm_i915_gem_object *obj, u64 now)
+{
+	struct dma_resv_iter cursor;
+	struct dma_fence *fence;
+	u64 last = 0;
+
+	dma_resv_for_each_fence(&cursor, obj->base.resv, DMA_RESV_USAGE_BOOKKEEP, fence) {
+		if (!test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags))
+			return 0;
+		last = max_t(u64, last, ktime_to_ns(fence->timestamp));
+	}
+	if (last)
+		last = max(last, obj->userptr.notifier.xg_wired_at);
+	return last && last < now ? now - last : 0;
+}
+
+/*
+ * The pages of all surfaces that have been idle for this long, and the longest time. A surface that a program and the
+ * window server hold counts for each of them in part, so the sum is never more than what is wired.
+ */
+static unsigned long xg_userptr_look(u64 idle_ns, u64 *longest)
+{
+	const u64 now = ktime_get_ns();
+	struct drm_i915_gem_object *obj;
+	unsigned long pages = 0;
+
+	*longest = 0;
+	mutex_lock(&xg_idle_lock);
+	list_for_each_entry(obj, &xg_idle_list, userptr.notifier.xg_idle) {
+		struct page **pvec;
+		u64 idle;
+
+		if (!i915_gem_object_trylock(obj, NULL))
+			continue;	/* in use */
+		idle = xg_userptr_idle_ns(obj, now);
+		*longest = max(*longest, idle);
+		pvec = READ_ONCE(obj->userptr.pvec);	/* a closed object loses it without the lock, but waits for the list */
+		if (pvec && idle >= idle_ns)
+			pages += (obj->base.size >> PAGE_SHIFT) /
+				 max(1u, VPRC_WIRE_COUNT(atomic_load_int(&pvec[0]->ref_count)));
+		i915_gem_object_unlock(obj);
+	}
+	mutex_unlock(&xg_idle_lock);
+	return pages;
+}
+
+/*
+ * One step for one object that has been idle for long enough: out of the address space of the GPU, or its pages back to
+ * macOS if it is out already. So one round over the list unbinds, the next one gives back, and one invalidation of the
+ * TLBs does for all of them. Nothing here waits for work of the GPU or for a lock of an object or an address space: who
+ * holds one of those is using it.
+ */
+static bool xg_userptr_step(struct drm_i915_gem_object *obj, u64 cut)
+{
+	const long long wired = xg_vm_x_userptr_pages();
+	bool done = false;
+
+	if (!i915_gem_object_trylock(obj, NULL))
+		return false;
+	if (xg_userptr_idle_ns(obj, ktime_get_ns()) < cut)
+		goto unlock;
+	if (i915_gem_object_has_pinned_pages(obj)) {
+		done = i915_gem_object_unbind(obj, I915_GEM_OBJECT_UNBIND_VM_TRYLOCK) == 0 &&
+		       !i915_gem_object_has_pinned_pages(obj);
+	} else if (i915_gem_object_has_pages(obj) && xg_i915_shrink_put_pages(obj) == 0) {
+		done = true;	/* another object may still hold the pages: count what is really gone */
+		atomic64_add(max_t(long long, 0, wired - xg_vm_x_userptr_pages()), &xg_idle.released);
+	}
+unlock:
+	i915_gem_object_unlock(obj);
+	return done;
+}
+
+/* Once over the list, or until the time is over; the next round goes on where this one stops. False: nothing to do. */
+static bool xg_userptr_round(u64 cut, u64 end)
+{
+	struct drm_i915_gem_object *obj;
+	bool done = false;
+	unsigned int n;
+
+	mutex_lock(&xg_idle_lock);
+	for (n = xg_idle.count; n && xg_idle.on && ktime_get_ns() < end; n--) {
+		obj = list_first_entry_or_null(&xg_idle_list, struct drm_i915_gem_object, userptr.notifier.xg_idle);
+		if (!obj)
+			break;
+		list_move_tail(&obj->userptr.notifier.xg_idle, &xg_idle_list);
+		if (!kref_get_unless_zero(&obj->base.refcount))
+			continue;	/* closed; the worker that frees has it */
+		mutex_unlock(&xg_idle_lock);
+		done |= xg_userptr_step(obj, cut);
+		i915_gem_object_put(obj);
+		mutex_lock(&xg_idle_lock);
+	}
+	mutex_unlock(&xg_idle_lock);
+	return done;
+}
+
+/*
+ * Looks at the level. In a shortage the surfaces that have been idle longest go first: half of the longest time is the
+ * limit, and each look halves it again, down to what xg_userptr_idle_ms() protects. It ends when macOS says so.
+ */
+static void xg_userptr_work(struct work_struct *work)
+{
+	const int level = READ_ONCE(xg_i915_reclaim) ? xg_vm_x_memory_level() : 0;
+	const u64 least = xg_userptr_idle_ms(level) * 1000000ull;
+	u64 end;
+
+	if (level < 2) {
+		xg_idle.cut = 0;
+		goto again;
+	}
+	if (!xg_idle.cut)
+		xg_userptr_look(least, &xg_idle.cut);
+	xg_idle.cut = max(xg_idle.cut / 2, least);
+	end = ktime_get_ns() + xg_userptr_work_ms(level) * 1000000ull;
+	while (xg_userptr_round(xg_idle.cut, end))
+		;
+	if (ktime_get_ns() >= end)
+		xg_idle.cut *= 2;	/* not through yet: the same limit next time */
+again:
+	xg_userptr_arm(level, true);
+}
+
+/* on: the driver has started, or the Mac is awake again. off: waits for a round that runs, one object at the most. */
+void xg_i915_userptr_watch(int on)
+{
+	mutex_lock(&xg_idle_lock);
+	xg_idle.on = on;
+	mutex_unlock(&xg_idle_lock);
+	if (on)
+		xg_userptr_arm(1, false);
+	else
+		cancel_delayed_work_sync(&xg_idle.work);
+}
+
+void xg_i915_userptr_init(struct drm_i915_private *i915)
+{
+	xg_idle.i915 = i915;
+	INIT_DELAYED_WORK(&xg_idle.work, xg_userptr_work);
+	xg_i915_userptr_watch(true);
+}
+
+/* for sysctl debug.xegfx_vm, in MB: wired memory of programs, the part that a shortage would give back, what was given back */
+void xg_i915_userptr_diag(char *buf, unsigned long len)
+{
+	u64 longest;
+	const unsigned long idle = xg_userptr_look(xg_userptr_idle_ms(2) * 1000000ull, &longest);
+
+	snprintf(buf, len, " userptr_mb %lld idle_mb %lu released_mb %lld", xg_vm_x_userptr_pages() >> 8, idle >> 8,
+		 (long long)atomic64_read(&xg_idle.released) >> 8);
 }
 
 #ifdef CONFIG_MMU_NOTIFIER
@@ -136,6 +309,7 @@ static void i915_gem_object_userptr_drop_ref(struct drm_i915_gem_object *obj)
 	if (!--obj->userptr.page_ref) {
 		pvec = obj->userptr.pvec;
 		WRITE_ONCE(obj->userptr.pvec, NULL);
+		xg_userptr_list(obj, false);
 	}
 	GEM_BUG_ON(obj->userptr.page_ref < 0);
 
@@ -323,8 +497,7 @@ int i915_gem_object_userptr_submit_init(struct drm_i915_gem_object *obj)
 	if (ret)
 		return ret;
 
-	/* Reclaim idle wired userptr pages under watermark pressure before pinning more */
-	i915_gem_userptr_maybe_reclaim(to_i915(obj->base.dev));
+	i915_gem_flush_free_objects(to_i915(obj->base.dev));	/* waits when the worker is far behind */
 
 	pvec = kvmalloc_array(num_pages, sizeof(struct page *), GFP_KERNEL);
 	if (!pvec)
@@ -364,6 +537,7 @@ int i915_gem_object_userptr_submit_init(struct drm_i915_gem_object *obj)
 	if (!obj->userptr.page_ref++) {
 		WRITE_ONCE(obj->userptr.notifier_seq, notifier_seq);
 		smp_store_release(&obj->userptr.pvec, pvec);
+		xg_userptr_list(obj, true);
 		pvec = NULL;
 		ret = ____i915_gem_object_get_pages(obj);
 	}
@@ -623,6 +797,7 @@ i915_gem_userptr_ioctl(struct drm_device *dev,
 
 	obj->userptr.ptr = args->user_ptr;
 	obj->userptr.notifier_seq = ULONG_MAX;
+	obj->userptr.notifier.xg_surface = xg_vm_x_is_surface(args->user_ptr, args->user_size);
 	if (args->flags & I915_USERPTR_READ_ONLY)
 		i915_gem_object_set_readonly(obj);
 

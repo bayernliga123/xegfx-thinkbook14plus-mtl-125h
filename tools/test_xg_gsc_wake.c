@@ -52,6 +52,7 @@ static void spin_lock_irq(irqlock *l) { assert(!*l); *l = 1; }
 static void spin_unlock_irq(irqlock *l) { assert(*l); *l = 0; }
 static void queue_work(void *wq, int *work) { assert(wq); (void)work; queued++; }
 static void xg_i915_tlb_wake(void *d) { (void)d; }
+static void xg_i915_userptr_watch(int on) { (void)on; }
 static void intel_pxp_resume_complete(void *p) { (void)p; }
 static void pci_dev_put(struct pci_dev *p) { (void)p; }
 #define printf(...) ((void)0)

@@ -53,10 +53,14 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.72", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.74", _start, _stop)
 char xg_env[512];
 const char *xg_env_default = "";	/* what xg_env starts with */
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
+#ifndef XG_SOURCES
+#define XG_SOURCES "unknown sources"
+#endif
+extern const char xg_sources[] = XG_SOURCES;	/* xg_init.c prints it: a report has to say which trees the kext came from */
 extern unsigned int xg_pci_irqs;
 extern "C" unsigned int xg_pci_handled;
 extern "C" {
@@ -1313,10 +1317,11 @@ extern "C" void xg_vm_diag(char *buf, unsigned long len);
 static int
 xegfx_vm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	char b[512];
+	char b[640];
 
 	xg_vm_diag(b, 256);
 	xg_i915_tlb_diag(b + strlen(b), 256);
+	xg_i915_userptr_diag(b + strlen(b), 128);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
 extern "C" void xg_td_diag(char *buf, unsigned long len);
@@ -1466,6 +1471,8 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_userptr_refused, CTLTYPE_QUAD | CTLFLAG_RD |
     xegfx_userptr_refused_sysctl, "Q", "userptr holds refused by the unprivileged 3/4 RAM hard ceiling");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_userptr_holds, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_userptr_holds_sysctl, "A", "live userptr hold chunks, wired pages, overlap hits, and auto-reclaimed pages");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_reclaim, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_i915_reclaim, 0,
+    "1: when macOS is short of memory, surfaces that the GPU does not use are no longer kept wired");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_wake_epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_wake_epoch_sysctl, "IU", "XeGfx sleep/wake resume epoch counter");
 
@@ -1484,6 +1491,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_userptr_pages,
 	&sysctl__debug_xegfx_userptr_refused,
 	&sysctl__debug_xegfx_userptr_holds,
+	&sysctl__debug_xegfx_reclaim,
 	&sysctl__debug_xegfx_wake_epoch,
 };
 

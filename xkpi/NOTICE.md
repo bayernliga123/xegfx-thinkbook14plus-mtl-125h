@@ -3,7 +3,7 @@
 Overlay for the XeGfx build (`XEGFX_OVERLAY`, see `harness/score.py`): replacements for drm-kmod files
 that are GPL-only, so the kext contains no GPL-only code, and LinuxKPI fixes not yet in FreeBSD.
 
-Base revision of drm-kmod: `c16de0f9fa84`.
+Base revision of drm-kmod: `c16de0f9fa84`. FreeBSD (`~/src/xe-src/freebsd`): `f461e7b8842a` (31 October 2026).
 
 | Path | Origin | Licence |
 |---|---|---|

@@ -97,6 +97,8 @@ int xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info);
 int xg_i915_pm_resume(struct xg_i915_pm_resume_info *info);
 unsigned long long xg_i915_userptr_reclaimed_pages(void);
 void xg_i915_tlb_diag(char *buf, unsigned long len);	/* xg_tlb.h: pages that wait for a TLB invalidation */
+void xg_i915_userptr_diag(char *buf, unsigned long len);	/* i915_gem_userptr.c: wired memory of programs, idle, given back */
+extern int xg_i915_reclaim;
 
 #ifdef __cplusplus
 }

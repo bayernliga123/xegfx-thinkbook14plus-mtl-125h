@@ -11,9 +11,11 @@ python3 "$ROOT/tools/kpi_split.py"
 python3 "$ROOT/tools/stubs.py"
 xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -mkernel -ffreestanding -nostdinc -O2 -c \
   "$ROOT/shim/src/stubs/xg_stubs.c" -o "$O/xg_stubs.o"
+rev() { local d="$HOME/src/xe-src/$1"; echo "$1 $({ [ -e "$d/.git" ] && git -C "$d" log -1 --abbrev=12 --format='%h (%cs)' 2>/dev/null; } || echo unknown)"; }
+SOURCES="$(rev drm-kmod), $(rev freebsd)"; echo "sources: $SOURCES"
 for cpp in "$ROOT"/shim/src/xnu/*.cpp; do
   xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -mkernel -nostdinc -isysroot "$SDK" -I"$K" \
-    -I"$ROOT/shim/include" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -std=c++17 -fno-rtti -fno-exceptions \
+    -I"$ROOT/shim/include" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -DXG_SOURCES="\"$SOURCES\"" -std=c++17 -fno-rtti -fno-exceptions \
     -ffile-prefix-map="$ROOT/=" -O2 -Wall -Wno-inconsistent-missing-override -Wno-deprecated-declarations -c "$cpp" -o "$O/$(basename "$cpp").o"
 done
 # firmware linked into the binary, so no daemon round trip is needed (empty table without linux-firmware)

@@ -405,8 +405,6 @@ __xa_next(struct xarray *xa, unsigned long *pindex, bool not_first)
 {
 	struct radix_tree_iter iter = { .index = *pindex };
 	void **ppslot;
-	void *retval;
-	bool found;
 
 	XA_ASSERT_LOCKED(xa);
 
@@ -417,16 +415,20 @@ __xa_next(struct xarray *xa, unsigned long *pindex, bool not_first)
 			return (NULL);
 	}
 
-	found = radix_tree_iter_find(&xa->xa_head, &iter, &ppslot, 0);
-	if (likely(found)) {
-		retval = *ppslot;
-		if (retval == NULL_VALUE)
-			retval = NULL;
-		*pindex = iter.index;
-	} else {
-		retval = NULL;
+	while (radix_tree_iter_find(&xa->xa_head, &iter, &ppslot, 0)) {
+		if (*ppslot != NULL_VALUE) {
+			*pindex = iter.index;
+			return (*ppslot);
+		}
+		/*
+		 * A reserved index without a value is no entry: Linux goes on to the next one. A walk that ended here left
+		 * every later GPU context of a dying process open.
+		 */
+		iter.index++;
+		if (iter.index == 0)
+			break;
 	}
-	return (retval);
+	return (NULL);
 }
 
 void *

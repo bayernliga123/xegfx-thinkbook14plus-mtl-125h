@@ -23,17 +23,8 @@ enum {
 	XG_GT_MIN_IDEMPOTENT_OK = 1,
 	XG_GT_MIN_REJECT        = 2,
 
-	XG_USERPTR_SHRINK_NONE    = 0,
-	XG_USERPTR_SHRINK_UNBOUND = 1,
-	XG_USERPTR_SHRINK_BOUND   = 2,
-
 	/* Bounded IOMemoryDescriptor chunk size in pages (64 pages = 256 KiB) */
 	XG_VM_HOLD_CHUNK_PAGES    = 64u,
-
-	/* Minimum interval between automatic userptr shrink passes (250 ms) */
-	XG_USERPTR_SHRINK_COOLDOWN_NS = 250000000ull,
-	/* Max pages requested per single automatic reclaim pass (64 MiB) */
-	XG_USERPTR_SHRINK_BATCH_MAX   = 16384u,
 };
 
 /*
@@ -88,33 +79,32 @@ xg_pm_pci_cmd_restore_val(uint16_t cmd, uint16_t required_bits)
 }
 
 /*
- * Soft/high wired-page watermarks for automatic idle userptr shrink on XNU. tight: macOS reports memory pressure (or the
- * level cannot be read); then the limits have a ceiling. r110: while memory is plentiful they follow the size of the RAM
- * alone. With the ceiling a 16 GiB machine with a few programs open sat above the high mark all day, and memory in use
- * was unwired and wired again every 250 ms.
+ * Idle surfaces that go back to macOS when it is short of memory (i915_gem_userptr.c). level is what macOS reports:
+ * 1 normal, 2 warning, 4 critical, 0 when it cannot be read; then nothing is taken.
+ *
+ * The time between two looks. Nothing else happens at the normal level.
  */
-static inline uint64_t
-xg_userptr_soft_watermark_pages(uint64_t ram_bytes, int tight)
+static inline unsigned int
+xg_userptr_pause_ms(int level)
 {
-	uint64_t w = ram_bytes / 4096ull / 16ull; /* 1 GiB on 16 GiB */
-
-	if (w < 65536ull)               /* 256 MiB floor */
-		w = 65536ull;
-	if (tight && w > 196608ull)     /* 768 MiB ceiling */
-		w = 196608ull;
-	return w;
+	return level >= 4 ? 250u : level >= 2 ? 1000u : 2000u;
 }
 
-static inline uint64_t
-xg_userptr_high_watermark_pages(uint64_t ram_bytes, int tight)
+/*
+ * What was in use within this time stays wired whatever happens: wiring it again costs its owner 1 to 2 us a page in the
+ * middle of a frame. The driver in user space lets go of its own idle surfaces after 30 s too.
+ */
+static inline unsigned int
+xg_userptr_idle_ms(int level)
 {
-	uint64_t w = ram_bytes / 4096ull / (tight ? 10ull : 8ull); /* 2 GiB on 16 GiB, 1.6 GiB when tight */
+	return level >= 4 ? 5000u : 30000u;
+}
 
-	if (w < 131072ull)              /* 512 MiB floor */
-		w = 131072ull;
-	if (tight && w > 327680ull)     /* 1280 MiB ceiling */
-		w = 327680ull;
-	return w;
+/* How long the worker may be busy after each look: a 16th of one CPU, a quarter of it when it is critical. */
+static inline unsigned int
+xg_userptr_work_ms(int level)
+{
+	return xg_userptr_pause_ms(level) / (level >= 4 ? 4u : 16u);
 }
 
 /*
@@ -125,72 +115,6 @@ static inline uint64_t
 xg_userptr_backlog_limit_pages(uint64_t ram_bytes, int privileged)
 {
 	return ram_bytes / 4096ull / (privileged ? 8ull : 32ull);
-}
-
-/*
- * Compute automatic userptr shrink action and target page count.
- * Returns XG_USERPTR_SHRINK_NONE, XG_USERPTR_SHRINK_UNBOUND, or XG_USERPTR_SHRINK_BOUND.
- * Never requests I915_SHRINK_ACTIVE so in-flight GPU rendering is never stalled.
- */
-static inline int
-xg_userptr_reclaim_plan(uint64_t live_pages, uint64_t ram_bytes, int tight,
-    uint64_t now_ns, uint64_t last_shrink_ns, unsigned long *out_target_pages)
-{
-	uint64_t soft_w = xg_userptr_soft_watermark_pages(ram_bytes, tight);
-	uint64_t high_w = xg_userptr_high_watermark_pages(ram_bytes, tight);
-	uint64_t excess;
-
-	if (out_target_pages)
-		*out_target_pages = 0;
-	if (live_pages <= soft_w)
-		return XG_USERPTR_SHRINK_NONE;
-	if (last_shrink_ns != 0 && now_ns >= last_shrink_ns &&
-	    (now_ns - last_shrink_ns) < XG_USERPTR_SHRINK_COOLDOWN_NS)
-		return XG_USERPTR_SHRINK_NONE;
-
-	excess = live_pages - soft_w;
-	if (excess > XG_USERPTR_SHRINK_BATCH_MAX)
-		excess = XG_USERPTR_SHRINK_BATCH_MAX;
-	if (out_target_pages)
-		*out_target_pages = (unsigned long)excess;
-	if (live_pages > high_w)
-		return XG_USERPTR_SHRINK_BOUND;
-	return XG_USERPTR_SHRINK_UNBOUND;
-}
-
-/*
- * Round 58 (r58) shrinker eligibility policy (i915_gem_shrinker.c):
- * On XNU, FreeBSD swap_pager_status() reports 0 swap pages so swap_available()
- * is always false. Userptr pages live in the process's macOS VM map and re-wire
- * transparently on next execbuf via eb_reinit_userptr(), so unwiring them needs
- * no FreeBSD swap backing once shrinkable and idle/unpinned.
- */
-static inline int
-xg_shrinker_can_release_pages(int is_shrinkable, int is_userptr,
-    int swap_avail, int is_dontneed)
-{
-	if (!is_shrinkable)
-		return 0;
-	if (is_userptr)
-		return 1;
-	return (swap_avail || is_dontneed) ? 1 : 0;
-}
-
-/*
- * Verify an object is safe to unwire during non-active userptr reclaim:
- * never unwire pinned pages or an object whose reservation still has
- * unsignaled GPU fences unless I915_SHRINK_ACTIVE explicitly requested
- * waiting/active unbind.
- */
-static inline int
-xg_shrinker_userptr_idle_safe(int allow_active, int has_pinned_pages,
-    int resv_signaled)
-{
-	if (has_pinned_pages)
-		return 0;
-	if (!allow_active && !resv_signaled)
-		return 0;
-	return 1;
 }
 
 #endif /* _XG_PM_POLICY_H_ */

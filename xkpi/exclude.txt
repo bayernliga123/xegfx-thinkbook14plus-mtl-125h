@@ -2,6 +2,7 @@
 dma-buf.c                     # BSD itself, but built against GPL headers; replaced by src/dmabuf/nmx_dma_buf.c
 sync_file.c                   # GPL-2.0; kexts cannot create the fd anyway (sync_file.h here)
 dma-fence-unwrap.c            # GPL-2.0-only; replaced by src/dmabuf/nmx_dma_fence_unwrap.c
+dma-fence-array.c             # BSD-2; src/dmabuf/dma-fence-array.c propagates the first member error
 drm_hdcp_helper.c             # GPL-2.0; display HDCP, i915 display stays off
 drm_writeback.c               # GPL-2.0; writeback connectors, unused by i915
 drm_panel_backlight_quirks.c  # GPL-2.0; panel quirks for the display code
@@ -53,3 +54,4 @@ intel_gtt.c                   # MIT; replaced by src/i915/intel_gtt.c (scratch p
 intel_tlb.c                   # MIT; replaced by src/i915/intel_tlb.c (the TLB sequence number moves only after a proven invalidation)
 i915_gem_pages.c              # MIT; replaced by src/i915/i915_gem_pages.c (pages a GT may still reach stay in their object)
 intel_reset.c                 # MIT; replaced by src/i915/intel_reset.c (remembers whether the reset of a wedged GT stopped its engines)
+linux_compat.c                # BSD-2; src/lkpi/linux_compat.c counts only cancelled timers

@@ -18,8 +18,8 @@
 #include "gt/intel_gt.h"
 
 #include "i915_trace.h"
-#include "xg_pm_policy.h"
 #include "xg_tlb.h"
+#include "xg_vm_xnu.h"
 
 static bool swap_available(void)
 {
@@ -28,16 +28,19 @@ static bool swap_available(void)
 
 static bool can_release_pages(struct drm_i915_gem_object *obj)
 {
+	/* Consider only shrinkable ojects. */
+	if (!i915_gem_object_is_shrinkable(obj))
+		return false;
+
 	/*
-	 * Consider only shrinkable objects. On XNU, swap_available() is always
-	 * false (swap_pager_status reports 0), but idle unpinned userptr BOs
-	 * live in the process's macOS VM map and re-wire transparently on next
-	 * execbuf via eb_reinit_userptr(), requiring zero FreeBSD swap backing.
+	 * We can only return physical pages to the system if we can either
+	 * discard the contents (because the user has marked them as being
+	 * purgeable) or if we can move their contents out to swap.
+	 *
+	 * XNU: there is no swap for these pages. macOS can page out the memory
+	 * of programs (userptr); i915_gem_userptr.c gives that back.
 	 */
-	return xg_shrinker_can_release_pages(i915_gem_object_is_shrinkable(obj),
-					     i915_gem_object_is_userptr(obj),
-					     swap_available(),
-					     obj->mm.madv == I915_MADV_DONTNEED);
+	return swap_available() || obj->mm.madv == I915_MADV_DONTNEED;
 }
 
 static bool drop_pages(struct drm_i915_gem_object *obj,
@@ -228,17 +231,6 @@ i915_gem_shrink(struct i915_gem_ww_ctx *ww,
 				err = i915_gem_object_lock(obj, ww);
 				if (err)
 					goto skip;
-			}
-
-			if (i915_gem_object_is_userptr(obj) &&
-			    !xg_shrinker_userptr_idle_safe(!!(shrink & I915_SHRINK_ACTIVE),
-							   i915_gem_object_has_pinned_pages(obj),
-							   dma_resv_test_signaled(obj->base.resv,
-										  DMA_RESV_USAGE_BOOKKEEP))) {
-				if (!ww)
-					i915_gem_object_unlock(obj);
-				scanned += obj->base.size >> PAGE_SHIFT;
-				goto skip;
 			}
 
 			if (drop_pages(obj, shrink, trylock_vm) &&
@@ -471,6 +463,7 @@ void i915_gem_driver_register__shrinker(struct drm_i915_private *i915)
 
 void i915_gem_driver_unregister__shrinker(struct drm_i915_private *i915)
 {
+	xg_i915_userptr_watch(false);
 #ifdef __linux__
 	drm_WARN_ON(&i915->drm,
 		    unregister_vmap_purge_notifier(&i915->mm.vmap_notifier));

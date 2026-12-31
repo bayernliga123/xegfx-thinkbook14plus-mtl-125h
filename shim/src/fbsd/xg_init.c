@@ -57,6 +57,7 @@ xg_sysinit_is_gpu_driver(const struct sysinit *si)
 }
 
 extern int xg_progress;
+extern const char xg_sources[];	/* tools/link.sh: the revisions of the trees below ~/src/xe-src */
 
 static void
 xg_run_set(const char *set, int reverse)
@@ -104,6 +105,7 @@ xg_start_stage(int stage)
 {
 	switch (stage) {
 	case 1:
+		printf("xegfx: built from %s\n", xg_sources);
 		xg_kern_init();
 		xg_sched_init();
 		xg_vm_init();

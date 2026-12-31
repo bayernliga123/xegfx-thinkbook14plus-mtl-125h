@@ -618,7 +618,9 @@ test_defect1_xtid_reuse(void)
 	return fails;
 }
 
-/* ---- Test 2 + Test 1b + Test 1c: 16384-slot pressure, shim workers pinned, reclaimed victims & line 343 race ---- */
+#define POOL (1 << 15)	/* XG_TD_SLOTS of xg_kern.c */
+
+/* ---- Test 2 + Test 1b + Test 1c: a full pool, shim workers pinned, reclaimed victims & line 343 race ---- */
 static struct thread *g_tq_worker_td = NULL;
 static pthread_mutex_t g_tq_sync = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_tq_cv = PTHREAD_COND_INITIALIZER;
@@ -683,16 +685,16 @@ test_defect2_and_1bc_reclaim(void)
 	lwpid_t tq_tid = g_tq_worker_td->td_tid;
 	lwpid_t co_tid = g_co_worker_td->td_tid;
 
-	/* Fill all 16384 slots:
+	/* Fill all POOL slots:
 	 *  - 2 user slots with fd_depth == 0 (created AFTER workers, so NEWER last_seq than workers!)
 	 *  - 1 pinned shim thread
-	 *  - remaining slots up to 16384 filled with unpinned non-user slots (all NEWER than workers!).
+	 *  - remaining slots up to POOL filled with unpinned non-user slots (all NEWER than workers!).
 	 * Because workers started first, workers have the OLDEST last_seq!
 	 *  - Reclaim #1..#2 MUST prefer the 2 user slots (fd_depth == 0) despite newer last_seq (Pass 0).
 	 *  - Reclaim #3..#5 hit Pass 1: on OLD code, it steals sleeping xg_tq_worker & xg_co_worker
 	 *    because they have the oldest last_seq; on NEW code, they are pinned so Pass 1 skips them!
 	 */
-	static struct xg_xnu_thread fake_threads[16420];
+	static struct xg_xnu_thread fake_threads[POOL + 36];
 	struct thread *user_tds[2];
 	lwpid_t user_tids[2];
 	for (int i = 0; i < 2; i++) {
@@ -714,9 +716,9 @@ test_defect2_and_1bc_reclaim(void)
 #endif
 	lwpid_t pinned_tid = pinned_td->td_tid;
 
-	/* Fill remaining slots up to 16384 + 6 extra to force 2 Pass-0 + 4 Pass-1 reclaims */
+	/* Fill remaining slots up to POOL + 6 extra to force 2 Pass-0 + 4 Pass-1 reclaims */
 	int next_idx = 2;
-	for (; next_idx < 16388; next_idx++) {
+	for (; next_idx < POOL + 4; next_idx++) {
 		fake_threads[next_idx].tid = 200000 + next_idx;
 		tls_cur_th = &fake_threads[next_idx];
 		struct thread *ntd = xg_curthread();
@@ -794,7 +796,7 @@ test_defect2_and_1bc_reclaim(void)
 	 * 4: slow-path insert bk->lock! Wait: if free list is empty, calls are:
 	 * 1: lookup bk->lock
 	 * 2: free_pop pool_lock
-	 * 3: alloc pool_lock (allocated == 16384)
+	 * 3: alloc pool_lock (allocated == POOL)
 	 * 4: reclaim_idle bk->lock
 	 * 5: insert bk->lock  <-- trigger interrupt right before this!
 	 */
@@ -842,7 +844,7 @@ test_defect2_and_1bc_reclaim(void)
 	xg_td_diag(diag, sizeof(diag));
 	unsigned live = 0, alloc = 0, recl = 0;
 	if (sscanf(diag, "live %u allocated %u reclaimed %u", &live, &alloc, &recl) != 3 ||
-	    alloc != 16384 || live == 0 || recl == 0) {
+	    alloc != POOL || live == 0 || recl == 0) {
 		fprintf(stderr, "  sysctl: FAIL - unexpected xg_td_diag: '%s'\n", diag);
 		fails++;
 	} else {
@@ -1053,7 +1055,7 @@ test_defect3_callout_window(void)
 			mtx_lock(&lock);
 		}
 		int r = callout_stop(&c);
-		cancelled += r;
+		cancelled += (r == 1);
 		mtx_unlock(&lock);
 		callout_drain(&c);
 	}

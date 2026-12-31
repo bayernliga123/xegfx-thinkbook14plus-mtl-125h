@@ -7,6 +7,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <mach/vm_param.h>
+#include <mach/vm_region.h>
+#include <mach/vm_statistics.h>
 #include "xg_vm_xnu.h"
 IOMemoryDescriptor *xg_seg_descriptor(IOAddressRange *r, unsigned int n);	/* xg_seg.cpp */
 #include "xg_caller_policy.h"
@@ -295,12 +297,39 @@ xg_vm_x_release(xg_vm_xmem_t xm)
 }
 
 extern "C" int
-xg_vm_x_memory_tight(void)
+xg_vm_x_memory_level(void)
 {
-	int level = 0;	/* 1 normal, 2 warning, 4 critical */
+	int level = 0;
 	size_t len = sizeof(level);
 
-	return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) != 0 || level != 1;
+	return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) != 0 ? 0 : level;
+}
+
+extern "C" int
+xg_vm_x_memory_tight(void)
+{
+	return xg_vm_x_memory_level() != 1;
+}
+
+/* Both are in com.apple.kpi.unsupported; no kext header declares them */
+extern "C" vm_map_t get_task_map(task_t task);
+extern "C" kern_return_t mach_vm_region(vm_map_t map, mach_vm_address_t *addr, mach_vm_size_t *size,
+    vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object_name);
+
+/* IOKit marks every mapping of an IOSurface in a process with this tag. The query walks the pages: 26 us for 2560x1600. */
+extern "C" int
+xg_vm_x_is_surface(unsigned long long uaddr, unsigned long long size)
+{
+	mach_vm_address_t start = uaddr;
+	mach_vm_size_t len = 0;
+	vm_region_extended_info_data_t info = {};
+	mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+	mach_port_t unused = MACH_PORT_NULL;
+
+	/* it answers with the next region when nothing is mapped at the address */
+	return mach_vm_region(get_task_map(current_task()), &start, &len, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info,
+	    &count, &unused) == KERN_SUCCESS && start <= uaddr && uaddr - start <= len && size <= len - (uaddr - start) &&
+	    info.user_tag == VM_MEMORY_IOSURFACE && (info.protection & VM_PROT_WRITE) != 0;
 }
 
 extern "C" int

@@ -4,6 +4,8 @@
 set -euo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"; X="$R"
 export XEGFX_OVERLAY="$R/xkpi"
+# another FreeBSD revision may answer i915 differently without a compile error (issue 42); XEGFX_ANY_SOURCES=1 builds anyway
+bash "$X/tools/check-kpi-headers.sh" "$HOME/src/xe-src/freebsd" || [ "${XEGFX_ANY_SOURCES:-0}" = 1 ] || exit 1
 mkdir -p "$X/out"
 python3 "$X/harness/score.py" --obj > "$X/out/score.log" 2>&1 || { tail -20 "$X/out/score.log"; exit 1; }
 # a source that did not compile would be linked as panicking stubs (N-223 died in one), so stop here instead

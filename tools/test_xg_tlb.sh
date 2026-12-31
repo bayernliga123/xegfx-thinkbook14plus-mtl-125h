@@ -388,7 +388,8 @@ static intel_wakeref_t intel_gt_pm_get_if_awake(struct intel_gt *gt) { return at
 #define reset_finish_engine(e) ((void)0)
 #define intel_engine_pm_put(e) ((void)0)
 #define nop_submit_request 0
-#define xg_i915_userptr_reclaim(i) ((void)0)
+#define xg_i915_userptr_reclaim(i) ((void)0)	/* sources from before r115 */
+#define xg_i915_userptr_init(i) ((void)0)
 #define i915_gem_object_is_framebuffer(o) false
 #define i915_drm_client_remove_object(o) ((void)0)
 #define clear_pd_entry(p, i, s) ((void)0)

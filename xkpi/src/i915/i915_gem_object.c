@@ -792,7 +792,6 @@ static void __i915_gem_free_work(struct work_struct *work)
 
 	if (freed)
 		__i915_gem_free_objects(i915, freed);
-	xg_i915_userptr_reclaim(i915);
 }
 
 static void i915_gem_free_object(struct drm_gem_object *gem_obj)
@@ -1229,6 +1228,7 @@ void i915_gem_init__objects(struct drm_i915_private *i915)
 	INIT_DELAYED_WORK(&xg_tlb.work, xg_tlb_work);
 	xg_tlb.i915 = i915;
 	xg_tlb.stopped = false;
+	xg_i915_userptr_init(i915);
 }
 
 void i915_objects_module_exit(void)
