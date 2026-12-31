@@ -131,6 +131,8 @@ pub(in crate::passes) enum ParamBinding {
         dispatch_var: Option<Word>,
         attribute: StageInAttribute,
         layout: StageInLayout,
+        /// The index buffer of an indexed step: its variable, and whether its entries have 32 bits.
+        index: Option<(Word, bool)>,
     },
     LoadVarBoolFromUint { var: Word, bool_ty: Word },
     LoadVarBoolToInt {
@@ -665,27 +667,41 @@ pub(super) fn build_stage_input(
             if layout.stride == 0 && layout.step != crate::passes::StageInStep::Constant {
                 return Err(format!("kernel stage_in attribute {} has a layout without a stride", attribute.attribute));
             }
-            let var = match stage_in_buffer_vars.get(&attribute.buffer_index) {
-                Some(var) => *var,
-                None => {
-                    let uint_ty = ctx.ty_uint();
-                    let rta = ctx.ty_runtime_array(uint_ty);
-                    let block_ty = ctx.module.fresh_id();
-                    ctx.new_globals.push(type_inst(Op::TypeStruct, block_ty, vec![Operand::IdRef(rta)]));
-                    let pptr = ctx.ty_ptr(StorageClass::StorageBuffer, block_ty);
-                    let var = ctx.module.fresh_id();
-                    ctx.new_globals.push(Instruction::new(
-                        Op::Variable,
-                        Some(pptr),
-                        Some(var),
-                        vec![Operand::StorageClass(StorageClass::StorageBuffer)],
-                    ));
-                    let binding = buffer_resource_binding(descriptor_layout, attribute.buffer_index)?;
-                    decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
-                    buffer_structs.push((var, block_ty));
-                    stage_in_buffer_vars.insert(attribute.buffer_index, var);
-                    var
+            use crate::passes::StageInStep;
+            let index = if matches!(layout.step, StageInStep::GridXIndexed | StageInStep::GridYIndexed) {
+                let index = ctx.kernel_stage_in.index.ok_or_else(|| {
+                    format!("kernel stage_in attribute {} has an indexed step without an index buffer", attribute.attribute)
+                })?;
+                Some(index)
+            } else {
+                None
+            };
+            let mut words_of = |ctx: &mut Ctx, buffer_index: u32| -> Result<Word, String> {
+                if let Some(var) = stage_in_buffer_vars.get(&buffer_index) {
+                    return Ok(*var);
                 }
+                let uint_ty = ctx.ty_uint();
+                let rta = ctx.ty_runtime_array(uint_ty);
+                let block_ty = ctx.module.fresh_id();
+                ctx.new_globals.push(type_inst(Op::TypeStruct, block_ty, vec![Operand::IdRef(rta)]));
+                let pptr = ctx.ty_ptr(StorageClass::StorageBuffer, block_ty);
+                let var = ctx.module.fresh_id();
+                ctx.new_globals.push(Instruction::new(
+                    Op::Variable,
+                    Some(pptr),
+                    Some(var),
+                    vec![Operand::StorageClass(StorageClass::StorageBuffer)],
+                ));
+                let binding = buffer_resource_binding(descriptor_layout, buffer_index)?;
+                decorate_binding(&mut ctx.module, var, descriptor_layout.set, binding);
+                buffer_structs.push((var, block_ty));
+                stage_in_buffer_vars.insert(buffer_index, var);
+                Ok(var)
+            };
+            let var = words_of(ctx, attribute.buffer_index)?;
+            let index = match index {
+                Some(index) => Some((words_of(ctx, index.buffer_index)?, index.wide)),
+                None => None,
             };
             let index_var = bind_kernel_v3uint_builtin_once(
                 ctx,
@@ -701,6 +717,7 @@ pub(super) fn build_stage_input(
                     dispatch_var: kernel_grid_push_constant_var,
                     attribute,
                     layout,
+                    index,
                 },
             ));
         } else if let (Stage::Kernel, Some(KernRole::StageInput(_))) =

@@ -7042,6 +7042,73 @@ declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1)
 }
 
 #[test]
+fn vertex_and_fragment_functions_store_the_address_of_a_buffer() {
+    // WebKit writes draw commands, which hold the address of the index buffer, from a vertex function
+    for (stage, name) in [(Stage::Vertex, "vertex"), (Stage::Fragment, "fragment")] {
+        let ll = format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @f(ptr addrspace(1) %out, ptr addrspace(1) %x) {{
+entry:
+  %n = load i32, ptr addrspace(1) %out, align 8
+  %wide = zext i32 %n to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %x, i64 %wide
+  %a = ptrtoint ptr addrspace(1) %p to i64
+  %slot = getelementptr inbounds i64, ptr addrspace(1) %out, i64 1
+  store i64 %a, ptr addrspace(1) %slot, align 8
+  ret void
+}}
+!air.{name} = !{{!0}}
+!0 = !{{ptr @f, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"out"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}}
+"#);
+        let translate = |ir: &str| crate::translate_sanitized_native(ir, stage, std::path::Path::new(""));
+        let first = translate(&ll);
+        assert!(first.as_ref().is_err_and(|error| error.contains(crate::NO_DEVICE_ADDRESS)), "{name}: {first:?}");
+        let spv = crate::chosen_pointer_bda_retry(&ll, first, translate).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(load_bytes(&spv).unwrap().all_inst_iter().any(|i| i.class.opcode == Op::Store));
+    }
+}
+
+#[test]
+fn a_kernel_stores_pointers_into_a_record_in_a_buffer() {
+    // argument buffers written on the GPU: an element of a buffer, null, and a pointer read from another record
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%Rec = type { ptr addrspace(1), ptr addrspace(1), i32, i32 }
+define void @k(ptr addrspace(1) %recs, ptr addrspace(1) %x, i32 %g) {
+entry:
+  %i = zext i32 %g to i64
+  %r = getelementptr inbounds %Rec, ptr addrspace(1) %recs, i64 %i
+  %a = getelementptr inbounds i32, ptr addrspace(1) %x, i64 %i
+  store ptr addrspace(1) %a, ptr addrspace(1) %r, align 8
+  %b = getelementptr inbounds %Rec, ptr addrspace(1) %recs, i64 %i, i32 1
+  store ptr addrspace(1) null, ptr addrspace(1) %b, align 8
+  %n = getelementptr inbounds %Rec, ptr addrspace(1) %recs, i64 %i, i32 2
+  store i32 7, ptr addrspace(1) %n, align 8
+  %back = load ptr addrspace(1), ptr addrspace(1) %r, align 8
+  %v = load i32, ptr addrspace(1) %back, align 4
+  %m = getelementptr inbounds %Rec, ptr addrspace(1) %recs, i64 %i, i32 3
+  store i32 %v, ptr addrspace(1) %m, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Rec", !"air.arg_name", !"recs"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"x"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"g"}
+"#;
+    let translate = |ir: &str| crate::translate_sanitized_native(ir, Stage::Kernel, std::path::Path::new(""));
+    let spv = crate::chosen_pointer_bda_retry(ll, translate(ll), translate).expect("translate");
+    let stores = load_bytes(&spv).unwrap().all_inst_iter().filter(|i| i.class.opcode == Op::Store).count();
+    assert!(stores >= 4, "two pointers and two numbers: {stores}");
+}
+
+#[test]
 fn native_device_atomic_f32_store_add_load_share_a_slot() {
     let ll = include_str!("fixtures/atomic_store_add_load_f32.ll");
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, std::path::Path::new(""))
@@ -17824,5 +17891,144 @@ define void @k(ptr addrspace(1) %o, ptr addrspace(2) %c) {
         let vectors: Vec<_> = asm.lines().filter(|l| l.contains("OpTypeVector")).map(|l| word(l, 0)).collect();
         let array_of_vectors = asm.lines().any(|l| l.contains("OpTypeArray") && vectors.contains(&word(l, 3)));
         assert!(!array_of_vectors || !asm.contains("OpIAdd"), "{asm}");
+    }
+}
+
+/// The addresses of chosen buffers and the heap index of a texture come from one table: the host binds no second one.
+#[test]
+fn chosen_buffers_and_a_texture_share_one_address_table() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+define void @chosen(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(2) %c, ptr addrspace(1) %o, ptr addrspace(1) %t.coerce) {
+entry:
+  %0 = load i32, ptr addrspace(2) %c, align 4
+  %and = and i32 %0, 3
+  switch i32 %and, label %sw.epilog [
+    i32 0, label %sw.bb
+    i32 1, label %sw.bb2
+    i32 2, label %sw.bb6
+  ]
+
+sw.bb:
+  %add.ptr = getelementptr inbounds i8, ptr addrspace(1) %a, i64 15
+  %idx.ext = zext i32 %0 to i64
+  %add.ptr1 = getelementptr inbounds i8, ptr addrspace(1) %add.ptr, i64 %idx.ext
+  br label %sw.epilog
+
+sw.bb2:
+  %1 = bitcast ptr addrspace(1) %b to ptr addrspace(1)
+  %add.ptr3 = getelementptr inbounds i8, ptr addrspace(1) %1, i64 5
+  %idx.ext4 = zext i32 %0 to i64
+  %add.ptr5 = getelementptr inbounds i8, ptr addrspace(1) %add.ptr3, i64 %idx.ext4
+  br label %sw.epilog
+
+sw.bb6:
+  %add.ptr7 = getelementptr inbounds i8, ptr addrspace(1) %a, i64 6
+  br label %sw.epilog
+
+sw.epilog:
+  %p.0 = phi ptr addrspace(1) [ null, %entry ], [ %add.ptr7, %sw.bb6 ], [ %add.ptr5, %sw.bb2 ], [ %add.ptr1, %sw.bb ]
+  br label %for.body
+
+for.cond.cleanup:
+  store i32 %acc.1, ptr addrspace(1) %o, align 4
+  %2 = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t.coerce, i32 0)
+  %arrayidx11 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 1
+  store i32 %2, ptr addrspace(1) %arrayidx11, align 4
+  ret void
+
+for.body:
+  %i.028 = phi i32 [ 0, %sw.epilog ], [ %inc, %for.inc ]
+  %acc.027 = phi i32 [ 0, %sw.epilog ], [ %acc.1, %for.inc ]
+  %p.126 = phi ptr addrspace(1) [ %p.0, %sw.epilog ], [ %p.2, %for.inc ]
+  %tobool.not = icmp eq ptr addrspace(1) %p.126, null
+  br i1 %tobool.not, label %for.inc, label %if.then
+
+if.then:
+  %add.ptr9 = getelementptr inbounds i8, ptr addrspace(1) %p.126, i64 3
+  %add = add nuw nsw i32 %i.028, 3
+  %3 = load i8, ptr addrspace(1) %p.126, align 1
+  %conv = zext i8 %3 to i32
+  %mul = mul nuw nsw i32 %add, %conv
+  br label %for.inc
+
+for.inc:
+  %p.2 = phi ptr addrspace(1) [ %add.ptr9, %if.then ], [ null, %for.body ]
+  %mul.pn = phi i32 [ %mul, %if.then ], [ %i.028, %for.body ]
+  %acc.1 = add i32 %mul.pn, %acc.027
+  %inc = add nuw nsw i32 %i.028, 1
+  %exitcond.not = icmp eq i32 %inc, 4
+  br i1 %exitcond.not, label %for.cond.cleanup, label %for.body
+}
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+!air.kernel = !{!0}
+!0 = !{ptr @chosen, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!7 = !{i32 4, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_one_table_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let asm = disassemble(&crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate")).unwrap();
+    assert!(asm.contains("PhysicalStorageBuffer"), "{asm}");
+    assert_eq!(asm.matches("Binding 640").count(), 1, "one variable for the one table\n{asm}");
+    assert!(!asm.contains("Binding 641"), "{asm}");
+}
+
+/// One buffer may be bound to two arguments: their pointers are compared by address, also a step away or in a loop.
+#[test]
+fn pointers_from_two_buffer_arguments_compare_by_address() {
+    let ll = r#"
+target triple = "air64-apple-macosx14.0.0"
+define void @same(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %o) {
+entry:
+  %same = icmp eq ptr addrspace(1) %a, %b
+  %z0 = zext i1 %same to i32
+  store i32 %z0, ptr addrspace(1) %o, align 4
+  %next = getelementptr inbounds i32, ptr addrspace(1) %a, i64 1
+  %step = icmp eq ptr addrspace(1) %next, %b
+  %z1 = zext i1 %step to i32
+  %o1 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 1
+  store i32 %z1, ptr addrspace(1) %o1, align 4
+  br label %loop
+
+loop:
+  %p = phi ptr addrspace(1) [ %a, %entry ], [ %p1, %body ]
+  %n = phi i32 [ 0, %entry ], [ %n1, %body ]
+  %end = icmp eq ptr addrspace(1) %p, %b
+  %full = icmp ugt i32 %n, 8
+  %stop = or i1 %end, %full
+  br i1 %stop, label %done, label %body
+
+body:
+  %p1 = getelementptr inbounds i32, ptr addrspace(1) %p, i64 1
+  %n1 = add i32 %n, 1
+  br label %loop
+
+done:
+  %o2 = getelementptr inbounds i32, ptr addrspace(1) %o, i64 2
+  store i32 %n, ptr addrspace(1) %o2, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @same, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"a"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_same_buffer_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for (stage, root) in [(Stage::Kernel, "!air.kernel"), (Stage::Vertex, "!air.vertex"), (Stage::Fragment, "!air.fragment")] {
+        let ll = ll.replace("!air.kernel", root);
+        let asm = disassemble(&crate::translate_sanitized_native(&ll, stage, &tmp).expect("translate")).unwrap();
+        assert_eq!(asm.matches("Binding 640").count(), 1, "{asm}");
+        assert!(asm.matches("OpBitwiseOr").count() >= 6, "each of the three reads both addresses\n{asm}");
+        assert!(asm.matches("OpIEqual").count() >= 3, "{asm}");
     }
 }

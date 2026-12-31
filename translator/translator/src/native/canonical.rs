@@ -9,6 +9,13 @@ use std::borrow::Cow;
 /// The module with plain names for all values and blocks, none of them the name of a type, without comments behind
 /// instructions and with signed steps. Quotes stay only around types and functions whose names need them.
 pub(crate) fn canonical(ll: &str) -> Cow<'_, str> {
+    if let Some(ll) = super::kernel_control_points::rewrite(ll) {
+        return spelling(&ll).into_owned().into();
+    }
+    spelling(ll)
+}
+
+fn spelling(ll: &str) -> Cow<'_, str> {
     let names = Names::new(ll);
     let mut out = String::new();
     let mut kept = 0;

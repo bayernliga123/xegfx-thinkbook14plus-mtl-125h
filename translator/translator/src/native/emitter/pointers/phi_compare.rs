@@ -857,6 +857,16 @@ impl Emitter {
         {
             return Ok(());
         }
+        // An index says nothing about null: the place of a null pointer is index 0. Addresses do.
+        let mut place = name.clone();
+        if let (Op::IEqual | Op::INotEqual, LlValue::Local(a), LlValue::Local(b)) = (pred, &lhs.value, &rhs.value) {
+            let never = Some(self.const_bool(false)?);
+            if (self.known_pointer_nullness(&lhs.value)? != never || self.known_pointer_nullness(&rhs.value)? != never)
+                && ![a, b].iter().all(|pointer| self.raw_offsets.get(*pointer).is_some_and(|raw| raw.device_addr_base.is_some()))
+            {
+                place.push_str(".place");
+            }
+        }
         if let (LlType::Ptr(space @ (1 | 2)), LlValue::Local(a), LlValue::Local(b)) =
             (&lhs.ty, &lhs.value, &rhs.value)
         {
@@ -869,14 +879,14 @@ impl Emitter {
                 && !(self.direct_param_values.contains(a) && self.direct_param_values.contains(b))
                 && staged_emit(instructions, |out| {
                     let mut offsets = HashMap::default();
-                    let Some((left, x)) = self.buffer_compare_offset(&lhs.value, *space, &mut offsets, out)?
+                    let Some((left, x)) = self.buffer_compare_offset(&lhs.value, *space, false, &mut offsets, out)?
                     else { return Ok(false) };
-                    let Some((right, y)) = self.buffer_compare_offset(&rhs.value, *space, &mut offsets, out)?
+                    let Some((right, y)) = self.buffer_compare_offset(&rhs.value, *space, false, &mut offsets, out)?
                     else { return Ok(false) };
                     if left != right {
                         return Ok(false);
                     }
-                    let result = self.result_id(&name, &LlType::Bool)?;
+                    let result = self.result_id(&place, &LlType::Bool)?;
                     out.push(Self::inst(
                         index_predicate(pred), Some(self.type_id(&LlType::Bool)?), Some(result),
                         vec![Operand::IdRef(x), Operand::IdRef(y)],
@@ -884,7 +894,7 @@ impl Emitter {
                     Ok(true)
                 })?
             {
-                return Ok(());
+                return self.join_null_flags(pred, &name, &place, &lhs.value, &rhs.value, instructions);
             }
         }
         let is_equal = match pred {
@@ -893,6 +903,7 @@ impl Emitter {
             _ => {
                 if self.emit_raw_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)?
                     || self.emit_provenance_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)?
+                    || self.emit_address_icmp(pred, &name, &lhs, &rhs, instructions)?
                 {
                     return Ok(());
                 }
@@ -919,6 +930,9 @@ impl Emitter {
                 && self.direct_param_values.contains(rhs_name)
             {
                 let equal = lhs_name == rhs_name;
+                if !equal && self.emit_address_icmp(pred, &name, &lhs, &rhs, instructions)? {
+                    return Ok(());
+                }
                 let value = self.const_bool(if is_equal { equal } else { !equal })?;
                 let result_ty = LlType::Bool;
                 let result_type = self.type_id(&result_ty)?;
@@ -933,7 +947,7 @@ impl Emitter {
             }
         }
         if let Some(equal) =
-            self.selected_pointer_equality(&lhs.value, &rhs.value, instructions, 0)?
+            self.selected_pointer_equality(&lhs, &rhs, instructions, 0)?
         {
             let result_ty = LlType::Bool;
             let result_type = self.type_id(&result_ty)?;
@@ -946,11 +960,11 @@ impl Emitter {
             ));
             return Ok(());
         }
-        if self.emit_raw_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)? {
-            return Ok(());
-        }
-        if self.emit_provenance_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)? {
-            return Ok(());
+        if self.emit_raw_pointer_icmp(pred, &place, &lhs.value, &rhs.value, instructions)?
+            || self.emit_provenance_pointer_icmp(pred, &place, &lhs.value, &rhs.value, instructions)?
+            || self.emit_address_icmp(pred, &place, &lhs, &rhs, instructions)?
+        {
+            return self.join_null_flags(pred, &name, &place, &lhs.value, &rhs.value, instructions);
         }
         if let (LlValue::Local(lhs_name), LlValue::Local(rhs_name)) = (&lhs.value, &rhs.value) {
             if let (Some((lhs_low, lhs_high)), Some((rhs_low, rhs_high))) = (
@@ -1034,20 +1048,76 @@ impl Emitter {
         Ok(())
     }
 
-    /// Equality of two pointers where either one is `select cond, a, b` and every leaf is a distinct-or-identical
-    /// buffer argument. Two different arguments are different allocations, so each leaf pair has a fixed answer
-    /// and the select of pointers becomes a select of those answers under the same condition.
+    /// Completes a comparison of two places (`place`) for pointers of which one may be null: null equals only null.
+    fn join_null_flags(
+        &mut self, pred: Op, name: &str, place: &str, lhs: &LlValue, rhs: &LlValue, instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        if place == name {
+            return Ok(());
+        }
+        let flags = [self.pointer_nullness_for_compare(lhs)?, self.pointer_nullness_for_compare(rhs)?].map(Operand::IdRef);
+        let boolean = self.type_id(&LlType::Bool)?;
+        let (either, same) = (self.fresh(), self.fresh());
+        instructions.push(Self::inst(Op::LogicalOr, Some(boolean), Some(either), flags.to_vec()));
+        let same_flags = if pred == Op::IEqual { Op::LogicalEqual } else { Op::LogicalNotEqual };
+        instructions.push(Self::inst(same_flags, Some(boolean), Some(same), flags.to_vec()));
+        let place = self.value_id(&LlValue::Local(place.to_string()), &LlType::Bool)?;
+        let result = self.result_id(name, &LlType::Bool)?;
+        instructions.push(Self::inst(Op::Select, Some(boolean), Some(result), [either, same, place].map(Operand::IdRef).to_vec()));
+        Ok(())
+    }
+
+    /// Compares the addresses of two places that buffer arguments (or pointers read from memory) reach. One buffer may be bound
+    /// to two arguments, so an index into each says nothing.
+    fn emit_address_icmp(
+        &mut self, pred: Op, name: &str, lhs: &TypedValue, rhs: &TypedValue, instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (&LlType::Ptr(space @ (1 | 2)), &LlType::Ptr(1 | 2)) = (&lhs.ty, &rhs.ty) else { return Ok(false) };
+        staged_emit(instructions, |out| {
+            let mut offsets = HashMap::default();
+            let Some((_, x)) = self.buffer_compare_offset(&lhs.value, space, true, &mut offsets, out)? else { return Ok(false) };
+            let Some((_, y)) = self.buffer_compare_offset(&rhs.value, space, true, &mut offsets, out)? else { return Ok(false) };
+            let result = self.result_id(name, &LlType::Bool)?;
+            out.push(Self::inst(
+                pred, Some(self.type_id(&LlType::Bool)?), Some(result), vec![Operand::IdRef(x), Operand::IdRef(y)],
+            ));
+            Ok(true)
+        })
+    }
+
+    /// The address of a buffer argument of the entry function.
+    fn argument_address(&mut self, name: &str, instructions: &mut Vec<Instruction>) -> Result<Option<Word>, String> {
+        if !self.direct_param_indices.contains_key(name)
+            || (self.ir.has_kernel_metadata && !self.data_buffer_params.contains(name))
+        {
+            return Ok(None);
+        }
+        let (low, high) = if self.ir.has_kernel_metadata {
+            self.direct_buffer_payload(name)?
+        } else {
+            // Which parameters of a vertex or fragment function are bound buffers is known when the facts are lowered.
+            let (mut code, known) = (Vec::new(), self.emit_sidecar.buffer_address_words.len());
+            let words = self.emit_direct_buffer_address_payload(name, &mut code)?;
+            self.emit_sidecar.buffer_address_words[known..].iter_mut().for_each(|fact| fact.only_compared = true);
+            self.entry_address_instructions.append(&mut code);
+            words
+        };
+        self.combine_pointer_payload_words(low, high, instructions).map(Some)
+    }
+
+    /// Equality of two pointers where either one is `select cond, a, b` and every leaf is a buffer argument: the select of
+    /// pointers becomes a select of the leaf answers under the same condition.
     fn selected_pointer_equality(
         &mut self,
-        lhs: &LlValue,
-        rhs: &LlValue,
+        lhs: &TypedValue,
+        rhs: &TypedValue,
         instructions: &mut Vec<Instruction>,
         depth: u32,
     ) -> Result<Option<Word>, String> {
         if depth > 4 {
             return Ok(None);
         }
-        let selected_of = |this: &Self, v: &LlValue| match v {
+        let selected_of = |this: &Self, v: &TypedValue| match &v.value {
             LlValue::Local(n) => this.selected_pointers.get(n).cloned(),
             _ => None,
         };
@@ -1055,24 +1125,29 @@ impl Emitter {
             (Some(sel), _) => (sel, rhs.clone()),
             (None, Some(sel)) => (sel, lhs.clone()),
             (None, None) => {
-                return match (lhs, rhs) {
+                return match (&lhs.value, &rhs.value) {
                     (LlValue::Local(a), LlValue::Local(b))
                         if self.direct_param_values.contains(a)
                             && self.direct_param_values.contains(b) =>
                     {
+                        let name = format!("metal2vulkan.same.argument.{}", self.fresh());
+                        if a != b && self.emit_address_icmp(Op::IEqual, &name, lhs, rhs, instructions)? {
+                            return self.value_id(&LlValue::Local(name), &LlType::Bool).map(Some);
+                        }
                         Ok(Some(self.const_bool(a == b)?))
                     }
                     _ => Ok(None),
                 };
             }
         };
+        let arm = |value: &LlValue| TypedValue { ty: lhs.ty.clone(), value: value.clone() };
         let Some(when_true) =
-            self.selected_pointer_equality(&selected.true_value, &other, instructions, depth + 1)?
+            self.selected_pointer_equality(&arm(&selected.true_value), &other, instructions, depth + 1)?
         else {
             return Ok(None);
         };
         let Some(when_false) =
-            self.selected_pointer_equality(&selected.false_value, &other, instructions, depth + 1)?
+            self.selected_pointer_equality(&arm(&selected.false_value), &other, instructions, depth + 1)?
         else {
             return Ok(None);
         };
@@ -1091,10 +1166,12 @@ impl Emitter {
         Ok(Some(result))
     }
 
+    /// The argument that a pointer comes from (its id) and the bytes from its start, or with `by_address` 0 and the address itself.
     fn buffer_compare_offset(
         &mut self,
         value: &LlValue,
         space: u32,
+        by_address: bool,
         offsets: &mut HashMap<String, Option<(Word, Word)>>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<(Word, Word)>, String> {
@@ -1111,9 +1188,14 @@ impl Emitter {
             {
                 return Ok(None);
             }
-            (root, self.const_signed_int(64, 0)?)
+            if by_address {
+                let Some(address) = self.argument_address(name, instructions)? else { return Ok(None) };
+                (0, address)
+            } else {
+                (root, self.const_signed_int(64, 0)?)
+            }
         } else if let Some(gep) = self.forward_geps.get(name).cloned() {
-            let Some((root, base)) = self.buffer_compare_offset(&gep.base.value, space, offsets, instructions)?
+            let Some((root, base)) = self.buffer_compare_offset(&gep.base.value, space, by_address, offsets, instructions)?
             else { return Ok(None) };
             let mut raw = self.apply_raw_gep(
                 RawBufferOffset::root(String::new(), space), &gep.source_ty, &gep.indices,
@@ -1127,9 +1209,9 @@ impl Emitter {
             self.forward_pointer_selects.get(name).cloned(),
             self.forward_pointer_select_conditions.get(name).cloned(),
         ) {
-            let Some((left, x)) = self.buffer_compare_offset(&a.value, space, offsets, instructions)?
+            let Some((left, x)) = self.buffer_compare_offset(&a.value, space, by_address, offsets, instructions)?
             else { return Ok(None) };
-            let Some((right, y)) = self.buffer_compare_offset(&b.value, space, offsets, instructions)?
+            let Some((right, y)) = self.buffer_compare_offset(&b.value, space, by_address, offsets, instructions)?
             else { return Ok(None) };
             if left != right {
                 return Ok(None);
@@ -1141,16 +1223,34 @@ impl Emitter {
                 vec![Operand::IdRef(condition), Operand::IdRef(x), Operand::IdRef(y)],
             ));
             (left, id)
-        } else if let Some(crate::slot_reaching::SlotLoadResult::Unique(stored)) =
-            self.local_slot_reaching.load(name)
-        {
-            if self.pointer_forward_values.get(name) != Some(stored) {
-                return Ok(None);
-            }
-            let stored = stored.value.clone();
-            let Some(offset) = self.buffer_compare_offset(&stored, space, offsets, instructions)?
+        } else if let Some(stored) = self.stored_pointer(name) {
+            let Some(offset) = self.buffer_compare_offset(&stored, space, by_address, offsets, instructions)?
             else { return Ok(None) };
             offset
+        } else if by_address {
+            // A pointer that a loop moves (its bytes from an argument), or one that was read from memory (an address).
+            let mut raw = match self.raw_offsets.get(name).cloned() {
+                Some(raw) => raw,
+                None => {
+                    let step = format!("metal2vulkan.address.{}", self.fresh());
+                    let Some(path) = self.normalized_pointer_icmp_provenance(value, &step, instructions)? else { return Ok(None) };
+                    let argument = self.direct_param_indices.keys()
+                        .find(|name| self.values.get(*name).is_some_and(|(id, _)| *id == path.root)).cloned();
+                    let (Some(argument), None) = (argument, &path.root_indices) else { return Ok(None) };
+                    self.apply_raw_gep(RawBufferOffset::root(argument, path.addrspace), &path.source_ty, &path.indices)?
+                }
+            };
+            if raw.unmodelable {
+                return Ok(None);
+            }
+            if raw.device_addr_base.is_none() {
+                let root = raw.root.clone();
+                raw.device_addr_base = self.argument_address(&root, instructions)?;
+            }
+            if raw.device_addr_base.is_none() {
+                return Ok(None);
+            }
+            (0, self.materialize_device_address(&raw, instructions)?)
         } else {
             return Ok(None);
         };

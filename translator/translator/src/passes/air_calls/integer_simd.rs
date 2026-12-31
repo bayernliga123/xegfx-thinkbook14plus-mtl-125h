@@ -1821,19 +1821,19 @@ pub(in crate::passes) fn lower_one(
         let [arg] = args else {
             return Err(format!("{name} requires one operand"));
         };
-        return half_deriv(ctx, Op::DPdx, res, rty, *arg);
+        return half_deriv(ctx, Op::DPdxFine, res, rty, *arg);
     }
     if name.starts_with("air.dfdy") || name.starts_with("air.fast_dfdy") {
         let [arg] = args else {
             return Err(format!("{name} requires one operand"));
         };
-        return half_deriv(ctx, Op::DPdy, res, rty, *arg);
+        return half_deriv(ctx, Op::DPdyFine, res, rty, *arg);
     }
     if name.starts_with("air.fwidth") {
         let [arg] = args else {
             return Err(format!("{name} requires one operand"));
         };
-        return half_deriv(ctx, Op::Fwidth, res, rty, *arg);
+        return half_deriv(ctx, Op::FwidthFine, res, rty, *arg);
     }
     if name.starts_with("air.dot") && args.len() == 2 {
         return lower_dot(ctx, name, res, rty, args);

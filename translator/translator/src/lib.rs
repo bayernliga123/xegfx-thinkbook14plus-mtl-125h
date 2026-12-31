@@ -316,11 +316,14 @@ fn reflected_record_resources(ll: &str, meta: &StageMeta) -> Result<emit_sidecar
         return Ok(Default::default());
     }
     let name = meta.entry_name.as_deref();
-    let Ok(emitted) = native::emit_vulkan_spirv_pre_lowered_with_sidecar(
+    let emitted = match native::emit_vulkan_spirv_pre_lowered_with_sidecar(
         ll, meta.kern.as_ref(), name, Some(layouts),
-    ) else {
+    ) {
+        Ok(emitted) => emitted,
+        // The caller simplifies the module and asks again.
+        Err(error) if refusals_allowed().is_some() => return Err(format!("{error}; {STOPPED}")),
         // As for the address table, retain the metadata answer if emission fails.
-        return Ok(Default::default());
+        Err(_) => return Ok(Default::default()),
     };
     let Some(entry) = passes::find_entry_index(&emitted.module, name) else {
         return Ok(Default::default());
@@ -788,9 +791,13 @@ pub fn reflect_sanitized(
     ) {
         // Only emission knows whether the first pass refuses the module and the retry takes it, so ask the emitter.
         // A module it cannot translate keeps the metadata answer.
-        if let Ok((_, translated)) =
-            translate_sanitized_native_reflected(input, stage, Path::new(""), requested)
-        {
+        let asked = translate_sanitized_native_reflected(input, stage, Path::new(""), requested);
+        if let Err(error) = &asked {
+            if refusals_allowed().is_some() {
+                return Err(if error.contains(STOPPED) { error.clone() } else { format!("{error}; {STOPPED}") });
+            }
+        }
+        if let Ok((_, translated)) = asked {
             reflection.bindings.extend(
                 translated
                     .bindings
@@ -1009,11 +1016,27 @@ fn ray_query_inline_retry<T>(san_ll: &str, first: Result<T, String>, again: impl
     }
 }
 
+/// What ends a translation after [`stop_after_refusals`].
+const STOPPED: &str = "stopped here for the caller to simplify the module";
+
+thread_local! { static STOP_AFTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// The next translations on this thread end with the error of attempt number `refusals` when that many were refused (0: they
+/// try everything). For a caller that can simplify the module itself: the rewrites of a large one take longer than that.
+pub fn stop_after_refusals(refusals: usize) {
+    STOP_AFTER.with(|c| c.set(refusals));
+}
+
+/// The number given to [`stop_after_refusals`], if any.
+pub(crate) fn refusals_allowed() -> Option<usize> {
+    Some(STOP_AFTER.with(|c| c.get())).filter(|&limit| limit != 0)
+}
+
 /// Refusals about what the caller supplies (linked functions, constant values). No rewrite of the text helps, and each
 /// retry of a large module costs seconds.
 fn needs_the_caller(error: &str) -> bool {
     // No rewrite removes a live call, so a later attempt that got as far as this ends the chain too.
-    if ["is called on a live path but no linked function supplies it", "unlinked Metal visible function table call"]
+    if ["is called on a live path but no linked function supplies it", "unlinked Metal visible function table call", STOPPED]
         .iter().any(|msg| error.contains(msg))
     {
         return true;
@@ -1051,7 +1074,8 @@ fn indexed_merge_retry<T>(
     again(&indexed).map_err(|retry| format!("{error}; with indexed pointer merges: {retry}"))
 }
 
-/// Two rewrites that only refused modules need: byte addressing for a store narrower than its pointer's step, and
+/// Rewrites that only refused modules need: byte addressing for a store narrower than its pointer's step and for a buffer
+/// seen as rows of other elements, and
 /// pointer slots chosen at run time read arm by arm. Tried first they would slow down modules that translate without them.
 fn wider_memory_retry<T>(
     san_ll: &str,
@@ -1060,7 +1084,7 @@ fn wider_memory_retry<T>(
 ) -> Result<T, String> {
     let Err(error) = first else { return first };
     if wider_memory_on()
-        || !["owned Store violates its pointer-pointee", "has no unique reaching store", "pointer placeholder from a local slot", "needs distinct access paths",
+        || !["owned Store violates its pointer-pointee", "owned Load violates its pointer-pointee", "has no unique reaching store", "pointer placeholder from a local slot", "needs distinct access paths",
             "unresolved external shader function: llvm.memcpy.p1."]
             .iter()
             .any(|msg| error.contains(msg))
@@ -1520,6 +1544,11 @@ fn translate_native_no_retry_constructed_once(
         }
         return Err(error);
     }
+    if let Some(error) = refusals_allowed().and_then(|limit| {
+        REFUSED.with(|refused| refused.borrow().get(limit - 1).map(|r| r.error.clone()))
+    }) {
+        return Err(if error.contains(STOPPED) { error } else { format!("{error}; {STOPPED}") });
+    }
     // Whether this attempt asks for a large tree must be its own answer, not that of an earlier one.
     if trees == LargeTrees::Skipped {
         LARGE_TREES.with(|c| c.set(LargeTrees::Skip));
@@ -1909,6 +1938,7 @@ fn finish_module(
     native::retype_punned_access_chains_module(&mut out);
     if matches!(stage, passes::Stage::Fragment) {
         passes::state_gradients_inside_quads(&mut out);
+        passes::keep_position_at_pixel_centre(&mut out);
     }
     if frag.is_some_and(|meta| meta.raster_order_groups) {
         passes::order_raster_groups(&mut out)?;
@@ -2108,10 +2138,15 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
             Some(m) => (m.frag.as_ref(), m.vert.as_ref(), m.kern.as_ref()),
             None => (frag, vert, kern),
         };
+        let refusals = std::cell::RefCell::new(Vec::<String>::new());
         let translate = |candidate: &str| {
+            if let Some(error) = refusals_allowed().and_then(|limit| refusals.borrow().get(limit - 1).cloned()) {
+                return Err(format!("{error}; {STOPPED}"));
+            }
             translate_sanitized_with_meta_prevalidated_carrier_once(
                 candidate, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
             )
+            .inspect_err(|error| refusals.borrow_mut().push(error.clone()))
         };
         large_trees_retry(|| loose_walks_retry(|| {
             let first = translate(san_ll);
@@ -2132,6 +2167,11 @@ fn translate_sanitized_with_meta_prevalidated_carrier(
 
 /// A descriptor's words have no float pointer; an address has one.
 pub(crate) const FLOAT_ATOMIC_ON_WORDS: &str = "atomic f32 on a buffer kept as words";
+/// The end of every refusal of a buffer's address used as a number, such as one stored in a record: only kernels get addresses
+/// at the first attempt, but WebKit fills indirect command buffers from vertex functions.
+pub(crate) const NO_DEVICE_ADDRESS: &str = "without a device address";
+/// The middle of every refusal of a null test whose pointer has no exact "is null" flag; the address answers it.
+pub(crate) const UNKNOWN_NULLNESS: &str = "pointer nullness is not";
 
 /// Last resort after descriptor translation fails. Choices, local slots and pointer arithmetic
 /// use device addresses. Retry with internal helpers inlined if a slot crosses a call.
@@ -2144,7 +2184,9 @@ pub fn chosen_pointer_bda_retry<T>(
     if needs_the_caller(&error) {
         return Err(error);
     }
-    if !chosen_pointer::chooses_between_buffer_pointers(san_ll) && !error.contains(FLOAT_ATOMIC_ON_WORDS) {
+    if !chosen_pointer::chooses_between_buffer_pointers(san_ll)
+        && ![FLOAT_ATOMIC_ON_WORDS, NO_DEVICE_ADDRESS, UNKNOWN_NULLNESS].iter().any(|cause| error.contains(cause))
+    {
         return Err(error);
     }
     let attempt = |ll: &str| {

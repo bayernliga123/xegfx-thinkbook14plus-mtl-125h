@@ -38,22 +38,53 @@ static BOOL nvmtl_gl_ready(void) {
     return ready;
 }
 
-static NSData *nvmtl_gl_lower(NSData *ir, NSData *pd, NSData **retData, NSString **why) {
+// A kernel for geometry shaders, tessellation or transform feedback is one template of Apple's with the shader's stages and
+// some twenty constant switches as separate functions and tables; its own compiler folds them all before it makes code.
+// Unfolded the kernel walks threadgroup memory by a size read from a table and names buffers that are not there. So fold it
+// here: only the entry point is called from outside.
+static BOOL nvmtl_gl_fold(void *ctx, void *mod, NSString **why) {
+    static nvmtl_air_llvm l; static dispatch_once_t once;
+    dispatch_once(&once, ^{ nvmtl_air_simplify_load(&l, dlopen(NVGL_LLVM, RTLD_NOW | RTLD_LOCAL)); });
+    if (!l.ready) { *why = @"libLLVM 32023 lacks a function that folds the kernel"; return NO; }
+    enum { ReturnStatus = 2, Internal = 8 };
+    void *entry = l.GetNamedFunction(mod, "__main"), *opts;
+    if (!entry || !(opts = l.CreatePassBuilderOptions())) { *why = @"the GL plugin's kernel has no __main"; return NO; }
+    void *always = l.CreateEnumAttribute(ctx, l.GetEnumAttributeKindForName("alwaysinline", 12), 0);
+    const unsigned never = l.GetEnumAttributeKindForName("noinline", 8), none = l.GetEnumAttributeKindForName("optnone", 7);
+    for (void *f = l.GetFirstFunction(mod); f; f = l.GetNextFunction(f)) {
+        if (l.IsDeclaration(f)) continue;
+        l.RemoveEnumAttributeAtIndex(f, ~0u, never);
+        l.RemoveEnumAttributeAtIndex(f, ~0u, none);
+        if (f == entry) continue;
+        l.SetLinkage(f, Internal);
+        l.AddAttributeAtIndex(f, ~0u, always);
+    }
+    void *err = l.RunPasses(mod, NVMTL_AIR_PASSES, NULL, opts);
+    l.DisposePassBuilderOptions(opts);
+    char *msg = err ? l.GetErrorMessage(err) : NULL;
+    const BOOL ok = !err && !l.VerifyModule(mod, ReturnStatus, &msg);
+    if (!ok) *why = [NSString stringWithFormat:@"folding the kernel failed: %s", msg ?: "?"];
+    if (msg) { if (err) l.DisposeErrorMessage(msg); else l.DisposeMessage(msg); }
+    return ok;
+}
+
+static NSData *nvmtl_gl_lower(const char *kind, NSData *ir, NSData *pd, NSData **retData, NSString **why) {
     if (!nvmtl_gl_ready()) { *why = gGLWhy; return nil; }
     static NSObject *lock; static dispatch_once_t once; dispatch_once(&once, ^{ lock = [NSObject new]; });
     @synchronized(lock) {
         void *ctx = gGL.ctx_create(), *ret = NULL; size_t retn = 0;
         void *mod = gGL.gen(ctx, ir.bytes, ir.length, (void *)pd.bytes, pd.length, &ret, &retn);
         NSData *bc = nil;
+        const BOOL sound = mod && (strcmp(kind, "kernel") || nvmtl_gl_fold(ctx, mod, why));
         if (mod) {
-            void *mb = gGL.write_bc(mod);
+            void *mb = sound ? gGL.write_bc(mod) : NULL;
             if (mb) { bc = [NSData dataWithBytes:gGL.buf_start(mb) length:gGL.buf_size(mb)]; gGL.buf_dispose(mb); }
             gGL.mod_dispose(mod);
         }
         if (ret && retn) *retData = [NSData dataWithBytes:ret length:retn];
         free(ret);
         gGL.ctx_dispose(ctx);
-        if (!bc) *why = mod ? @"the GL plugin's module would not serialize" : @"the GL plugin returned no module";
+        if (!bc && (sound || !mod)) *why = mod ? @"the GL plugin's module would not serialize" : @"the GL plugin returned no module";
         return bc;
     }
 }
@@ -97,7 +128,7 @@ static NSData *nvmtl_gl_lower_cached(const char *kind, NSData *ir, NSData *pd, N
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256_CTX c;
         CC_SHA256_Init(&c);
-        CC_SHA256_Update(&c, "ngl1", 4);
+        CC_SHA256_Update(&c, "ngl2", 4);
         CC_SHA256_Update(&c, st, (CC_LONG)sizeof(*st));
         CC_SHA256_Update(&c, kind, (CC_LONG)(strlen(kind) + 1u));
         CC_SHA256_Update(&c, &irLen, (CC_LONG)sizeof(irLen));
@@ -121,7 +152,7 @@ static NSData *nvmtl_gl_lower_cached(const char *kind, NSData *ir, NSData *pd, N
         }
     }
     NSData *localRet = nil;
-    NSData *bc = nvmtl_gl_lower(ir, pd, &localRet, why);
+    NSData *bc = nvmtl_gl_lower(kind, ir, pd, &localRet, why);
     if (retData) *retData = localRet;
     if (!bc) return nil;
     if (cachePath) {
@@ -146,6 +177,14 @@ static NSData *nvmtl_gl_lower_cached(const char *kind, NSData *ir, NSData *pd, N
 }
 
 static id<MTLFunction> nvmtl_gl_make_function(NSData *bc, NSString *name, NSString *stage, NSData *retData, NSError **err) {
+#if !NVMTL_RELEASE
+    const char *dump = getenv("NVMTL_GL_DUMP");   // a folder: the text of every function that Apple's plugin generates
+    if (dump) {
+        static atomic_uint count; NSString *text = nvmtl_air_to_text(bc);
+        [text writeToFile:[NSString stringWithFormat:@"%s/%d-%03u-%@.ll", dump, getpid(), atomic_fetch_add(&count, 1u), stage]
+               atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    }
+#endif
     NVMTLLibrary *lib = [NVMTLLibrary new];
     lib->_fns = @{name: bc}; lib->_stages = @{name: stage};
     if (nvmtl_fscache_active()) {
@@ -173,10 +212,25 @@ BOOL nvmtl_gl_is_apple_gl_function(id f) {
     return ((unsigned char (*)(id, SEL))objc_msgSend)(f, bt) == 1;
 }
 
+static char kGLFnAssocKey;   // Apple's function -> [its plugin data, ours]
+// For the queries of transform feedback the renderer asks its own function for an argument encoder. Metal's class knows no
+// layout for GL IR and stops the process; the function that we made from it has one.
+NS_RETURNS_RETAINED static id nvmtl_gl_argument_encoder(id f, SEL sel, NSUInteger index) {   // owned, as from any new... method
+    NSArray *assoc = objc_getAssociatedObject(f, &kGLFnAssocKey);
+    if (assoc.count == 2) return [(NVMTLFunction *)assoc[1] newArgumentEncoderWithBufferIndex:index];
+    struct objc_super up = { f, class_getSuperclass(objc_getClass("_MTLFunctionInternal")) };
+    void *e = ((void *(*)(struct objc_super *, SEL, NSUInteger))objc_msgSendSuper)(&up, sel, index);
+    return (__bridge_transfer id)e;
+}
+
 id<MTLFunction> nvmtl_gl_function(id f, NSError **err) {
     if (!nvmtl_gl_is_apple_gl_function(f)) return f;
+    static dispatch_once_t encoder;
+    dispatch_once(&encoder, ^{
+        Class c = objc_getClass("_MTLFunctionInternal");
+        if (c) class_addMethod(c, @selector(newArgumentEncoderWithBufferIndex:), (IMP)nvmtl_gl_argument_encoder, "@24@0:8Q16");
+    });
     if (getenv("NVMTL_NO_GL_BRIDGE")) return nvmtl_fail(err, @"GL: bridge OFF (NVMTL_NO_GL_BRIDGE) - Apple's GL function refused");
-    static char kGLFnAssocKey;
     id pdo = [f respondsToSelector:sel_registerName("pluginData")] ? ((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("pluginData")) : nil;
     NSData *pd = [pdo isKindOfClass:[NSData class]] ? pdo : nil;
     if (pd) {
@@ -186,7 +240,8 @@ id<MTLFunction> nvmtl_gl_function(id f, NSError **err) {
     }
     NSData *rawIr = (NSData *)((id (*)(id, SEL))objc_msgSend)(f, sel_registerName("bitcodeDataInternal"));
     NSUInteger ft = [(id<MTLFunction>)f functionType];
-    NSString *stage = ft == MTLFunctionTypeVertex ? @"vertex" : ft == MTLFunctionTypeFragment ? @"fragment" : nil;
+    NSString *stage = ft == MTLFunctionTypeVertex ? @"vertex" : ft == MTLFunctionTypeFragment ? @"fragment"
+                    : ft == MTLFunctionTypeKernel ? @"kernel" : nil;
     if (!rawIr.length || !pd || !stage)
         return nvmtl_fail(err, [NSString stringWithFormat:@"GL: function not bridgeable (GL IR %lu B, pluginData %s, functionType %lu)",
                                 (unsigned long)rawIr.length, pd ? "present" : "MISSING - never specialized", (unsigned long)ft]);
@@ -222,6 +277,10 @@ MTLRenderPipelineDescriptor *nvmtl_gl_rewrite_descriptor(MTLRenderPipelineDescri
     id v = d.vertexFunction, f = d.fragmentFunction;
     if (!nvmtl_gl_is_apple_gl_function(v) && !nvmtl_gl_is_apple_gl_function(f)) return d;
     id<MTLFunction> v2 = nvmtl_gl_function(v, err); if (v && !v2) return nil;
+    // Apple's renderer has no case for patches while a GL_PRIMITIVES_GENERATED query runs and ends the program. A refused
+    // pipeline sends the program to its software renderer, which knows them.
+    if (nvmtl_gl_is_apple_gl_function(v) && v2.patchType != MTLPatchTypeNone && !getenv("NVMTL_GL_TESSELLATION"))
+        return nvmtl_fail(err, @"GL: tessellation is left to the software renderer");
     id<MTLFunction> f2 = nvmtl_gl_function(f, err); if (f && !f2) return nil;
     MTLRenderPipelineDescriptor *c = [d copy]; c.vertexFunction = v2; c.fragmentFunction = f2;
     return c;
@@ -654,6 +713,11 @@ static char gGLReflC;
 void nvmtl_gl_tag_compute_reflection(id r, id fn) {
     id d = fn ? objc_getAssociatedObject(fn, &gGLRetKey) : nil;
     if (r && d) objc_setAssociatedObject(r, &gGLReflC, d, OBJC_ASSOCIATION_RETAIN);
+    // The renderer looks up the buffers that its template writes (GSOutIndexBuffer, tf_buffer_0, ...) by their names among the
+    // active arguments, and it reads through nil when one is missing. A shader that writes none of them still has them.
+    if (r && [fn isKindOfClass:[NVMTLFunction class]] && ((NVMTLFunction *)fn)->_appleGL)
+        for (NVMTLArgument *a in [(NVMTLComputePipelineReflection *)r arguments])
+            if (a.type == MTLArgumentTypeBuffer && a.access != MTLBindingAccessReadOnly) a->_active = YES;
 }
 @implementation NVMTLComputePipelineReflection (NVMTLGL)
 - (NSData *)pluginReturnData { return objc_getAssociatedObject(self, &gGLReflC); }

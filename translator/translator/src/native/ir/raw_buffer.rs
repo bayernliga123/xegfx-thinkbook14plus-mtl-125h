@@ -816,6 +816,17 @@ impl LlModule {
                 }
             }
             if crate::wider_memory_on() {
+                // `(*(device array<uint, 1> *)bytes)[i]`: rows of other elements than those of the declared record. The typed
+                // path would step from record to record.
+                for inst in f.carrier_insts() {
+                    let (Some(_), Some(gep)) = (&inst.result, inst.gep().as_deref()) else { continue };
+                    let (LlValue::Local(base), LlType::Array(elem, _)) = (&gep.base.value, self.resolve_known_type(&gep.source_ty)) else { continue };
+                    let Some(root) = roots.get(base) else { continue };
+                    let declared = self.ptr_pointees.get(&(f.name.clone(), root.clone()));
+                    if matches!(gep.base.ty, LlType::Ptr(1 | 2)) && declared.is_some_and(|record| !self.starts_with_row_of(record, &elem)) {
+                        byte_reinterpret_roots.insert(root.clone());
+                    }
+                }
                 for inst in f.carrier_insts() {
                     let Some((value, ptr)) = inst.store().as_deref() else { continue };
                     let LlValue::Local(mut name) = ptr.value.clone() else { continue };
@@ -1170,6 +1181,21 @@ impl LlModule {
         }
         members.retain(|edge| !others.contains(edge));
         members
+    }
+
+    /// Whether a record begins with an array of these elements, at any depth.
+    fn starts_with_row_of(&self, record: &LlType, elem: &LlType) -> bool {
+        let elem = self.resolve_known_type(elem);
+        let mut ty = self.resolve_known_type(record);
+        loop {
+            let first = match &ty {
+                LlType::Array(row, _) if self.resolve_known_type(row) == elem => return true,
+                LlType::Array(row, _) => row.as_ref().clone(),
+                LlType::Struct(fields) | LlType::PackedStruct(fields) if !fields.is_empty() => fields[0].clone(),
+                _ => return false,
+            };
+            ty = self.resolve_known_type(&first);
+        }
     }
 
     fn member_type(&self, ty: &LlType, indices: &[TypedValue]) -> Option<LlType> {

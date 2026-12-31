@@ -120,9 +120,19 @@ pub fn convert(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Every view of the table: 64-bit addresses and pairs of words may each have a variable at the one binding.
 pub(crate) fn convert_module(m: &mut rspirv::dr::Module) -> Result<bool, String> {
+    let mut changed = false;
+    while convert_view(m)? { changed = true; }
+    Ok(changed)
+}
+
+fn convert_view(m: &mut rspirv::dr::Module) -> Result<bool, String> {
+    let done: HashSet<u32> = m.types_global_values.iter()
+        .filter(|i| i.class.opcode == Op::Variable && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Uniform)))
+        .filter_map(|i| i.result_id).collect();
     let Some(table) = m.annotations.iter().find_map(|a| match a.operands.as_slice() {
-        [Operand::IdRef(n), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)] if *b == TABLE_BINDING => Some(*n),
+        [Operand::IdRef(n), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)] if *b == TABLE_BINDING && !done.contains(n) => Some(*n),
         _ => None,
     }) else { return Ok(false) };
     let defs: HashMap<u32, Instruction> = m.types_global_values.iter().filter_map(|i| Some((i.result_id?, i.clone()))).collect();

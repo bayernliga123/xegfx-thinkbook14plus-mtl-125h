@@ -118,7 +118,7 @@ fn emit_vulkan_spirv_inner(
     let mut spliced_calls = 0usize;
     let mut first_failure = None;
     let mut inlined_all = false;
-    for _ in 0..MAX_CURSOR_CALL_SPLICES {
+    for round in 0..MAX_CURSOR_CALL_SPLICES {
         let failure = match emit_lowered_air_text(
             &source,
             primitive_phi_metadata,
@@ -130,6 +130,10 @@ fn emit_vulkan_spirv_inner(
             Ok(emitted) => return Ok(emitted),
             Err(failure) => failure,
         };
+        // Each round emits the whole module again.
+        if crate::refusals_allowed().is_some_and(|limit| round >= limit) {
+            return Err(failure);
+        }
         // An acceleration structure the entry stores into a local object (VFX's `Raytracer { ..., accel, table }`)
         // and a helper loads back is the same shape as an unmodeled placeholder: the value cannot cross the call,
         // so the ray-query lowering finds it "defined nowhere". Inlining the helpers puts the load next to the

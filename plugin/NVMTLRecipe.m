@@ -126,6 +126,7 @@ static NSData *nvmtl_rcp_of_render(MTLRenderPipelineDescriptor *d, BOOL multi, u
                 @(d.alphaToOneEnabled ? 1 : 0), @(d.rasterizationEnabled ? 1 : 0), @(multi ? 1 : 0), @(unit)],
         @"t": @[@(d.tessellationPartitionMode), @(d.tessellationOutputWindingOrder), @(d.tessellationFactorStepFunction), @(d.tessellationFactorScaleEnabled ? 1 : 0),
                 @(d.tessellationControlPointIndexType), @(d.tessellationFactorFormat), @(d.maxTessellationFactor)] } mutableCopy];
+    if (nvmtl_samples_off(d)) j[@"so"] = @(nvmtl_samples_off(d));
     if (f) j[@"f"] = f;
     if (nvmtl_logic_operation_enabled(d)) j[@"lo"] = @(d.logicOperation);
     if (a.count) { j[@"a"] = a; j[@"b"] = l; }
@@ -198,6 +199,7 @@ static MTLRenderPipelineDescriptor *nvmtl_rcp_descriptor(NSDictionary *j, NSArra
     }
     d.depthAttachmentPixelFormat = s[0].unsignedIntegerValue; d.stencilAttachmentPixelFormat = s[1].unsignedIntegerValue; d.rasterSampleCount = s[2].unsignedIntegerValue;
     d.alphaToCoverageEnabled = s[3].boolValue; d.alphaToOneEnabled = s[4].boolValue; d.rasterizationEnabled = s[5].boolValue;
+    nvmtl_set_samples_off(d, [j[@"so"] unsignedIntValue]);
     d.tessellationPartitionMode = t[0].unsignedIntegerValue; d.tessellationOutputWindingOrder = t[1].unsignedIntegerValue; d.tessellationFactorStepFunction = t[2].unsignedIntegerValue;
     d.tessellationFactorScaleEnabled = t[3].boolValue; d.tessellationControlPointIndexType = t[4].unsignedIntegerValue; d.tessellationFactorFormat = t[5].unsignedIntegerValue;
     d.maxTessellationFactor = t[6].unsignedIntegerValue;

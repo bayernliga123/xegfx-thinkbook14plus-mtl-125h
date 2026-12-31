@@ -834,6 +834,7 @@ impl Emitter {
                     id,
                     param_index,
                     component: component as u32,
+                    only_compared: false,
                 });
             *word = id;
         }

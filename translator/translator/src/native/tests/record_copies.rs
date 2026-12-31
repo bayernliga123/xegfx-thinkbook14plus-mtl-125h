@@ -153,13 +153,27 @@ fn an_index_over_wrapped_words_names_a_word() {
     assert!(!asm.contains(&format!("{word} = OpConstant")), "the run-time index is not the word's: {chain}");
 }
 
+/// `((threadgroup uint4 *)words)[x][1]` on an array of words: word 4 * x + 1.
+#[test]
+fn rows_over_an_array_of_words_step_by_the_row() {
+    use super::{load_bytes, Op, Operand};
+    let spv = crate::native::emit_vulkan_spirv(&threadgroup_word("[8 x i32]", "[2 x [4 x i32]]", "i64 0, i64 %x, i64 1")).unwrap();
+    let m = load_bytes(&spv).unwrap();
+    let def = |op: &Operand| m.all_inst_iter().find(|i| i.result_id.map(Operand::IdRef).as_ref() == Some(op)).unwrap();
+    let number = |op: &Operand| match def(op).operands[..] { [Operand::LiteralBit32(n)] => Some(n), _ => None };
+    let load = m.all_inst_iter().filter(|i| i.class.opcode == Op::Load).last().unwrap();
+    let chain = def(&load.operands[0]);
+    let (sum, scaled) = (def(&chain.operands[1]), def(&def(&chain.operands[1]).operands[1]));
+    assert_eq!((chain.operands.len(), sum.class.opcode, number(&sum.operands[0])), (2, Op::IAdd, Some(1)));
+    assert_eq!((scaled.class.opcode, number(&scaled.operands[1])), (Op::IMul, Some(4)));
+}
+
 /// Indices of one type walked through a variable of another reached another record or another member.
 #[test]
 fn an_index_path_of_another_type_does_not_name_another_place() {
     for (variable, source, path) in [
         ("[2 x %Y]", "[4 x i32]", "i64 0, i64 %x"),
         ("[2 x %Y]", "[4 x i32]", "i64 0, i64 3"),
-        ("[8 x i32]", "[2 x [4 x i32]]", "i64 0, i64 %x, i64 1"),
         ("[2 x %Z]", "[2 x %Y]", "i64 0, i64 %x, i32 1"),
         ("[2 x %Y]", "[2 x %Z]", "i64 0, i64 %x, i32 1, i64 1"),
     ] {

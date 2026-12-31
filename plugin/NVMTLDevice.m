@@ -207,6 +207,7 @@ OBJC_EXPORT
 #import "NVMTLObjects.h"
 #import "nvmtl_msl_cache.h"
 static void nvmtl_rcp_library(id lib);
+static id nvmtl_decline_shader_validation(NVMTLDevice *real);
 static void nvmtl_rcp_kick(void);
 static void nvmtl_rcp_note_render(MTLRenderPipelineDescriptor *d, BOOL multi, uint32_t unit, NSData *skey, const uint8_t *key);
 static void nvmtl_rcp_note_compute(NVMTLFunction *f, const uint8_t *key);
@@ -2698,7 +2699,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
               NVMTL_U("featureProfile"), NVMTL_U("maxTextureWidth2D"), NVMTL_U("maxComputeTextures"), NVMTL_U("maxComputeBuffers"));
         #undef NVMTL_U
     } else nvlog("limits: -initLimits not found - every table-served limit stays 0 (CoreImage will refuse renders)");
-    return self;
+    return nvmtl_decline_shader_validation(self);
 }
 
 - (void)nvmtlProbeGPUPass {
@@ -3098,6 +3099,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
             t->_rtPoolable = YES; t->_rtFresh = YES; t->_isDepthPool = YES; t->_depthAspect = dasp;
             nvmtl_rt_taken(t, YES);
             t->_usage = d.usage;
+            nvmtl_texture_desc_swizzle(t, d);
             return t;
         }
         if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt, dlays, dmips, &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
@@ -3106,6 +3108,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         t->_usage = d.usage;
         nvmtl_tex_made(t);
         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
+        nvmtl_texture_desc_swizzle(t, d);
         return t;
     }
     if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) return nvmtl_make_y422_texture(d, t);
@@ -3949,6 +3952,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
     if (createRc) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
+    if (surf) nvmtl_track_surface(surf);
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; nvmtl_fill_iosurf_sig(surf, &t->_surfSig); t->_surfSigValid = YES; }
     t->_surfSid = sid;
     t->_plane = plane;
@@ -4499,6 +4503,10 @@ BOOL nvmtl_compute_render_pso_key(MTLRenderPipelineDescriptor *d, NVMTLFunction 
     if (rt->logic_op_enabled) {
         const uint32_t logic[] = { rt->logic_op_enabled, rt->logic_op };
         CC_SHA256_Update(&ctx, logic, sizeof logic);
+    }
+    if (rt->samples_off) {
+        const uint32_t samples_off[] = { 'smsk', rt->samples_off };
+        CC_SHA256_Update(&ctx, samples_off, sizeof samples_off);
     }
     if (d) {
         uint32_t tess[7] = {
@@ -5080,8 +5088,11 @@ static NVMTLFunction *nvmtl_empty_fragment(void) {
     return fn;
 }
 MTLRenderPipelineDescriptor *nvmtl_gl_rewrite_descriptor(MTLRenderPipelineDescriptor *d, NSError **err);
+BOOL nvmtl_gl_is_apple_gl_function(id f);
+id<MTLFunction> nvmtl_gl_function(id f, NSError **err);
 NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32_t a8, NSString **err);
 void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+void nvmtl_gl_tag_compute_reflection(id refl, id fn);
 - (id<MTLRenderPipelineState>)nvmtlBuildRenderPSO:(MTLRenderPipelineDescriptor *)d multiViewport:(BOOL)multi anyOffset:(uint32_t)unit options:(MTLPipelineOption)o
                                     captureBlob:(NSData **)outBlob outKey:(uint8_t *)outKey error:(NSError **)err {
     if (err) *err = nil;
@@ -5134,7 +5145,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
     MTLPixelFormat dpf = d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ? d.depthAttachmentPixelFormat : d.stencilAttachmentPixelFormat;
     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nvmtl_fail(err, @"pipeline: depth/stencil attachment pixel format not carried by this driver");
     rt.dfmt = nvmtl_pass_depth_format(dvk, d.stencilAttachmentPixelFormat); rt.discard = d.rasterizationEnabled ? 0u : 1u;
-    rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled;
+    rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled; rt.samples_off = nvmtl_samples_off(d);
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
 
     nvk_vertex_input vin; memset(&vin, 0, sizeof vin); NSMutableString *vdesc = [NSMutableString string];
@@ -5487,7 +5498,7 @@ NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescrip
     MTLPixelFormat dpf = d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ? d.depthAttachmentPixelFormat : d.stencilAttachmentPixelFormat;
     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nil;
     rt.dfmt = nvmtl_pass_depth_format(dvk, d.stencilAttachmentPixelFormat); rt.discard = d.rasterizationEnabled ? 0u : 1u;
-    rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled;
+    rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled; rt.samples_off = nvmtl_samples_off(d);
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
     nvk_vertex_input vin; memset(&vin, 0, sizeof vin);
     MTLVertexDescriptor *vd = d.vertexDescriptor;
@@ -5651,7 +5662,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
 static id<MTLFunction> nvmtl_stage_in_function(MTLComputePipelineDescriptor *d, id<MTLFunction> f, NSError **err) {
     MTLStageInputOutputDescriptor *sd = d.stageInputDescriptor;
     NSMutableString *attrs = [NSMutableString string], *layouts = [NSMutableString string];
-    unsigned na = 0, nl = 0; uint32_t used = 0; BOOL dynamic = NO;
+    unsigned na = 0, nl = 0; uint32_t used = 0; BOOL dynamic = NO, indexed = NO;
     for (NSUInteger a = 0; sd && a < 31; a++) {
         MTLAttributeDescriptor *ad = sd.attributes[a]; if (!ad || ad.format == MTLAttributeFormatInvalid || ad.bufferIndex >= 31) continue;
         [attrs appendFormat:@" %lu %lu %lu %lu", (unsigned long)a, (unsigned long)ad.bufferIndex, (unsigned long)ad.offset, (unsigned long)ad.format]; na++;
@@ -5661,7 +5672,9 @@ static id<MTLFunction> nvmtl_stage_in_function(MTLComputePipelineDescriptor *d, 
         NSUInteger stride = ld.stride;
         if (stride == NSUIntegerMax) { stride = 256; dynamic = YES; }   // MTLBufferLayoutStrideDynamic: a stand-in, see nvmtl_compute_with_strides
         [layouts appendFormat:@" %lu %lu %lu %lu", (unsigned long)ad.bufferIndex, (unsigned long)stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate]; nl++;
+        indexed |= ld.stepFunction == MTLStepFunctionThreadPositionInGridXIndexed || ld.stepFunction == MTLStepFunctionThreadPositionInGridYIndexed;
     }
+    if (indexed) [layouts appendFormat:@" %lu %lu", (unsigned long)sd.indexBufferIndex, (unsigned long)sd.indexType];
     if (!na || ![(id)f isKindOfClass:[NVMTLFunction class]]) return f;
     if (dynamic) [layouts appendString:@" dynamic"];   // keeps the pipeline apart from one whose stride is the stand-in
     NVMTLFunction *fn = (NVMTLFunction *)f;
@@ -5670,6 +5683,8 @@ static id<MTLFunction> nvmtl_stage_in_function(MTLComputePipelineDescriptor *d, 
     NVMTLFunction *s = [NVMTLFunction new];
     s->_stageInLayout = [NSString stringWithFormat:@"\n; nvmtl.stage_in %u%@ %u%@\n", na, attrs, nl, layouts];
     s->_air = [air stringByAppendingString:s->_stageInLayout];
+    nvlog("compute stage_in layout:%s (index buffer %lu, index type %lu)", [s->_stageInLayout stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String,
+          (unsigned long)sd.indexBufferIndex, (unsigned long)sd.indexType);
     s->_fname = fn->_fname; s->_stage = fn->_stage; s->_fc = fn->_fc; s->_fcv = fn->_fcv; s->_specName = fn->_specName;
     s->_lib = fn->_lib; s->_needsLink = fn->_needsLink;
     s->_airBitcode = [s->_air dataUsingEncoding:NSUTF8StringEncoding]; s->_isLinked = YES;
@@ -5714,6 +5729,14 @@ static MTLSize nvmtl_required_threads(MTLComputePipelineDescriptor *d) {
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
     nvmtl_log_compute_descriptor(d);
+    id<MTLFunction> glf = nil;
+    if (nvmtl_gl_is_apple_gl_function(d.computeFunction)) {   // Apple's OpenGL runs tessellation and vertex work as kernels
+        id<MTLFunction> mine = nvmtl_gl_function(d.computeFunction, err);
+        if (r) *r = nil;
+        if (!mine) return nil;
+        d = [d copy];
+        d.computeFunction = glf = mine;
+    }
     if (!nvmtl_fscache_active() && (o & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_compute(d.computeFunction));
         if (why) { if (r) *r = nil; if (err) *err = nvmtl_archive_miss_error(@"compute pipeline"); return nil; }
@@ -5737,6 +5760,7 @@ static MTLSize nvmtl_required_threads(MTLComputePipelineDescriptor *d) {
                                                     captureBlob:NULL outKey:NULL error:err];
     if (ps && nvmtl_stage_in_is_dynamic(d)) ((NVMTLComputePipelineState *)ps)->_dynDesc = [d copy];
     if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(((NVMTLComputePipelineState *)ps)->_function ?: kfn) : nil;
+    if (r && *r && glf) nvmtl_gl_tag_compute_reflection(*r, glf);
     return ps;
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
@@ -6416,7 +6440,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
     if (!n) { nvlog("newIndirectCommandBufferWithDescriptor: maxCommandCount 0"); return nil; }
     NVMTLIndirectCommandBuffer *icb = [NVMTLIndirectCommandBuffer new];
     icb->_dev = self; icb->_cmds = [NSMutableArray arrayWithCapacity:n];
-    icb->_opts = o;
+    icb->_opts = o; icb->_madeFrom = [d copy];
     for (NSUInteger i = 0; i < n; i++) { NVMTLIndirectCommand *c = [NVMTLIndirectCommand new]; c->_owner = icb; [icb->_cmds addObject:c]; }
     nvlog("newIndirectCommandBufferWithDescriptor: %lu slots -> %p", (unsigned long)n, (__bridge void *)icb);
     return icb;
@@ -6640,4 +6664,5 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
 #import "NVMTLVendorCompiler.m"
 #include "nvmtl_vk.c"
 #import "NVMTLRecipe.m"
+#import "NVMTLTools.m"
 #import "NVMTLSass.m"

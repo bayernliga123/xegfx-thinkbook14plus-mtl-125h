@@ -32,7 +32,9 @@ impl Emitter {
             ops.push(Operand::IdRef(label_id));
         }
         instructions.push(Self::inst(Op::Phi, Some(result_type), Some(result), ops));
-        self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)?;
+        let mut null_test = Vec::new();
+        self.emit_device_address_nullness(name, result, &mut null_test)?;
+        self.phi_result_instructions.extend(null_test);
         self.used_device_address = true;
         Ok(true)
     }

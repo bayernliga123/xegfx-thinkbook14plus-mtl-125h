@@ -758,7 +758,7 @@ impl Emitter {
     fn pointer_call_arg_nullness_id(&mut self, value: &LlValue) -> Result<Word, String> {
         match value {
             LlValue::Zero => self.const_bool(true),
-            LlValue::Local(name) => self.pointer_nullness.get(name).copied().ok_or_else(|| {
+            LlValue::Local(name) => self.known_pointer_nullness(value)?.ok_or_else(|| {
                 format!("native emitter: pointer nullness is not tracked for call argument {name}")
             }),
             LlValue::Global(_) => self.const_bool(false),

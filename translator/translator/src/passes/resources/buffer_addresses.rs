@@ -235,17 +235,24 @@ pub(in crate::passes) fn lower_buffer_address_facts(
         .emit_sidecar
         .buffer_address_words
         .iter()
-        .map(|fact| (fact.id, (fact.param_index, fact.component)))
+        .map(|fact| (fact.id, (fact.param_index, fact.component, fact.only_compared)))
         .collect::<std::collections::BTreeMap<_, _>>();
     if address_words.is_empty() {
         return Ok(());
     }
-    if roles.kern.is_none() && roles.vert.is_none() && roles.frag.is_none() {
+    let needed = address_words.values().any(|(_, _, only_compared)| !only_compared);
+    if needed && roles.kern.is_none() && roles.vert.is_none() && roles.frag.is_none() {
         return Err("buffer-address facts require stage metadata".to_string());
     }
     let mut locations = HashMap::default();
-    for (id, (param_index, component)) in &address_words {
+    let mut unlike = HashMap::default();
+    for (id, (param_index, component, only_compared)) in &address_words {
         let Some(location) = roles.location(*param_index) else {
+            if *only_compared {
+                // no buffer has an address up there; the steps keep the parameters apart
+                unlike.insert(*id, ctx.const_uint(if *component == 1 { u32::MAX } else { param_index << 24 }));
+                continue;
+            }
             return Err(format!(
                 "buffer-address fact {id} references a parameter without a buffer-backed resource {param_index}"
             ));
@@ -262,79 +269,16 @@ pub(in crate::passes) fn lower_buffer_address_facts(
     }
 
     let uint_ty = ctx.ty_uint();
-    let shared = match ctx.address_table {
-        Some((t, p, None)) => Some((t, p)),
-        _ => None,
-    };
-    let (table, uint_ptr_ty) = if let Some(s) = shared {
-        s
-    } else {
-        let vec_ty = ctx.ty_vec_uint(2);
-        let array_ty = ctx.module.fresh_id();
-        ctx.new_globals.push(type_inst(
-            Op::TypeRuntimeArray,
-            array_ty,
-            vec![Operand::IdRef(vec_ty)],
-        ));
-        ctx.module.annotations.push(Instruction::new(
-            Op::Decorate,
-            None,
-            None,
-            vec![
-                Operand::IdRef(array_ty),
-                Operand::Decoration(Decoration::ArrayStride),
-                Operand::LiteralBit32(std::mem::size_of::<u64>() as u32),
-            ],
-        ));
-        let block_ty = ctx.module.fresh_id();
-        ctx.new_globals.push(type_inst(
-            Op::TypeStruct,
-            block_ty,
-            vec![Operand::IdRef(array_ty)],
-        ));
-        ctx.module.annotations.push(Instruction::new(
-            Op::MemberDecorate,
-            None,
-            None,
-            vec![
-                Operand::IdRef(block_ty),
-                Operand::LiteralBit32(0),
-                Operand::Decoration(Decoration::Offset),
-                Operand::LiteralBit32(0),
-            ],
-        ));
-        ctx.module.annotations.push(Instruction::new(
-            Op::Decorate,
-            None,
-            None,
-            vec![
-                Operand::IdRef(block_ty),
-                Operand::Decoration(Decoration::Block),
-            ],
-        ));
-        let block_ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, block_ty);
-        let uint_ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, uint_ty);
-        let table = ctx.module.fresh_id();
-        ctx.new_globals.push(Instruction::new(
-            Op::Variable,
-            Some(block_ptr_ty),
-            Some(table),
-            vec![Operand::StorageClass(StorageClass::StorageBuffer)],
-        ));
-        let layout = ctx.descriptor_layout;
-        let occupied = crate::spirv_module::descriptor_bindings_in_set(&ctx.module, layout.set);
-        let binding = (layout.synthetic.start..layout.synthetic.end)
-            .find(|binding| !occupied.contains(binding))
-            .ok_or_else(|| {
-                "descriptor binding space exhausted for buffer-address table".to_string()
-            })?;
-        decorate_binding(&mut ctx.module, table, layout.set, binding);
-        ctx.interface_buffer_var(table);
-        if ctx.address_table.is_none() {
-            ctx.address_table = Some((table, uint_ptr_ty, None));
+    for inst in ctx.module.functions[entry_idx].blocks.iter_mut().flat_map(|block| &mut block.instructions) {
+        if let Some(&value) = inst.result_id.and_then(|id| unlike.get(&id)) {
+            inst.operands[0] = Operand::IdRef(value);
         }
-        (table, uint_ptr_ty)
-    };
+    }
+    if locations.is_empty() {
+        ctx.emit_sidecar.buffer_address_words.clear();
+        return Ok(());
+    }
+    let (table, entry_ptr_ty, wide) = ensure_address_table(ctx)?;
 
     let zero = ctx.const_uint(0);
     let mut distinct_locations = locations
@@ -364,23 +308,25 @@ pub(in crate::passes) fn lower_buffer_address_facts(
                 continue;
             };
             let pointer = ctx.module.fresh_id();
-            rewritten.push(Instruction::new(
-                Op::AccessChain,
-                Some(uint_ptr_ty),
-                Some(pointer),
-                vec![
-                    Operand::IdRef(table),
-                    Operand::IdRef(zero),
-                    Operand::IdRef(location_constants[&location]),
-                    Operand::IdRef(component_constants[component as usize]),
-                ],
-            ));
-            rewritten.push(Instruction::new(
-                Op::Load,
-                Some(uint_ty),
-                Some(result),
-                vec![Operand::IdRef(pointer)],
-            ));
+            let mut path = vec![table, zero, location_constants[&location]];
+            if wide.is_none() {
+                path.push(component_constants[component as usize]);
+            }
+            let path = path.into_iter().map(Operand::IdRef).collect::<Vec<_>>();
+            rewritten.push(Instruction::new(Op::AccessChain, Some(entry_ptr_ty), Some(pointer), path));
+            let Some(wide_ty) = wide else {
+                rewritten.push(Instruction::new(Op::Load, Some(uint_ty), Some(result), vec![Operand::IdRef(pointer)]));
+                continue;
+            };
+            let mut word = ctx.module.fresh_id();
+            rewritten.push(Instruction::new(Op::Load, Some(wide_ty), Some(word), vec![Operand::IdRef(pointer)]));
+            if component == 1 {
+                let high = ctx.module.fresh_id();
+                let shift = vec![Operand::IdRef(word), Operand::IdRef(ctx.const_uint(32))];
+                rewritten.push(Instruction::new(Op::ShiftRightLogical, Some(wide_ty), Some(high), shift));
+                word = high;
+            }
+            rewritten.push(Instruction::new(Op::UConvert, Some(uint_ty), Some(result), vec![Operand::IdRef(word)]));
         }
         ctx.module.functions[entry_idx].blocks[block_index].instructions = rewritten;
     }

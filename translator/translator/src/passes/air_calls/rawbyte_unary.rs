@@ -312,6 +312,8 @@ pub(in crate::passes) fn is_image_size_query(name: &str) -> bool {
         || name.starts_with("air.get_depth_depth")
 }
 
+/// Metal's derivatives are "high precision partial derivatives" (MSL 4.1, table 6.19). The plain opcodes leave the choice to
+/// the driver, and Intel's takes one value for all four pixels of a quad.
 pub(in crate::passes) fn half_deriv(
     ctx: &mut Ctx,
     op: Op,

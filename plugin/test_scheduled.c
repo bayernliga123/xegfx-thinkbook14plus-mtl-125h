@@ -8,29 +8,24 @@ static void test_handoff(void)
     static const struct {
         int cg;
         uint32_t vendor;
-        int ws, drawable, presents, host, ready, offer, armed, failed, wait;
+        int ws, drawable, presents, host, ready, failed, wait;
     } cases[] = {
-        // cg: Core Graphics calls. Only an armed lock orders host writes.
-        // cg vendor  ws dr pr ho rd of ar er wait
-        { 0, 0x8086, 0, 0, 0, 1, 1, 0, 0, 0, 0 },
-        { 1, 0x8086, 0, 0, 0, 1, 1, 0, 0, 0, 1 },
-        { 1, 0x8086, 0, 0, 1, 1, 1, 0, 0, 0, 1 },
-        { 0, 0x8086, 0, 0, 0, 1, 1, 0, 0, 0, 0 },
-        { 1, 0x8086, 0, 0, 0, 1, 1, 1, 1, 0, 0 },
-        { 0, 0x8086, 0, 0, 0, 1, 1, 1, 1, 0, 0 },
-        { 1, 0x8086, 0, 0, 0, 1, 1, 1, 0, 0, 1 }, // refused
-        { 1, 0x8086, 0, 0, 0, 0, 1, 1, 1, 0, 1 }, // driver copy
-        { 1, 0x8086, 0, 1, 0, 1, 1, 0, 0, 0, 0 },
-        { 1, 0x8086, 0, 1, 1, 0, 1, 0, 0, 0, 0 },
-        { 1, 0x8086, 0, 1, 0, 1, 0, 0, 0, 0, 1 }, // no kernel ordering
-        { 1, 0x8086, 1, 0, 0, 1, 1, 0, 0, 0, 0 },
-        { 1, 0x8086, 0, 0, 0, 1, 1, 0, 0, 1, 0 },
-        { 1, 0x10de, 0, 0, 0, 1, 1, 0, 0, 0, 0 },
+        // cg: Core Graphics calls.
+        // cg vendor  ws dr pr ho rd er wait
+        { 0, 0x8086, 0, 0, 0, 1, 1, 0, 0 },
+        { 1, 0x8086, 0, 0, 0, 1, 1, 0, 1 },
+        { 1, 0x8086, 0, 0, 1, 1, 1, 0, 1 },
+        { 1, 0x8086, 0, 0, 0, 0, 1, 0, 1 }, // driver copy
+        { 1, 0x8086, 0, 1, 0, 1, 1, 0, 0 },
+        { 1, 0x8086, 0, 1, 1, 0, 1, 0, 0 },
+        { 1, 0x8086, 0, 1, 0, 1, 0, 0, 1 }, // no kernel ordering
+        { 1, 0x8086, 1, 0, 0, 1, 1, 0, 0 },
+        { 1, 0x8086, 0, 0, 0, 1, 1, 1, 0 },
+        { 1, 0x10de, 0, 0, 0, 1, 1, 0, 0 },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         const int publish = nvmtl_surface_delays_scheduled(cases[i].vendor, cases[i].ws,
-            cases[i].drawable, cases[i].presents, cases[i].host, cases[i].ready,
-            cases[i].offer && cases[i].armed);
+            cases[i].drawable, cases[i].presents, cases[i].host, cases[i].ready);
         assert(nvmtl_cg_waits_for_writes(cases[i].cg, publish, cases[i].failed) == cases[i].wait);
     }
 }

@@ -4481,7 +4481,10 @@ fn owned_value_instruction_error(
             );
         }
     }
-    if matches!(instruction.class.opcode, Op::DPdx | Op::DPdy | Op::Fwidth) {
+    if matches!(
+        instruction.class.opcode,
+        Op::DPdx | Op::DPdy | Op::Fwidth | Op::DPdxFine | Op::DPdyFine | Op::FwidthFine
+    ) {
         let Some(result_type) = instruction.result_type else {
             return Ok(());
         };
@@ -5190,6 +5193,9 @@ fn owned_module_linkage_error(
                         Op::DPdx
                             | Op::DPdy
                             | Op::Fwidth
+                            | Op::DPdxFine
+                            | Op::DPdyFine
+                            | Op::FwidthFine
                             | Op::ImageQueryLod
                             | Op::ImageSampleImplicitLod
                     )

@@ -135,6 +135,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  unsigned surface_flush;
                  nvk_setref *sets; unsigned nsets, capsets;
                  void *address_pages; unsigned address_count;
+                 struct nvmtl_address_page *bc_stage;
                  nvk_buffer *fill_page; size_t fill_offset;
                  unsigned nobind, skipped;
                  unsigned offset_refused;   /* a dispatch was dropped: no module could be made for its buffer offsets */
@@ -656,6 +657,7 @@ int nvmtl_vk_pipeline_create_tess(const void *vs, size_t vn, const void *fs, siz
 const char *nvmtl_vk_tess_why(void);   // why this thread's last tessellation pipeline was refused, "" when it was not
 int nvmtl_spirv_tess_info(const void *spv, size_t bytes, uint32_t *patchType, uint32_t *cps);
 typedef struct { uint32_t ncol, cfmt[NVMTL_NCOL]; nvk_blend_state blend[NVMTL_NCOL]; uint32_t dfmt, discard, a2c, a2one, multi_viewport, any_unit;
+    uint32_t samples_off; // samples that the pipeline never writes
                  uint32_t logic_op_enabled, logic_op; } nvk_rt;   /* any_unit: see nvmtl_vk_any_offset_unit */
 #define NVMTL_MAX_VIEWPORTS 16u
 typedef struct { float x, y, w, h, zn, zf; } nvk_viewport;
@@ -696,7 +698,7 @@ int  nvmtl_vk_bind_texel_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void 
 int  nvmtl_spirv_has_index1(const void *p, size_t n);
 int  nvmtl_vk_cmd_attachment_view_n(nvk_cmdbuf *c, nvk_image *img, int depth, uint32_t level, uint32_t slice, uint32_t nlayers,
                                     uint32_t vkfmt, int a8, void **out, uint32_t *w, uint32_t *h);
-int  nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
+int  nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
                                           uint32_t layerCount, uint32_t mtl_view_type, const uint8_t mtl_swz[4], void **out_view);
 void nvmtl_vk_pipeline_sig(const nvk_pipeline *p, nvk_rtsig *out);
 int  nvmtl_vk_pipeline_compatible(const nvk_rtsig *sig, const nvk_pipeline *p);
@@ -786,6 +788,7 @@ int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x
 
 int nvmtl_vk_cmd_fill_buffer(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint8_t value);
 int nvmtl_vk_cmd_write_word(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, uint32_t word);
+int nvmtl_vk_cmd_fill_word(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint32_t word);   // offset and size in whole words
 
 int nvmtl_vk_cmd_copy_buffer(nvk_cmdbuf *c, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);
 
@@ -818,7 +821,11 @@ int nvmtl_vk_foreign_surf_mark(const uint32_t *sids, uint32_t count, int pending
 int nvmtl_vk_foreign_surf_release(const uint32_t *sids, uint32_t count, uint32_t *outFailed, uint32_t *outFailedCount);
 int nvmtl_vk_foreign_surf_release_ro(const uint32_t *sids, uint32_t count, uint32_t *outFailed, uint32_t *outFailedCount);
 int nvmtl_vk_foreign_surf_wait(const uint32_t *sids, uint32_t count);
-int nvmtl_vk_surface_lock_arm(const uint32_t *sids, uint32_t count);   // 0: a CPU lock of any of them waits for the writes marked now
+// The jobs of the GPU that a CPU lock of their surfaces has to wait for. The first `writes` surfaces are written. Returns the job
+// to end later, 0 when the kernel does not keep it.
+uint32_t nvmtl_vk_surface_job_start(const uint32_t *sids, uint32_t count, uint32_t writes);
+// Ends a job (0 = none) and gives these surfaces (28 at most) a new seed: bit k for surface k, bit 31 while CPU locks wait at all.
+uint32_t nvmtl_vk_surface_job_end(uint32_t job, const uint32_t *sids, uint32_t count, bool *failed);   // failed: may be NULL
 int nvmtl_vk_foreign_surf_wait_and_mark(const uint32_t *sids, uint32_t count, uint32_t *outLeaked, uint32_t *outLeakedCount);
 int nvmtl_vk_foreign_surf_wait_and_mark_ro(const uint32_t *sids, uint32_t count, int *outUsedRO, uint32_t *outLeaked, uint32_t *outLeakedCount);
 int nvmtl_vk_scale_ctl(uint32_t srcSid, uint32_t dstSid, uint64_t *outVal);

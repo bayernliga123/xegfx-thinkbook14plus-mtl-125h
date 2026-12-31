@@ -108,7 +108,7 @@ static id<MTLSamplerState> nvmtl_static_sampler_from(NSDictionary *st)
         d.reductionMode = (MTLSamplerReductionMode)nvmtl_ss_enum(st, @"reduction", @{ @"WeightedAverage": @0, @"Minimum": @1, @"Maximum": @2 }, 0, &bad);
     }
     if (bad) return nil;
-    return [MTLCreateSystemDefaultDevice() newSamplerStateWithDescriptor:d];
+    return [(id<MTLDevice>)gNVMTLMainDevice newSamplerStateWithDescriptor:d];   // not Metal's default device: a tool layer wraps that one and its objects
 }
 static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
 {

@@ -1642,8 +1642,8 @@ declare float @air.dot.v2f32(<2 x float>, <2 x float>)
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("OpDPdx"), "{asm}");
-    assert!(asm.contains("OpFwidth"), "{asm}");
+    assert!(asm.contains("OpDPdxFine"), "{asm}");
+    assert!(asm.contains("OpFwidthFine"), "{asm}");
     assert!(asm.contains("OpDot"), "{asm}");
     assert!(asm.matches("OpFConvert").count() >= 2, "{asm}");
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");

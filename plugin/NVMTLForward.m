@@ -16,7 +16,7 @@ static CFMutableDictionaryRef gSeen;
 static int gIndexBuilt = 0;
 
 typedef NSMethodSignature *(*nvfwd_msfs_fn)(id, SEL, SEL);
-static struct { __unsafe_unretained Class cls; nvfwd_msfs_fn orig; } gOrig[32];
+static struct { __unsafe_unretained Class cls; nvfwd_msfs_fn orig; } gOrig[48];
 static int gNOrig = 0;
 
 static nvfwd_msfs_fn nvfwd_original_for(Class c)
@@ -352,6 +352,8 @@ static const char *const kNVFwdClasses[] = {
     "NVMTLHeap", "NVMTLIndirectCommand", "NVMTLIndirectCommandBuffer",
     "NVMTLParallelRenderCommandEncoder", "NVMTLRenderPipelineReflection", "NVMTLComputePipelineReflection", "NVMTLArgument",
     "NVMTLStructType", "NVMTLStructMember", "NVMTLPointerType", "NVMTLTextureReferenceType", "NVMTLVertexAttribute",
+    "NVMTLDynamicLibrary", "NVMTLBinaryArchive", "NVMTLFunctionHandle", "NVMTLVisibleFunctionTable", "NVMTLIntersectionFunctionTable",
+    "NVMTLEvent", "NVMTLSharedEvent", "NVMTLResidencySet", "NVMTLCounterSampleBuffer", "NVMTLFunctionReflection", "NVMTLType",
     NULL
 };
 

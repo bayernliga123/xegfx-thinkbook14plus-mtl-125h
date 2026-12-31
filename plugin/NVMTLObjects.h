@@ -40,6 +40,8 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     if (!count || count > NSUIntegerMax / stride) return nil;
     return [NSMutableData dataWithLength:count * stride];
 }
+void nvmtl_track_surface(IOSurfaceRef surface);
+
 /* Stack-packed 7-field IOSurface backing cache key: avoids NSArray's count-only hash collision. */
 static inline NSData *nvmtl_surf_key_data(uint32_t sid, NSUInteger plane, size_t w, size_t h,
                                           uint32_t bpp, int a8, int wantStex) {
@@ -58,6 +60,15 @@ static inline NSData *nvmtl_surf_key_data(uint32_t sid, NSUInteger plane, size_t
 static inline BOOL nvmtl_desc_is_drawable(MTLTextureDescriptor *d) {
     SEL s = sel_registerName("isDrawable");
     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+}
+// Samples that a pipeline descriptor's sampleMask switches off. Metal's public headers leave the property out; WebKit sets it for WebGPU.
+static inline uint32_t nvmtl_samples_off(id d) {
+    const SEL s = NSSelectorFromString(@"sampleMask");
+    return d && [d respondsToSelector:s] ? ~(uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(d, s) : 0;
+}
+static inline void nvmtl_set_samples_off(id d, uint32_t off) {
+    const SEL s = NSSelectorFromString(@"setSampleMask:");
+    if (off && [d respondsToSelector:s]) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(d, s, ~(NSUInteger)off);
 }
 /* A Vulkan 1D image supports both Metal 1D view types; non-array 1D views select one slice. */
 static inline BOOL nvmtl_texture_view_type_supported(uint32_t srcType, MTLTextureType dstType, NSUInteger sliceCount) {
@@ -94,7 +105,7 @@ static inline NSArray<NSDictionary *> *nvmtl_air_fc_rows_ex(NSString *air, BOOL 
     if (cacheable) objc_setAssociatedObject(air, &kMemo, @[answer, @(nrows)], OBJC_ASSOCIATION_RETAIN);
     return answer;
 }
-@class NVMTLHeap;
+@class NVMTLHeap, NVMTLCommandBuffer;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
     void *_hostPtr; size_t _hostLen; id _hostDealloc; id _bufferSurface;
     NVMTLBuffer *_rowSource; size_t _rowSourceOff, _rowHostPitch, _rowGPUPitch, _rowBytes, _rowCount;
@@ -115,7 +126,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   @public nvk_buffer _buf; uintptr_t _base; size_t _alloc; uint32_t _sid;
 }
 @end
-@interface NVMTLTexture : NSObject <MTLTexture> {
+@protocol MTLTextureImplementation <MTLTexture> @end   // Metal's own; render pass descriptors refuse a texture without it under API validation
+@interface NVMTLTexture : NSObject <MTLTexture, MTLTextureImplementation> {
   @public nvk_image _i; nvk_queue *_q; IOSurfaceRef _surf; MTLPixelFormat _fmt; NSUInteger _plane;
   NVMTLHeap *_heap; NSUInteger _heapOffset;
   NVMTLHeap *_subHeap; NSUInteger _subCharge;
@@ -165,6 +177,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
 - (void *)nvsampleview;
 - (void *)nvCubeFaces;
 - (void)nvmtlSurfaceIn;
+- (void)nvmtlSurfaceInFor:(NVMTLCommandBuffer *)cb;   // nothing is copied over the write of an earlier committed buffer
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied bumpSeed:(BOOL)bumpSeed outSeed:(uint32_t *)outSeed;
@@ -186,9 +199,11 @@ static inline void *nvmtl_cube_token(NVMTLTexture *nt) {
   NSArray *_staticSamplersCached; NSArray *_embeddedPlanCached;
   uint64_t _writeTexMask[2]; int8_t _writeTexState;
   uint8_t _mtlbTypeTag; BOOL _isLinked, _hashSpirv, _emptyBindings, _meshVertex;
+  BOOL _argsRaw;     // nvmtl_fn_argument_air could not apply the function constants
   NSData *_reflKey;   // 32 bytes, see nvmtl_fn_refl_key; nil = its own key
   id _lib; id _fcv; NSString *_specName, *_stageInLayout; BOOL _needsLink; } @end
 NSString *nvmtl_fn_air(NVMTLFunction *fn);
+NSString *nvmtl_fn_argument_air(NVMTLFunction *fn);
 BOOL nvmtl_fn_bitcode_hash(NVMTLFunction *fn, uint8_t out[32]);
 BOOL nvmtl_fn_stage_key(NVMTLFunction *fn, uint8_t out[32]);
 BOOL nvmtl_fn_refl_key(NVMTLFunction *fn, uint8_t out[32]);
@@ -313,7 +328,7 @@ void nvmtl_flush_all_held_queues(void);
 BOOL nvmtl_has_held_queues(void);
 /* Marks the IOSurfaces a command buffer reads as in use until its GPU work is done, as Apple's drivers do.
  * Without it a CVPixelBufferPool hands a frame back to the video decoder while the GPU still reads it. */
-@interface NVMTLSurfaceUse : NSObject { NSMutableSet *_surfs; BOOL _armed; }
+@interface NVMTLSurfaceUse : NSObject { @public NSMutableSet *_surfs; BOOL _armed; }
 - (void)add:(IOSurfaceRef)surf;
 - (void)arm;   // at commit: holding earlier deadlocks callers that wait for use count 0 before committing (GL flush)
 @end
@@ -344,7 +359,7 @@ BOOL nvmtl_has_held_queues(void);
   id _reservation;
   NSCondition *_completionCondition;
   dispatch_group_t _callbackGroup, _scheduledGroup, _presentGroup;
-  BOOL _wasScheduled, _executionDone, _completionReady, _deferPresent, _cgWait, _lockArm;
+  BOOL _wasScheduled, _executionDone, _completionReady, _deferPresent, _cgWait;
   BOOL _uncappedHostPresent, _earlyPresentInflight, _allPartsForeignMarked, _held;
   NSMutableArray *_signals;
   NSMutableArray *_waits;
@@ -682,3 +697,7 @@ extern unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1
 
 NSDictionary *nvmtl_index_argument_fields(NSArray *fields);
 // a blit that names a 4:2:2 texture is refused (its packed bytes are not the image's bytes); 1 = refused
+@interface NVMTLRenderCommandEncoder () { @public BOOL _over; } @end   // after endEncoding: the encoder names no command buffer any more, as Apple's do
+@interface NVMTLComputeCommandEncoder () { @public BOOL _over; } @end
+@interface NVMTLIndirectCommandBuffer () { @public MTLIndirectCommandBufferDescriptor *_madeFrom; } @end   // read by getHeader:headerSize: only
+@interface NVMTLFunction () { @public NVMTLFunction *_linkedFrom; } @end   // linking turns a function table into a buffer; the reflection names what the program wrote

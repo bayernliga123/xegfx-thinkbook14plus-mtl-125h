@@ -1650,9 +1650,10 @@ impl Emitter {
         if call.args.len() != 4 || !matches!(call.args[3].value, LlValue::Bool(false)) {
             return Ok(false);
         }
-        let Some(len) = typed_value_u64(&call.args[2]).filter(|&len| len > 0) else {
-            return Ok(false);
-        };
+        let Some(len) = typed_value_u64(&call.args[2]) else { return Ok(false) };
+        if len == 0 {
+            return Ok(call.callee.starts_with("llvm.memset."));
+        }
         if call.callee.starts_with("llvm.memmove.") {
             return self.emit_local_array_memop(call, len, None, instructions);
         }
@@ -1681,14 +1682,24 @@ impl Emitter {
                 return Ok(true);
             }
         }
-        if !typed_value_is_zero(&call.args[1]) {
-            if let LlValue::Local(name) | LlValue::Global(name) = &call.args[0].value {
-                if let Some(raw) = self.raw_offsets.get(name).cloned().filter(|raw| raw.addrspace == 1) {
-                    let fill = &call.args[1];
-                    if fill.ty != LlType::Int(8) {
-                        return Ok(false);
-                    }
-                    let byte = self.value_id(&fill.value, &fill.ty)?;
+        let byte = match (&call.args[1].ty, &call.args[1].value) {
+            (LlType::Int(8), LlValue::Int(v) | LlValue::Hex(v)) => Some(*v as u8),
+            (LlType::Int(8), LlValue::SignedInt(v)) => Some(*v as u8),
+            (LlType::Int(8), _) if typed_value_is_zero(&call.args[1]) => Some(0),
+            _ => None,
+        };
+        let dst = &call.args[0];
+        if let LlValue::Local(name) | LlValue::Global(name) = &dst.value {
+            if let Some(raw) = self.raw_offsets.get(name).cloned() {
+                if raw.unmodelable {
+                    return Err("native emitter: unmodelable memset address".into());
+                }
+                if let Some(byte) = byte {
+                    self.emit_raw_memset(&raw, len, byte, call.arg_aligns.first().copied().flatten(), instructions)?;
+                    return Ok(true);
+                }
+                if raw.addrspace == 1 && call.args[1].ty == LlType::Int(8) {
+                    let byte = self.value_id(&call.args[1].value, &call.args[1].ty)?;
                     let uint = self.type_id(&LlType::Int(32))?;
                     let value = self.fresh();
                     instructions.push(Self::inst(Op::UConvert, Some(uint), Some(value), vec![Operand::IdRef(byte)]));
@@ -1697,14 +1708,16 @@ impl Emitter {
                     }
                     return Ok(true);
                 }
-            }
-            let LlValue::Local(name) = &call.args[0].value else {
                 return Ok(false);
-            };
-            let byte = match (&call.args[1].ty, &call.args[1].value) {
-                (LlType::Int(8), LlValue::Int(v) | LlValue::Hex(v)) => *v as u8,
-                (LlType::Int(8), LlValue::SignedInt(v)) => *v as u8,
-                _ => return Ok(false),
+            }
+        }
+        let Some(byte) = byte else { return Ok(false) };
+        if self.is_placeholder_pointer(&dst.value) {
+            return Ok(false);
+        }
+        if byte != 0 {
+            let LlValue::Local(name) = &dst.value else {
+                return self.emit_member_fill(dst, len, byte, instructions);
             };
             // Keep the single composite store for a complete local byte array.
             let array = LlType::Array(Box::new(LlType::Int(8)), len as u32);
@@ -1728,16 +1741,6 @@ impl Emitter {
             ));
             return Ok(true);
         }
-        if let LlValue::Local(name) | LlValue::Global(name) = &call.args[0].value {
-            if let Some(raw) = self.raw_offsets.get(name).cloned() {
-                let align = call.arg_aligns.first().copied().flatten();
-                self.emit_raw_zero_memset(&raw, len, align, instructions)?;
-                return Ok(true);
-            }
-        }
-        if self.is_placeholder_pointer(&call.args[0].value) {
-            return Ok(false);
-        }
         if self.emit_byte_pointer_zero_memset(&call.args[0], len, instructions)? {
             return Ok(true);
         }
@@ -1752,7 +1755,7 @@ impl Emitter {
             let storage = self.pointer_storage_for(&dst.value, space)?;
             let (base, ty, start) = if len < size {
                 (self.value_id(&dst.value, &dst.ty)?, storage_pointee, 0)
-            } else if matches!(storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
+            } else {
                 let Some((base, _, parent, start)) = self.leaf_memcpy_side(dst, len, instructions)?
                 else {
                     // A run of elements behind a dynamic index, which stays inside its own array.
@@ -1767,8 +1770,6 @@ impl Emitter {
                     return self.zero_pointer_slots(base, &parent, start, len, instructions);
                 }
                 (base, parent, start)
-            } else {
-                return self.emit_element_run_zero_memset(dst, len, instructions);
             };
             let mut cursor = start;
             let end = start + len;
@@ -1798,17 +1799,17 @@ impl Emitter {
         byte: u8,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        let LlValue::Local(name) = &dst.value else { return Ok(false) };
-        if self.raw_offsets.contains_key(name) || self.is_placeholder_pointer(&dst.value) {
-            return Ok(false);
-        }
         staged_emit(instructions, |instructions| {
-            let Some((base, storage, parent, start)) = self.leaf_memcpy_side(dst, len, instructions)? else {
-                return Ok(false);
+            let (base, storage, parent, start) = if let Some(side) = self.leaf_memcpy_side(dst, len, instructions)? {
+                side
+            } else {
+                let LlType::Ptr(space) = dst.ty else { return Ok(false) };
+                let Some(ty) = self.pointer_pointee_for_value(&dst.value)? else { return Ok(false) };
+                if len > self.raw_type_size_align(&ty)?.0 {
+                    return Ok(false);
+                }
+                (self.value_id(&dst.value, &dst.ty)?, self.pointer_storage_for(&dst.value, space)?, ty, 0)
             };
-            if !matches!(storage, StorageClass::Function | StorageClass::Private | StorageClass::Workgroup) {
-                return Ok(false);
-            }
             let (mut cursor, end) = (start, start + len);
             Ok(self.emit_typed_fill_range(
                 base, storage, &parent, byte, 0, &mut cursor, end, &mut Vec::new(), instructions,
@@ -1978,8 +1979,14 @@ impl Emitter {
             }
             // Zero is one store for any object, every other byte goes into the numbers.
             let number = matches!(ty, LlType::Int(8 | 16 | 32 | 64) | LlType::Float | LlType::Half);
-            if offset == *cursor && object_end <= end && (byte == 0 || number) {
-                *cursor = object_end;
+            let whole = offset == *cursor && object_end <= end;
+            // The other bytes of a number may be written by another thread at the same time, unless the memory is this thread's own.
+            if number && !whole && !matches!(storage, StorageClass::Function | StorageClass::Private) {
+                return Ok(false);
+            }
+            if number || (whole && byte == 0) {
+                let start = *cursor - offset;
+                *cursor = object_end.min(end);
                 let pointer = if indices.is_empty() {
                     base
                 } else {
@@ -1996,9 +2003,29 @@ impl Emitter {
                     ));
                     pointer
                 };
-                let value = match byte {
-                    0 => self.const_null(&ty)?,
-                    _ => self.const_initializer_id(&LlValue::Int(u64::from_le_bytes([byte; 8])), &ty)?,
+                let bits = u64::from_le_bytes([byte; 8]);
+                let value = if !whole {
+                    // Preserve the other bytes at either end of a fill on a typed variable.
+                    let width = size as u32 * 8;
+                    let int = self.type_id(&LlType::Int(width))?;
+                    let scalar = self.type_id(&ty)?;
+                    let mask = ((1u64 << ((*cursor - offset - start) * 8)) - 1) << (start * 8);
+                    let keep = self.const_int(width, !mask)?;
+                    let fill = self.const_int(width, bits & mask)?;
+                    let mut emit = |op, ty, operands| {
+                        let id = self.fresh();
+                        instructions.push(Self::inst(op, Some(ty), Some(id), operands));
+                        id
+                    };
+                    let old = emit(Op::Load, scalar, vec![Operand::IdRef(pointer)]);
+                    let old = if scalar == int { old } else { emit(Op::Bitcast, int, vec![Operand::IdRef(old)]) };
+                    let rest = emit(Op::BitwiseAnd, int, vec![Operand::IdRef(old), Operand::IdRef(keep)]);
+                    let new = emit(Op::BitwiseOr, int, vec![Operand::IdRef(rest), Operand::IdRef(fill)]);
+                    if scalar == int { new } else { emit(Op::Bitcast, scalar, vec![Operand::IdRef(new)]) }
+                } else if byte == 0 {
+                    self.const_null(&ty)?
+                } else {
+                    self.const_initializer_id(&LlValue::Int(bits), &ty)?
                 };
                 instructions.push(Self::inst(
                     Op::Store,
@@ -2090,27 +2117,28 @@ impl Emitter {
         })
     }
 
-    pub(in crate::native::emitter) fn emit_raw_zero_memset(
+    fn emit_raw_memset(
         &mut self,
         raw: &RawBufferOffset,
         len: u64,
+        fill: u8,
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        // A function-local aggregate modelled as a byte array has no words to mask: clear it byte by byte, the way a
+        // A function-local aggregate modelled as a byte array has no words to mask: fill it byte by byte, the way a
         // plain i8 store into it is lowered. The word path would index into one of its bytes.
         if let Some(count) = self.raw_byte_array_root_len(raw) {
             if matches!(raw.addrspace, 0 | 3)
                 && !self.byte_range_fits(raw, len, count)
             {
-                return Err("native emitter: memset exceeds the known byte array range".into());
+                return Err(format!("native emitter: llvm.memset.p{} exceeds the known byte array range", raw.addrspace));
             }
-            let zero_byte = self.const_null(&LlType::Int(8))?;
+            let fill_byte = if fill == 0 { self.const_null(&LlType::Int(8))? } else { self.const_int(8, u64::from(fill))? };
             let mut staged = Vec::new();
             let mut byte_array = true;
             for byte in 0..len {
                 if !self.emit_raw_byte_array_integer_store(
-                    &LlType::Int(8), zero_byte, raw, byte, None, &mut staged,
+                    &LlType::Int(8), fill_byte, raw, byte, None, &mut staged,
                 )? {
                     byte_array = false;
                     break;
@@ -2121,19 +2149,16 @@ impl Emitter {
                 return Ok(());
             }
         }
-        let zero = self.const_uint(0)?;
-        if self.raw_pointer_word_aligned(raw) {
-            let word_bytes = len / 4 * 4;
-            for byte in (0..word_bytes).step_by(4) {
-                self.emit_raw_word_store_for_access(raw, byte, zero, access_align, instructions)?;
+        let pattern = self.const_uint(u32::from_le_bytes([fill; 4]))?;
+        let mut offset = 0;
+        while offset < len {
+            if len - offset >= 4 && self.raw_offset_aligned_to(raw, offset, 4) {
+                self.emit_raw_word_store_for_access(raw, offset, pattern, access_align, instructions)?;
+                offset += 4;
+            } else {
+                self.emit_raw_byte_store_from_u32(pattern, raw, offset, instructions)?;
+                offset += 1;
             }
-            for byte in word_bytes..len {
-                self.emit_raw_byte_store_from_u32(zero, raw, byte, instructions)?;
-            }
-            return Ok(());
-        }
-        for byte in 0..len {
-            self.emit_raw_byte_store_from_u32(zero, raw, byte, instructions)?;
         }
         Ok(())
     }

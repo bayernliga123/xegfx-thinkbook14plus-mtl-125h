@@ -679,7 +679,8 @@ impl Emitter {
     ) -> Result<Option<Word>, String> {
         let true_is_null = matches!(selected.true_value, LlValue::Zero);
         let false_is_null = matches!(selected.false_value, LlValue::Zero);
-        if true_is_null == false_is_null {
+        let other = if true_is_null { &selected.false_value } else { &selected.true_value };
+        if true_is_null == false_is_null || matches!(other, LlValue::Local(other) if self.nullable_pointers.contains(other)) {
             return Ok(None);
         }
         if true_is_null {

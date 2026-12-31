@@ -2891,7 +2891,18 @@ merge:
   ret i1 %isnull
 }
 "#;
-    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
+    // Without a caller nothing is known about %p, and %q is as null as it is.
+    assert!(emit_vulkan_spirv(ll).is_err_and(|error| error.contains("nullness is not known")));
+    let called = format!("{ll}
+define void @k(ptr addrspace(1) %b, i1 %cond) {{
+  %r = call i1 @is_null(i1 %cond, ptr addrspace(1) %b)
+  ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !1}}
+!1 = !{{}}
+");
+    let asm = disassemble(&emit_vulkan_spirv(&called).expect("native emit")).expect("disassemble");
     assert!(asm.contains("OpPhi"), "{asm}");
     assert!(!asm.contains("OpPtrEqual"), "{asm}");
 }

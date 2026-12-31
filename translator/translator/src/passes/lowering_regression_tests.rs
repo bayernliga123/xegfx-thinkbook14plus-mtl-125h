@@ -7888,17 +7888,32 @@ fn reloaded_pointer_compares_at_the_stored_displacement() {
             assert_eq!(pointer_literal(&m, &offset.operands[1]), bytes);
         }
     }
-    let unrelated = ll.replace("%p0, %a2", "%p0, %b2");
-    assert!(crate::native::emit_vulkan_spirv(&unrelated).is_err());
+    // a place in another buffer: the offsets alone say nothing
+    let m = pointer_fixture(&ll.replace("%p0, %a2", "%p0, %b2"));
+    let cmp = m.all_inst_iter().filter(|i| i.class.opcode == Op::IEqual).last().unwrap();
+    for (operand, bytes) in cmp.operands.iter().zip([8, 12]) {
+        assert!(is_buffer_address(&m, operand), "{}", m.disassemble());
+        assert_eq!(pointer_literal(&m, &pointer_def(&m, operand).operands[1]), bytes);
+    }
+}
+
+/// The two words of an entry of the address table as one number, a step away or chosen.
+fn is_buffer_address(m: &Module, operand: &Operand) -> bool {
+    let value = pointer_def(m, operand);
+    match value.class.opcode {
+        Op::Select => value.operands[1..].iter().all(|arm| is_buffer_address(m, arm)),
+        Op::IAdd => is_buffer_address(m, &value.operands[0]),
+        opcode => opcode == Op::BitwiseOr,
+    }
 }
 
 #[test]
-fn mixed_buffer_offsets_do_not_establish_pointer_identity_or_order() {
+fn pointers_chosen_between_buffers_compare_by_address_not_by_offset() {
     let ll = include_str!("../../tests/fixtures/m02.ll");
-    for pred in ["eq", "ne", "ult", "sge"] {
-        let shader = ll.replace("icmp eq ptr", &format!("icmp {pred} ptr"));
-        let error = crate::native::emit_vulkan_spirv(&shader).unwrap_err();
-        assert!(error.contains("pointer icmp") && error.contains("%p, %q"), "{error}");
+    for (pred, op) in [("eq", Op::IEqual), ("ne", Op::INotEqual), ("ult", Op::ULessThan), ("sge", Op::SGreaterThanEqual)] {
+        let m = pointer_fixture(&ll.replace("icmp eq ptr", &format!("icmp {pred} ptr")));
+        let cmp = m.all_inst_iter().filter(|i| i.class.opcode == op).last().unwrap();
+        assert!(cmp.operands.iter().all(|operand| is_buffer_address(&m, operand)), "{pred}: {}", m.disassemble());
     }
 }
 
@@ -8077,10 +8092,16 @@ declare void @llvm.memset.p3.i64(ptr addrspace(3), i8, i64, i1)
 
 #[test]
 fn memset_refuses_uncovered_ranges() {
-    for bytes in [31, 36, 48] {
+    for bytes in [36, 48] {
         let ll = ROW_FILL.replace("i8 0, i64 32", &format!("i8 0, i64 {bytes}"));
         assert!(crate::native::emit_vulkan_spirv(&ll).unwrap_err().contains("memset"));
     }
+    // Three bytes of the last word: the thread's own memory, so the fourth one is read and written back.
+    let m = memory_module(&ROW_FILL.replace("i8 0, i64 32", "i8 0, i64 31"));
+    let defs = memory_defs(&m);
+    let kept: Vec<u32> = m.all_inst_iter().filter(|i| i.class.opcode == Op::BitwiseAnd)
+        .map(|i| memory_constant(defs[&memory_id(&i.operands[1])])).collect();
+    assert_eq!(kept, [0xff00_0000]);
     for ll in [
         ROW_FILL.replace("i64 32, i1 false", "i64 32, i1 true"),
         ROW_FILL.replace("i64 1, i64 0\n  call", "i32 %i, i64 0\n  call"),
@@ -8437,12 +8458,17 @@ fn memset_suffix_guards() {
     for ll in [
         BYTE_FILL.replace("i8 7, i64 3,", "i8 7, i64 28,"),
         BYTE_FILL.replace("ptr %arr, i64 5", "ptr %arr, i64 33"),
-        BYTE_FILL.replace("ptr %arr, i64 5", "ptr %arr, i32 %i"),
         BYTE_FILL.replace("i64 3, i1 false", "i64 3, i1 true"),
         BYTE_FILL.replace("  %d =", "  %x = trunc i32 %i to i8\n  %d =").replace("i8 7,", "i8 %x,"),
     ] {
         assert!(crate::native::emit_vulkan_spirv(&ll).is_err());
     }
+    // A place that is known at run time only: three bytes, one after the other.
+    let m = memory_module(&BYTE_FILL.replace("ptr %arr, i64 5", "ptr %arr, i32 %i"));
+    let defs = memory_defs(&m);
+    let stores = local_memory_stores(&m);
+    assert_eq!(stores.len(), 32 + 3);
+    assert!(stores[32..].iter().all(|s| memory_constant(defs[&memory_id(&s.operands[1])]) == 7));
 }
 
 const VECTOR_MOVE: &str = include_str!("../../tests/fixtures/block-memory/t338.ll");
@@ -8540,7 +8566,8 @@ fn odd_length_buffer_copies_and_fills_write_exactly_their_bytes() {
         // Used to copy whole words.
         ("  %s = getelementptr i8, ptr addrspace(1) %a, i64 4
   call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %out, ptr addrspace(1) %s, i64 10, i1 false)", 10),
-        ("  call void @llvm.memset.p1.i64(ptr addrspace(1) %out, i8 -91, i64 6, i1 false)", 6),
+        // One word and two bytes.
+        ("  call void @llvm.memset.p1.i64(ptr addrspace(1) %out, i8 -91, i64 6, i1 false)", 2),
     ] {
         let m = memory_module(&block_copy_kernel(call));
         // A byte goes out as a uchar store, or into a word buffer with an atomic and/or pair.

@@ -972,6 +972,7 @@ impl Emitter {
             .map(|((_func, name), pointee)| (name.clone(), pointee.clone()))
             .collect();
         self.pointer_nullness.clear();
+        self.promised_nullness.clear();
         self.bda_inttoptr_sources.clear();
         self.opaque_resource_payload_loads.clear();
         self.bda_forward_sources.clear();
@@ -2156,6 +2157,17 @@ impl Emitter {
             );
         self.seed_network_storage(&tir, &body_blocks, &f.params);
         self.pointer_access_alignments = super::pointer_network::access_alignments(&body_blocks);
+        let entry = self.ir.entry_functions.contains(&f.name);
+        let nullable_params = f.params.iter().enumerate().filter(|(index, (name, ty))| {
+            matches!(ty, LlType::Ptr(_))
+                && if entry {
+                    self.ir.metadata_disabled_buffer_params.contains(&(f.name.clone(), name.clone()))
+                } else {
+                    !self.function_param_nonnull.contains(&(f.name.clone(), *index))
+                }
+        });
+        let nullable_params = nullable_params.map(|(_, (name, _))| name.clone()).collect();
+        self.nullable_pointers = super::pointer_network::tested_nullable_pointers(&body_blocks, nullable_params);
         for network in
             crate::native::emitter::pointer_network::null_rooted_pointer_networks(&body_blocks)
         {
@@ -2211,6 +2223,15 @@ impl Emitter {
             let mut instructions = Vec::new();
             if self.bda_device_pointers && block_idx == 0 {
                 let reaching_helpers = self.entry_params_reaching_device_address_helpers(f);
+                // A texture, a sampler and an unused argument have no address to read.
+                let mut data_uses = HashSet::<String>::default();
+                for inst in tir.blocks.iter().flat_map(|block| &block.insts) {
+                    if !inst.call().as_deref().is_some_and(|call| is_air_texture_operation(&call.callee)) {
+                        inst.visit_uses(|name| {
+                            data_uses.insert(name.to_string());
+                        });
+                    }
+                }
                 let mut direct_buffers = self
                     .raw_offsets
                     .iter()
@@ -2225,7 +2246,10 @@ impl Emitter {
                             && raw.dyn_terms.is_empty()
                             && (self.data_buffer_params.contains(name)
                                 // the chosen-pointer fallback reads every buffer's address
-                                || (crate::all_bda_on() && matches!(raw.addrspace, 1 | 2))
+                                || (crate::all_bda_on()
+                                    && matches!(raw.addrspace, 1 | 2)
+                                    && data_uses.contains(name)
+                                    && !self.opaque_resource_pointers.contains(name))
                                 || (reaching_helpers.contains(name)
                                     && (!self.ir.has_kernel_metadata
                                         || self
@@ -2307,6 +2331,7 @@ impl Emitter {
         self.place_at_definition(&mut blocks)?;
         self.finish_argument_texture_phis(&mut blocks)?;
         self.check_guessed_provenance()?;
+        self.settle_promised_nullness(&mut blocks)?;
         let inline_parameter_substitutions = self
             .inline_parameter_substitutions
             .iter()

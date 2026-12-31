@@ -264,6 +264,7 @@ pub(crate) fn drop_unused_scalar_width_capabilities(module: &mut Module) {
 
 const GRAMMAR_COMPLETE_CAPABILITIES: &[spirv::Capability] = &[
     spirv::Capability::DemoteToHelperInvocation,
+    spirv::Capability::DerivativeControl,
     spirv::Capability::FloatControls2,
     spirv::Capability::GroupNonUniformArithmetic,
     spirv::Capability::GroupNonUniformBallot,
@@ -670,6 +671,11 @@ pub(super) fn add_needed_capabilities(ctx: &mut Ctx, variable_pointer_requiremen
         });
     if has_query {
         want.push(Capability::ImageQuery);
+    }
+    if ctx.module.all_inst_iter().any(|i| {
+        matches!(i.class.opcode, Op::DPdxFine | Op::DPdyFine | Op::FwidthFine)
+    }) {
+        want.push(Capability::DerivativeControl);
     }
     let has_group_shuffle = ctx
         .module

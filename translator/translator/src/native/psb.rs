@@ -632,9 +632,12 @@ fn rewrite_cross_binding_pointer_merges_inner(
     if require_cross_binding_phi && !discovery.has_cross_binding_phi {
         return None;
     }
+    let present_table = crate::spirv_module::address_table(module, layout);
     let occupied = crate::spirv_module::descriptor_bindings_in_set(module, layout.set);
-    let address_table_binding = (layout.synthetic.start..layout.synthetic.end)
-        .find(|binding| !occupied.contains(binding))?;
+    let free_binding = (layout.synthetic.start..layout.synthetic.end).find(|binding| !occupied.contains(binding));
+    if present_table.is_none() && free_binding.is_none() {
+        return None;
+    }
     let PsbDiscovery {
         type_defs,
         var_storage,
@@ -965,61 +968,94 @@ fn rewrite_cross_binding_pointer_merges_inner(
         entry.instructions.splice(insertion..insertion, conversions);
     }
 
-    let addr_rt = fresh();
-    module.types_global_values.push(Instruction::new(
-        Op::TypeRuntimeArray,
-        None,
-        Some(addr_rt),
-        vec![Operand::IdRef(ulong_ty)],
-    ));
-    module.annotations.push(Instruction::new(
-        Op::Decorate,
-        None,
-        None,
-        vec![
-            Operand::IdRef(addr_rt),
-            Operand::Decoration(Decoration::ArrayStride),
-            Operand::LiteralBit32(8),
-        ],
-    ));
-    let addr_struct = fresh();
-    module.types_global_values.push(Instruction::new(
-        Op::TypeStruct,
-        None,
-        Some(addr_struct),
-        vec![Operand::IdRef(addr_rt)],
-    ));
-    module.annotations.push(Instruction::new(
-        Op::MemberDecorate,
-        None,
-        None,
-        vec![
-            Operand::IdRef(addr_struct),
-            Operand::LiteralBit32(0),
-            Operand::Decoration(Decoration::Offset),
-            Operand::LiteralBit32(0),
-        ],
-    ));
-    module.annotations.push(Instruction::new(
-        Op::Decorate,
-        None,
-        None,
-        vec![
-            Operand::IdRef(addr_struct),
-            Operand::Decoration(Decoration::Block),
-        ],
-    ));
-    let ptr_sb_struct = fresh();
-    module.types_global_values.push(Instruction::new(
-        Op::TypePointer,
-        None,
-        Some(ptr_sb_struct),
-        vec![
-            Operand::StorageClass(StorageClass::StorageBuffer),
-            Operand::IdRef(addr_struct),
-        ],
-    ));
-    let ptr_sb_u64 = match find_ptr_ty(module, StorageClass::StorageBuffer, ulong_ty) {
+    let (addr_var, entry_ty) = if let Some(table) = present_table {
+        table
+    } else {
+        let binding = free_binding?;
+        let addr_rt = fresh();
+        module.types_global_values.push(Instruction::new(
+            Op::TypeRuntimeArray,
+            None,
+            Some(addr_rt),
+            vec![Operand::IdRef(ulong_ty)],
+        ));
+        module.annotations.push(Instruction::new(
+            Op::Decorate,
+            None,
+            None,
+            vec![
+                Operand::IdRef(addr_rt),
+                Operand::Decoration(Decoration::ArrayStride),
+                Operand::LiteralBit32(8),
+            ],
+        ));
+        let addr_struct = fresh();
+        module.types_global_values.push(Instruction::new(
+            Op::TypeStruct,
+            None,
+            Some(addr_struct),
+            vec![Operand::IdRef(addr_rt)],
+        ));
+        module.annotations.push(Instruction::new(
+            Op::MemberDecorate,
+            None,
+            None,
+            vec![
+                Operand::IdRef(addr_struct),
+                Operand::LiteralBit32(0),
+                Operand::Decoration(Decoration::Offset),
+                Operand::LiteralBit32(0),
+            ],
+        ));
+        module.annotations.push(Instruction::new(
+            Op::Decorate,
+            None,
+            None,
+            vec![
+                Operand::IdRef(addr_struct),
+                Operand::Decoration(Decoration::Block),
+            ],
+        ));
+        let ptr_sb_struct = fresh();
+        module.types_global_values.push(Instruction::new(
+            Op::TypePointer,
+            None,
+            Some(ptr_sb_struct),
+            vec![
+                Operand::StorageClass(StorageClass::StorageBuffer),
+                Operand::IdRef(addr_struct),
+            ],
+        ));
+        let addr_var = fresh();
+        module.types_global_values.push(Instruction::new(
+            Op::Variable,
+            Some(ptr_sb_struct),
+            Some(addr_var),
+            vec![Operand::StorageClass(StorageClass::StorageBuffer)],
+        ));
+        module.annotations.push(Instruction::new(
+            Op::Decorate,
+            None,
+            None,
+            vec![
+                Operand::IdRef(addr_var),
+                Operand::Decoration(Decoration::DescriptorSet),
+                Operand::LiteralBit32(layout.set),
+            ],
+        ));
+        module.annotations.push(Instruction::new(
+            Op::Decorate,
+            None,
+            None,
+            vec![
+                Operand::IdRef(addr_var),
+                Operand::Decoration(Decoration::Binding),
+                Operand::LiteralBit32(binding),
+            ],
+        ));
+        (addr_var, ulong_ty)
+    };
+    let entry_ptr = match find_ptr_ty(module, StorageClass::StorageBuffer, entry_ty) {
         Some(id) => id,
         None => {
             let id = fresh();
@@ -1029,39 +1065,12 @@ fn rewrite_cross_binding_pointer_merges_inner(
                 Some(id),
                 vec![
                     Operand::StorageClass(StorageClass::StorageBuffer),
-                    Operand::IdRef(ulong_ty),
+                    Operand::IdRef(entry_ty),
                 ],
             ));
             id
         }
     };
-    let addr_var = fresh();
-    module.types_global_values.push(Instruction::new(
-        Op::Variable,
-        Some(ptr_sb_struct),
-        Some(addr_var),
-        vec![Operand::StorageClass(StorageClass::StorageBuffer)],
-    ));
-    module.annotations.push(Instruction::new(
-        Op::Decorate,
-        None,
-        None,
-        vec![
-            Operand::IdRef(addr_var),
-            Operand::Decoration(Decoration::DescriptorSet),
-            Operand::LiteralBit32(layout.set),
-        ],
-    ));
-    module.annotations.push(Instruction::new(
-        Op::Decorate,
-        None,
-        None,
-        vec![
-            Operand::IdRef(addr_var),
-            Operand::Decoration(Decoration::Binding),
-            Operand::LiteralBit32(address_table_binding),
-        ],
-    ));
     let uses_full_interface = module
         .header
         .as_ref()
@@ -1069,11 +1078,29 @@ fn rewrite_cross_binding_pointer_merges_inner(
         .unwrap_or(false);
     if uses_full_interface {
         for ep in &mut module.entry_points {
-            ep.operands.push(Operand::IdRef(addr_var));
+            if !ep.operands.contains(&Operand::IdRef(addr_var)) {
+                ep.operands.push(Operand::IdRef(addr_var));
+            }
         }
     }
 
     let uint_zero = uint_const(module, &mut fresh, 0);
+    let load_address = |fresh: &mut dyn FnMut() -> Word, slot: Word, out: &mut Vec<Instruction>| -> Word {
+        let (place, entry) = (fresh(), fresh());
+        out.push(Instruction::new(
+            Op::AccessChain,
+            Some(entry_ptr),
+            Some(place),
+            [addr_var, uint_zero, slot].map(Operand::IdRef).to_vec(),
+        ));
+        out.push(Instruction::new(Op::Load, Some(entry_ty), Some(entry), vec![Operand::IdRef(place)]));
+        if entry_ty == ulong_ty {
+            return entry;
+        }
+        let address = fresh();
+        out.push(Instruction::new(Op::Bitcast, Some(ulong_ty), Some(address), vec![Operand::IdRef(entry)]));
+        address
+    };
     let mut slots: Vec<u32> = buffer_slot.values().copied().collect();
     slots.sort_unstable();
     slots.dedup();
@@ -1112,24 +1139,7 @@ fn rewrite_cross_binding_pointer_merges_inner(
             let slot_c = *slot_consts.get(&slot).unwrap();
             let pointee = *var_pointee.get(&var).unwrap();
             let psb_struct = *psb_ptr.get(&pointee).unwrap();
-            let ac = fresh();
-            prelude.push(Instruction::new(
-                Op::AccessChain,
-                Some(ptr_sb_u64),
-                Some(ac),
-                vec![
-                    Operand::IdRef(addr_var),
-                    Operand::IdRef(uint_zero),
-                    Operand::IdRef(slot_c),
-                ],
-            ));
-            let addr = fresh();
-            prelude.push(Instruction::new(
-                Op::Load,
-                Some(ulong_ty),
-                Some(addr),
-                vec![Operand::IdRef(ac)],
-            ));
+            let addr = load_address(&mut fresh, slot_c, &mut prelude);
             let base = fresh();
             prelude.push(Instruction::new(
                 Op::ConvertUToPtr,
@@ -1181,24 +1191,7 @@ fn rewrite_cross_binding_pointer_merges_inner(
                     if let Some(leaf) = leaf_map.get(&r) {
                         let slot = *buffer_slot.get(&leaf.var).unwrap();
                         let slot_c = *slot_consts.get(&slot).unwrap();
-                        let ac = fresh();
-                        new_insts.push(Instruction::new(
-                            Op::AccessChain,
-                            Some(ptr_sb_u64),
-                            Some(ac),
-                            vec![
-                                Operand::IdRef(addr_var),
-                                Operand::IdRef(uint_zero),
-                                Operand::IdRef(slot_c),
-                            ],
-                        ));
-                        let addr = fresh();
-                        new_insts.push(Instruction::new(
-                            Op::Load,
-                            Some(ulong_ty),
-                            Some(addr),
-                            vec![Operand::IdRef(ac)],
-                        ));
+                        let addr = load_address(&mut fresh, slot_c, &mut new_insts);
                         let psb_pointee_ptr = *psb_ptr.get(&leaf.pointee).unwrap();
                         let addr = match offset_consts.get(&leaf.member_offset) {
                             None => addr,

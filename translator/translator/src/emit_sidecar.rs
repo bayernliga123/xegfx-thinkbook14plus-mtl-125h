@@ -108,6 +108,8 @@ pub(crate) struct BufferAddressWord {
     pub(crate) id: Word,
     pub(crate) param_index: u32,
     pub(crate) component: u32,
+    /// Only compared with other addresses: a parameter without a place in the table may stay unlike every other one.
+    pub(crate) only_compared: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -872,6 +874,7 @@ mod tests {
                 id: 10,
                 param_index: 2,
                 component: 1,
+                only_compared: false,
             }],
             buffer_access_offsets: vec![BufferAccessOffset {
                 id: 16,

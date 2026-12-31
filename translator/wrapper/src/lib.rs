@@ -25,6 +25,8 @@ fn reset_thread_state() {
     let _ = TG_LEN.try_with(|s| { if let Ok(mut l) = s.try_borrow_mut() { l.fill(0); } });
     let _ = RSC.try_with(|c| c.set(0));
     let _ = STAGE_IN.try_with(|c| c.set(Default::default()));
+    let _ = STOP_AFTER.try_with(|c| c.set(0));
+    metal2vulkan::stop_after_refusals(0);
     metal2vulkan::reset_retry_thread_state();
 }
 fn log_stderr(args: std::fmt::Arguments<'_>) {
@@ -94,12 +96,13 @@ fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pas
 
 // The compute pipeline's stage-input layout, for the next translation on this thread. The words are
 // [attribute count, (attribute, buffer index, byte offset, MTLAttributeFormat) per attribute,
-//  layout count, (buffer index, stride, MTLStepFunction, step rate) per layout]. A malformed or unsupported layout is
+//  layout count, (buffer index, stride, MTLStepFunction, step rate) per layout,
+//  and, when a layout has an indexed step, the index buffer's index and its MTLIndexType]. A malformed or unsupported layout is
 // refused (the call returns 0 and nothing is set) rather than half applied; count 0 clears it.
 thread_local! { static STAGE_IN: std::cell::Cell<metal2vulkan::passes::KernelStageIn> = std::cell::Cell::new(Default::default()); }
 #[no_mangle]
 pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: u32) -> u32 { guarded!(0, std::ptr::null_mut::<c_char>(), 0usize, {
-    use metal2vulkan::passes::{KernelStageIn, StageInAttribute, StageInFormat, StageInLayout, StageInStep};
+    use metal2vulkan::passes::{KernelStageIn, StageInAttribute, StageInFormat, StageInIndex, StageInLayout, StageInStep};
     if words.is_null() || count == 0 {
         STAGE_IN.with(|c| c.set(KernelStageIn::default()));
         return 1;
@@ -119,8 +122,16 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     if nl as usize > out.layouts.len() { return 0; }
     for i in 0..nl as usize {
         let Some(&[buffer_index, stride, step, rate]) = take(4) else { return 0 };
-        let step = match step { 0 => StageInStep::Constant, 5 => StageInStep::GridX, 6 => StageInStep::GridY, _ => return 0 };
+        let step = match (step, rate) {
+            (0, _) => StageInStep::Constant, (5, _) => StageInStep::GridX, (6, _) => StageInStep::GridY,
+            // Apple documents no meaning of a step rate for the indexed steps, so only the plain one is taken
+            (7, 0 | 1) => StageInStep::GridXIndexed, (8, 0 | 1) => StageInStep::GridYIndexed, _ => return 0,
+        };
         out.layouts[i] = Some(StageInLayout { buffer_index, stride, step, rate: rate.max(1) });
+    }
+    if out.layouts.iter().flatten().any(|l| matches!(l.step, StageInStep::GridXIndexed | StageInStep::GridYIndexed)) {
+        let Some(&[buffer_index, index_type @ (0 | 1)]) = take(2) else { return 0 };
+        out.index = Some(StageInIndex { buffer_index, wide: index_type == 1 });
     }
     STAGE_IN.with(|c| c.set(out));
     1
@@ -135,7 +146,7 @@ impl StageInScope {
         let words: Vec<u32> = line.split_ascii_whitespace().map_while(|w| w.parse().ok()).collect();
         if nvmtl_translate_set_kernel_stage_in(words.as_ptr(), words.len() as u32) != 1 {
             return Err("this compute stage_in layout is not supported: up to 31 attributes with constant or thread-position-x/y \
-                        step functions are".into());
+                        step functions, indexed or not, are".into());
         }
         Ok(Some(StageInScope))
     }
@@ -208,13 +219,14 @@ const WORKER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 const WORKER_RETIRE_INPUT_BYTES: usize = 256 * 1024;
 const WORKER_MAX_JOBS: u32 = 64;
 
-struct CallerSettings { tg: [u32; NVMTL_TG_MAX], rsc: u32, stage_in: metal2vulkan::passes::KernelStageIn }
+struct CallerSettings { tg: [u32; NVMTL_TG_MAX], rsc: u32, stage_in: metal2vulkan::passes::KernelStageIn, stop_after: u32 }
 
 fn caller_settings() -> CallerSettings {
     CallerSettings {
         tg: TG_LEN.with(|s| *s.borrow()),
         rsc: RSC.with(|c| c.get()),
         stage_in: STAGE_IN.with(|c| c.get()),
+        stop_after: STOP_AFTER.with(|c| c.get()),
     }
 }
 
@@ -222,7 +234,18 @@ fn install_settings(c: &CallerSettings) {
     TG_LEN.with(|s| *s.borrow_mut() = c.tg);
     RSC.with(|r| r.set(c.rsc));
     STAGE_IN.with(|s| s.set(c.stage_in));
+    STOP_AFTER.with(|s| s.set(c.stop_after));
+    metal2vulkan::stop_after_refusals(c.stop_after as usize);
 }
+
+// For a caller that can simplify a refused module itself: the translations on this thread end after this many refused
+// attempts (0: they try everything, as before). It stays set until the caller changes it.
+thread_local! { static STOP_AFTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+#[no_mangle]
+pub extern "C" fn nvmtl_translate_stop_after(refusals: u32) { guarded!((), std::ptr::null_mut::<c_char>(), 0usize, {
+    STOP_AFTER.with(|c| c.set(refusals));
+    metal2vulkan::stop_after_refusals(refusals as usize);
+}) }
 
 thread_local! {
     static ON_LARGE_STACK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1658,8 +1681,10 @@ mod stage_in_tests {
         }
         let unsupported_format = [1u32, 0, 1, 0, 43, 0];
         assert_eq!(nvmtl_translate_set_kernel_stage_in(unsupported_format.as_ptr(), 6), 0);
-        let indexed_step = [1u32, 0, 1, 0, 30, 1, 1, 12, 7, 1];
-        assert_eq!(nvmtl_translate_set_kernel_stage_in(indexed_step.as_ptr(), 10), 0);
+        let without_its_index_buffer = [1u32, 0, 1, 0, 30, 1, 1, 12, 7, 1];
+        assert_eq!(nvmtl_translate_set_kernel_stage_in(without_its_index_buffer.as_ptr(), 10), 0);
+        let indexed_with_a_rate = [1u32, 0, 1, 0, 30, 1, 1, 12, 7, 2, 19, 1];
+        assert_eq!(nvmtl_translate_set_kernel_stage_in(indexed_with_a_rate.as_ptr(), 12), 0);
         assert!(apply_tg(Default::default()).kernel_stage_in.is_empty());
     }
 }

@@ -993,7 +993,10 @@ fn local_slot_helper_reads_or_refuses_unresolved_phi() {
 #[test]
 fn local_slot_placeholder_compared_with_null_translates() {
     let ll = include_str!("../../../tests/fixtures/local_slot_compare_null.ll");
-    crate::translate_native_no_retry(ll, Stage::Kernel).expect("comparison does not dereference the pointer");
+    // The way of the driver: a pointer read from a slot may be null, so the test compares addresses.
+    let translate = |ll: &str| crate::translate_native_no_retry(ll, Stage::Kernel);
+    let spv = crate::chosen_pointer_bda_retry(ll, translate(ll), translate).expect("comparison does not dereference the pointer");
+    crate::tools::spirv_val_bytes(&spv, std::path::Path::new("")).expect("validate");
 }
 
 fn copy_reaching(ll: &str) -> crate::native::tir::TirSlotReaching {

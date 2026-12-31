@@ -102,6 +102,16 @@ pub enum StageInStep {
     /// Element `thread_position_in_grid.x / rate` (or `.y`).
     GridX,
     GridY,
+    /// Element `index buffer[thread_position_in_grid.x]` (or `.y`), see [`StageInIndex`].
+    GridXIndexed,
+    GridYIndexed,
+}
+
+/// The index buffer of the indexed steps: its place in the buffer table, and whether its entries have 32 bits (else 16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageInIndex {
+    pub buffer_index: u32,
+    pub wide: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +129,7 @@ pub const STAGE_IN_MAX_LAYOUTS: usize = 31;
 pub struct KernelStageIn {
     pub attributes: [Option<StageInAttribute>; STAGE_IN_MAX_ATTRIBUTES],
     pub layouts: [Option<StageInLayout>; STAGE_IN_MAX_LAYOUTS],
+    pub index: Option<StageInIndex>,
 }
 
 impl KernelStageIn {
@@ -1653,6 +1664,7 @@ pub(crate) use module_cleanup::{
 };
 mod byte_words;
 mod prune;
+mod pixel_centre;
 mod quad_gradients;
 mod raster_order;
 mod resource_phi_fold;
@@ -1706,6 +1718,7 @@ use emitted_inline::{
 };
 use finalize::finalize;
 use prune::prune_unreachable_blocks;
+pub(crate) use pixel_centre::keep_position_at_pixel_centre;
 pub(crate) use quad_gradients::state_gradients_inside_quads;
 pub(crate) use raster_order::order_raster_groups;
 use resources::rewrites::{rewrite_affine_raw_word_loads, rewrite_exact_raw_word_loads};

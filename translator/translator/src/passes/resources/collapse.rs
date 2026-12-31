@@ -981,9 +981,10 @@ pub(in crate::passes) fn apply_bindings(
                 dispatch_var,
                 attribute,
                 layout,
+                index,
             } => {
                 let value = load_stage_in_attribute(
-                    ctx, &mut loads, var, value_ty, index_var, dispatch_var, attribute, layout,
+                    ctx, &mut loads, var, value_ty, index_var, dispatch_var, attribute, layout, index,
                 )?;
                 splices.push((pid, value));
             }
@@ -2441,6 +2442,7 @@ fn load_stage_in_attribute(
     dispatch_var: Option<Word>,
     attribute: crate::passes::StageInAttribute,
     layout: crate::passes::StageInLayout,
+    index: Option<(Word, bool)>,
 ) -> Result<Word, String> {
     use crate::passes::air_calls::{lower_unpack_rg11b10f, lower_unpack_rgb9e5, GLSLstd450};
     use crate::passes::{StageInKind as K, StageInStep};
@@ -2453,16 +2455,20 @@ fn load_stage_in_attribute(
     };
     let element = match layout.step {
         StageInStep::Constant => ctx.const_uint(0),
-        StageInStep::GridX | StageInStep::GridY => {
-            let axis = u32::from(layout.step == StageInStep::GridY);
+        StageInStep::GridX | StageInStep::GridY | StageInStep::GridXIndexed | StageInStep::GridYIndexed => {
+            let axis = u32::from(matches!(layout.step, StageInStep::GridY | StageInStep::GridYIndexed));
             let gid = emit(ctx, loads, Op::Load, v3u, vec![Operand::IdRef(index_var)]);
             let relative = emit(ctx, loads, Op::CompositeExtract, uint_ty, vec![Operand::IdRef(gid), Operand::LiteralBit32(axis)]);
             let absolute = match dispatch_var {
                 Some(dispatch) => {
                     let base = load_kernel_dispatch_component(ctx, loads, dispatch, 3 + axis);
                     let position = emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(relative), Operand::IdRef(base)]);
-                    let origin = load_kernel_dispatch_component(ctx, loads, dispatch, 15 + axis);
-                    emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(position), Operand::IdRef(origin)])
+                    if index.is_some() {
+                        position   // the origin of the region is the base vertex: it comes after the index is read
+                    } else {
+                        let origin = load_kernel_dispatch_component(ctx, loads, dispatch, 15 + axis);
+                        emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(position), Operand::IdRef(origin)])
+                    }
                 }
                 None => relative,
             };
@@ -2478,6 +2484,35 @@ fn load_stage_in_attribute(
         let id = ctx.module.fresh_id();
         loads.push(Instruction::new(op, Some(uint_ty), Some(id), vec![Operand::IdRef(a), Operand::IdRef(b)]));
         id
+    };
+    let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, uint_ty);
+    let zero = ctx.const_uint(0);
+    let element = match index {
+        None => element,
+        Some((index_buffer, wide)) => {
+            // `element` is a position in the index buffer so far; two 16-bit entries share a word, the first in its low half
+            let one = ctx.const_uint(1);
+            let word = if wide { element } else { binary(ctx, loads, Op::ShiftRightLogical, element, one) };
+            let pointer = emit(ctx, loads, Op::AccessChain, ptr_ty, vec![Operand::IdRef(index_buffer), Operand::IdRef(zero), Operand::IdRef(word)]);
+            let entry = emit(ctx, loads, Op::Load, uint_ty, vec![Operand::IdRef(pointer)]);
+            let entry = if wide {
+                entry
+            } else {
+                let (four, mask) = (ctx.const_uint(4), ctx.const_uint(0xffff));
+                let odd = binary(ctx, loads, Op::BitwiseAnd, element, one);
+                let shift = binary(ctx, loads, Op::ShiftLeftLogical, odd, four);
+                let low = binary(ctx, loads, Op::ShiftRightLogical, entry, shift);
+                binary(ctx, loads, Op::BitwiseAnd, low, mask)
+            };
+            match dispatch_var {
+                Some(dispatch) => {
+                    let axis = u32::from(layout.step == StageInStep::GridYIndexed);
+                    let origin = load_kernel_dispatch_component(ctx, loads, dispatch, 15 + axis);
+                    binary(ctx, loads, Op::IAdd, entry, origin)
+                }
+                None => entry,
+            }
+        }
     };
     // The largest alignment every element is known to have; below 4 bytes the element is shifted out of its words.
     let alignment = [layout.stride, attribute.offset].iter().map(|n| if *n == 0 { 4 } else { 1 << n.trailing_zeros().min(2) }).min().unwrap_or(4);
@@ -2498,8 +2533,6 @@ fn load_stage_in_attribute(
     };
 
     let loaded_count = if shift.is_some() { (4 - alignment + bytes).div_ceil(4) } else { bytes.div_ceil(4) };
-    let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, uint_ty);
-    let zero = ctx.const_uint(0);
     let mut words = Vec::new();
     for k in 0..loaded_count {
         let index = if k == 0 {

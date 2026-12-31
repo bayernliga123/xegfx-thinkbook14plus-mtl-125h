@@ -20,19 +20,45 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+static inline uint32_t nvmtl_cpu_write_number(uint32_t raw, uint32_t gpuLocks)
+{
+    return raw - gpuLocks;
+}
+
+int nvmtl_ws_cpu_seed(uint32_t sid, uint32_t *raw, uint32_t *seed);
+
 #define NVMTL_FOREIGN_OP_PROBE         0u
 #define NVMTL_FOREIGN_OP_MARK_PENDING  1u
 #define NVMTL_FOREIGN_OP_MARK_READY    2u
 #define NVMTL_FOREIGN_OP_WAIT_READY    3u
 #define NVMTL_FOREIGN_OP_WAIT_AND_MARK 4u
-#define NVMTL_FOREIGN_OP_LOCK_ARM      5u   /* CPU locks of these surfaces wait for the writes marked now */
+#define NVMTL_FOREIGN_OP_JOB_START     6u   /* the GPU gets a job that uses these surfaces, see xeflip_lock_jobs.h of the kext */
+#define NVMTL_FOREIGN_OP_JOB_END       7u   /* the GPU is done with it */
 #define NVMTL_FOREIGN_FLAG_READ_ONLY   (1u << 16)
 #define NVMTL_FOREIGN_CAP_READ_ONLY          (1u << 16)
 #define NVMTL_FOREIGN_CAP_NO_ACQUIRE_ON_FAIL (1u << 17)
-#define NVMTL_FOREIGN_CAP_LOCK_WAITS         (1u << 18)   /* the kext offers NVMTL_FOREIGN_OP_LOCK_ARM */
+#define NVMTL_FOREIGN_CAP_LOCK_JOBS          (1u << 20)   /* the two operations are there, and CPU locks wait for the jobs */
 #define NVMTL_FOREIGN_MAX_SIDS        28u
 #define NVMTL_FOREIGN_BUF_SIDS        256u
 #define NVMTL_WS_FOREIGN_HOLD_MAX     48u
+
+/* Announces a job in as many calls as its surfaces need. The first `writes` of them are written, the others only read.
+ * Returns the job to end later, 0 when the kernel does not keep it. */
+static inline uint32_t nvmtl_surface_job_send(const uint32_t *sids, uint32_t count, uint32_t writes,
+                                              uint32_t (*send)(const uint64_t *words, uint32_t n, void *ctx), void *ctx)
+{
+    uint32_t job = 0u;
+    for (uint32_t at = 0u; at < count; at += NVMTL_FOREIGN_MAX_SIDS) {
+        const uint32_t n = count - at < NVMTL_FOREIGN_MAX_SIDS ? count - at : NVMTL_FOREIGN_MAX_SIDS;
+        const uint32_t w = writes <= at ? 0u : writes - at < n ? writes - at : n;
+        uint64_t in[1u + NVMTL_FOREIGN_MAX_SIDS / 2u] = { NVMTL_FOREIGN_OP_JOB_START | n << 8 | w << 16 | (uint64_t)job << 32 };
+        for (uint32_t k = 0u; k < n; k++) in[1u + k / 2u] |= (uint64_t)sids[at + k] << (k & 1u ? 32 : 0);
+        const uint32_t got = send(in, 1u + (n + 1u) / 2u, ctx);
+        if (!got) break;
+        job = got;
+    }
+    return job;
+}
 
 /* Align [x0, y0, x1, y1) outward to 16px boundaries clamped to [0..natW]/[0..natH].
  * Returns 1 iff the resulting rect is non-empty, fits in 16-bit dirty packing,
@@ -1821,20 +1847,17 @@ static inline int nvmtl_drawable_exempt(int presents, int host_img, int foreign_
     return presents || (host_img && foreign_surf_ready);
 }
 
-/* Core Graphics can lock the surface immediately after CGContextFlush. Unless the kernel
- * orders that lock, its scheduled wait/handler must see published pixels. Status stays early.
+/* Core Graphics can lock the surface immediately after CGContextFlush. Its scheduled wait/handler
+ * must see published pixels. The kernel's own wait in that lock has a limit. Status stays early.
  *   - WindowServer: never; its swap waits in the kernel.
  *   - Layer drawables: no; they go to WindowServer, whose GPU read the kernel orders (XGDR selector 4). A drawable that
  *     this command buffer presents never delays: its present waits by itself.
- *   - An image that is not the surface's own pages (host_img == 0) is copied out after the GPU: always.
- *   - kernel_lock_waits: the accelerator kext makes the lock itself wait (capability bit); then only the copied ones. */
+ *   - An image that is not the surface's own pages (host_img == 0) is copied out after the GPU: always. */
 static inline int nvmtl_surface_delays_scheduled(
-    uint32_t vendor_id, int is_ws, int is_drawable, int presents, int host_img, int foreign_surf_ready,
-    int kernel_lock_waits)
+    uint32_t vendor_id, int is_ws, int is_drawable, int presents, int host_img, int foreign_surf_ready)
 {
     if (is_ws || vendor_id != 0x8086u) return 0;
-    if (is_drawable) return !nvmtl_drawable_exempt(presents, host_img, foreign_surf_ready);
-    return !host_img || !foreign_surf_ready || !kernel_lock_waits;
+    return !is_drawable || !nvmtl_drawable_exempt(presents, host_img, foreign_surf_ready);
 }
 
 static inline int nvmtl_cg_waits_for_writes(int caller_cg, int needs_publish, int failed)
@@ -2467,36 +2490,10 @@ static inline int nvmtl_ws_is_scanout_eligible_native(
     return 0;
 }
 
-/* Algebraic composition of Metal MTLTextureSwizzleChannels (r70):
- * Enum values: 0=Zero, 1=One, 2=Red, 3=Green, 4=Blue, 5=Alpha.
- * parent[4] maps root (R,G,B,A) -> parent (r,g,b,a);
- * child[4]  maps parent (r,g,b,a) -> child (r,g,b,a).
- * Aliasing-safe: out may alias parent or child. */
+/* MTLTextureSwizzle: 0=Zero, 1=One, 2=Red, 3=Green, 4=Blue, 5=Alpha. */
 static inline int nvmtl_swizzle_is_identity(const uint8_t s[4])
 {
     return s && s[0] == 2u && s[1] == 3u && s[2] == 4u && s[3] == 5u;
-}
-
-static inline void nvmtl_swizzle_compose(
-    const uint8_t parent[4], const uint8_t child[4], uint8_t out[4])
-{
-    static const uint8_t kId[4] = { 2u, 3u, 4u, 5u };
-    const uint8_t *p = parent ? parent : kId;
-    const uint8_t *c = child ? child : kId;
-    uint8_t res[4];
-    for (int i = 0; i < 4; i++) {
-        const uint8_t ch = c[i];
-        if (ch == 0u || ch == 1u) {
-            res[i] = ch;
-        } else if (ch >= 2u && ch <= 5u) {
-            const uint8_t pv = p[ch - 2u];
-            res[i] = (pv <= 5u) ? pv : (uint8_t)(2u + (ch - 2u));
-        } else {
-            const uint8_t pv = p[i];
-            res[i] = (pv <= 5u) ? pv : (uint8_t)(2u + i);
-        }
-    }
-    for (int i = 0; i < 4; i++) out[i] = res[i];
 }
 
 #endif /* NVMTL_GFX_OPT_H */

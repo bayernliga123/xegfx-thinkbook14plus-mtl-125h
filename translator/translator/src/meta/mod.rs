@@ -1040,7 +1040,30 @@ fn collect_nodes(ll: &str) -> HashMap<u32, String> {
         let body = body.strip_suffix('}').unwrap_or(body);
         nodes.insert(id, body.to_string());
     }
+    resolve_computed_indices(ll, &mut nodes);
     nodes
+}
+
+/// `[[id(n)]]`, `[[texture(n)]]` and the like of a function constant name the global a static constructor fills. The number
+/// takes its place, so whoever reads an index sees it. An argument behind a gate keeps the global: with the gate shut its
+/// slot belongs to another argument (`variant_texture_slot`).
+fn resolve_computed_indices(ll: &str, nodes: &mut HashMap<u32, String>) {
+    const MARKER: &str = "!\"air.location_index\", ptr ";
+    let mut values = None;
+    for body in nodes.values_mut() {
+        let Some(at) = body.find(MARKER).filter(|_| !body.contains("!\"air.function_constant")) else {
+            continue;
+        };
+        let start = at + MARKER.len() - "ptr ".len();
+        let end = body[start..].find(',').map_or(body.len(), |comma| start + comma);
+        let Some(name) = body[start..end].find('@').map(|name| body[start + name..end].trim().to_owned()) else {
+            continue;
+        };
+        let values = values.get_or_insert_with(|| static_init_int_global_values(ll));
+        if let Some(value) = values.get(&name) {
+            body.replace_range(start..end, &format!("i32 {value}"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1560,14 +1583,41 @@ fn metadata_enabled_by_default(
 }
 
 pub(crate) fn specialize_function_constant_metadata(ll: &str) -> String {
-    let nodes = collect_nodes(ll);
     let static_int_globals = static_init_int_global_values(ll);
+    resolve_gate_metadata(ll, |global| static_int_globals.get(global).copied())
+}
+
+/// For a module that LLVM simplified with its function constants filled in: the static constructors are gone, and the
+/// global of each gate is a `constant` with its value. `None` when no gate is one.
+pub(crate) fn specialize_folded_gate_metadata(ll: &str) -> Option<String> {
+    if !ll.contains("!\"air.function_constant\"") {
+        return None;
+    }
+    let folded: HashMap<&str, u32> = ll
+        .lines()
+        .filter(|line| line.starts_with('@') && !line.contains("externally_initialized"))
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(" = ")?;
+            let value = rest.split_once(" constant i8 ")?.1.split(',').next()?.trim();
+            Some((name, u32::from(value.parse::<i32>().ok()? != 0)))
+        })
+        .collect();
+    let resolved = std::cell::Cell::new(false);
+    let text = resolve_gate_metadata(ll, |global| {
+        let value = folded.get(global).copied();
+        resolved.set(resolved.get() || value.is_some());
+        value
+    });
+    resolved.get().then_some(text)
+}
+
+fn resolve_gate_metadata(ll: &str, value_of: impl Fn(&str) -> Option<u32>) -> String {
+    let nodes = collect_nodes(ll);
     let marker = "!\"air.function_constant\"";
     let mut output = String::with_capacity(ll.len());
 
     for line in ll.split_inclusive('\n') {
-        let value = function_constant_gate_global(line, &nodes)
-            .and_then(|global| static_int_globals.get(&global).copied());
+        let value = function_constant_gate_global(line, &nodes).and_then(|global| value_of(&global));
         match value {
             Some(0) => {
                 output.push_str(&line.replacen(marker, "!\"air.function_constant_disabled\"", 1))
@@ -2009,6 +2059,8 @@ const VERTEX_OUTPUT_ROLES: &[(&str, VertexOutputKind)] = &[
     ("clip_distance", VertexOutputKind::ClipDistance),
     ("point_size", VertexOutputKind::PointSize),
     ("position", VertexOutputKind::Position),
+    // Apple's OpenGL draws what a geometry shader made with a vertex function that hands gl_PrimitiveID on.
+    ("primitive_id", VertexOutputKind::Varying),
     (
         "render_target_array_index",
         VertexOutputKind::RenderTargetArrayIndex,
@@ -2161,10 +2213,12 @@ fn parse_air_fragment_meta_with_nodes(
                 .filter_map(|(i, r)| {
                     let node = nodes.get(&r)?;
                     (primary_role(&role_strings(node)) == Some("render_target")
-                        && matches!(
-                            marker_operands(node, "air.render_target").get(1),
-                            Some(Some(LocationOperand::Literal(1)))
-                        ))
+                        && match marker_operands(node, "air.render_target").get(1) {
+                            Some(Some(LocationOperand::Literal(index))) => *index == 1,
+                            // [[index(n)]] of a function constant
+                            Some(Some(LocationOperand::Global(global))) => static_int_globals.get(global) == Some(&1),
+                            _ => false,
+                        })
                     .then_some(i as u32)
                 })
                 .collect()
@@ -2489,8 +2543,9 @@ fn parse_air_vertex_meta_with_nodes(
         let Some(first) = gated_role(&strs, |role| vertex_output_kind(role).is_some()) else {
             continue;
         };
+        // The driver takes the built-in primitive id from the output of that name, so an absent one must not stand there.
         let kind = vertex_output_kind(first).filter(|kind| {
-            !kind.is_system_value() || metadata_enabled_by_default(node, nodes, &static_int_globals)
+            (first != "primitive_id" && !kind.is_system_value()) || metadata_enabled_by_default(node, nodes, &static_int_globals)
         });
         let role = match kind {
             Some(VertexOutputKind::Position) => VertOutRole::Position,
@@ -2509,6 +2564,11 @@ fn parse_air_vertex_meta_with_nodes(
                 }
                 if let Some(semantic) = string_after_marker(node, "air.vertex_output") {
                     output_varying_user_semantics.insert(l, semantic);
+                }
+                if first == "primitive_id" {
+                    // As for a mesh function: the driver moves the PrimitiveId input of the fragment stage to this location.
+                    output_varying_types.insert(l, "uint".to_string());
+                    output_varying_user_semantics.insert(l, crate::mesh_lower::PRIMITIVE_ID_SEMANTIC.to_string());
                 }
                 VertOutRole::Varying(l)
             }

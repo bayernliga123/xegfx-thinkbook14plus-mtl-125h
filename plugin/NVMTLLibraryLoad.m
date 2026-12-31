@@ -21,6 +21,7 @@
 #include <os/lock.h>   // <wtl>
 #include "nvmtl_cache_file.h"
 #include "nvmtl_fc_spec_gate.h"
+#include "nvmtl_air_simplify.h"
 #include "nvmtl_fscache.h"
 #include <mach-o/loader.h>
 extern char **environ;
@@ -56,7 +57,9 @@ static nvmtl_rebase_storage16_align_fn xlate_rebase_storage16_align;
 typedef int (*nvmtl_to_uniform_fn)(const uint8_t *, size_t, uint8_t **, size_t *, char *, size_t);
 static nvmtl_to_uniform_fn xlate_to_uniform;   /* the table of an unlowered module moved to a Uniform block */
 static nvmtl_translate_fn xlate;
-static char gXlateTag[80] = "untagged";
+static nvmtl_air_mode gAirMode;
+static nvmtl_air_stop xl_stop_after;
+static char gXlateTag[96] = "untagged";
 static NSString *nvmtl_spvcache_dir(void);
 
 int nvmtl_fscache_active(void) {
@@ -147,6 +150,9 @@ static const char *nvmtl_xlate_tag(void) {
             strlcat(gXlateTag, "-h2", sizeof gXlateTag);   // file cache predating extended set 2 lacks the driver UUID
         }
         if (!getenv("NVMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
+        gAirMode = nvmtl_air_mode_for(getenv("NVMTL_AIR_SIMPLIFY"));
+        if (gAirMode == NVMTL_AIR_OFF) strlcat(gXlateTag, "-s0", sizeof gXlateTag);
+        if (gAirMode == NVMTL_AIR_ALWAYS) strlcat(gXlateTag, "-sa", sizeof gXlateTag);
     });
     return gXlateTag;
 }
@@ -385,6 +391,7 @@ static int nvmtl_xlate_ready(void) {
         xlate_tglen = (nvmtl_tglen_fn)dlsym(h, "nvmtl_translate_set_threadgroup_lengths");
         if (!xlate_tglen) nvlog("translate: no nvmtl_translate_set_threadgroup_lengths in this translator — dynamic threadgroup memory stays unsized (MPS convolutions read zeros)");
         xlate_fc = (nvmtl_fc_fn)dlsym(h, "nvmtl_translate_fc");
+        xl_stop_after = (nvmtl_air_stop)dlsym(h, "nvmtl_translate_stop_after");
         xlate_spec = (nvmtl_spec_fn)dlsym(h, "nvmtl_translate_spec");
         xlate_spec_apply = (nvmtl_spec_apply_fn)dlsym(h, "nvmtl_spec_apply");
         xlate_vrefs = (nvmtl_vrefs_fn)dlsym(h, "nvmtl_visible_refs");
@@ -1097,6 +1104,7 @@ static int nvmtl_llvm_walk_load(nvmtl_llvm_walk *w, void *library) {
     return 1;
 }
 static nvmtl_llvm_walk gLLVMWalk;
+static nvmtl_air_llvm gAirSimplifier;
 
 // Set only when the reader reports an ERROR about a module - it used to only log, so a module the reader
 // had rejected was still compiled. Severity matters: the same handler carries warnings, remarks and notes,
@@ -1148,6 +1156,8 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
             nvLLVMRunPasses = NULL; nvlog("library: air unroll unavailable - libLLVM lacks the pass-builder API"); }
         if (nvLLVMRunPasses && !nvmtl_llvm_walk_load(&gLLVMWalk, library)) {
             nvLLVMRunPasses = NULL; nvlog("library: air unroll unavailable - libLLVM lacks the IR-walk API the byte-GEP retype needs"); }
+        if (!nvmtl_air_simplify_load(&gAirSimplifier, library))
+            nvlog("library: AIR simplification unavailable - missing LLVM API");
         ready = YES;
         nvlog("library: in-memory bitcode reader ready (%s)", loadedPath ?: "?");
     });
@@ -1169,6 +1179,157 @@ static NSString *nvmtl_air_in_memory_unlocked(NSData *air);
 // so serialising costs nothing a second launch pays, and it removes concurrent use of the pass pipeline as a cause of a
 // crash inside the analysis manager (a Photoshop 2027 launch crashed there on a CoreML model load).
 static pthread_mutex_t gAirLLVMLock = PTHREAD_MUTEX_INITIALIZER;
+static BOOL nvmtl_pack_air_constants(NSDictionary *fc, NSMutableData **packed, size_t *n) {
+    const NSUInteger cap = fc.count;
+    NSMutableData *m = nvmtl_fc_storage(cap);
+    if (!m) return NO;
+    uint32_t *idx = m.mutableBytes, *sz = idx + cap;
+    const uint8_t **pay = (const uint8_t **)(sz + cap);
+    uint8_t (*bytes)[NVMTL_FC_BYTES] = (uint8_t (*)[NVMTL_FC_BYTES])(pay + cap);
+    size_t k = 0;
+    for (NSString *ks in fc) {
+        NSArray *a = fc[ks];
+        if (![ks isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > NVMTL_FC_BYTES) return NO;
+        idx[k] = (uint32_t)ks.integerValue; sz[k] = (uint32_t)a.count;
+        for (NSUInteger j = 0; j < a.count; j++) {
+            if (![a[j] isKindOfClass:[NSNumber class]]) return NO;
+            bytes[k][j] = (uint8_t)[a[j] unsignedCharValue];
+        }
+        pay[k] = bytes[k]; k++;
+    }
+    *packed = m; *n = k;
+    return YES;
+}
+
+static char *nvmtl_simplify_refusal(const char *air, const uint32_t *idx, const uint32_t *sizes,
+                                     const uint8_t *const *payloads, size_t n, NSDictionary *samplerFC,
+                                     nvmtl_air_extent extent, char *why, size_t limit) {
+    if (!nvmtl_bitcode_reader_ready() || !gAirSimplifier.ready) return NULL;
+    __attribute__((objc_precise_lifetime)) NSMutableData *packed = nil;
+    if (samplerFC.count) {
+        if (!nvmtl_pack_air_constants(samplerFC, &packed, &n)) {
+            snprintf(why, limit, "cannot pack sampler constants");
+            return NULL;
+        }
+        idx = packed.bytes;
+        sizes = idx + n;
+        payloads = (const uint8_t *const *)(sizes + n);
+    }
+    nvmtl_air_job job = { &gAirSimplifier, &gAirLLVMLock, air, idx, sizes, payloads, n,
+                          extent, why, limit, NULL };
+    return nvmtl_air_run_job(&job);
+}
+
+// The simplified text of a large module, by the module, its constants and the kind of run. The reflection and every variant of a
+// shader ask for the same one: each starts from it, so the refusal is met once and all of them describe the same text.
+static NSString *nvmtl_air_simplified_key(const char *air, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *pay,
+                                          size_t n, NSDictionary *fc, nvmtl_air_extent extent) {
+    const size_t len = strlen(air);
+    if (len < NVMTL_AIR_LARGE) return nil;
+    CC_SHA256_CTX c; CC_SHA256_Init(&c); CC_SHA256_Update(&c, &extent, sizeof extent); CC_SHA256_Update(&c, &len, sizeof len);
+    CC_SHA256_Update(&c, air, (CC_LONG)len);
+    __attribute__((objc_precise_lifetime)) NSMutableData *packed = nil;
+    if (fc.count) {
+        if (!nvmtl_pack_air_constants(fc, &packed, &n)) return nil;
+        idx = packed.bytes; sizes = idx + n; pay = (const uint8_t *const *)(sizes + n);
+    }
+    // the constants come out of a dictionary: any order is the same set
+    uint8_t all[32] = {0}, one[32];
+    for (size_t i = 0; i < n; i++) {
+        CC_SHA256_CTX v; CC_SHA256_Init(&v); CC_SHA256_Update(&v, &idx[i], 4); CC_SHA256_Update(&v, &sizes[i], 4);
+        CC_SHA256_Update(&v, pay[i], sizes[i]); CC_SHA256_Final(one, &v);
+        for (int k = 0; k < 32; k++) all[k] ^= one[k];
+    }
+    CC_SHA256_Update(&c, all, 32); CC_SHA256_Final(one, &c);
+    return [[NSData dataWithBytes:one length:32] base64EncodedStringWithOptions:0];
+}
+static NSCache<NSString *, NSData *> *nvmtl_air_simplified(void) {
+    static NSCache *texts; static dispatch_once_t once;
+    dispatch_once(&once, ^{ texts = [NSCache new]; texts.totalCostLimit = 32u << 20; });
+    return texts;
+}
+static char *nvmtl_simplify_keyed(NSString *key, const char *air, const uint32_t *idx, const uint32_t *sizes, const uint8_t *const *pay,
+                                  size_t n, NSDictionary *fc, nvmtl_air_extent extent, char *why, size_t limit) {
+    char *text = nvmtl_simplify_refusal(air, idx, sizes, pay, n, fc, extent, why, limit);
+#if !NVMTL_RELEASE
+    // NVMTL_AIR_DUMP=<dir>: the simplified text and the constants ("index size bytes") of each such run (diagnostic)
+    { const char *dir = getenv("NVMTL_AIR_DUMP"); static _Atomic int runs;
+      if (dir && text) { NSString *base = [NSString stringWithFormat:@"%s/simplified-%d", dir, atomic_fetch_add(&runs, 1)]; NSMutableString *c = [NSMutableString new];
+          for (size_t i = 0; i < n; i++) { [c appendFormat:@"%u %u", idx[i], sizes[i]]; for (uint32_t k = 0; k < sizes[i]; k++) [c appendFormat:@" %02x", pay[i][k]]; [c appendString:@"\n"]; }
+          [@(text) writeToFile:[base stringByAppendingString:@".ll"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+          [c writeToFile:[base stringByAppendingString:@".fc.txt"] atomically:YES encoding:NSUTF8StringEncoding error:NULL]; } }
+#endif
+    if (text && key) { const size_t len = strlen(text) + 1; [nvmtl_air_simplified() setObject:[NSData dataWithBytes:text length:len] forKey:key cost:len]; }
+    return text;
+}
+
+// Keep the translator on its caller's thread (threadgroup lengths are thread-local).
+#define NVMTL_TRANSLATE(air, idx, sizes, pay, n, fc, spec, err, cap, attempt) ({ \
+    const uint64_t begun_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); \
+    const nvmtl_air_extent extent_ = (spec) ? NVMTL_AIR_KEEP_CONSTANTS : NVMTL_AIR_FULL; \
+    __attribute__((objc_precise_lifetime)) NSString *key_ = gAirMode == NVMTL_AIR_NORMAL ? nvmtl_air_simplified_key(air, idx, sizes, pay, n, fc, extent_) : nil; \
+    __attribute__((objc_precise_lifetime)) NSData *known_ = key_ ? [nvmtl_air_simplified() objectForKey:key_] : nil; \
+    int done_ = -1; \
+    if (known_) { \
+        const char *air_text_ = known_.bytes; char *air_error_ = (err); size_t air_capacity_ = (cap); \
+        done_ = NVMTL_AIR_CALL(air, attempt); \
+        if (done_ && air_capacity_) air_error_[0] = 0; \
+    } \
+    if (done_) done_ = NVMTL_AIR_TRY(gAirMode, air, err, cap, xl_stop_after, \
+        nvmtl_simplify_keyed(key_, air, idx, sizes, pay, n, fc, extent_, air_why_, sizeof air_why_), NVMTL_AIR_CALL(air, attempt)); \
+    const uint64_t took_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begun_; \
+    if (took_ > 1000000000ull) nvlog("translate: a module of %zu bytes took %.1f s at line %d (rc %d) %.160s", strlen(air), (double)took_ / 1e9, __LINE__, done_, done_ ? (err) : ""); \
+    done_; })
+
+static NSArray<NSString *> *nvmtl_air_tuple_tokens(NSString *line);
+// Function constants decide which arguments an entry has and, through [[texture(a + b)]], their binding indices. The metadata names a
+// global for each, which a static constructor fills. The entry's arguments as its constants make them: the metadata of the module
+// with the values in place of the globals and without the arguments that are absent. RealityKit finds its textures' indices by name
+// here; without this it left every one with a computed index at a white picture. NULL constants count as unset, as in the shader.
+NSString *nvmtl_fn_argument_air(NVMTLFunction *fn) {
+    NSString *ll = nvmtl_fn_air(fn);
+    if (![ll containsString:@"!\"air.function_constant\""] && ![ll containsString:@"!\"air.location_index\", ptr"]) return ll;
+    static char key; NSString *have = objc_getAssociatedObject(fn, &key); if (have) return have;
+    char why[1024] = {0};
+    char *text = nvmtl_simplify_refusal(ll.UTF8String, NULL, NULL, NULL, 0, fn->_fc, NVMTL_AIR_CONSTRUCTORS, why, sizeof why);
+    if (!text) {   // remembered for this function, but never stored: a later process may have the memory for it
+        nvlog("arguments of %s: the constants are not applied (%s)", fn->_fname.UTF8String ?: "?", why);
+        fn->_argsRaw = YES; objc_setAssociatedObject(fn, &key, ll, OBJC_ASSOCIATION_COPY); return ll;
+    }
+    NSArray<NSString *> *lines = [[[NSString alloc] initWithBytesNoCopy:text length:strlen(text) encoding:NSUTF8StringEncoding freeWhenDone:YES] componentsSeparatedByString:@"\n"];
+    NSMutableDictionary<NSString *, NSString *> *value = [NSMutableDictionary new], *nodes = [NSMutableDictionary new]; NSMutableArray *order = [NSMutableArray new];
+    for (NSString *line in lines) {
+        const NSRange eq = [line rangeOfString:@" = "]; if (eq.location == NSNotFound) continue;
+        if ([line hasPrefix:@"@"]) {
+            const NSRange c = [line rangeOfString:@" constant i"]; if (c.location == NSNotFound) continue;
+            NSArray<NSString *> *w = [[line substringFromIndex:NSMaxRange(c)] componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" ,"]];
+            if (w.count > 1) value[[line substringToIndex:eq.location]] = [w[1] isEqualToString:@"true"] ? @"1" : [w[1] isEqualToString:@"false"] ? @"0" : w[1];
+        } else if ([line hasPrefix:@"!"] && [line containsString:@"!{"]) {
+            NSString *name = [line substringToIndex:eq.location]; [order addObject:name]; nodes[name] = line;
+        }
+    }
+    NSString *(^global)(NSString *) = ^NSString *(NSString *tok) {
+        const NSRange at = [tok hasPrefix:@"ptr "] ? [tok rangeOfString:@"@"] : NSMakeRange(NSNotFound, 0);
+        return at.location == NSNotFound ? nil : value[[tok substringFromIndex:at.location]]; };
+    NSMutableSet *absent = [NSMutableSet new];
+    for (NSString *name in order) {
+        if (![nodes[name] containsString:@"!\"air.function_constant\""]) continue;
+        NSArray<NSString *> *tok = nvmtl_air_tuple_tokens(nodes[name]); const NSUInteger at = [tok indexOfObject:@"!\"air.function_constant\""];
+        if (at == NSNotFound || at + 1 >= tok.count) continue;
+        if ([global(nvmtl_air_tuple_tokens(nodes[tok[at + 1]]).firstObject) isEqualToString:@"0"]) [absent addObject:name];
+    }
+    NSMutableString *out = [NSMutableString new];
+    for (NSString *name in order) {
+        NSMutableArray *keep = [NSMutableArray new];
+        for (NSString *tok in nvmtl_air_tuple_tokens(nodes[name])) {
+            if ([absent containsObject:tok]) continue;
+            NSString *v = global(tok); [keep addObject:v ? [@"i32 " stringByAppendingString:v] : tok];
+        }
+        [out appendFormat:@"%@ = !{%@}\n", name, [keep componentsJoinedByString:@", "]];
+    }
+    objc_setAssociatedObject(fn, &key, out, OBJC_ASSOCIATION_COPY); return out;
+}
+
 static NSString *nvmtl_air_in_memory(NSData *air) {
     return nvmtl_air_in_memory_unlocked(air);
 }
@@ -1767,7 +1928,8 @@ static NSString *nvmtl_refusal_key(NSString *ll, NSString *stage, const uint32_t
         if (sizes[k] && payloads[k]) [tail appendBytes:payloads[k] length:sizes[k]];
     }
     nvmtl_air_caps(ll.UTF8String);
-    NSString *tag = nvmtl_vk_heap_extended() ? @"no2" : @"no1";
+    // Old refusals predate the LLVM retry. Leave positive cache entries alone.
+    NSString *tag = nvmtl_vk_heap_extended() ? @"no4" : @"no3";
     NSString *file = nvmtl_fscache_active() ? nil : nvmtl_spvcache_path_air(ad, tail, tag);
     return file ?: nvmtl_spvcache_memo_key_air(ad, tail, tag);
 }
@@ -1850,8 +2012,10 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
             return nil;
         }
         const uint64_t tx = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (NVMTL_AIR_CALL(ll.UTF8String, xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err)) != 0) {
-            nvmtl_note_refusal(rk, err, tx);
+        int attempts = 0;
+        if (NVMTL_TRANSLATE(ll.UTF8String, NULL, NULL, NULL, 0, nil, NO, err, sizeof err,
+                (++attempts, xlate(air_text_, stage.UTF8String, &spv, &spvn, air_error_, air_capacity_))) != 0) {
+            if (attempts >= 2) nvmtl_note_refusal(rk, err, tx);
             if (ift && tok._node) nvmtl_fsc_inflight_end(ift, &tok, -1, NULL);
             nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err);
             if (error) *error = @(err);
@@ -1880,8 +2044,10 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
             NSString *rk = nvmtl_refusal_key(ll, stage, NULL, NULL, NULL, 0), *known = nvmtl_known_refusal(rk);
             if (known) { nvlog("library: translate %s (%s) refused before: %s", name.UTF8String, stage.UTF8String, known.UTF8String); if (error) *error = known; return nil; }
             const uint64_t tx = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-            if (NVMTL_AIR_CALL(ll.UTF8String, xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err)) != 0) {
-                nvmtl_note_refusal(rk, err, tx);
+            int attempts = 0;
+            if (NVMTL_TRANSLATE(ll.UTF8String, NULL, NULL, NULL, 0, nil, NO, err, sizeof err,
+                    (++attempts, xlate(air_text_, stage.UTF8String, &spv, &spvn, air_error_, air_capacity_))) != 0) {
+                if (attempts >= 2) nvmtl_note_refusal(rk, err, tx);
                 nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
             }
             spvData = [NSData dataWithBytes:spv length:spvn];
@@ -1907,7 +2073,8 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         nvlog("library: %s (%s) -> %zu bytes of SPIR-V (%s)", name.UTF8String, stage.UTF8String, (size_t)spvData.length, hit ? "cache hit" : "translated");
         if (getenv("NVMTL_REFLECT") && xlate_refl) {
             uint8_t *j = NULL; size_t jn = 0; char je[512] = { 0 };
-            if (NVMTL_AIR_CALL(ll.UTF8String, xlate_refl(ll.UTF8String, stage.UTF8String, &j, &jn, je, sizeof je)) == 0) {
+            if (NVMTL_TRANSLATE(ll.UTF8String, NULL, NULL, NULL, 0, nil, NO, je, sizeof je,
+                    xlate_refl(air_text_, stage.UTF8String, &j, &jn, air_error_, air_capacity_)) == 0) {
                 NSString *js = [[NSString alloc] initWithBytes:j length:jn encoding:NSUTF8StringEncoding];
                 NSRange ab = [js rangeOfString:@"argument_buffer_fields"];
                 if (ab.location != NSNotFound) {
@@ -2494,7 +2661,8 @@ static BOOL nvmtl_fc_spec_module(NSString *ll, NSString *stage, NSData **module,
             if (!nvmtl_fc_spec_valid(entry, &tlen)) {
                 uint8_t *o = NULL, *t = NULL; size_t on = 0, tn = 0; char e[512] = {0};
                 const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-                if (NVMTL_AIR_CALL(ll.UTF8String, xlate_spec(ll.UTF8String, stage.UTF8String, &o, &on, &t, &tn, e, sizeof e)) != 0) {
+                if (NVMTL_TRANSLATE(ll.UTF8String, NULL, NULL, NULL, 0, nil, YES, e, sizeof e,
+                        xlate_spec(air_text_, stage.UTF8String, &o, &on, &t, &tn, air_error_, air_capacity_)) != 0) {
                     if (why) *why = [NSString stringWithUTF8String:e[0] ? e : "no specialization-constant module"];
                     return NO;
                 }
@@ -2570,8 +2738,10 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
         if (viaSpec) return viaSpec;
         nvlog("function constants: the one-module path declined (%s); translating this set", why.UTF8String ?: "?");
     }
-    if (NVMTL_AIR_CALL(ll.UTF8String, xlate_fc(ll.UTF8String, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, e, sizeof e)) != 0) {
-        nvmtl_note_refusal(rk, e, t0);
+    int attempts = 0;
+    if (NVMTL_TRANSLATE(ll.UTF8String, idx, sizes, payloads, n, nil, NO, e, sizeof e,
+            (++attempts, xlate_fc(air_text_, stage.UTF8String, idx, sizes, payloads, n, &out, &out_len, air_error_, air_capacity_))) != 0) {
+        if (attempts >= 2) nvmtl_note_refusal(rk, e, t0);
         if (g_fc_expect_link && nvmtl_needs_visible_link(ll, @(e)))
             nvlog("function constants: this function calls linked visible functions; it is specialized when its pipeline is created");
         else nvlog("function constants: re-translate FAILED: %s", e);
@@ -2687,24 +2857,8 @@ static BOOL nvmtl_fcwarm_unpack(NSData *key, NSString **stage, NSMutableData **p
     NSDictionary *fc = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"constants"] : nil;
     NSString *st = [cfg isKindOfClass:[NSDictionary class]] ? cfg[@"stage"] : nil;
     if (![fc isKindOfClass:[NSDictionary class]] || ![st isKindOfClass:[NSString class]] || !fc.count || fc.count > 4096) return NO;
-    const NSUInteger cap = fc.count;
-    NSMutableData *m = nvmtl_fc_storage(cap);
-    if (!m) return NO;
-    uint32_t *idx = m.mutableBytes, *sz = idx + cap;
-    const uint8_t **pay = (const uint8_t **)(sz + cap);
-    uint8_t (*bytes)[NVMTL_FC_BYTES] = (uint8_t (*)[NVMTL_FC_BYTES])(pay + cap);
-    size_t k = 0;
-    for (NSString *ks in fc) {
-        NSArray *a = fc[ks];
-        if (![ks isKindOfClass:[NSString class]] || ![a isKindOfClass:[NSArray class]] || !a.count || a.count > NVMTL_FC_BYTES) return NO;
-        idx[k] = (uint32_t)ks.integerValue; sz[k] = (uint32_t)a.count;
-        for (NSUInteger j = 0; j < a.count; j++) {
-            if (![a[j] isKindOfClass:[NSNumber class]]) return NO;
-            bytes[k][j] = (uint8_t)[a[j] unsignedCharValue];
-        }
-        pay[k] = bytes[k]; k++;
-    }
-    *stage = st; *packed = m; *n = k;
+    if (!nvmtl_pack_air_constants(fc, packed, n)) return NO;
+    *stage = st;
     return YES;
 }
 static dispatch_queue_t nvmtl_fcwarm_queue(void) {
@@ -3033,7 +3187,8 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
         }
         if (dropped) { snprintf(e, elen, "function constant reflection refused %lu malformed value(s)", (unsigned long)dropped); return -1; }
         if (n) {
-            int rc = NVMTL_AIR_CALL(ll.UTF8String, xlate_refl_fc(ll.UTF8String, stage.UTF8String, idx, sz, pay, n, j, jn, e, elen));
+            int rc = NVMTL_TRANSLATE(ll.UTF8String, idx, sz, pay, n, nil, NO, e, elen,
+                    xlate_refl_fc(air_text_, stage.UTF8String, idx, sz, pay, n, j, jn, air_error_, air_capacity_));
             nvlog("reflection: %s carried %zu function constant(s) into reflection (rc %d)",
                   function->_fname.UTF8String ?: "?", n, rc);
             return rc;
@@ -3043,7 +3198,8 @@ static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *st
         nvlog("reflection: %s carries %lu function constant(s) but this translator exports no "
               "nvmtl_reflect_fc - any binding slot derived from a function constant WILL reflect at 0",
               function->_fname.UTF8String ?: "?", (unsigned long)fc.count);
-    return NVMTL_AIR_CALL(ll.UTF8String, xlate_refl(ll.UTF8String, stage.UTF8String, j, jn, e, elen));
+    return NVMTL_TRANSLATE(ll.UTF8String, NULL, NULL, NULL, 0, nil, NO, e, elen,
+            xlate_refl(air_text_, stage.UTF8String, j, jn, air_error_, air_capacity_));
 }
 
 static _Atomic unsigned long gRfHit, gRfMiss, gRfStored;
@@ -3356,7 +3512,7 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
             uint8_t sk[32];
             if (nvmtl_fn_refl_key(fn, sk)) {
                 CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-                static const char tag[4] = {'A','N','M','1'};
+                static const char tag[4] = {'A','N','M','2'};
                 CC_SHA256_Update(&ctx, tag, 4); CC_SHA256_Update(&ctx, sk, 32);
                 CC_SHA256_Final(anmKey, &ctx);
                 haveAnmKey = YES;
@@ -3374,7 +3530,7 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         }
         NSMutableDictionary *args = [NSMutableDictionary new], *members = [NSMutableDictionary new], *types = [NSMutableDictionary new];
         NSMutableDictionary *plain = [NSMutableDictionary new];
-        NSString *ll = nvmtl_fn_air(fn), *fname = fn->_fname;
+        NSString *ll = nvmtl_fn_argument_air(fn), *fname = fn->_fname;
         if (!ll.length || !fname.length) {
             fn->_airNames = @{ @"args": @{}, @"members": @{}, @"types": @{}, @"plain": @{} };
             return fn->_airNames;
@@ -3441,7 +3597,7 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         nvlog("air names: %s — %lu argument(s), %lu struct member(s) named, %lu plain-struct member(s)", fname.UTF8String, (unsigned long)args.count, (unsigned long)members.count, (unsigned long)np);
         /* Publish immutable snapshots only AFTER populating all four dictionaries. */
         fn->_airNames = @{ @"args": [args copy], @"members": [members copy], @"types": [types copy], @"plain": [plain copy], @"meshArgs": meshArgs.copy ?: @[] };
-        if (haveAnmKey && fsc) {
+        if (haveAnmKey && fsc && !fn->_argsRaw) {
             NSData *pd = nvmtl_encode_air_names(fn->_airNames);
             if (pd.length)
                 (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_LIB_INDEX, anmKey, pd.bytes, pd.length, NVMTL_FSC_PUT_ASYNC);
@@ -3745,7 +3901,7 @@ NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger b
     if (fn && !fn->_air && fn->_airBitcode.length &&
         memmem(fn->_airBitcode.bytes, fn->_airBitcode.length, "air.indirect_buffer", 19) == NULL)
         return @[];
-    NSString *ll = fn ? nvmtl_fn_air(fn) : nil, *fname = fn ? fn->_fname : nil;
+    NSString *ll = fn ? nvmtl_fn_argument_air(fn) : nil, *fname = fn ? fn->_fname : nil;
     if (!ll.length || !fname.length) return @[];
     NSMutableDictionary *nodes = [NSMutableDictionary new]; NSString *entryLine = nil; NSRange er = NSMakeRange(NSNotFound, 0);
     NSArray *needles = @[[NSString stringWithFormat:@"@%@, ", fname], [NSString stringWithFormat:@"@\"%@\", ", fname]];
@@ -3828,7 +3984,8 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
     if (states.count) {
         NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states,@"constants":fn->_fc ?: @{}} options:NSJSONWritingSortedKeys error:NULL];
         NSString *s=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        if(NVMTL_AIR_CALL(fn->_air.UTF8String, xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e))) { if(err)*err=@(e); }
+        if(NVMTL_TRANSLATE(fn->_air.UTF8String, NULL, NULL, NULL, 0, fn->_fc, NO, e, sizeof e,
+                xlate_sampler(air_text_, fn->_stage.UTF8String, s.UTF8String, &out, &len, air_error_, air_capacity_))) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len); }
     } else if (fn->_fc.count) {
         if (!xlate_fc) { if(err)*err=@"this translator has no nvmtl_translate_fc \u2014 rebuild nvmtl_translate"; return nil; }
@@ -3858,12 +4015,14 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
                 nvlog("ZFC idx %-4u size %-2u bytes %s", idx[nfc-1], sz[nfc-1], fx);
             }
         }
-        if(NVMTL_AIR_CALL(fn->_air.UTF8String, xlate_fc(fn->_air.UTF8String,fn->_stage.UTF8String,idx,sz,pay,nfc,&out,&len,e,sizeof e))) { if(err)*err=@(e); }
+        if(NVMTL_TRANSLATE(fn->_air.UTF8String, idx, sz, pay, nfc, nil, NO, e, sizeof e,
+                xlate_fc(air_text_, fn->_stage.UTF8String, idx, sz, pay, nfc, &out, &len, air_error_, air_capacity_))) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len);
                nvlog("threadgroup variant: %s re-specialized with %zu constant(s) -> %lu B",
                      fn->_fname.UTF8String, nfc, (unsigned long)data.length); }
     } else {
-        if(NVMTL_AIR_CALL(fn->_air.UTF8String, xlate(fn->_air.UTF8String,fn->_stage.UTF8String,&out,&len,e,sizeof e))) { if(err)*err=@(e); }
+        if(NVMTL_TRANSLATE(fn->_air.UTF8String, NULL, NULL, NULL, 0, nil, NO, e, sizeof e,
+                xlate(air_text_, fn->_stage.UTF8String, &out, &len, air_error_, air_capacity_))) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len); }
     }
     if (high && xlate_tglen) xlate_tglen(NULL, 0);
@@ -3943,7 +4102,8 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32
             NSString *ll = nvmtl_fn_air(fn);
             if (!ll || !nvmtl_xlate_ready() || !xlate_sampler) { if(err)*err=@"sampler specialization has no AIR or translator"; return nil; }
             uint8_t *out=NULL; size_t len=0; char e[1024]={0};
-            if (NVMTL_AIR_CALL(ll.UTF8String, xlate_sampler(ll.UTF8String, fn->_stage.UTF8String, s.UTF8String, &out, &len, e, sizeof e))) { if(err)*err=@(e); return nil; }
+            if (NVMTL_TRANSLATE(ll.UTF8String, NULL, NULL, NULL, 0, fn->_fc, NO, e, sizeof e,
+                    xlate_sampler(air_text_, fn->_stage.UTF8String, s.UTF8String, &out, &len, air_error_, air_capacity_))) { if(err)*err=@(e); return nil; }
             NSData *data = [NSData dataWithBytes:out length:len]; xlate_free(out, len);
             if (nvmtl_is_spirv(data))
                 (void)nvmtl_fsc_put(fsc, NVMTL_FSC_REC_STAGE_COMPILED, vkey, data.bytes, data.length, NVMTL_FSC_PUT_ASYNC);
@@ -3967,7 +4127,8 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, uint32
     }
     // </wtl>
     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
-    if(NVMTL_AIR_CALL(fn->_air.UTF8String, xlate_sampler(fn->_air.UTF8String,fn->_stage.UTF8String,s.UTF8String,&out,&len,e,sizeof e))) {if(err)*err=@(e);return nil;}
+    if(NVMTL_TRANSLATE(fn->_air.UTF8String, NULL, NULL, NULL, 0, fn->_fc, NO, e, sizeof e,
+            xlate_sampler(air_text_, fn->_stage.UTF8String, s.UTF8String, &out, &len, air_error_, air_capacity_))) {if(err)*err=@(e);return nil;}
     // <wtl>
     NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);
     if(memoKey && nvmtl_is_spirv(data)){[nvmtl_memo() setObject:data forKey:memoKey cost:data.length];if(path){NSData *keep=[data copy];NSString *file=[path copy];nvmtl_cache_io(^{(void)nvmtl_spvcache_store(file,keep);});}}
@@ -4648,7 +4809,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
           (unsigned long)fn->_air.length, (unsigned long)linked.length, k2, (unsigned long)spv.length);
     NVMTLFunction *nf = [NVMTLFunction new];
     nf->_spirv = spv; nf->_fname = fn->_fname; nf->_stage = fn->_stage; nf->_air = linked; nf->_fc = [fc copy];
-    nf->_lib = fn->_lib; nf->_fcv = fn->_fcv; nf->_specName = fn->_specName; nf->_isLinked = YES;
+    nf->_lib = fn->_lib; nf->_fcv = fn->_fcv; nf->_specName = fn->_specName; nf->_isLinked = YES; nf->_linkedFrom = fn->_linkedFrom ?: fn;
     if (usesTable) objc_setAssociatedObject(nf, &kNVMTLTableFns, [tc copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return nf;
 }
@@ -5133,6 +5294,7 @@ static NSString *nvmtl_archive_mesh_key(MTLMeshRenderPipelineDescriptor *d) {
     }
     [k appendFormat:@" s%lu d%lu t%lu r%d a%d,%d v%lu g%lu", (unsigned long)d.rasterSampleCount, (unsigned long)d.depthAttachmentPixelFormat, (unsigned long)d.stencilAttachmentPixelFormat,
         d.rasterizationEnabled, d.alphaToCoverageEnabled, d.alphaToOneEnabled, (unsigned long)d.maxVertexAmplificationCount, (unsigned long)d.maxTotalThreadgroupsPerMeshGrid];
+    if (nvmtl_samples_off(d)) [k appendFormat:@" m%x", nvmtl_samples_off(d)];
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
         if (c.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -5228,7 +5390,7 @@ static void nvmtl_archive_bundle_refl(nvmtl_fsc_archive_t *arc, id<MTLFunction> 
         if (nvmtl_fn_stage_key(fn, sk)) {
             uint8_t anmKey[32];
             CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-            static const char tag[4] = {'A','N','M','1'};
+            static const char tag[4] = {'A','N','M','2'};
             CC_SHA256_Update(&ctx, tag, 4); CC_SHA256_Update(&ctx, sk, 32);
             CC_SHA256_Final(anmKey, &ctx);
             NSData *pd = nvmtl_encode_air_names(anm);
@@ -5256,7 +5418,7 @@ void nvmtl_archive_seed_refl(NSArray *archives, NVMTLFunction *fn) {
     if (nvmtl_fn_stage_key(fn, sk)) {
         uint8_t anmKey[32];
         CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);
-        static const char tag[4] = {'A','N','M','1'};
+        static const char tag[4] = {'A','N','M','2'};
         CC_SHA256_Update(&ctx, tag, 4); CC_SHA256_Update(&ctx, sk, 32);
         CC_SHA256_Final(anmKey, &ctx);
         NSData *aj = nil;
@@ -5753,7 +5915,7 @@ static NSData *nvmtl_mesh_translate_linked(NSString **ll, NVMTLFunction *src, MT
     }
     d.depthAttachmentPixelFormat = md.depthAttachmentPixelFormat; d.stencilAttachmentPixelFormat = md.stencilAttachmentPixelFormat;
     d.rasterSampleCount = md.rasterSampleCount ?: 1; d.alphaToCoverageEnabled = md.alphaToCoverageEnabled;
-    d.alphaToOneEnabled = md.alphaToOneEnabled;
+    d.alphaToOneEnabled = md.alphaToOneEnabled; nvmtl_set_samples_off(d, nvmtl_samples_off(md));
     d.rasterizationEnabled = md.rasterizationEnabled;
     d.fragmentLinkedFunctions = md.fragmentLinkedFunctions;
     d.supportIndirectCommandBuffers = md.supportIndirectCommandBuffers;

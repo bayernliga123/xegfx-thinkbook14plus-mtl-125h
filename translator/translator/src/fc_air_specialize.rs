@@ -18,8 +18,9 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
     air_ll: &'a str,
     values: &[(u32, Vec<u8>)],
 ) -> Result<Cow<'a, str>, String> {
+    let unchanged = || Ok(crate::meta::specialize_folded_gate_metadata(air_ll).map_or(Cow::Borrowed(air_ll), Cow::Owned));
     if values.is_empty() {
-        return Ok(Cow::Borrowed(air_ll));
+        return unchanged();
     }
 
     let mut requested = BTreeMap::<u32, &[u8]>::new();
@@ -44,7 +45,7 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
         requested.remove(index);
     }
     if requested.is_empty() {
-        return Ok(Cow::Borrowed(air_ll));
+        return unchanged();
     }
 
     let literals = requested
@@ -318,6 +319,26 @@ define internal void @_GLOBAL__sub_I_metadata() section "air.static_init" {
                 .and_then(|meta| meta.output_role_of(0).cloned()),
             Some(crate::meta::VertOutRole::FunctionConstantDisabled)
         );
+    }
+
+    #[test]
+    fn a_module_whose_constants_were_folded_before_keeps_its_gates() {
+        let ll = r#"@on = internal local_unnamed_addr addrspace(2) constant i8 1, align 1
+@off = internal local_unnamed_addr addrspace(2) constant i8 0, align 1
+@open = internal addrspace(2) global i8 0, align 1
+!0 = !{i32 0, !"air.function_constant", !3, !"air.buffer", !"air.location_index", i32 3}
+!1 = !{i32 1, !"air.function_constant", !4, !"air.texture", !"air.location_index", i32 4}
+!2 = !{i32 2, !"air.function_constant", !5, !"air.texture", !"air.location_index", i32 5}
+!3 = !{ptr addrspace(2) @on, !"bool", !"on"}
+!4 = !{ptr addrspace(2) @off, !"bool", !"off"}
+!5 = !{ptr addrspace(2) @open, !"bool", !"open"}
+"#;
+        for values in [vec![], vec![(9, vec![1])]] {
+            let text = specialize_air_function_constants(ll, &values).expect("specialize");
+            assert!(text.contains("!0 = !{i32 0, !\"air.buffer\", "), "{text}");
+            assert!(text.contains("!1 = !{i32 1, !\"air.function_constant_disabled\", !4, !\"air.texture\""), "{text}");
+            assert!(text.contains("!2 = !{i32 2, !\"air.function_constant\", !5,"), "a gate nothing decided yet: {text}");
+        }
     }
 
     // Core Animation's shape, shrunk: the static initializer copies function constants into an internal config struct

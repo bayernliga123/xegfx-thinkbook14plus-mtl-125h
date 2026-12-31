@@ -175,11 +175,22 @@ impl Emitter {
                 }
                 Ok(())
             }
-            // Members of a packed struct sit at their LLVM byte offsets, so store them one by one.
-            LlType::PackedStruct(fields) => {
-                for index in 0..fields.len() {
-                    let (offset, member) =
-                        self.raw_struct_member_layout(fields, index as u64, true)?;
+            LlType::Struct(_) | LlType::PackedStruct(_) | LlType::Array(_, _) => {
+                let count = match ty {
+                    LlType::Array(_, n) => *n as usize,
+                    LlType::Struct(fields) | LlType::PackedStruct(fields) => fields.len(),
+                    _ => unreachable!(),
+                };
+                for index in 0..count {
+                    let (offset, member) = match ty {
+                        LlType::Array(elem, _) => {
+                            let (size, align) = self.raw_type_size_align(elem)?;
+                            (index as u64 * round_up_u64(size, align), self.resolve_type(elem)?)
+                        }
+                        LlType::Struct(fields) | LlType::PackedStruct(fields) =>
+                            self.raw_struct_member_layout(fields, index as u64, matches!(ty, LlType::PackedStruct(_)))?,
+                        _ => unreachable!(),
+                    };
                     let member_ty = self.type_id(&member)?;
                     let member_value = self.fresh();
                     instructions.push(Self::inst(
@@ -189,7 +200,8 @@ impl Emitter {
                         vec![Operand::IdRef(value), Operand::LiteralBit32(index as u32)],
                     ));
                     let mut at = raw.clone();
-                    at.const_off += offset as i64;
+                    at.const_off = at.const_off.checked_add_unsigned(offset)
+                        .ok_or("native emitter: aggregate store offset overflow")?;
                     // The struct's alignment says nothing about a member at an odd offset.
                     self.emit_raw_store_unchecked(&member, member_value, &at, None, instructions)?;
                 }
@@ -564,6 +576,10 @@ impl Emitter {
         let word_index = self.emit_raw_word_from_bytes(raw, byte_index, instructions)?;
         let (ptr, storage) =
             self.emit_raw_word_pointer_at_index_with_storage(raw, word_index, instructions)?;
+        if storage == StorageClass::Workgroup && self.stepped_words.contains(&raw.root) {
+            // Two atomic operations for each byte: `byte_locals_retry` finds an array of narrower elements, `number_pointers` takes the rest.
+            return Err(format!("native emitter: narrow store into threadgroup words {}", raw.root));
+        }
 
         let byte_lane = self.fresh();
         let lane_mask = self.const_uint(3)?;

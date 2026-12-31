@@ -1746,7 +1746,8 @@ fn a_gated_vertex_builtin_is_absent_and_a_gated_varying_is_not() {
             continue;
         }
         let m = parse_air_vertex_meta(&module(role)).unwrap();
-        if kind.is_system_value() {
+        // the driver reads the primitive id by its name, so an absent one has to be absent too
+        if kind.is_system_value() || *role == "primitive_id" {
             assert_eq!(
                 m.output_role_of(1),
                 Some(&VertOutRole::FunctionConstantDisabled),
@@ -2290,5 +2291,53 @@ entry:
             "{label}: Unknown gate must preserve render target instead of collapsing to disabled"
         );
         assert_eq!(m.render_target_members, vec![(0, 0)], "{label}");
+    }
+}
+
+/// `[[color(0), index(n)]]` and `[[id(n)]]` where a function constant decides n: the metadata names the global that the
+/// static constructor fills, not a number.
+#[test]
+fn indices_computed_by_a_static_constructor_reach_the_second_source_and_argument_buffer_members() {
+    let ll = |on: u32| {
+        format!(
+            r#"
+@one = internal addrspace(2) global i32 0, align 4
+@other = internal addrspace(2) global i32 0, align 4
+@member = internal addrspace(2) global i32 0, align 4
+@on.MTL_FC_INIT_0_j = internal addrspace(2) externally_initialized constant i32 {on}, section "air.fc_initializer", align 4
+
+define internal void @_GLOBAL__sub_I_shader.metal() section "air.static_init" {{
+entry:
+  %1 = load i32, ptr addrspace(2) @on.MTL_FC_INIT_0_j
+  store i32 %1, ptr addrspace(2) @one
+  %2 = xor i32 %1, 1
+  store i32 %2, ptr addrspace(2) @other
+  %3 = add i32 %1, 3
+  store i32 %3, ptr addrspace(2) @member
+  ret void
+}}
+
+define <4 x float> @F(ptr addrspace(2) %b) {{
+  %t = load ptr addrspace(1), ptr addrspace(2) %b
+  %s = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) null, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  ret <4 x float> zeroinitializer
+}}
+
+!air.fragment = !{{!0}}
+!0 = !{{ptr @F, !1, !4}}
+!1 = !{{!2, !3}}
+!2 = !{{!"air.render_target", i32 0, ptr addrspace(2) @one, !"air.arg_type_name", !"float4"}}
+!3 = !{{!"air.render_target", i32 0, ptr addrspace(2) @other, !"air.arg_type_name", !"float4"}}
+!4 = !{{!5}}
+!5 = !{{i32 0, !"air.indirect_buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !6, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"R", !"air.arg_name", !"r"}}
+!6 = !{{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !7}}
+!7 = !{{i32 0, !"air.texture", !"air.location_index", ptr addrspace(2) @member, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+"#
+        )
+    };
+    for on in [0, 1] {
+        let m = parse_air_fragment_meta(&ll(on)).unwrap();
+        assert_eq!(m.render_target_dual_members, vec![1 - on], "on {on}");
+        assert_eq!(m.embedded_textures.iter().map(|t| t.argument_index).collect::<Vec<_>>(), vec![on + 3]);
     }
 }

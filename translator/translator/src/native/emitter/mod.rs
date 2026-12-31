@@ -175,6 +175,10 @@ pub(super) struct Emitter {
     pointer_payload_words: HashMap<String, (Word, Word)>,
     pointer_payload_values: HashSet<String>,
     pointer_phi_values: HashSet<String>,
+    /// See `pointer_network::tested_nullable_pointers`.
+    nullable_pointers: HashSet<String>,
+    /// Flags that a merge took from a pointer defined after it: the stand-in id by pointer.
+    promised_nullness: HashMap<String, Word>,
     reserving_phis: HashSet<String>,
     pointer_phi_incoming_values: HashSet<String>,
     pub(super) tir_phi_incomings: BTreeMap<String, Vec<(LlValue, String)>>,
@@ -254,6 +258,8 @@ pub(super) struct Emitter {
     capture_pointees: bool,
     pointee_snapshots: Vec<(String, HashMap<String, LlType>)>,
     bda_device_pointers: bool,
+    /// Threadgroup arrays of words that a constant step reached: a narrower store into them is refused at first.
+    stepped_words: HashSet<String>,
     constant_space_load: bool,
     nonwritable_psb_wrappers: HashMap<LlType, Word>,
     null_bda_load_helpers: HashMap<(LlType, bool, u32), Word>,
@@ -568,6 +574,8 @@ impl Emitter {
             pointer_payload_words: HashMap::default(),
             pointer_payload_values: HashSet::default(),
             pointer_phi_values: HashSet::default(),
+            nullable_pointers: HashSet::default(),
+            promised_nullness: HashMap::default(),
             reserving_phis: HashSet::default(),
             pointer_phi_incoming_values: HashSet::default(),
             tir_phi_incomings: BTreeMap::new(),
@@ -639,6 +647,7 @@ impl Emitter {
             capture_pointees: false,
             pointee_snapshots: Vec::new(),
             bda_device_pointers: false,
+            stepped_words: HashSet::default(),
             constant_space_load: false,
             nonwritable_psb_wrappers: HashMap::default(),
             null_bda_load_helpers: HashMap::default(),

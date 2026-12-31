@@ -1,5 +1,5 @@
 //! `OpCopyMemory` between two pointee types that are the same aggregate laid out differently becomes load + `OpCopyLogical`
-//! + store.
+//! + store. Loads and stores also cross this boundary when only the memory type was cloned.
 //!
 //! A storage-buffer struct carries explicit layout decorations and so is a different SPIR-V type from the function-local
 //! struct of the same shape, and `OpCopyMemory` requires one pointee type on both sides. Element-wise copies of a buffer
@@ -43,6 +43,73 @@ fn logical_match(defs: &crate::idmap::Defs, a: Word, b: Word, depth: u32) -> boo
     }
 }
 
+fn members(defs: &crate::idmap::Defs, ty: Word) -> Option<Vec<Word>> {
+    use Operand::{IdRef, LiteralBit32};
+    let d = defs.get(&ty)?;
+    let (elem, n) = match (d.class.opcode, d.operands.as_slice()) {
+        (Op::TypeStruct, fields) => return fields.iter().map(|f| match f {
+            IdRef(t) => Some(*t),
+            _ => None,
+        }).collect(),
+        (Op::TypeArray, [IdRef(t), IdRef(len)]) => {
+            let len = defs.get(len)?;
+            let (Op::Constant, [LiteralBit32(n)]) = (len.class.opcode, len.operands.as_slice()) else { return None };
+            (*t, *n)
+        }
+        (Op::TypeMatrix | Op::TypeVector, [IdRef(t), LiteralBit32(n)]) => (*t, *n),
+        _ => return None,
+    };
+    // CompositeConstruct must fit in one instruction.
+    (n <= u16::MAX as u32 - 3).then(|| vec![elem; n as usize])
+}
+
+fn convert(
+    m: &mut Module, defs: &crate::idmap::Defs, out: &mut Vec<Instruction>,
+    src: Word, dst: Word, value: Word, result: Word, depth: u32,
+) -> Option<()> {
+    use Operand::{IdRef, LiteralBit32};
+    if depth > 32 {
+        return None;
+    }
+    let a = defs.get(&src)?;
+    let b = defs.get(&dst)?;
+    let uint = |d: &Instruction| d.class.opcode == Op::TypeInt
+        && matches!(d.operands.as_slice(), [LiteralBit32(8 | 16 | 32), LiteralBit32(0)]);
+    let mut constant = |ty, n| {
+        let id = m.fresh_id();
+        m.types_global_values.push(Instruction::new(Op::Constant, Some(ty), Some(id), vec![LiteralBit32(n)]));
+        IdRef(id)
+    };
+    let (op, operands) = if logical_match(defs, src, dst, depth) {
+        (Op::CopyLogical, vec![IdRef(value)])
+    } else if a.class.opcode == Op::TypeBool && uint(b) {
+        (Op::Select, vec![IdRef(value), constant(dst, 1), constant(dst, 0)])
+    } else if uint(a) && b.class.opcode == Op::TypeBool {
+        (Op::INotEqual, vec![IdRef(value), constant(src, 0)])
+    } else {
+        let from = members(defs, src)?;
+        let to = members(defs, dst)?;
+        if from.len() != to.len() {
+            return None;
+        }
+        let mut fields = Vec::with_capacity(from.len());
+        for (i, (s, t)) in from.into_iter().zip(to).enumerate() {
+            let mut field = m.fresh_id();
+            out.push(Instruction::new(Op::CompositeExtract, Some(s), Some(field),
+                vec![IdRef(value), LiteralBit32(i as u32)]));
+            if s != t {
+                let next = m.fresh_id();
+                convert(m, defs, out, s, t, field, next, depth + 1)?;
+                field = next;
+            }
+            fields.push(IdRef(field));
+        }
+        (Op::CompositeConstruct, fields)
+    };
+    out.push(Instruction::new(op, Some(dst), Some(result), operands));
+    Some(())
+}
+
 pub(super) fn split_mismatched_copy_memory(module: &mut Module) -> bool {
     let defs: crate::idmap::Defs = module
         .types_global_values
@@ -62,40 +129,64 @@ pub(super) fn split_mismatched_copy_memory(module: &mut Module) -> bool {
             _ => None,
         }
     };
-    // (function, block, index) -> (target, source, target pointee, source pointee)
     let mut sites = Vec::new();
     for (fi, f) in module.functions.iter().enumerate() {
         for (bi, b) in f.blocks.iter().enumerate() {
             for (ii, inst) in b.instructions.iter().enumerate() {
-                if inst.class.opcode != Op::CopyMemory {
-                    continue;
-                }
-                let (Some(Operand::IdRef(dst)), Some(Operand::IdRef(src))) = (inst.operands.first(), inst.operands.get(1)) else {
-                    continue;
+                let Some(Operand::IdRef(ptr)) = inst.operands.first() else { continue };
+                let other = || match inst.operands.get(1) {
+                    Some(Operand::IdRef(id)) => Some(*id),
+                    _ => None,
                 };
-                let (Some(dt), Some(st)) = (pointee(*dst), pointee(*src)) else { continue };
-                if dt != st && logical_match(&defs, dt, st, 0) {
-                    sites.push((fi, bi, ii, *dst, *src, dt, st));
+                let Some(mem) = pointee(*ptr) else { continue };
+                let ty = match inst.class.opcode {
+                    Op::Load => inst.result_type,
+                    Op::Store => other().and_then(|id| value_type.get(&id).copied()),
+                    Op::CopyMemory if inst.operands.len() == 2 => other().and_then(pointee),
+                    _ => continue,
+                };
+                let Some(ty) = ty else { continue };
+                if mem != ty && defs.get(&mem).is_some_and(|d| matches!(
+                    d.class.opcode, Op::TypeStruct | Op::TypeArray | Op::TypeMatrix | Op::TypeVector
+                )) {
+                    sites.push((fi, bi, ii, mem, ty));
                 }
             }
         }
     }
-    if sites.is_empty() {
-        return false;
+    let mut changed = false;
+    for (fi, bi, ii, mem, ty) in sites.into_iter().rev() {
+        let mut inst = module.functions[fi].blocks[bi].instructions[ii].clone();
+        let mut out = Vec::new();
+        let globals = module.types_global_values.len();
+        let converted = module.fresh_id();
+        if inst.class.opcode == Op::Load {
+            let Some(id) = inst.result_id.replace(converted) else { continue };
+            inst.result_type = Some(mem);
+            out.push(inst);
+            if convert(module, &defs, &mut out, mem, ty, converted, id, 0).is_none() {
+                module.types_global_values.truncate(globals);
+                continue;
+            }
+        } else {
+            let Operand::IdRef(mut value) = inst.operands[1] else { continue };
+            if inst.class.opcode == Op::CopyMemory {
+                let loaded = module.fresh_id();
+                out.push(Instruction::new(Op::Load, Some(ty), Some(loaded), vec![Operand::IdRef(value)]));
+                value = loaded;
+                inst = Instruction::new(Op::Store, None, None, inst.operands);
+            }
+            if convert(module, &defs, &mut out, ty, mem, value, converted, 0).is_none() {
+                module.types_global_values.truncate(globals);
+                continue;
+            }
+            inst.operands[1] = Operand::IdRef(converted);
+            out.push(inst);
+        }
+        module.functions[fi].blocks[bi].instructions.splice(ii..ii + 1, out);
+        changed = true;
     }
-    // back to front, so the indices of earlier sites in the same block stay valid
-    for &(fi, bi, ii, dst, src, dt, st) in sites.iter().rev() {
-        let loaded = module.fresh_id();
-        let copied = module.fresh_id();
-        let replacement = [
-            Instruction::new(Op::Load, Some(st), Some(loaded), vec![Operand::IdRef(src)]),
-            Instruction::new(Op::CopyLogical, Some(dt), Some(copied), vec![Operand::IdRef(loaded)]),
-            Instruction::new(Op::Store, None, None, vec![Operand::IdRef(dst), Operand::IdRef(copied)]),
-        ];
-        let instructions = &mut module.functions[fi].blocks[bi].instructions;
-        instructions.splice(ii..ii + 1, replacement);
-    }
-    true
+    changed
 }
 
 #[cfg(test)]

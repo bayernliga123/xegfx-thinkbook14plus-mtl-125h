@@ -3,7 +3,7 @@
 //! in a 12-byte stride came out misaligned from the second element on (189 of 192 components wrong in a copy test), and a
 //! struct with several attributes needed one buffer per member instead of the one the application bound.
 use metal2vulkan::passes::{
-    KernelStageIn, StageInAttribute, StageInFormat, StageInLayout, StageInStep, Stage, TransformOptions,
+    KernelStageIn, StageInAttribute, StageInFormat, StageInIndex, StageInLayout, StageInStep, Stage, TransformOptions,
 };
 use metal2vulkan::{disassemble, translate_native_no_retry_constructed_with_options};
 
@@ -179,4 +179,70 @@ fn the_same_float3_in_a_16_byte_stride_steps_four_words_and_is_a_different_modul
     let asm = disassemble(&padded).unwrap();
     assert!(asm.contains("OpIMul") && asm.contains("  4\n"), "a 16-byte stride steps four words per element:\n{asm}");
     spirv_val(&padded);
+}
+
+// MTLStepFunctionThreadPositionInGridXIndexed / YIndexed: the position picks an entry of the index buffer, and that entry is the
+// element. Apple's OpenGL renderer runs vertex work this way before tessellation and geometry shaders; the layout was refused.
+fn indexed(step: StageInStep, wide: bool) -> KernelStageIn {
+    let mut s = layout(26, [0, 12, 18]);
+    s.layouts[0] = Some(StageInLayout { buffer_index: 1, stride: 26, step, rate: 1 });
+    s.index = Some(StageInIndex { buffer_index: 19, wide });
+    s
+}
+
+/// `first`: the origin of the stage-in region (a draw's base vertex), added to the entry of the index buffer.
+fn reads_the_element_named_by_the_index_buffer(step: StageInStep, wide: bool, first: u32) {
+    let label = format!("{step:?}, 32-bit indices: {wide}, origin {first}");
+    let spv = translate(indexed(step, wide)).unwrap_or_else(|e| panic!("{label}: {e}"));
+    spirv_val(&spv);
+    let asm = disassemble(&spv).expect("disassemble");
+    let order: [u32; 5] = [4, 0, 3, 3, 1];
+    let mut indices: Vec<u8> = if wide { order.iter().flat_map(|n| n.to_le_bytes()).collect() } else { order.iter().flat_map(|n| (*n as u16).to_le_bytes()).collect() };
+    indices.resize(indices.len().next_multiple_of(4), 0xEE);
+    let p = |i: u32, k: u32| (64 * (3 * i + k + 1)) as f32;
+    let uv = |i: u32, k: u32| (2 * (2 * i + k + 1)) as f32;
+    let mut bytes = vec![0u8; 26 * 8 + 4]; // the word after the last element is read too: an attribute need not begin at a word
+    for i in 0..8u32 {
+        for k in 0..3 { bytes[(26 * i + 4 * k) as usize..][..4].copy_from_slice(&p(i, k).to_le_bytes()); }
+        for k in 0..2 { bytes[(26 * i + 18 + 4 * k) as usize..][..4].copy_from_slice(&uv(i, k).to_le_bytes()); }
+    }
+    let axis = usize::from(step == StageInStep::GridYIndexed);
+    let mut region = vec![0; 21];
+    region[15 + axis] = u64::from(first);
+    support::PUSH.with(|p| *p.borrow_mut() = region);
+    for (position, &entry) in order.iter().enumerate() {
+        let element = entry + first;
+        let mut gid = [7u64, 7, 0];
+        gid[axis] = position as u64;
+        let stores = support::run(
+            &asm,
+            &|_| Val::List(gid.map(Val::Int).to_vec()),
+            &|set, binding, path| {
+                assert_eq!((set, path[0]), (0, 0));
+                let at = path[1] as usize * 4;
+                let from: &[u8] = match binding { 1 => &bytes, 19 => &indices, other => panic!("{label}: buffer {other} is read") };
+                Val::Int(u32::from_le_bytes(from[at..at + 4].try_into().unwrap()).into())
+            },
+        );
+        assert_eq!(stores.len(), 3, "{label}");
+        for (k, (_, _, value)) in stores.iter().enumerate() {
+            let want = p(element, k as u32) + if k < 2 { uv(element, k as u32) } else { 0.0 };
+            assert_eq!(value.float(), want, "{label}: position {position} must read element {element}, lane {k}\n{asm}");
+        }
+    }
+}
+
+#[test]
+fn an_indexed_step_reads_the_element_that_the_index_buffer_names() {
+    for step in [StageInStep::GridXIndexed, StageInStep::GridYIndexed] {
+        for wide in [false, true] { for first in [0, 3] { reads_the_element_named_by_the_index_buffer(step, wide, first); } }
+    }
+}
+
+#[test]
+fn an_indexed_step_without_an_index_buffer_is_refused() {
+    let mut s = indexed(StageInStep::GridXIndexed, true);
+    s.index = None;
+    let e = translate(s).unwrap_err();
+    assert!(e.contains("index buffer"), "{e}");
 }

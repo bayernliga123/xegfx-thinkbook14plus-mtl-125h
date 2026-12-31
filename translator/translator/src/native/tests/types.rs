@@ -506,8 +506,9 @@ fn simdgroup_matrices_in_memory_of_another_type_go_element_by_element() {
     translate_matrix(MATRIX_IN_WORDS, true).expect_err("a word is no half");
     let asm = crate::matrix_memory_retry(MATRIX_IN_WORDS, Err("refused".into()), |ll| translate_matrix(ll, true)).unwrap();
     assert!(!asm.contains("simdgroup_matrix"), "{asm}");
-    // the variable is an array of ushort: two floats of a thread are four stores
-    assert_eq!(asm.matches("OpStore").count(), 4, "{asm}");
+    // the variable keeps its words: the halves are read out of them, each of the two floats of a thread is one store, and nothing is locked
+    assert_eq!(asm.matches("OpStore").count(), 2, "{asm}");
+    assert!(!asm.contains("OpAtomic"), "{asm}");
     assert!(crate::native::matrix_memory_by_element("define void @k() {\n  ret void\n}\n").is_none());
     // a call of another form is left to the refusal
     assert!(crate::native::matrix_memory_by_element(&MATRIX_IN_WORDS.replace(", i1 true)", ")")).is_none());

@@ -131,3 +131,53 @@ fn an_unwritten_fragment_render_target_stays_unwritten() {
         "only the render target the shader writes is emitted:\n{fragment}"
     );
 }
+
+/// The shape of the vertex function with which Apple's OpenGL draws the output of a geometry shader.
+const VERTEX_WITH_PRIMITIVE_ID: &str = r#"target triple = "air64_v28-apple-macosx26.0.0"
+
+define { <4 x float>, i32, <4 x float> } @vert(<4 x float> %c, i32 %id, <4 x float> %p) {
+entry:
+  %r0 = insertvalue { <4 x float>, i32, <4 x float> } undef, <4 x float> %c, 0
+  %r1 = insertvalue { <4 x float>, i32, <4 x float> } %r0, i32 %id, 1
+  %r2 = insertvalue { <4 x float>, i32, <4 x float> } %r1, <4 x float> %p, 2
+  ret { <4 x float>, i32, <4 x float> } %r2
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @vert, !1, !5}
+!1 = !{!2, !3, !4}
+!2 = !{!"air.vertex_output", !"user(slot9)", !"air.arg_type_name", !"float4", !"air.arg_name", !"c"}
+!3 = !{!"air.primitive_id"}
+!4 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!5 = !{!6, !7, !8}
+!6 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"c"}
+!7 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, !"air.arg_type_name", !"int", !"air.arg_name", !"id"}
+!8 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, !"air.arg_type_name", !"float4", !"air.arg_name", !"p"}
+"#;
+
+#[test]
+fn a_written_primitive_id_becomes_a_varying_that_the_driver_can_find() {
+    let (spv, reflection) = metal2vulkan::translate_sanitized_native_reflected(
+        VERTEX_WITH_PRIMITIVE_ID, Stage::Vertex, &tmp(), Default::default(),
+    ).unwrap();
+    let id = reflection.varyings.iter().find(|v| v.user_semantic.as_deref() == Some("user(m2v.primitive_id)")).expect("a named varying");
+    assert_eq!(id.type_name.as_deref(), Some("uint"));
+    let color = reflection.varyings.iter().find(|v| v.user_semantic.as_deref() == Some("user(slot9)")).unwrap();
+    assert_ne!(id.location, color.location);
+    let asm = disassemble(&spv).unwrap();
+    let variable = asm.lines().find_map(|l| l.trim().strip_prefix("OpDecorate ")?.strip_suffix(&format!(" Location {}", id.location)).map(str::to_string)
+        .filter(|v| asm.lines().any(|l| l.trim().starts_with(&format!("{v} = OpVariable")) && l.contains("Output")))).expect("an output at that location");
+    assert!(asm.lines().any(|l| l.trim().starts_with(&format!("OpStore {variable} "))), "{asm}");
+    assert!(!asm.contains("BuiltIn PrimitiveId"), "{asm}");
+}
+
+#[test]
+fn a_gated_off_primitive_id_leaves_the_name_to_the_driver() {
+    let gated = VERTEX_WITH_PRIMITIVE_ID
+        .replace("define {", "@on.MTL_FC_INIT_0_b = internal addrspace(2) externally_initialized constant i8 undef, section \"air.fc_initializer\", align 1\n\ndefine {")
+        .replace("!3 = !{!\"air.primitive_id\"}", "!3 = !{!\"air.function_constant\", !9, !\"air.primitive_id\"}\n!9 = !{ptr addrspace(2) @on.MTL_FC_INIT_0_b, !\"bool\", !\"on\", i32 0, i1 false}\n!air.function_constants = !{!9}");
+    assert_ne!(gated, VERTEX_WITH_PRIMITIVE_ID);
+    let (_, reflection) = metal2vulkan::translate_sanitized_native_reflected(&gated, Stage::Vertex, &tmp(), Default::default()).unwrap();
+    assert!(!reflection.varyings.iter().any(|v| v.user_semantic.as_deref() == Some("user(m2v.primitive_id)")), "{:?}", reflection.varyings);
+    assert!(reflection.varyings.iter().any(|v| v.user_semantic.as_deref() == Some("user(slot9)")));
+}

@@ -4,7 +4,7 @@
 //! The same step is missing in `g->m3` of a kernel's argument `threadgroup S1 *g`, which becomes an array of records: such
 //! kernels were refused. `constant uint2 (*k)[4]` and `(*k)[3][4]` were refused too. In rows, `threadgroup uint (*g)[4]`, `g[1][0]` was read as `g[0][1]`.
 use metal2vulkan::passes::Stage;
-use metal2vulkan::{disassemble, translate_sanitized_native};
+use metal2vulkan::{disassemble, numbered_pointer_retry, translate_sanitized_native};
 
 mod support;
 use support::Val;
@@ -13,7 +13,8 @@ use support::Val;
 fn results(kernel: &str, ll: &str) -> Vec<u64> {
     let dir = std::env::temp_dir().join(format!("m2v_helper_first_element_{kernel}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let asm = disassemble(&translate_sanitized_native(ll, Stage::Kernel, &dir).unwrap()).unwrap();
+    let translate = |ll: &str| translate_sanitized_native(ll, Stage::Kernel, &dir);
+    let asm = disassemble(&numbered_pointer_retry(ll, translate(ll), translate).unwrap()).unwrap();
     let read = |_, binding, path: &[u64]| if binding == 2 { Val::Int(7) } else { Val::Int(100 + path.last().unwrap()) };
     let mut stores: Vec<_> = support::run(&asm, &|_| Val::List(vec![Val::Int(0); 3]), &read)
         .into_iter()
@@ -42,6 +43,7 @@ kernels! {
     the_first_record_of_a_threadgroup_argument "t1" [103, 106, 7, 206];
     a_helper_that_gets_a_threadgroup_argument "t2" [410, 110, 410, 117];
     a_helper_that_gets_rows_of_a_threadgroup_argument "t3" [615, 18, 115, 206];
+    threadgroup_records_as_bytes_that_a_private_helper_makes "t6" [7, 101, 105, 106];
     a_vector_of_bytes_in_a_threadgroup_record "t4" [104, 212, 109, 106];
     rows_of_records_whose_metadata_names_only_the_record "t5" [102, 103, 314, 108];
 }

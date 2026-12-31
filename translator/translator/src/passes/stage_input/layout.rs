@@ -19,7 +19,7 @@ pub(super) fn include_existing_private_globals(ctx: &mut Ctx) {
 impl Ctx {
     pub(in crate::passes) fn interface_buffer_var(&mut self, var: Word) {
         let v = self.module.header.as_ref().map(|h| h.version).unwrap_or(0);
-        if v >= 0x0001_0400 {
+        if v >= 0x0001_0400 && !self.interface.contains(&var) {
             self.interface.push(var);
         }
     }

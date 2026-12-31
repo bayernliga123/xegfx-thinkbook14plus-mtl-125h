@@ -3158,13 +3158,28 @@ static uint32_t nvmtl_xgdr_gpu_mark_rect_bands(uint32_t surfaceID, int pending, 
     const io_connect_t conn = nvmtl_xgdr_ensure();
     if (!conn) return 0x80000002u;
     static _Atomic int sNoBands4;
-    uint64_t in[4] = { surfaceID, pending ? 1u : 0u, packedDirty, bandMask64 };
+    uint64_t in[6] = { surfaceID, pending ? 1u : 0u, packedDirty, bandMask64, 0, 0 };
     const int useBands = pending && bandMask64 != 0ULL && bandMask64 != ~0ULL &&
                          !atomic_load_explicit(&sNoBands4, memory_order_acquire);
     uint32_t nin = useBands ? 4u : ((pending && packedDirty) ? 3u : 2u);
     uint64_t out = 0x80000002u;
     uint32_t n = 1;
+    // PENDING precedes submission. Only the final READY sees all surface-out writes.
+    static _Atomic int sNoSeed;
+    uint32_t raw = 0, seed = 0;
+    if (!pending && surfaceID && !atomic_load_explicit(&sNoSeed, memory_order_acquire) &&
+        nvmtl_ws_cpu_seed(surfaceID, &raw, &seed)) {
+        in[3] = raw;
+        in[4] = seed;
+        in[5] = 1;
+        nin = 6;
+    }
     kern_return_t kr = IOConnectCallScalarMethod(conn, 1, in, nin, &out, &n);
+    if (nin == 6 && kr == kIOReturnBadArgument) {
+        atomic_store_explicit(&sNoSeed, 1, memory_order_release);
+        n = 1;
+        kr = IOConnectCallScalarMethod(conn, 1, in, 2, &out, &n);
+    }
     if ((kr != KERN_SUCCESS || n != 1) && nin == 4u) {
         if (kr == kIOReturnBadArgument)
             atomic_store_explicit(&sNoBands4, 1, memory_order_release);
@@ -3369,9 +3384,24 @@ int nvmtl_vk_foreign_surf_wait(const uint32_t *sids, uint32_t count)
 {
     return nvmtl_xgdr_foreign_call_ex(NVMTL_FOREIGN_OP_WAIT_READY, sids, count, 1, NULL, NULL, NULL);
 }
-int nvmtl_vk_surface_lock_arm(const uint32_t *sids, uint32_t count)
+static uint32_t nvmtl_surface_job_call(const uint64_t *in, uint32_t n, void *failed)
 {
-    return nvmtl_xgdr_foreign_call_ex(NVMTL_FOREIGN_OP_LOCK_ARM, sids, count, 1, NULL, NULL, NULL);
+    uint64_t out = 0;
+    uint32_t nout = 1;
+    const io_connect_t conn = atomic_load_explicit(&g_xgdr_mark, memory_order_acquire);
+    if (conn && IOConnectCallScalarMethod(conn, 4, in, n, &out, &nout) == KERN_SUCCESS && nout == 1) return (uint32_t)out;
+    if (failed) *(bool *)failed = true;
+    return 0u;
+}
+uint32_t nvmtl_vk_surface_job_start(const uint32_t *sids, uint32_t count, uint32_t writes)
+{
+    return nvmtl_surface_job_send(sids, count, writes, nvmtl_surface_job_call, NULL);
+}
+uint32_t nvmtl_vk_surface_job_end(uint32_t job, const uint32_t *sids, uint32_t count, bool *failed)
+{
+    uint64_t in[1u + NVMTL_FOREIGN_MAX_SIDS / 2u] = { NVMTL_FOREIGN_OP_JOB_END | count << 8 | (uint64_t)job << 32 };
+    for (uint32_t k = 0u; k < count; k++) in[1u + k / 2u] |= (uint64_t)sids[k] << (k & 1u ? 32 : 0);
+    return nvmtl_surface_job_call(in, 1u + (count + 1u) / 2u, failed);
 }
 static int nvmtl_vk_foreign_surf_wait_and_mark_ex(const uint32_t *sids, uint32_t count, int readOnly, int *outUsedRO,
                                                   uint32_t *outLeaked, uint32_t *outLeakedCount)
@@ -7281,8 +7311,9 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0,
         VK_FALSE, rt->discard ? VK_TRUE : VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
     if (rt->a2one && !g_a2one) { nvlog("pipeline REFUSED: alphaToOneEnabled and this device has no alphaToOne feature"); goto pipeline_failed; }
+    const VkSampleMask samples_on = ~rt->samples_off;
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0,
-        (VkSampleCountFlagBits)(samples > 1 ? samples : 1), VK_FALSE, 0, NULL,
+        (VkSampleCountFlagBits)(samples > 1 ? samples : 1), VK_FALSE, 0, &samples_on,
         rt->a2c ? VK_TRUE : VK_FALSE, rt->a2one ? VK_TRUE : VK_FALSE };
     nvmtl_sample_pattern default_sample;
     VkSampleLocationEXT default_vk[8];
@@ -7428,8 +7459,9 @@ int nvmtl_vk_replay_render_pso_binary(const void *blob, size_t blob_len, const v
     VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0,
         VK_FALSE, rt->discard ? VK_TRUE : VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
     if (rt->a2one && !g_a2one) goto replay_fail;
+    const VkSampleMask samples_on = ~rt->samples_off;
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0,
-        (VkSampleCountFlagBits)(samples > 1 ? samples : 1), VK_FALSE, 0, NULL,
+        (VkSampleCountFlagBits)(samples > 1 ? samples : 1), VK_FALSE, 0, &samples_on,
         rt->a2c ? VK_TRUE : VK_FALSE, rt->a2one ? VK_TRUE : VK_FALSE };
     nvmtl_sample_pattern default_sample; VkSampleLocationEXT default_vk[8];
     VkPipelineSampleLocationsStateCreateInfoEXT sample_state = { VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT };
@@ -9784,12 +9816,12 @@ static void *nvmtl_rp_shape_variant_ex(nvk_pipeline *p, uint32_t load, uint32_t 
     pthread_mutex_unlock(&g_rpv_lock);
     return rp;
 }
-int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
+int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8, uint32_t aspect, uint32_t baseLevel, uint32_t levelCount, uint32_t baseLayer,
                                          uint32_t layerCount, uint32_t mtl_view_type, const uint8_t mtl_swz[4], void **out_view)
 {
     if (img && a8 && img->fmt == VK_FORMAT_A8_UNORM_KHR) { vkfmt = img->fmt; a8 = 0; }
     void *v = NULL;
-    if (nvmtl_vk_image_view_create_range(img, vkfmt, a8, baseLevel, levelCount, baseLayer, layerCount, mtl_view_type, &v)) return -1;
+    if (nvmtl_vk_image_view_create_range_aspect(img, vkfmt, a8, aspect, baseLevel, levelCount, baseLayer, layerCount, mtl_view_type, &v)) return -1;
     pvkDestroyImageView(g_dev, (VkImageView)v, NULL);
     static const VkComponentSwizzle a8map[6] = { VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ZERO,
                                                  VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R };
@@ -9805,7 +9837,7 @@ int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8,
                        : mtl_view_type == 5 ? VK_IMAGE_VIEW_TYPE_CUBE : mtl_view_type == 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : mtl_view_type == 7 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
     if (mtl_view_type == 7) layerCount = 1;
     VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, (VkImage)img->img, vt, (VkFormat)vkfmt, { m[0], m[1], m[2], m[3] },
-        { VK_IMAGE_ASPECT_COLOR_BIT, baseLevel, levelCount, baseLayer, layerCount } };
+        { (VkImageAspectFlags)aspect, baseLevel, levelCount, baseLayer, layerCount } };
     VkImageViewUsageCreateInfo uci;
     int vg = nvmtl_vk_view_guard(img, vkfmt, a8, vci.viewType, vci.subresourceRange.levelCount, &uci, "image_view_create(swizzle)");
     if (vg < 0) return -1;
@@ -9814,6 +9846,7 @@ int nvmtl_vk_image_view_create_range_swz(nvk_image *img, uint32_t vkfmt, int a8,
     else { uci = (VkImageViewUsageCreateInfo){ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL,
                (VkImageUsageFlags)(img->usage ? img->usage : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) & ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT };
            if (uci.usage) vci.pNext = &uci; }
+    if (aspect != VK_IMAGE_ASPECT_COLOR_BIT && vci.pNext) uci.usage &= VK_IMAGE_USAGE_SAMPLED_BIT;   /* attachments take the view without a swizzle */
     VkImageView vv = VK_NULL_HANDLE;
     VKCK(pvkCreateImageView(g_dev, &vci, NULL, &vv), "vkCreateImageView(swizzle)");
     *out_view = vv;
@@ -10648,6 +10681,12 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
     c->local_dpool = NULL; c->local_dpool_nsets = 0;
     nvmtl_address_page *page = c->address_pages;
     const int keep = nvmtl_keep_verdict(c->wseq);
+    while (c->bc_stage) {
+        nvmtl_address_page *stage = c->bc_stage;
+        c->bc_stage = stage->next;
+        if (keep >= 0) nvmtl_vk_buffer_destroy(&stage->buffer);
+        free(stage);
+    }
     if (extra_dps) {
         if (keep >= 0) {
             for (unsigned i = 0; i < nextra_dps; i++)
@@ -12128,6 +12167,22 @@ static void nvmtl_asyncup_finish(uint64_t token)
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
 
+static inline uint32_t nvmtl_lvl(uint32_t d, uint32_t l) { d >>= l; return d ? d : 1; }
+/* Whether a region lies in the level. Metal takes whole blocks at the edge of a compressed mip: level 2 of 60x32 is 15x8 pixels
+ * and may be copied as 16x8. Vulkan counts pixels up to the edge, so the size is cut to that; the block is copied whole. */
+static int nvmtl_region_fit(const nvk_image *i, uint32_t level, uint32_t x, uint32_t y, uint32_t *w, uint32_t *h)
+{
+    const uint32_t bw = i->bw ? i->bw : 1, bh = i->bh ? i->bh : 1, lw = nvmtl_lvl(i->w, level), lh = nvmtl_lvl(i->h, level);
+    if (!*w || !*h || x >= lw || y >= lh || *w > nvmtl_blocks(lw, bw) * bw - x || *h > nvmtl_blocks(lh, bh) * bh - y) return 0;
+    if (bw > 1) {
+        if (x % bw || y % bh) { nvlog("copy: origin (%u,%u) is not block-aligned", x, y); return 0; }
+        *w = nvmtl_blocks(*w, bw) * bw;
+        *h = nvmtl_blocks(*h, bh) * bh;
+    }
+    if (*w > lw - x) *w = lw - x;
+    if (*h > lh - y) *h = lh - y;
+    return 1;
+}
 int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)
 { return nvmtl_vk_image_write_region_level_layer(q, img, src, row_bytes, x, y, w, h, level, 0); }
@@ -12136,11 +12191,9 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
 {
     if (nvmtl_copy_into_multisample("image_write_region", img)) return -1;
     if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_write_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
-    { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
-      if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_write_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
+    if (!nvmtl_region_fit(img, level, x, y, &w, &h)) { nvlog("image_write_region: %ux%u at (%u,%u) is outside level %u of %ux%u", w, h, x, y, level, img->w, img->h); return -1; }
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
-    if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
     const size_t bytes = (size_t)cols * rows * bpp;
     // Decide sync vs async. Async gives each upload its own staging buffer + command buffer and chains
@@ -12196,11 +12249,9 @@ int nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *d
 {
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
     if (layer >= (img->layers ? img->layers : 1)) { nvlog("image_read_region: layer %u — this image has %u", layer, img->layers ? img->layers : 1); return -1; }
-    { const uint32_t lw = img->w >> level ? img->w >> level : 1, lh = img->h >> level ? img->h >> level : 1;
-      if (!w || !h || x > lw || w > lw - x || y > lh || h > lh - y) { nvlog("image_read_region: %ux%u at (%u,%u) is outside %ux%u (level %u)", w, h, x, y, lw, lh, level); return -1; } }
+    if (!nvmtl_region_fit(img, level, x, y, &w, &h)) { nvlog("image_read_region: %ux%u at (%u,%u) is outside level %u of %ux%u", w, h, x, y, level, img->w, img->h); return -1; }
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
-    if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_read_region: origin (%u,%u) is not block-aligned", x, y); return -1; }
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_read_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
     nvk_buffer stage;
     if (nvmtl_vk_stage(q, (size_t)cols * rows * bpp, &stage)) return -1;
@@ -13098,6 +13149,8 @@ int nvmtl_vk_cmd_fill_buffer(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t
     return nvmtl_record_fill(c, b, offset, size, value * 0x01010101u, 0);
 }
 
+int nvmtl_vk_cmd_fill_word(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint32_t word) { return nvmtl_record_fill(c, b, offset, size, word, 0); }
+
 int nvmtl_vk_cmd_write_word(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, uint32_t word)
 {
     if ((offset & 3) || offset > b->size || b->size - offset < 4) return -1;
@@ -13142,7 +13195,6 @@ int nvmtl_vk_cmd_copy_image(nvk_cmdbuf *c, nvk_image *src, uint32_t sx, uint32_t
     return nvmtl_vk_cmd_copy_image_sub(c, src, 0, 0, sx, sy, dst, 0, 0, dx, dy, w, h);
 }
 
-static inline uint32_t nvmtl_lvl(uint32_t d, uint32_t l) { d >>= l; return d ? d : 1; }
 int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer)
 { return nvmtl_vk_cmd_copy_buffer_to_image_level_layer(c, b, off, row_bytes, img, x, y, w, h, 0, layer); }
@@ -13154,16 +13206,13 @@ int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b, 
     if (!nvmtl_copy_has_image("copy_buffer_to_image", img)) return -1;
     if (nvmtl_copy_into_multisample("copy_buffer_to_image", img)) return -1;
     if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_buffer_to_image: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
-    const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
+    if (!nvmtl_region_fit(img, level, x, y, &w, &h)) { nvlog("copy_buffer_to_image: %ux%u at (%u,%u) is outside level %u of %ux%u", w, h, x, y, level, img->w, img->h); return -1; }
     const uint32_t bpp = g_copy_bpp_override ? g_copy_bpp_override : (img->bpp ? img->bpp : 4);
     const uint32_t bw = img->bw ? img->bw : 1, bh = img->bh ? img->bh : 1;
     const uint32_t cols = nvmtl_blocks(w, bw), rows = nvmtl_blocks(h, bh);
     const uint64_t tight = (uint64_t)cols * bpp;
     if (!row_bytes) { if (tight > UINT32_MAX) return -1; row_bytes = (uint32_t)tight; }
-    if (bw > 1 && ((x % bw) || (y % bh))) { nvlog("copy: origin (%u,%u) is not block-aligned", x, y); return -1; }
-    if (layer >= (img->layers ? img->layers : 1) || !w || !h || x > lw || w > lw-x || y > lh || h > lh-y
-        || row_bytes < tight || row_bytes % bpp || off > b->size || (uint64_t)(rows-1)*row_bytes+tight > b->size-off) return -1;
-    if (!w || !h || (uint64_t)x + w > lw || (uint64_t)y + h > lh) { nvlog("copy_buffer_to_image: out of bounds (level %u is %ux%u)", level, lw, lh); return -1; }
+    if (layer >= nvmtl_vk_slices(img, level) || row_bytes < tight || row_bytes % bpp || off > b->size || (uint64_t)(rows-1)*row_bytes+tight > b->size-off) return -1;
     nvmtl_cmd_pre_transfer_buf(c, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -13187,16 +13236,13 @@ int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img,
 {
     if (!nvmtl_copy_has_image("copy_image_to_buffer", img)) return -1;
     if (level >= (img->mips ? img->mips : 1)) { nvlog("copy_image_to_buffer: level %u — this image has %u", level, img->mips ? img->mips : 1); return -1; }
-    const uint32_t lw = nvmtl_lvl(img->w, level), lh = nvmtl_lvl(img->h, level);
+    if (!nvmtl_region_fit(img, level, x, y, &w, &h)) { nvlog("copy_image_to_buffer: %ux%u at (%u,%u) is outside level %u of %ux%u", w, h, x, y, level, img->w, img->h); return -1; }
     const uint32_t bpp = g_copy_bpp_override ? g_copy_bpp_override : (img->bpp ? img->bpp : 4);
     const uint32_t bw = img->bw ? img->bw : 1, bh = img->bh ? img->bh : 1;
     const uint32_t cols = nvmtl_blocks(w, bw), rows = nvmtl_blocks(h, bh);
     const uint64_t tight = (uint64_t)cols * bpp;
     if (!row_bytes) { if (tight > UINT32_MAX) return -1; row_bytes = (uint32_t)tight; }
-    if (bw > 1 && ((x % bw) || (y % bh))) { nvlog("copy: origin (%u,%u) is not block-aligned", x, y); return -1; }
-    if (layer >= (img->layers ? img->layers : 1) || !w || !h || x > lw || w > lw-x || y > lh || h > lh-y
-        || row_bytes < tight || row_bytes % bpp || off > b->size || (uint64_t)(rows-1)*row_bytes+tight > b->size-off) return -1;
-    if (!w || !h || (uint64_t)x + w > lw || (uint64_t)y + h > lh) { nvlog("copy_image_to_buffer: out of bounds (level %u is %ux%u)", level, lw, lh); return -1; }
+    if (layer >= nvmtl_vk_slices(img, level) || row_bytes < tight || row_bytes % bpp || off > b->size || (uint64_t)(rows-1)*row_bytes+tight > b->size-off) return -1;
     uint32_t *layout = nvmtl_ms_depth(img) ? NULL : nvmtl_color_layout(c, img);
     if (layout && *layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
@@ -14199,10 +14245,8 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
         nvlog("copy_image_sub: incompatible format/sample count or invalid subresource");
         return -1;
     }
-    const uint32_t sw = nvmtl_lvl(src->w, sl), sh = nvmtl_lvl(src->h, sl);
-    const uint32_t dw = nvmtl_lvl(dst->w, dl), dh = nvmtl_lvl(dst->h, dl);
-    if (sx > sw || w > sw - sx || sy > sh || h > sh - sy
-        || dx > dw || w > dw - dx || dy > dh || h > dh - dy) {
+    uint32_t dw = w, dh = h;
+    if (!nvmtl_region_fit(src, sl, sx, sy, &w, &h) || !nvmtl_region_fit(dst, dl, dx, dy, &dw, &dh)) {
         nvlog("copy_image_sub: region outside selected mip extent");
         return -1;
     }
@@ -14216,6 +14260,26 @@ int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uin
         }
     }
 
+    // One VkImageCopy extent cannot end at two different partial blocks.
+    if ((w != dw || h != dh) && src->bw > 1 && dst->bw > 1) {
+        if (src->bw != dst->bw || src->bh != dst->bh || src->bpp != dst->bpp) return -1;
+        const size_t bytes = (size_t)nvmtl_blocks(w, src->bw) * nvmtl_blocks(h, src->bh) * src->bpp;
+        nvmtl_address_page *stage = c->bc_stage;
+        if (!stage || stage->buffer.size < bytes) {
+            stage = calloc(1, sizeof *stage);
+            if (!stage || nvmtl_vk_buffer_create(bytes, 0, &stage->buffer)) { free(stage); return -1; }
+            stage->next = c->bc_stage;
+            c->bc_stage = stage;
+        }
+        for (uint32_t z = 0; z < depth; ++z) {
+            nvmtl_vk_cmd_barrier(c); // finish the previous read of this staging plane
+            if (nvmtl_vk_cmd_copy_image_to_buffer_level_layer(c, src, sx, sy, w, h, &stage->buffer, 0, 0, sl, (s3 ? sz : ss) + z) ||
+                nvmtl_vk_cmd_copy_buffer_to_image_level_layer(c, &stage->buffer, 0, 0, dst, dx, dy, dw, dh, dl, (d3 ? dz : ds) + z)) return -1;
+        }
+        return 0;
+    }
+    if (dw < w) w = dw;
+    if (dh < h) h = dh;
     const VkImageAspectFlags aspects = nvmtl_barrier_aspect(src);
     const VkImageAspectFlags copied = g_copy_aspect_override ? (VkImageAspectFlags)g_copy_aspect_override : aspects;
     if (copied & ~(aspects & (g_copy_aspect_override ? nvmtl_barrier_aspect(dst) : ~0u))) { nvlog("copy_image_sub: one image lacks the aspect"); return -1; }

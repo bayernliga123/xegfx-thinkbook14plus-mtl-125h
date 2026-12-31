@@ -738,6 +738,14 @@ impl Emitter {
         name: String,
         is_null: Word,
     ) {
+        // "Never null" is a guess for a pointer that may be null: a step has the flag of its base, the others have none.
+        if self.interner.bool_constants.get(&false) == Some(&is_null) && self.nullable_pointers.contains(&name) {
+            let base = self.forward_geps.get(&name).map(|gep| &gep.base.value);
+            if let Some(&flag) = base.and_then(|base| if let LlValue::Local(base) = base { self.pointer_nullness.get(base) } else { None }) {
+                self.pointer_nullness.insert(name, flag);
+            }
+            return;
+        }
         self.pointer_nullness.insert(name, is_null);
     }
 
@@ -751,13 +759,24 @@ impl Emitter {
         if !matches!(result_ty, LlType::Ptr(_)) {
             return Ok(());
         }
+        let mut flags = Vec::with_capacity(incoming.len());
+        for (value, _) in incoming {
+            flags.push(match (self.known_pointer_nullness(value)?, value) {
+                (Some(flag), _) => flag,
+                // The end of the function knows it, or refuses the function: then the pointers become addresses.
+                (None, LlValue::Local(later)) => {
+                    let id = self.fresh();
+                    *self.promised_nullness.entry(later.clone()).or_insert(id)
+                }
+                (None, _) => return Err(format!("native emitter: pointer nullness is not known for {name}")),
+            });
+        }
         let bool_ty = LlType::Bool;
         let result_type = self.type_id(&bool_ty)?;
         let result = self.result_id(&pointer_null_name(name), &bool_ty)?;
         let mut ops = Vec::new();
         let mut seen_incoming: HashMap<Word, Word> = HashMap::default();
-        for (value, label) in incoming {
-            let value_id = self.pointer_nullness_phi_value_id(value)?;
+        for (value_id, (_, label)) in flags.into_iter().zip(incoming) {
             let label_id = self.label_id(label)?;
             if let Some(existing) = seen_incoming.insert(label_id, value_id) {
                 if existing != value_id {
@@ -775,39 +794,83 @@ impl Emitter {
         Ok(())
     }
 
-    pub(in crate::native::emitter) fn pointer_nullness_phi_value_id(
+    /// Puts the flags of pointers that were defined after the merges that needed them into these merges.
+    pub(in crate::native::emitter) fn settle_promised_nullness(&mut self, blocks: &mut [Block]) -> Result<(), String> {
+        let mut flags = HashMap::<Word, Word>::default();
+        for (name, id) in std::mem::take(&mut self.promised_nullness) {
+            let mut at = &name;
+            let flag = loop {
+                match (self.pointer_nullness.get(at), self.forward_geps.get(at).map(|gep| &gep.base.value)) {
+                    (Some(&flag), _) => break flag,
+                    (None, Some(LlValue::Local(base))) => at = base,
+                    _ => return Err(format!("native emitter: pointer nullness is not known for {name}")),
+                }
+            };
+            flags.insert(id, flag);
+        }
+        if flags.is_empty() {
+            return Ok(());
+        }
+        let phis = blocks.iter_mut().flat_map(|block| &mut block.instructions).filter(|inst| inst.class.opcode == Op::Phi);
+        for operand in phis.flat_map(|phi| &mut phi.operands) {
+            if let Operand::IdRef(id) = operand {
+                *id = flags.get(id).copied().unwrap_or(*id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The one pointer that a load from a local slot gives back.
+    pub(in crate::native::emitter) fn stored_pointer(&self, load: &str) -> Option<LlValue> {
+        match self.local_slot_reaching.load(load) {
+            Some(crate::slot_reaching::SlotLoadResult::Unique(stored)) if self.pointer_forward_values.get(load) == Some(stored) => {
+                Some(stored.value.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The null flag of an arm of a merge; None for a pointer that may be null and has no flag (yet).
+    pub(in crate::native::emitter) fn known_pointer_nullness(
         &mut self,
         value: &LlValue,
-    ) -> Result<Word, String> {
+    ) -> Result<Option<Word>, String> {
         match value {
-            LlValue::Zero => self.const_bool(true),
+            LlValue::Zero => self.const_bool(true).map(Some),
             LlValue::Local(name) => {
                 if let Some(id) = self.pointer_nullness.get(name).copied() {
-                    return Ok(id);
+                    return Ok(Some(id));
                 }
                 if self.bda_device_pointers && self.bda_inttoptr_sources.contains_key(name) {
                     let id = self.result_id(&pointer_null_name(name), &LlType::Bool)?;
                     self.pointer_nullness.insert(name.clone(), id);
-                    return Ok(id);
+                    return Ok(Some(id));
+                }
+                if !self.nullable_pointers.contains(name) {
+                    return self.const_bool(false).map(Some);
                 }
                 if !self.values.contains_key(name) && self.pointer_phi_values.contains(name) {
                     let id = self.result_id(&pointer_null_name(name), &LlType::Bool)?;
                     self.pointer_nullness.insert(name.clone(), id);
-                    return Ok(id);
+                    return Ok(Some(id));
                 }
-                self.const_bool(false)
+                let source = self.forward_geps.get(name).map(|gep| gep.base.value.clone()).or_else(|| self.stored_pointer(name));
+                match source {
+                    Some(source) => self.known_pointer_nullness(&source),
+                    None => Ok(None),
+                }
             }
-            _ => self.const_bool(false),
+            _ => self.const_bool(false).map(Some),
         }
     }
 
     pub(in crate::native::emitter) fn pointer_nullness_for_compare(
-        &self,
+        &mut self,
         value: &LlValue,
     ) -> Result<Word, String> {
         match value {
             LlValue::Zero => Err("native emitter: degenerate null pointer comparison".to_string()),
-            LlValue::Local(name) => self.pointer_nullness.get(name).copied().ok_or_else(|| {
+            LlValue::Local(name) => self.known_pointer_nullness(value)?.ok_or_else(|| {
                 format!("native emitter: pointer nullness is not tracked for {name}")
             }),
             _ => Err("native emitter: pointer nullness comparison requires SSA value".to_string()),

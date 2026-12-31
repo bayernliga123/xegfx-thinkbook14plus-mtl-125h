@@ -1568,6 +1568,41 @@ entry:
 }
 
 #[test]
+fn a_narrow_store_behind_a_constant_step_locks_words_only_as_the_last_way() {
+    let kernel = |count: &str| format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+@w = internal addrspace(3) global [512 x i32] undef, align 4
+define void @k(i32 %n, ptr addrspace(1) %o) {{
+entry:
+  %i = zext i32 %n to i64
+  %p = getelementptr inbounds half, ptr addrspace(3) getelementptr inbounds (half, ptr addrspace(3) @w, i64 3), i64 %i
+  store half 1.0, ptr addrspace(3) %p, align 2
+{count}  %q = getelementptr inbounds i32, ptr addrspace(3) @w, i64 %i
+  %v = load i32, ptr addrspace(3) %q, align 4
+  %r = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %i
+  store i32 %v, ptr addrspace(1) %r, align 4
+  ret void
+}}
+declare i32 @air.atomic.local.add.u.i32(ptr addrspace(3) nocapture, i32, i32, i32, i1)
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"n"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}}
+"#);
+    // an atomic word on the same variable leaves no way with 16 bit elements
+    let atomic = "  %old = tail call i32 @air.atomic.local.add.u.i32(ptr addrspace(3) nocapture getelementptr inbounds (i32, ptr addrspace(3) @w, i64 100), i32 1, i32 0, i32 1, i1 true)\n";
+    let translate = |ir: &str| crate::translate_sanitized_native(ir, Stage::Kernel, std::path::Path::new(""));
+    let locks = |spv: Vec<u8>| load_bytes(&spv).unwrap().all_inst_iter().filter(|i| matches!(i.class.opcode, Op::AtomicAnd | Op::AtomicOr)).count();
+    assert_eq!(locks(translate(&kernel("")).expect("16 bit elements")), 0);
+    let ll = kernel(atomic);
+    let refused = translate(&ll);
+    assert!(refused.as_ref().is_err_and(|error| error.contains("narrow store into threadgroup words")), "{refused:?}");
+    assert_eq!(locks(crate::numbered_pointer_retry(&ll, refused, translate).expect("words with locks")), 2);
+}
+
+#[test]
 fn packed_record_pointer_names_its_first_scalar() {
     for ty in ["i16", "i32"] {
         let ll = format!(r#"

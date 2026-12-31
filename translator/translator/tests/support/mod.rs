@@ -65,8 +65,13 @@ impl Val {
     }
 }
 
+thread_local! {
+    /// The members of the push constant block, by number.
+    pub static PUSH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `input` gives the value behind an input decoration ("Location 1", "BuiltIn GlobalInvocationId"), `read` the value behind a
-/// descriptor (set, binding, indices). Push constants read as zero. Returned are the stores to descriptors and to outputs:
+/// descriptor (set, binding, indices). Push constants read as `PUSH` says, else as zero. Returned are the stores to descriptors and to outputs:
 /// (binding or location, indices, value).
 pub fn run(
     asm: &str,
@@ -129,8 +134,8 @@ pub fn run(
     }
     let mut values: HashMap<&str, Val> = HashMap::new();
     let mut memory: HashMap<String, Val> = global.iter()
-        .filter(|(_, w)| w[0] == "OpVariable" && w[2] == "Workgroup")
-        .map(|(id, w)| (id.to_string(), undef(&global, global[w[1]][2])))
+        .filter(|(_, w)| w[0] == "OpVariable" && ["Workgroup", "Private"].contains(&w[2]))
+        .map(|(id, w)| (id.to_string(), w.get(3).map_or_else(|| undef(&global, global[w[1]][2]), |init| constant(&global, init))))
         .collect();
     let mut stores = Vec::new();
     let (mut at, mut from) = (entry.expect("an entry block"), "");
@@ -179,8 +184,8 @@ pub fn run(
                             let kind = ["BuiltIn", "Location"].iter().find_map(|k| deco.get(&(var.as_str(), *k)).map(|d| format!("{k} {}", d[0])));
                             input(&kind.expect("a decorated input")).part(&path)
                         }
-                        Some("PushConstant") => Int(0),
-                        Some("Workgroup") => memory[&var].part(&path),
+                        Some("PushConstant") => Int(PUSH.with(|p| p.borrow().get(path[0] as usize).copied().unwrap_or(0))),
+                        Some("Workgroup" | "Private") => memory[&var].part(&path),
                         Some(_) => read(number(&var, "DescriptorSet").unwrap(), number(&var, "Binding").unwrap(), &path),
                         None => memory.get(&var).cloned().unwrap_or(Undef).part(&path),
                     }

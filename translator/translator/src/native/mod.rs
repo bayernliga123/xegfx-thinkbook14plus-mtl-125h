@@ -16,6 +16,7 @@ pub(crate) use sampler_memory::resolve_sampler_memory;
 pub(crate) use byte_locals::{byte_addressed_copies, byte_addressed_locals};
 pub(crate) use padding_copies::without_padding_copies;
 pub(crate) mod canonical;
+mod kernel_control_points;
 mod cfg;
 #[cfg(test)]
 mod cfg_testkit;
@@ -76,6 +77,7 @@ mod rewrites;
 mod vec_scalar_merge;
 mod atomic_image_format;
 mod copy_memory_logical;
+mod counted_alloca;
 mod punned_access_chain;
 mod short_access_chain;
 mod wg_atomic;
@@ -129,6 +131,7 @@ fn lower_canonical_text(mut text: Cow<'_, str>, sink_phi: bool) -> Cow<'_, str> 
             text = Cow::Owned(next);
         }
     };
+    apply(counted_alloca::lower_counted_allocas);
     apply(wide_ints::lower);
     apply(wide_vectors::lower);
     // Older toolchains encode constexpr samplers as integers in the call.

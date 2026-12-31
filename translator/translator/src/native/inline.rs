@@ -60,14 +60,17 @@ pub(super) fn inline_direct_function_pointer_consumers(
 /// not cross a helper call (lib.rs needs_helper_inline): inlining keeps the program's meaning, and the alternative is a
 /// refused pipeline.
 pub(super) fn inline_all_internal_calls_ungated(san_ll: &str) -> Option<String> {
-    // Nothing outside the module calls a `linkonce_odr` helper (a C++ inline member) either.
+    // Nothing outside the module calls a `linkonce_odr` helper (a C++ inline member) or a `private` one either.
     // The retries of a refused module ask for the same text again and again.
     let pass = if crate::local_table_bda_on() { "inline_ungated_bda" } else { "inline_ungated" };
     super::ir::parse_cache::rewrite_pass(pass, san_ll, |ll| {
-        let own = ll.replace("\ndefine linkonce_odr ", "\ndefine internal ");
+        let inline_members = ll.replace("\ndefine linkonce_odr ", "\ndefine internal ");
+        let own = inline_members.replace("\ndefine private ", "\ndefine internal ");
         called_helpers_internal(&own)
             .and_then(|all| try_inline(&all, None).filter(|out| *out != all))
             .or_else(|| try_inline(&own, None).filter(|out| *out != own))
+            // large private helpers can pass the budget that the others keep
+            .or_else(|| (own != inline_members).then(|| try_inline(&inline_members, None).filter(|out| *out != inline_members))?)
     })
 }
 
@@ -1641,6 +1644,11 @@ define void @k(ptr addrspace(1) %o) {
   call void @\"ns::n\"(ptr addrspace(1) %o)
   call void @seen(ptr addrspace(1) %o)
   call void @odr(ptr addrspace(1) %o)
+  call void @\"#own\"(ptr addrspace(1) %o)
+  ret void
+}
+define private fastcc void @\"#own\"(ptr addrspace(1) %p) {
+  store i32 5, ptr addrspace(1) %p, align 4
   ret void
 }
 define void @m(ptr addrspace(1) %p) #0 {
@@ -1664,10 +1672,10 @@ define weak void @odr(ptr addrspace(1) %p) {
 !1 = !{}
 ";
         let out = inline_all_internal_calls_ungated(ll).unwrap();
-        for i in 1..5 {
+        for i in 1..6 {
             assert_eq!(out.matches(&format!("store i32 {i},")).count(), 1, "{out}");
         }
-        assert!(!out.contains("@m(") && !out.contains("ns::n"), "{out}");
+        assert!(!out.contains("@m(") && !out.contains("ns::n") && !out.contains("#own"), "{out}");
         assert!(out.contains("call void @seen(") && out.contains("define void @seen("), "{out}");
         assert!(out.contains("call void @odr(") && out.contains("define weak void @odr("), "{out}");
     }

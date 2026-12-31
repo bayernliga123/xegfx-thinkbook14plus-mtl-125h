@@ -1976,10 +1976,10 @@ pub(in crate::passes) fn lower_get_num_mip_levels(
     let res = res.ok_or_else(|| format!("{name} has no result"))?;
     let rty = rty.ok_or_else(|| format!("{name} has no result type"))?;
     if name.contains("_texture_1d") {
-        // Metal has no mipmaps for one dimension: the answer is always 0 (MSL 4.1, page 244).
+        // Metal has no mipmaps for one dimension. MSL 4.1 (page 244) says that the answer is 0; Apple's drivers say 1.
         let uint = ctx.ty_uint();
-        let zero = ctx.const_uint(0);
-        return Ok(vec![copy_or_bitcast_result(rty, res, uint, zero)]);
+        let one = ctx.const_uint(1);
+        return Ok(vec![copy_or_bitcast_result(rty, res, uint, one)]);
     }
     let mut img = args
         .first()

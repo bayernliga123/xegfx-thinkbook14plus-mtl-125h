@@ -10,6 +10,10 @@ pub(in crate::native) fn resolve_alloca_ty(line: &str) -> Option<LlType> {
     let opcode = rhs.split_whitespace().next().unwrap_or("");
     let rest = rhs[opcode.len()..].trim_start();
     let parts = split_top_level(rest, ',');
+    // a count that no constant gives reserves a run of unknown length
+    if opcode == "alloca" && parts.get(1).is_some_and(|part| part.trim_start().starts_with('i')) {
+        return None;
+    }
     parse_type(parts.first()?.trim()).ok()
 }
 

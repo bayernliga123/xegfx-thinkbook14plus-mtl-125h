@@ -9402,7 +9402,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 }
 
 #[test]
-fn a_one_dimensional_texture_has_zero_mip_levels() {
+fn a_one_dimensional_texture_has_one_mip_level() {
     let ll = r#"
 define void @k(ptr addrspace(1) %src, ptr addrspace(1) %out) {
 entry:
@@ -9425,6 +9425,14 @@ declare i32 @air.get_num_mip_levels_texture_1d(ptr addrspace(1))
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
     assert!(!asm.contains("OpImageQueryLevels"), "{asm}");
+    // Apple's drivers answer 1; the specification says 0.
+    let module = load_bytes(&spv).unwrap();
+    let def = |op: &Operand| module.all_inst_iter().find(|i| i.result_id.map(Operand::IdRef).as_ref() == Some(op)).unwrap();
+    let mut value = def(&module.all_inst_iter().find(|i| i.class.opcode == Op::Store).expect("store").operands[1]);
+    while value.class.opcode == Op::CopyObject {
+        value = def(&value.operands[0]);
+    }
+    assert_eq!((value.class.opcode, &value.operands[..]), (Op::Constant, &[Operand::LiteralBit32(1)][..]), "{asm}");
 }
 
 #[test]

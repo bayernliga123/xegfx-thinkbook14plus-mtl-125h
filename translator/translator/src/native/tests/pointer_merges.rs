@@ -432,9 +432,22 @@ fn review_7_resolves_readonly_helper_aliases() {
 }
 
 #[test]
+fn a_merge_of_two_steps_in_threadgroup_words_reads_the_word_of_its_arm() {
+    let spv = crate::translate_native_no_retry(fixture!("lost-phi-workgroup-steps"), crate::passes::Stage::Kernel).unwrap();
+    let asm = crate::disassemble(&spv).unwrap();
+    let m = crate::spirv_module::load_bytes(&spv).unwrap();
+    use crate::spirv_module::Operand;
+    let word = |id: &Operand| m.types_global_values.iter().find(|i| i.result_id.map(Operand::IdRef).as_ref() == Some(id))
+        .and_then(|i| match i.operands.first() { Some(Operand::LiteralBit32(n)) => Some(*n as i32), _ => None });
+    // Bytes -4 and 4 of an address that is a whole number of words: one word before it or behind it.
+    let steps: Vec<i32> = m.all_inst_iter().filter(|i| i.class.opcode == super::Op::IAdd).filter_map(|i| word(&i.operands[0]))
+        .filter(|n| n.abs() == 1).collect();
+    assert_eq!(steps, [-1, 1], "{asm}");
+}
+
+#[test]
 fn a_read_through_a_merge_with_no_lowering_is_refused() {
     for (name, ll) in [
-        ("phi of workgroup steps", fixture!("lost-phi-workgroup-steps")),
         ("select of two buffers", fixture!("lost-select-two-buffers")),
         ("three way phi of two buffers", fixture!("lost-phi-three-ways")),
     ] {
@@ -700,4 +713,102 @@ m:
         }
     }
     assert_eq!(arrays.len(), 2, "{}", crate::disassemble(&spv).unwrap());
+}
+
+/// Null tests beside a pointer that comes and goes (`if (p) p += 2` in a loop): the flag follows a choice between null and
+/// a step, and where the choice is only known at the end of the loop, the pointers become addresses.
+#[test]
+fn a_null_test_sees_the_null_of_a_choice() {
+    let kernel = |body: &str| format!(r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %o, i32 %c) {{
+entry:
+  br label %loop
+{body}}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"a"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"o"}}
+!5 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"c"}}
+"#);
+    let translate = |ll: &str| crate::translate_sanitized_native(ll, crate::passes::Stage::Kernel, std::path::Path::new(""));
+    let merged = kernel(r#"loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %join ]
+  %p = phi ptr addrspace(1) [ null, %entry ], [ %q, %join ]
+  %s = add i32 %i, %c
+  %way = and i32 %s, 3
+  switch i32 %way, label %step [
+    i32 0, label %set
+    i32 2, label %join
+  ]
+set:
+  %z = zext i32 %i to i64
+  %fresh = getelementptr inbounds i8, ptr addrspace(1) %a, i64 %z
+  br label %join
+step:
+  %none = icmp eq ptr addrspace(1) %p, null
+  %far = getelementptr inbounds i8, ptr addrspace(1) %p, i64 2
+  %kept = select i1 %none, ptr addrspace(1) null, ptr addrspace(1) %far
+  br label %join
+join:
+  %q = phi ptr addrspace(1) [ %fresh, %set ], [ null, %loop ], [ %kept, %step ]
+  %empty = icmp eq ptr addrspace(1) %q, null
+  %one = zext i1 %empty to i32
+  %place = zext i32 %i to i64
+  %out = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %place
+  store i32 %one, ptr addrspace(1) %out, align 4
+  %next = add i32 %i, 1
+  %end = icmp eq i32 %next, 24
+  br i1 %end, label %done, label %loop
+done:
+  ret void
+"#);
+    use super::{load_bytes, Op, Operand};
+    let module = load_bytes(&translate(&merged).expect("translate")).unwrap();
+    let opcode = |operand: &Operand| {
+        let Operand::IdRef(id) = *operand else { panic!("expected reference") };
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).unwrap().class.opcode
+    };
+    let bools = module.all_inst_iter().find(|i| i.class.opcode == Op::TypeBool).unwrap().result_id;
+    let flag = module.all_inst_iter().find(|i| i.class.opcode == Op::Phi && i.result_type == bools && i.operands.len() == 6).expect("a flag of three arms");
+    let arms = flag.operands.iter().step_by(2).map(opcode).collect::<Vec<_>>();
+    assert_eq!(arms, [Op::ConstantFalse, Op::ConstantTrue, Op::Select]);
+
+    let back_edge = kernel(r#"loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %join ]
+  %p = phi ptr addrspace(1) [ %a, %entry ], [ %kept, %join ]
+  %none = icmp eq ptr addrspace(1) %p, null
+  br i1 %none, label %join, label %read
+read:
+  %v = load i8, ptr addrspace(1) %p, align 1
+  br label %join
+join:
+  %x = phi i8 [ 77, %loop ], [ %v, %read ]
+  %hit = icmp eq i8 %x, 24
+  %far = getelementptr inbounds i8, ptr addrspace(1) %p, i64 3
+  %kept = select i1 %hit, ptr addrspace(1) null, ptr addrspace(1) %far
+  %wide = zext i8 %x to i32
+  %place = zext i32 %i to i64
+  %out = getelementptr inbounds i32, ptr addrspace(1) %o, i64 %place
+  store i32 %wide, ptr addrspace(1) %out, align 4
+  %next = add i32 %i, 1
+  %end = icmp eq i32 %next, 24
+  br i1 %end, label %done, label %loop
+done:
+  ret void
+"#);
+    // The flag of the back edge is made after the loop's merge needs it.
+    let spv = translate(&back_edge).expect("translate");
+    crate::tools::spirv_val_bytes(&spv, std::path::Path::new("")).expect("validate");
+    let module = crate::spirv_module::load_bytes(&spv).expect("load");
+    let opcode = |operand: &Operand| {
+        let Operand::IdRef(id) = *operand else { panic!("expected reference") };
+        module.all_inst_iter().find(|i| i.result_id == Some(id)).map(|i| i.class.opcode)
+    };
+    let bools = module.types_global_values.iter().find(|i| i.class.opcode == Op::TypeBool).and_then(|i| i.result_id);
+    let flags = module.all_inst_iter().filter(|i| i.class.opcode == Op::Phi && i.result_type == bools);
+    let arms = flags.map(|flag| flag.operands.iter().step_by(2).map(opcode).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert!(arms.contains(&vec![Some(Op::ConstantFalse), Some(Op::Select)]), "{arms:?}");
 }

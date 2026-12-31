@@ -213,6 +213,53 @@ fn pointer_edges_from_carrier(
     }
 }
 
+/// Pointers that may be null and that a comparison reads, directly or through merges and steps: null on some path, read from
+/// memory, made by a helper or from a number, or one of `params`. Only these need an exact flag; every other pointer without
+/// one is never null.
+pub(in crate::native) fn tested_nullable_pointers(blocks: &[BodyBlock], params: HashSet<String>) -> HashSet<String> {
+    let insts = || blocks.iter().filter_map(|block| block.typed.as_ref()).flat_map(|block| &block.insts);
+    let helper_call = |inst: &crate::native::tir::TirInst| {
+        inst.call().as_deref().is_some_and(|call| !call.callee.starts_with("air.") && !call.callee.starts_with("llvm."))
+    };
+    let mut tested = HashSet::<String>::default();
+    for inst in insts() {
+        if matches!(inst.opcode.as_str(), "icmp" | "ptrtoint") || helper_call(inst) {
+            tested.extend(inst.operands.iter().filter_map(|op| match op {
+                TirOperand::Value { name, ty: LlType::Ptr(_) } => Some(name.clone()),
+                _ => None,
+            }));
+        }
+    }
+    if tested.is_empty() {
+        return tested;
+    }
+    let mut edges = pointer_edges(blocks);
+    edges.extend(insts().filter_map(|inst| match (&inst.result, inst.gep().as_ref().map(|gep| &gep.base.value), inst.operands.first()) {
+        (Some(step), Some(LlValue::Local(base)), _) => Some((step.clone(), base.clone())),
+        (Some(inner), None, Some(TirOperand::Value { name, ty: LlType::Ptr(_) })) if inst.opcode == "metal2vulkan.inline_parameter" => {
+            Some((inner.clone(), name.clone()))
+        }
+        _ => None,
+    }));
+    while edges.iter().fold(false, |grown, (merge, source)| tested.contains(merge) && tested.insert(source.clone()) || grown) {}
+    let mut nullable = insts()
+        .filter(|inst| {
+            matches!(inst.opcode.as_str(), "load" | "inttoptr" | "extractvalue" | "extractelement")
+                || helper_call(inst)
+                || inst.phi_values().is_some_and(|mut values| values.any(|value| *value == LlValue::Zero))
+                || inst.select_arms().as_deref().is_some_and(|arms| arms.0.value == LlValue::Zero || arms.1.value == LlValue::Zero)
+        })
+        .filter_map(|inst| inst.result.clone())
+        .chain(params)
+        .filter(|name| tested.contains(name))
+        .collect::<HashSet<_>>();
+    while edges
+        .iter()
+        .fold(false, |grown, (merge, source)| nullable.contains(source) && tested.contains(merge) && nullable.insert(merge.clone()) || grown)
+    {}
+    nullable
+}
+
 pub(in crate::native) fn null_rooted_pointer_networks(blocks: &[BodyBlock]) -> Vec<Vec<String>> {
     let definitions = blocks
         .iter()

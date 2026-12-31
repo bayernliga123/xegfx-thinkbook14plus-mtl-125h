@@ -16,7 +16,7 @@ impl Emitter {
         let (LlValue::Local(base) | LlValue::Global(base)) = &gep.base.value else {
             return Ok(());
         };
-        if !self.raw_offsets.contains_key(base) {
+        if !self.raw_offsets.contains_key(base) && self.workgroup_word_view(base, &gep.source_ty).is_none() {
             return Ok(());
         }
         let name = format!("%air.constgep.raw.{}", self.fresh());
@@ -82,14 +82,34 @@ impl Emitter {
         gep: &LlGep,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Option<Word>, String> {
-        if let Some(full) = self.gep_from_variable_type(gep)? {
-            return self.emit_gep_result(name, &full, instructions);
+        // `gep half, (gep half, @words, 3), n`: the constant inside is a byte address too, and has no pointer to step from.
+        if gep.base.ty == LlType::Ptr(3) && matches!(gep.base.value, LlValue::Gep(_)) {
+            let mut stepped = gep.clone();
+            self.lower_raw_constant_gep(&mut stepped.base.value, instructions)?;
+            if let LlValue::Local(base) = &stepped.base.value {
+                if let Some(root) = self.raw_offsets.get(base).map(|raw| raw.root.clone()) {
+                    self.stepped_words.insert(root);
+                }
+                return self.emit_gep_result(name, &stepped, instructions);
+            }
         }
-        if let Some(member) = self.gep_from_record_bytes(gep)? {
-            return self.emit_gep_result(name, &member, instructions);
-        }
-        if let Some(record) = self.gep_from_row_of_records(name, gep, instructions)? {
-            return self.emit_gep_result(name, &record, instructions);
+        // A word-backed view is a byte address. Rewriting its indices against the declaration
+        // first would change the stride (or reject the view before apply_raw_gep sees it).
+        let word_base = match &gep.base.value {
+            LlValue::Local(base) | LlValue::Global(base) if gep.base.ty == LlType::Ptr(3) =>
+                self.raw_offsets.get(base).cloned().or_else(|| self.workgroup_word_view(base, &gep.source_ty)),
+            _ => None,
+        };
+        if word_base.is_none() {
+            if let Some(full) = self.gep_from_variable_type(gep)? {
+                return self.emit_gep_result(name, &full, instructions);
+            }
+            if let Some(member) = self.gep_from_record_bytes(gep)? {
+                return self.emit_gep_result(name, &member, instructions);
+            }
+            if let Some(record) = self.gep_from_row_of_records(name, gep, instructions)? {
+                return self.emit_gep_result(name, &record, instructions);
+            }
         }
         let addrspace = match self.resolve_type(&gep.base.ty)? {
             LlType::Ptr(addrspace) => addrspace,
@@ -178,7 +198,7 @@ impl Emitter {
             self.pointer_pointees.insert(name.to_string(), pointee);
             return Ok(Some(result));
         }
-        if parsed_source_ty == LlType::Int(8) && gep.indices.len() == 1 {
+        if word_base.is_none() && parsed_source_ty == LlType::Int(8) && gep.indices.len() == 1 {
             if let Some(relative) = const_index_i64(&gep.indices[0]) {
                 let deferred = match &gep.base.value {
                     LlValue::Local(base_name) => self
@@ -236,7 +256,7 @@ impl Emitter {
             }
         }
         if let LlValue::Local(base_name) | LlValue::Global(base_name) = &gep.base.value {
-            if let Some(raw_base) = self.raw_offsets.get(base_name).cloned() {
+            if let Some(raw_base) = word_base.or_else(|| self.raw_offsets.get(base_name).cloned()) {
                 let base_storage = self.pointer_storage_for(&gep.base.value, addrspace)?;
                 let raw = self.apply_raw_gep(raw_base, &parsed_source_ty, &gep.indices)?;
                 self.pointer_storage.insert(name.to_string(), base_storage);
@@ -719,21 +739,11 @@ impl Emitter {
             );
             return Ok(Some(result));
         }
-        let step_ty = self.resolve_type(&gep.source_ty)?;
-        // A composed GEP's indices start at `base`: the place its own base names must not add its offset again.
+        // A composed GEP already includes the named base's offset.
         let named_base = if was_composed { &LlValue::Undef } else { &gep.base.value };
-        let raw = match self.workgroup_word_array_raw_gep(&gep.base.value, base_storage, &step_ty, &gep.indices)? {
-            Some(raw) => Some(raw),
-            None => self.byte_array_reinterpret_raw_gep(
-                named_base,
-                base,
-                addrspace,
-                base_storage,
-                base_pointee.as_ref(),
-                &source_ty,
-                &indices,
-            )?,
-        };
+        let raw = self.byte_array_reinterpret_raw_gep(
+            named_base, base, addrspace, base_storage, base_pointee.as_ref(), &source_ty, &indices,
+        )?;
         if let Some(raw) = raw {
             let result = self.result_id(name, &LlType::Ptr(addrspace))?;
             self.emit_private_zero_pointer_value_at(
@@ -1579,31 +1589,16 @@ impl Emitter {
 
     /// A step from an address in a threadgroup array of words. The address holds the offsets of the pointer, so the
     /// indices have to be those of this step alone, not the ones composed from the root.
-    fn workgroup_word_array_raw_gep(
-        &self,
-        base_value: &LlValue,
-        base_storage: StorageClass,
-        source_ty: &LlType,
-        indices: &[TypedValue],
-    ) -> Result<Option<RawBufferOffset>, String> {
-        if base_storage == StorageClass::Workgroup
-            && !matches!(source_ty, LlType::Int(32) | LlType::Float | LlType::Array(..)
-                | LlType::Struct(_) | LlType::PackedStruct(_))
-            && indices.len() == 1
+    pub(super) fn workgroup_word_view(&self, name: &str, view: &LlType) -> Option<RawBufferOffset> {
+        if self.pointer_storage.get(name) != Some(&StorageClass::Workgroup)
+            || self.pointer_pointees.get(name) == Some(view)
+            || self.ir.type_contains_pointer(view)
         {
-            // A step that is not one word long needs the array-relative byte offset.
-            let (LlValue::Local(name) | LlValue::Global(name)) = base_value else {
-                return Ok(None);
-            };
-            if let Some(raw) = self.symbolic_buffer_address_for_pointer(name) {
-                if matches!(self.pointer_pointees.get(&raw.root),
-                    Some(LlType::Array(elem, _)) if elem.as_ref() == &LlType::Int(32))
-                {
-                    return self.apply_raw_gep(raw, source_ty, indices).map(Some);
-                }
-            }
+            return None;
         }
-        Ok(None)
+        let raw = self.symbolic_buffer_address_for_pointer(name)?;
+        matches!(self.pointer_pointees.get(&raw.root),
+            Some(LlType::Array(elem, _)) if elem.as_ref() == &LlType::Int(32)).then_some(raw)
     }
 
     pub(in crate::native::emitter) fn byte_array_reinterpret_raw_gep(

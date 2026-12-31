@@ -6,6 +6,39 @@ use std::rc::Rc;
 pub(crate) use crate::spirv_operand::Operand;
 use crate::spirv_operand::{Assemble, Disassemble};
 
+/// The buffer-address table that the module has already: its variable and the type of one entry, a 64-bit address or its two
+/// words. A module has one such variable: every later step (uniform block, inlined data, alignments) reads the table through it.
+pub(crate) fn address_table(module: &Module, layout: crate::reflect::DescriptorLayout) -> Option<(Word, Word)> {
+    let decorated = |target: Word, decoration: Decoration, value: u32| {
+        module.annotations.iter().any(|i| {
+            i.class.opcode == Op::Decorate
+                && i.operands == [Operand::IdRef(target), Operand::Decoration(decoration), Operand::LiteralBit32(value)]
+        })
+    };
+    let definition = |id: Word| module.types_global_values.iter().find(|i| i.result_id == Some(id));
+    let part = |id: Word, index: usize| match definition(id)?.operands.get(index)? {
+        Operand::IdRef(id) => Some(*id),
+        _ => None,
+    };
+    let is_int = |id: Word, bits: u32| {
+        definition(id).is_some_and(|i| {
+            i.class.opcode == Op::TypeInt && i.operands == [Operand::LiteralBit32(bits), Operand::LiteralBit32(0)]
+        })
+    };
+    module.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable).find_map(|variable| {
+        let id = variable.result_id?;
+        if !decorated(id, Decoration::Binding, layout.synthetic.start) || !decorated(id, Decoration::DescriptorSet, layout.set) {
+            return None;
+        }
+        let array = part(part(variable.result_type?, 1)?, 0)?;
+        let entry = part(array, 0)?;
+        let words = definition(entry)
+            .is_some_and(|i| i.class.opcode == Op::TypeVector && i.operands.get(1) == Some(&Operand::LiteralBit32(2)))
+            && part(entry, 0).is_some_and(|word| is_int(word, 32));
+        (decorated(array, Decoration::ArrayStride, 8) && (words || is_int(entry, 64))).then_some((id, entry))
+    })
+}
+
 pub(crate) fn descriptor_bindings_in_set(module: &Module, set: u32) -> HashSet<u32> {
     let targets = module
         .annotations

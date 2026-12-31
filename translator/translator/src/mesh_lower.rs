@@ -15,7 +15,7 @@ pub enum Link {
 /// The user semantic of the flat vertex output that carries a written `[[primitive_id]]`. A vertex stage has no such
 /// built-in, so the driver moves the PrimitiveId input of the fragment stage to the location of this output. The dot
 /// keeps it apart from every name that a Metal program can use.
-const PRIMITIVE_ID_SEMANTIC: &str = "user(m2v.primitive_id)";
+pub(crate) const PRIMITIVE_ID_SEMANTIC: &str = "user(m2v.primitive_id)";
 /// Locations between two stages (Vulkan guarantees 128 components, Mesa has no more slots).
 const MAX_VARYINGS: usize = 32;
 

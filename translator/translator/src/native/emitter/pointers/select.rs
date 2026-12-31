@@ -15,8 +15,8 @@ impl Emitter {
         self.keep_null_arm(&name, &selected_by, &arms, instructions)
     }
 
-    /// A merge that stands on one arm's pointer also took that arm's "never null", though the other arm may be null:
-    /// the null test then answers by the arm the condition picks, or is refused where an arm's answer is unknown.
+    /// A merge that stands on one arm's pointer also took that arm's "never null", or no flag at all, though the other arm
+    /// may be null: the null test then answers by the arm the condition picks, or is refused where an arm's answer is unknown.
     fn keep_null_arm(
         &mut self,
         name: &str,
@@ -24,22 +24,13 @@ impl Emitter {
         arms: &[LlValue; 2],
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        let Some(&recorded) = self.pointer_nullness.get(name) else {
-            return Ok(());
-        };
         let never = self.const_bool(false)?;
-        if recorded != never {
+        let recorded = self.pointer_nullness.get(name).copied();
+        if recorded.is_some_and(|flag| flag != never) || recorded.is_none() && !self.nullable_pointers.contains(name) {
             return Ok(());
         }
-        let mut nullness = [None; 2];
-        for (arm, nullness) in arms.iter().zip(&mut nullness) {
-            *nullness = match arm {
-                LlValue::Zero => Some(self.const_bool(true)?),
-                LlValue::Local(local) => self.pointer_nullness.get(local).copied(),
-                _ => Some(never),
-            };
-        }
-        if nullness.iter().all(|arm| arm.is_none_or(|arm| arm == never)) {
+        let nullness = [self.known_pointer_nullness(&arms[0])?, self.known_pointer_nullness(&arms[1])?];
+        if nullness == [Some(never); 2] {
             return Ok(());
         }
         let [Some(true_is_null), Some(false_is_null)] = nullness else {
@@ -909,7 +900,8 @@ impl Emitter {
         )? {
             self.gep_provenance.insert(name.to_string(), provenance);
         }
-        if true_is_null || false_is_null {
+        let other = if true_is_null { false_value } else { true_value };
+        if (true_is_null || false_is_null) && !matches!(other, LlValue::Local(other) if self.nullable_pointers.contains(other)) {
             let is_null = if true_is_null {
                 cond_id
             } else {

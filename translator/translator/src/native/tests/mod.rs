@@ -252,3 +252,4 @@ fn is_signed_i32_vector(module: &Module, ty: Word, lanes: u32) -> bool {
             && inst.operands.get(1) == Some(&Operand::LiteralBit32(1))
     })
 }
+mod webgpu;

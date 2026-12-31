@@ -1857,7 +1857,9 @@ impl Emitter {
                 )?;
                 return Ok(());
             }
-            if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+            if let Some(raw) = self.raw_offsets.get(ptr_name).cloned()
+                .or_else(|| self.workgroup_word_view(ptr_name, &object.ty))
+            {
                 if self.emit_physical_scalar_access(
                     ptr_name,
                     &raw,
@@ -1903,6 +1905,24 @@ impl Emitter {
                             }
                         }
                     }
+                }
+                if matches!(object.ty, LlType::Ptr(1 | 2)) {
+                    // A pointer in memory is the 64 bit address of its place.
+                    let address = match &object.value {
+                        LlValue::Zero => Some(self.const_signed_int(64, 0)?),
+                        LlValue::Local(name) if self.bda_device_pointers => {
+                            self.materialize_named_device_address(name, instructions)?
+                        }
+                        _ => None,
+                    };
+                    let Some(address) = address else {
+                        return Err(format!(
+                            "native emitter: store cannot write the pointer {:?} {}",
+                            object.value,
+                            crate::NO_DEVICE_ADDRESS
+                        ));
+                    };
+                    return self.emit_raw_store(&LlType::Int(64), address, &raw, align, instructions);
                 }
                 let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
                 self.emit_raw_store(&object.ty, object_id, &raw, align, instructions)?;
@@ -2630,7 +2650,9 @@ impl Emitter {
                 self.emit_vector_word_load(result, &result_ty, &vector_word, instructions)?;
                 return Ok(());
             }
-            if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+            if let Some(raw) = self.raw_offsets.get(ptr_name).cloned()
+                .or_else(|| self.workgroup_word_view(ptr_name, &result_ty))
+            {
                 if self.emit_physical_scalar_access(
                     ptr_name,
                     &raw,
