@@ -19,5 +19,16 @@ int main(void) { @autoreleasepool {
                 id<MTLBlitCommandEncoder> b = [c blitCommandEncoder]; [b copyFromTexture:x sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(w / 2, w / 2, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:o destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256]; [b endEncoding];
                 [c commit]; [c waitUntilCompleted]; printf(" %+d", (int)*(uint16_t *)o.contents - (int)step[s]); if (c.error) printf("(error %ld)", (long)c.error.code);
             } } puts(""); }
+    // Beyond the range: browsers add half a step to the clear depth, so 1 becomes a little more than 1. The pass only clears, or draws with "always" behind it.
+    const double beyond[] = { 1.0000075, 1.0000153, 1.5, 2, -0.0000075, -0.25, -1 }; const struct { const char *n; MTLPixelFormat f; } F[] = { { "depth16", MTLPixelFormatDepth16Unorm }, { "depth32f", MTLPixelFormatDepth32Float }, { "depth32f+s8", MTLPixelFormatDepth32Float_Stencil8 } };
+    for (int f = 0; f < 3; f++) for (int size = 0; size < 2; size++) { printf("%-11s %s clear to 1.0000075 1.0000153 1.5 2 -.0000075 -.25 -1:", F[f].n, size ? "512x512" : "  8x8  ");
+        for (int k = 0; k < 7; k++) @autoreleasepool { NSUInteger w = size ? 512 : 8; MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:F[f].f width:w height:w mipmapped:NO]; t.usage = MTLTextureUsageRenderTarget; t.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> x = [d newTextureWithDescriptor:t]; id<MTLBuffer> o = [d newBufferWithLength:256 options:MTLResourceStorageModeShared]; memset(o.contents, 0xEE, 256);
+            MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor new]; r.depthAttachment.texture = x; r.depthAttachment.loadAction = MTLLoadActionClear; r.depthAttachment.storeAction = MTLStoreActionStore; r.depthAttachment.clearDepth = beyond[k];
+            if (f == 2) { r.stencilAttachment.texture = x; r.stencilAttachment.loadAction = MTLLoadActionClear; }
+            id<MTLCommandBuffer> c = [q commandBuffer]; [[c renderCommandEncoderWithDescriptor:r] endEncoding]; id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
+            [b copyFromTexture:x sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(w / 2, w / 2, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:o destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 options:f == 2 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone]; [b endEncoding];
+            [c commit]; [c waitUntilCompleted]; if (f) printf(" %.7g", *(float *)o.contents); else printf(" %u", *(uint16_t *)o.contents); if (c.error) printf("(error %ld)", (long)c.error.code); }
+        puts(""); }
     puts("DONE"); return 0;
 } }
