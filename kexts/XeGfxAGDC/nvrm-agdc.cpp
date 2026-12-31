@@ -11,6 +11,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>          // clock_get_uptime/nanoseconds_to_absolutetime: the 0x980 rescan throttle
 #include <libkern/OSAtomic.h>
+#include <libkern/version.h>
 #include <sys/kauth.h>
 #include "agdc_policy.h"
 #define FBLOG(fmt, ...) IOLog("NVRM-agdc: " fmt "\n", ##__VA_ARGS__)
@@ -24,7 +25,7 @@ void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64
 // the same AGDC for the Intel GPU over XeGfx (branch xe): IOPresentment pairs a framebuffer with its display pipe only
 // through an AGDC service on the GPU, so without one WindowServer finds no pipe for the boot framebuffer (N-249).
 // Own class, bundle and sysctl names, because NVRMAGDC loads on the same machine.
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.5", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAGDC, "0.1.6", _start, _stop) }
 #define NVDADeviceControl XeGfxDeviceControl
 #define NVDAGDCLoader     XeGfxAGDCLoader
 #define AGDC_FB_CLASS     "IONDRVFramebuffer"
@@ -77,7 +78,6 @@ extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NVRMAGDC, "0.1", _start, _stop) }
 #define AGDC_VENDOR_ID    0x10de
 #endif
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
-extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 #include "AppleGraphicsDeviceControl_re.h"
 #include "nvrm-agdc-k5.h"
 #pragma pack(push, 1)
@@ -140,10 +140,11 @@ static int    gAgdcK5LastRefusedIdx = -1;
 class NVDADeviceControl : public AppleGraphicsDeviceControl {
     OSDeclareDefaultStructors(NVDADeviceControl)
 public:
-    IOService *fPci; IOService *fFB;
+    IOService *fPci; IOService *fFB;   // retained: a client may hold this object longer than the framebuffer is registered
     using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
     virtual IOReturn vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize,
                                               unsigned long *out, unsigned long *outSize, IOExternalMethodArguments *args) APPLE_KEXT_OVERRIDE;
+    virtual void free() APPLE_KEXT_OVERRIDE { OSSafeReleaseNULL(fPci); OSSafeReleaseNULL(fFB); AppleGraphicsDeviceControl::free(); }
 };
 OSDefineMetaClassAndStructors(NVDADeviceControl, AppleGraphicsDeviceControl)
 
@@ -416,12 +417,13 @@ static void nvdaAgdcScan(IOService *pci)
     FBLOG("AGDC: slot table %s (%u framebuffer node(s) seen)", gAgdcFBMap, seen);
 }
 
-static SInt32 gAgdcBusy = 0;
+static unsigned gAgdcPending = 0;   // worker runs queued or not finished, under gAgdcStateLock
 static int gAgdcRetries = 0;
 static void nvdaAgdcWorkBody(void);
 static void nvdaAgdcWork(thread_call_param_t, thread_call_param_t)
 {
-    OSIncrementAtomic(&gAgdcBusy); nvdaAgdcWorkBody(); OSDecrementAtomic(&gAgdcBusy);
+    nvdaAgdcWorkBody();
+    nvdaAgdcStateLock(); gAgdcPending--; nvdaAgdcStateUnlock();
 }
 static void nvdaAgdcWorkBody(void)
 {
@@ -452,7 +454,7 @@ static void nvdaAgdcWorkBody(void)
                     gAgdcRetries++;
                     uint64_t when = 0;
                     clock_interval_to_deadline(1, kSecondScale, &when);
-                    thread_call_enter_delayed(gAgdcCall, when);
+                    if (!thread_call_enter_delayed(gAgdcCall, when)) gAgdcPending++;   // TRUE: it was queued already
                 }
                 if (!gAgdcResched) { gAgdcWorkRunning = false; nvdaAgdcStateUnlock(); return; }
                 continue;
@@ -477,7 +479,7 @@ static void nvdaAgdcWorkBody(void)
                 if (!gAgdcResched) { gAgdcWorkRunning = false; nvdaAgdcStateUnlock(); return; }
                 continue;
             }
-            d->fPci = pci; d->fFB = fb;
+            pci->retain(); fb->retain(); d->fPci = pci; d->fFB = fb;
             if (!d->attach(pci)) {
                 FBLOG("AGDC: attach(%s) failed", pci->getName());
                 d->release();
@@ -540,7 +542,7 @@ static int nvrmfb_agdc_sysctl SYSCTL_HANDLER_ARGS
     gAgdcWant = v;
     if (!gAgdcCall) gAgdcCall = thread_call_allocate(nvdaAgdcWork, nullptr);
     thread_call_t tc = gAgdcCall;
-    if (tc) thread_call_enter(tc);
+    if (tc && !thread_call_enter(tc)) gAgdcPending++;
     nvdaAgdcStateUnlock();
     return tc ? 0 : ENOMEM;
 }
@@ -607,10 +609,35 @@ public:
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(NVDAGDCLoader, IOService)
+#ifdef NMX_XEGFX
+// Our object is a subclass of Apple's AppleGraphicsDeviceControl: if that class has another size here than in our declaration,
+// our fields lie on top of Apple's. The answer is the property XeGfxLayout, on the provider when we do not start.
+static bool xegfxLayoutFits(IOService *loader, IOService *provider)
+{
+    static const char name[] = "AppleGraphicsDeviceControl";
+    const OSSymbol *s = OSSymbol::withCStringNoCopy(name);
+    const OSMetaClass *m = s ? OSMetaClass::getMetaClassWithName(s) : nullptr;
+    if (s) s->release();
+    const unsigned have = m ? m->getClassSize() : 0, ours = (unsigned)sizeof(AppleGraphicsDeviceControl);
+    if (have == ours) { loader->setProperty("XeGfxLayout", "fits"); return true; }
+    // shortcut: this kext has run on this kernel (25G342), so a difference there does no harm; take this out once XeGfxLayout
+    // has been read on it. Not kern.osversion: that is empty until launchd writes it.
+    static const char known[] = "xnu-12377.161.15.701.48~2/";
+    bool seen = false;
+    for (const char *p = version; *p && !seen; p++) seen = !strncmp(p, known, sizeof known - 1);
+    char text[96]; snprintf(text, sizeof text, "differs: %s %#x %#x", name, have, ours);
+    (seen ? loader : provider)->setProperty("XeGfxLayout", text);
+    FBLOG("AGDC: class size %s%s", text, seen ? "" : " - NOT starting");
+    return seen;
+}
+#endif
 bool NVDAGDCLoader::start(IOService *provider)
 {
 #ifndef NMX_XEGFX
     { if (nvrm_driver_off()) return false; }
+#endif
+#ifdef NMX_XEGFX
+    if (!xegfxLayoutFits(this, provider)) return false;
 #endif
     if (!IOService::start(provider)) return false;
     if (!gAgdcTableLock) gAgdcTableLock = IOLockAlloc();
@@ -630,11 +657,26 @@ bool NVDAGDCLoader::start(IOService *provider)
         nvdaAgdcStateLock();
         gAgdcK5 = 1; gAgdcWant = 1;
         if (!gAgdcCall) gAgdcCall = thread_call_allocate(nvdaAgdcWork, nullptr);
-        if (gAgdcCall) thread_call_enter(gAgdcCall);
+        if (gAgdcCall && !thread_call_enter(gAgdcCall)) gAgdcPending++;
         nvdaAgdcStateUnlock();
         FBLOG("AGDC: autoarm (boot-arg nvaccel_autoarm=1): want=1, K5=1; the worker retries until the framebuffer exists");
     } }
     nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.%s=1`", sysctl__debug_nvrmfb_agdc.oid_name); return true;
+}
+// OSKext calls this when no object of ours exists any more. The locks live until here. Once a worker was queued the kext stays until
+// the next start: a worker that has counted itself down still runs its last instructions here, and no KPI tells when they are done.
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)
+{
+    if (!gAgdcStateLock) return KERN_SUCCESS;
+    nvdaAgdcStateLock();
+    const bool busy = gAgdcPending || gAgdc;
+    nvdaAgdcStateUnlock();
+    if (busy) return KERN_FAILURE;
+    nvdaAgdcLock(); nvdaAgdcDropFB(); nvdaAgdcUnlock();   // a last 0x980 may have filled the table again
+    if (gAgdcCall) return KERN_FAILURE;
+    IOLockFree(gAgdcTableLock); gAgdcTableLock = nullptr;
+    IOLockFree(gAgdcStateLock); gAgdcStateLock = nullptr;
+    return KERN_SUCCESS;
 }
 void NVDAGDCLoader::stop(IOService *provider)
 {
@@ -642,27 +684,8 @@ void NVDAGDCLoader::stop(IOService *provider)
     nvdaAgdcStateLock();
     gAgdcStopping = true;
     gAgdcWant = 0;
-    thread_call_t tc = gAgdcCall;
-    if (tc) thread_call_cancel(tc);
+    if (gAgdcCall && thread_call_cancel(gAgdcCall)) gAgdcPending--;
     nvdaAgdcStateUnlock();
-
-    if (tc) {
-        int spins = 0;
-        while (gAgdcBusy && spins++ < 200) IOSleep(10);
-        if (gAgdcBusy) {
-            FBLOG("stop: the worker is STILL running after 2 s — leaving thread call and locks allocated rather than freeing under it");
-        } else {
-            nvdaAgdcStateLock();
-            thread_call_t toFree = gAgdcCall;
-            gAgdcCall = nullptr;
-            nvdaAgdcStateUnlock();
-            if (toFree) { while (!thread_call_free(toFree)) IOSleep(5); }
-        }
-    }
-    if (!gAgdcBusy) {
-        nvdaAgdcWorkBody();
-        if (gAgdcTableLock) { IOLockFree(gAgdcTableLock); gAgdcTableLock = nullptr; }
-        if (gAgdcStateLock) { IOLockFree(gAgdcStateLock); gAgdcStateLock = nullptr; }
-    }
+    nvdaAgdcWorkBody();   // takes the object down; a worker that is running does it instead when it sees gAgdcStopping
     IOService::stop(provider);
 }

@@ -555,19 +555,21 @@ template <class Io> static Sw change(Io &io, const Way &w, unsigned lanes, uint3
         if (!(was & 0x80)) (void)auxWrite1(io, kDownspread, was);
     } else writeMn(io, h.dm, h.dn, h.lm, h.ln, h.lineTime & 0x1ff);
     io.ms(50);
-    return shows(io, h.t) ? Sw::Reverted : Sw::Stuck;
+    return shows(io, h.t) && (!lanes || XifbEdp::check(io, lanes, st) != XifbEdp::Link::Lost) ? Sw::Reverted : Sw::Stuck;
 }
 
 // The way back to registers read earlier, for the end of a trial: written whatever the frame counter or the panel say, and
-// never left again. lines: the frame length was changed, else M/N. Ok: the registers and the frame counter show the old rate.
+// never left again. lines: the frame length was changed last, else M/N; the other one is written too when it differs. Ok: the registers and the frame counter show the old rate.
 template <class Io> static Sw goHome(Io &io, const Hw &old, bool lines)
 {
     const uint32_t conf = io.rd(XifbEdp::kTconf);
     if (old.why || conf == XifbEdp::kDead || !(conf & kOn)) return Sw::Stuck;
-    if (lines) {
-        const bool longer = old.t.vt > ((io.rd(kTransA + kVtotal) >> 16) & kVtMask) + 1;
+    const uint32_t vt = ((io.rd(kTransA + kVtotal) >> 16) & kVtMask) + 1;
+    if (lines || vt != old.t.vt) {
+        const bool longer = old.t.vt > vt;
         if (!writeFrame(io, old, old.t, longer)) writeFrameNow(io, old, old.t, longer);
-    } else writeMn(io, old.dm, old.dn, old.lm, old.ln, old.lineTime & 0x1ff);
+    }
+    if (!lines || io.rd(kLinkM) != old.lm) writeMn(io, old.dm, old.dn, old.lm, old.ln, old.lineTime & 0x1ff);
     io.ms(50);
     Hw h;
     readHw(io, h);

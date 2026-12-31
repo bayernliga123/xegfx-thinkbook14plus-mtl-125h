@@ -51,6 +51,7 @@ struct Sim {
     bool locked = false, ignoreFrame = false, cmtgLate = false, cmtgStuck = false, noMsaBit = false; uint32_t vaMode = 0, nextVt[2] = {}, lateVt = 0, cmtgVt = 0; int delayAt = -1; bool held = false; unsigned mixed = 0;
     double t = 0, frame = 0, clk = 0, nextClk = 0; uint32_t ht = 0, vt = 0; bool armed = false;
     bool ignoreMn = false, stall = false, blackAbove = false; double blackClk = 0; uint32_t jitterUs = 0; unsigned seed = 1;
+    uint32_t stopAt = 0;                                                  // the picture stands still from the first write to this register on
     std::string log;
     Sim(const Timing &m, unsigned lanes, unsigned bpp, uint32_t link) {
         ht = m.ht; vt = cmtgVt = nextVt[0] = nextVt[1] = m.vt; clk = nextClk = m.clk; vaMode = m.va;
@@ -96,7 +97,7 @@ struct Sim {
     uint32_t line() { return (uint32_t)((frame - (uint64_t)frame) * vt); }
     uint32_t rd(uint32_t o) { run(0.5); return o == kFrames ? (uint32_t)frame + 0xfffffff0u : o == kLine ? line() | kOn : r[o]; }           // the counter wraps soon
     void wr(uint32_t o, uint32_t v) {
-        w.push_back(o); r[o] = v;
+        w.push_back(o); r[o] = v; if (stopAt && o == stopAt) stall = true;
         for (uint32_t g : {0x60000u, 0x6f000u}) if ((o >= g && o < g + 0x20) || (o >= g + 0x420 && o < g + 0x440)) {
             CHECK((locked && line() > vaMode / 16 && line() < vaMode * 3 / 4) || stall || held);                        // far from where the hardware takes it
             if (o >= g + 0x420) CHECK(r[g + 0x434] <= r[g + 0x438] && r[g + 0x438] <= r[g + 0x424]);             // VMIN, FLIPLINE, VMAX
@@ -303,6 +304,7 @@ int main() {
     {
         const Timing a = at(2560, 1600, 60), b = at(2560, 1600, 120); const uint32_t link = enough(b.clk, 4, 24);
         { Sim s(a, 4, 24, link); const auto was = s.r; s.ignoreMn = true; CHECK(change(s, b, 4, nullptr) == Sw::Reverted); for (uint32_t o : {kDataM, kDataN, kLinkM, kLinkN, kLineTime}) CHECK(s.r[o] == was.at(o)); CHECK(s.t < 1500000); }
+        { Sim s(a, 4, 24, link); s.ignoreMn = true; s.dpcd[0x202] = 0; CHECK(change(s, b, 4, nullptr) == Sw::Stuck); }                     // the old rate counts, but the panel has no link
         { Sim s(a, 4, 24, link); s.blackAbove = true; s.blackClk = 1.1 * a.clk; CHECK(change(s, b, 4, nullptr) == Sw::Reverted && s.hz() < 60.1); }
         { Sim s(a, 4, 24, link); s.dpcd[0x202] = 0; CHECK(change(s, b, 0, nullptr) == Sw::Ok); }                                     // a panel whose status never was good is not asked
         { Sim s(a, 4, 24, link); s.stall = true; CHECK(change(s, b, 4, nullptr) == Sw::Refused && s.mnWrites().empty()); }
@@ -339,4 +341,5 @@ int main() {
         for (int k = 0; k < 200000; k++) { Bytes v = good; for (int q = 0; q < 6; q++) v[4 + (unsigned)rand_r(&seed) % (v.size() - 4)] = (uint8_t)rand_r(&seed); v.resize(4 + (unsigned)rand_r(&seed) % v.size()); (void)ask(v); }
     }
     printf("PASS %d checks, %u panels\n", checks, sets);
+    return 0;
 }

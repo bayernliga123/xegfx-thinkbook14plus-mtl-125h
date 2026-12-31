@@ -50,9 +50,10 @@ static inline bool vbtPort(const uint8_t *v, size_t n, unsigned &limit, unsigned
 }
 
 // Everything the plan needs to know about the panel and its port. Reads only (the AUX channel's registers are written).
-template <class Io> static const char *readPanel(Io &io, Edp::Panel &p, const uint8_t *edid, unsigned len, const uint8_t *vbt, size_t bytes)
+template <class Io> static const char *readPanel(Io &io, Edp::Panel &p, const uint8_t *edid, unsigned len, const uint8_t *vbt, size_t bytes, const XifbPanel::Allow &allow)
 {
     p = {};
+    p.allow = allow;
     const uint32_t id = io.rd(0x510a0);                                   // GMD_ID_DISPLAY: 31:22 version, 21:14 release
     p.version = id >> 22;
     p.meteorLake = id != ~0u && p.version == 14 && !((id >> 14) & 0xff);  // 14.0; 14.1 is another chip

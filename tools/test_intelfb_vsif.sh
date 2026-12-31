@@ -132,7 +132,7 @@ int main() {
             ModeTiming m;
             assert(ctaVicTiming(c.cta,m));
             if (c.fractional) m.pclkKhz = 296703;
-            const unsigned vendor = legacy ? c.hdmi : 0;
+            const unsigned vendor = c.hdmi;
             const unsigned avi = c.hdmi || (c.fractional && c.cta == 94) ? 0 : c.cta;
             writes = 0;
             assert(program(m, &caps));
@@ -167,7 +167,32 @@ int main() {
             ++bad;
         }
     }
-    if (!bad) puts("PASS 30 HDMI packet cases");
+    // Linux drm_mode_hdmi_vic and vic_for_avi_infoframe: a 4K format is told in exactly one frame. The vendor frame needs a display
+    // that knows it (HDMI_Video_present, or an HDMI Forum block alone), else the VIC goes into the AVI frame if the display lists it.
+    for (unsigned blocks = 0; blocks < 16; ++blocks) {               // 1: HDMI 1.4 block, 2: its video bit, 4: Forum block, 8: lists the VICs
+        uint8_t e[256] = {}, *x = e + 128; unsigned n = 4;
+        memset(e + 1, 255, 6); e[126] = 1; x[0] = 2; x[1] = 3;
+        auto add = [&](std::initializer_list<unsigned> b) { for (unsigned v : b) x[n++] = uint8_t(v); };
+        if (blocks & 8) add({0x44, 93, 94, 95, 98});
+        if (blocks & 1) add({0x68, 3, 12, 0, 0x10, 0, 0, 60, blocks & 2 ? 0x20u : 0u});
+        if (blocks & 4) add({0x67, 0xd8, 0x5d, 0xc4, 1, 120, 128, 0});
+        x[2] = uint8_t(n);
+        for (unsigned i = 0; i < 127; ++i) { e[127] -= e[i]; e[255] -= e[128+i]; }
+        const auto caps = parseSinkCaps(e, sizeof(e));
+        const bool knows = blocks & 4 || (blocks & 3) == 3;
+        const unsigned hdmi[] = {3, 2, 1, 4}, cta[] = {93, 94, 95, 98};
+        for (unsigned i = 0; i < 4 && blocks & 5; ++i) {
+            ModeTiming m;
+            regs.clear();
+            assert(ctaVicTiming(cta[i], m) && program(m, &caps));
+            const unsigned avi = xr(0x61228) & 255, vendor = xr(0x61200) & 0x100 ? (xr(0x61268) >> 8) & 255 : 0;
+            if (vendor != (knows ? hdmi[i] : 0) || avi != (!knows && blocks & 8 ? cta[i] : 0)) {
+                printf("FAIL display %u VIC %u: AVI %u, vendor %u\n", blocks, cta[i], avi, vendor);
+                ++bad;
+            }
+        }
+    }
+    if (!bad) puts("PASS HDMI packet cases");
     return bad != 0;
 }
 CPP

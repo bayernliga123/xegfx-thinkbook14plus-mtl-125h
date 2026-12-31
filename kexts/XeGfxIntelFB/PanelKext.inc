@@ -24,8 +24,10 @@
     thread_call_t fTrialCall = nullptr;
     unsigned fTrialBack = 0;                                               // not 0: the old rate has to come back, fTrialCall is set
     bool fTrialSeen = false;                                               // the trial showed its picture
-    XifbPanel::Hw fHome = {}; XifbPanel::Timing fHomeTiming = {};          // the registers and the published timing of fHomeRate, macOS's choice
-    unsigned fHomeRate = XifbPanel::kMaxRates; uint32_t fHomeBlank = 0;
+    XifbPanel::How fSeenHow = XifbPanel::How::None;                        // how that trial was made
+    bool fTryMark = false;                                                 // XIFB_PANEL_TRY_VAR holds this start's 1
+    XifbPanel::Hw fHome = {}; XifbPanel::Timing fHomeTiming = {};          // the registers and the published timing of fHomeRate
+    unsigned fHomeRate = XifbPanel::kMaxRates; uint32_t fHomeBlank = 0;                                          // the last rate that was seen to run
 
     bool isExtraRate(IODisplayModeID mode) {
         return fFirstExtra && mode != nativeMode() && XifbPanel::rateOf((int32_t)mode, fRateMask, fRateBest, nativeMode(), fFirstExtra) < fRateN;
@@ -165,7 +167,8 @@
         if (!top || !__atomic_exchange_n(&fPanelRatesPending, false, __ATOMIC_RELAXED)) return;
         const unsigned best = fastest(fRates, fRateN, fRateMask);
         IOLockLock(fModeLock);
-        if (best != fRateWant && panelSet(best, fAllow)) fRateWant = best;
+        rememberHome();                                                    // the firmware's rate is the way back
+        if (best != fRateWant && panelSet(best, fAllow)) { fRateWant = best; rememberHome(); }
         PanelIo io(fR, fPanelLock); Hw h;
         readHw(io, h);
         const unsigned now = runningRate(fRates, fRateN, h, 0);
@@ -175,7 +178,6 @@
             // CMTG rounds to whole lines. Advertise the EDID mode, but panelSet still programs and publishes the actual timing.
             else fShown[i] = w.how == How::StretchCmtg ? fRates[i] : w.t;
         }
-        rememberHome();
         if (now == fRateWant && (fRateMask & (fRateMask - 1))) { fRateBest = fastest(fRates, fRateN, fRateMask); fFirstExtra = top + 1; }
         IOLockUnlock(fModeLock);
         XIFBLOG("panel: %u refresh rates offered, native mode %d, first other mode %d", (unsigned)__builtin_popcount(fRateMask), (int)nativeMode(), (int)fFirstExtra);
@@ -194,9 +196,10 @@
         }
         if (w.how == How::Stay) return true;
         const bool early = io.ns() - fPanelStartNs < 120ull * 1000000000ull;                    // as long as the boot guard counts
-        uint8_t v = 1; if (early) xifbNvPut(XIFB_PANEL_TRY_VAR, &v, 1);
+        const bool marked = fTryMark;                                      // an earlier change is not confirmed yet
+        if (early) tryMark(true);
         const Sw s = change(io, w, fEdpLanes, &fWmClk);
-        v = 0; if (early) xifbNvPut(XIFB_PANEL_TRY_VAR, &v, 1);
+        if (s != Sw::Stuck) tryMark(s == Sw::Refused && marked);           // Stuck: goHome() does it. A Mac switched off in the dark must not do it again
         const bool lines = w.how == How::Stretch || w.how == How::StretchCmtg;
         if (s == Sw::Ok && lines) fMsaSet = true;
         if (s != Sw::Ok) { readHw(io, h); const Way is = wayTo(fRates, fRateN, now, h, a, now); if (s == Sw::Stuck && is.how == How::Stay) publishTiming(is.t, blankStart(io, h)); }
@@ -207,31 +210,38 @@
         if (s == Sw::Stuck) oldRateLater();                                // neither the new nor the old rate is confirmed
         return s == Sw::Ok;
     }
-    void rememberHome() {                                                  // fModeLock held, display on, fRateWant runs
+    void tryMark(bool on) { if (on == fTryMark) return; fTryMark = on; const uint8_t v = on; xifbNvPut(XIFB_PANEL_TRY_VAR, &v, 1); }
+    void rememberHome() {                                                  // fModeLock held, display on, the published timing runs
         PanelIo io(fR, fPanelLock); XifbPanel::Hw h;
         XifbPanel::readHw(io, h);
-        fHomeRate = h.why ? XifbPanel::kMaxRates : fRateWant;
-        if (h.why) return;
+        const unsigned now = XifbPanel::runningRate(fRates, fRateN, h, 0);
+        if (h.why || now >= fRateN) return;                                // the last good one stays
+        fHomeRate = now;
         fHome = h; fHomeBlank = fVVis; bcopy(fTiming, &fHomeTiming, sizeof fHomeTiming);
     }
     // Back to the remembered registers, also when panelSet() refuses because the picture is not what the registers say.
+    // Any rate that ran is better than none: macOS's choice, when it did not work, is tried again at the next wake.
     bool goHome() {
-        if (fHomeRate != fRateWant) return false;
+        if (fHomeRate >= fRateN) return false;
         PanelIo io(fR, fPanelLock); XifbPanel::Hw h; uint8_t st[3];
         const XifbPanel::Sw s = XifbPanel::goHome(io, fHome, fTrialHow != XifbPanel::How::Mn);
         XifbPanel::readHw(io, h);
         if (!h.why && h.t.vt == fHome.t.vt && h.lm == fHome.lm) publishTiming(fHomeTiming, h.vrr == fHome.vrr ? fHomeBlank : XifbPanel::blankStart(io, h));
         const bool lost = fEdpLanes && XifbEdp::check(io, fEdpLanes, st) == XifbEdp::Link::Lost;
         XIFBLOG("panel: old registers written back: %s%s", s == XifbPanel::Sw::Ok ? "ok" : "not confirmed", lost ? ", the panel reports no link" : "");
-        return s == XifbPanel::Sw::Ok && !lost;
+        if (s != XifbPanel::Sw::Ok || lost) return false;
+        tryMark(false);
+        return true;
     }
     // setDisplayMode: macOS's choice. fModeLock held. With the display off it is made at the wake. A change of the size
     // alone never fails because of the rate that already runs.
     bool panelChoose(unsigned i) {
         if (i >= fRateN || !(fRateMask >> i & 1)) return false;
         const bool later = fPipeAPowerOff || (fLinkState && linkAway());   // or when linkShow() has the firmware's picture back
-        if (fLinkState && !later && !linkHome()) return i == fRateWant;    // the new picture of a link restart ends here
+        // The new picture of a link restart ends here, unless it is the only one that comes up.
+        if (fLinkState && !later && (fLink->stuck || !linkHome())) return i == fRateWant;
         if (!later && !panelSet(i, fAllow)) return i == fRateWant;
+        if (!later) fTrialSeen = false;                                    // a trial that ends early proves nothing
         fRateWant = i;
         if (!later) rememberHome();
         return true;
@@ -248,13 +258,14 @@
         XifbPanel::Allow a = fAllow; a.cmtg = a.seamless = true;           // back from a trial that the sleep ended
         XifbPanel::readHw(io, h);
         const unsigned now = XifbPanel::runningRate(fRates, fRateN, h, 0);
-        if (now != fRateWant) {
-            const bool ok = (!ended && panelSet(fRateWant, a)) || goHome() || (ended && panelSet(fRateWant, a));
-            XIFBLOG("wake: another refresh rate runs%s%s, %s", h.why ? ": " : "", h.why ? h.why : "", ok ? "set again" : "NOT set again");
-            if (ok) fTrialBack = 0; else oldRateLater();
-        } else if (fHomeRate == now && h.vrr != fHome.vrr) {                 // the VRR timing generator did not survive: the blank starts elsewhere
+        if (now == fRateWant && (fHomeRate != now || h.vrr != fHome.vrr || h.cmtg != fHome.cmtg)) {    // the pipe came back with it by itself, or another timing generator leads: the blank starts elsewhere
             publishTiming(XifbPanel::wayTo(fRates, fRateN, now, h, a, now).t, XifbPanel::blankStart(io, h));
             rememberHome();
+        }
+        if (now != fRateWant || ended) {                                    // ended: before the sleep a trial ran, or no picture was confirmed
+            const bool ok = (!(ended && fHomeRate == fRateWant) && panelSet(fRateWant, a)) || goHome();
+            XIFBLOG("wake: another refresh rate runs, or none was confirmed%s%s, %s", h.why ? ": " : "", h.why ? h.why : "", ok ? "set again" : "NOT set again");
+            if (ok) fTrialBack = 0; else oldRateLater();
         }
         IOLockUnlock(fModeLock);
     }
@@ -262,7 +273,7 @@
     // ---- the trial: root only, ends by itself ----
     static void trialThunk(thread_call_param_t p, thread_call_param_t) { ((XeGfxIntelFramebuffer *)p)->trialEnd(); }
     void trialLater(unsigned s) { uint64_t dl; clock_interval_to_deadline(s, kSecondScale, &dl); retain(); if (thread_call_enter_delayed(fTrialCall, dl)) release(); }
-    void oldRateLater() { if (fHomeRate != fRateWant || fConsoleStopping) return; fTrialSeen = false; fTrialBack = 4; trialLater(1); }
+    void oldRateLater() { if (fHomeRate >= fRateN || fConsoleStopping) return; fTrialSeen = false; fTrialBack = 4; trialLater(1); }
     int trial(int hz) {
         using namespace XifbPanel;
         unsigned i = kMaxRates;
@@ -270,19 +281,22 @@
         if (i == kMaxRates) return EINVAL;
         int r = EIO;
         IOLockLock(fModeLock);
-        if (fPipeAPowerOff || fTrialBack || fLinkState || fRateWant >= fRateN || i == fRateWant) r = EBUSY;
+        // linkAway() holds until the wake is done, so nobody else writes the pipe and the AUX channel meanwhile.
+        if (!linkAway() && !fTrialBack && !fLinkState) rememberHome();
+        if (linkAway() || fTrialBack || fLinkState || fRateWant >= fRateN || i == fHomeRate) r = EBUSY;
         else {
             Allow a = fAllow; a.cmtg = a.seamless = true;
-            rememberHome();
             fTrialDone = false;
-            if (panelSet(i, a)) { r = 0; XIFBLOG("panel: trial of %d Hz, ends in 8 s", hz); fTrialSeen = true; fTrialBack = 4; trialLater(8); }
+            if (panelSet(i, a)) { r = 0; fSeenHow = fTrialHow; XIFBLOG("panel: trial of %d Hz, ends in 8 s", hz); fTrialSeen = true; fTrialBack = 4; trialLater(8); }
         }
         IOLockUnlock(fModeLock);
         return r;
     }
     void trialEnd() {
         IOLockLock(fModeLock);
-        if (fTrialBack && !fPipeAPowerOff) {
+        if (fTrialBack && fWaking) trialLater(1);                          // the wake is at the registers, panelWake() ends the trial
+        else if (fTrialBack && fLinkState) fTrialBack = 0;                 // another link runs: the old frame is none of its, linkShow() looks after the rate
+        else if (fTrialBack && !linkAway()) {
             const bool home = goHome();
             fTrialDone = home && fTrialSeen;
             if (home) fTrialBack = 0;
@@ -296,7 +310,7 @@
     int trialKeep(bool on) {
         uint8_t v[5] = {};
         const uint32_t sum = panelSum(fEdid, fEdidLen);
-        if (on) { if (!fTrialDone) return EPERM; memcpy(v, &sum, 4); v[4] = (uint8_t)fTrialHow; uint8_t z = 0; xifbNvPut(XIFB_PANEL_TRY_VAR, &z, 1); }
+        if (on) { if (!fTrialDone) return EPERM; memcpy(v, &sum, 4); v[4] = (uint8_t)fSeenHow; uint8_t z = 0; xifbNvPut(XIFB_PANEL_TRY_VAR, &z, 1); }
         xifbNvPut(XIFB_PANEL_OK_VAR, v, 5);
         XIFBLOG("panel: trial %s", on ? "confirmed" : "confirmation removed");
         return 0;
@@ -306,11 +320,12 @@
     int panelHz() const { return (int)((fHz16 + 0x8000u) >> 16); }
     static void panelSysctls(bool on);
     void panelStop() {
+        __atomic_store_n(&fLinkHurry, true, __ATOMIC_SEQ_CST);             // the next line waits for a restart that a sysctl has begun
         if (sPanel == this) { panelSysctls(false); sPanel = nullptr; }
         linkStop();
         if (fModeLock) {                                                   // no trial outlives the driver, and its timer is not set again
             IOLockLock(fModeLock);
-            if (fTrialBack && !fPipeAPowerOff) (void)goHome();
+            if (fTrialBack && !fPipeAPowerOff && !fLinkState) (void)goHome();
             fTrialBack = 0;
             IOLockUnlock(fModeLock);
         }

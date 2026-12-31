@@ -50,6 +50,7 @@
 #include "gt/intel_gt_pm.h"
 #include "gt/intel_gt_regs.h"
 #include "gt/uc/intel_guc_capture.h"
+#include "gt/uc/intel_guc_reg.h"
 
 #include "i915_driver.h"
 #include "i915_drv.h"
@@ -60,6 +61,7 @@
 #include "i915_sysfs.h"
 #include "i915_utils.h"
 #include "xg_error_log.h"
+#include "xg_guc_crash.h"
 
 #define ALLOW_FAIL (__GFP_KSWAPD_RECLAIM | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
 #define ATOMIC_MAYFAIL (GFP_ATOMIC | __GFP_NOWARN)
@@ -252,6 +254,7 @@ static void pool_free(struct folio_batch *fbatch, void *addr)
 #ifdef CONFIG_DRM_I915_COMPRESS_ERROR
 
 struct i915_vma_compress {
+	bool deaf;	/* a GuC left the question for a page of the aperture unanswered */
 	struct folio_batch pool;
 	struct z_stream_s zstream;
 	void *tmp;
@@ -393,6 +396,7 @@ static void err_compression_marker(struct drm_i915_error_state_buf *m)
 #else
 
 struct i915_vma_compress {
+	bool deaf;	/* a GuC left the question for a page of the aperture unanswered */
 	struct folio_batch pool;
 };
 
@@ -873,6 +877,62 @@ static void log_error_line(const char *line, int len)
 	printk("%.*s\n", len, line);
 }
 
+/* Copies a part of a buffer that was saved page by page. */
+static void copy_vma_part(void *part, unsigned long at, unsigned long len, const struct i915_vma_coredump *vma)
+{
+	unsigned long from = 0;
+	struct page *page;
+
+#if defined(__linux__) || defined(PAGE_IS_LKPI_PAGE)
+	list_for_each_entry(page, &vma->page_list, lru) {
+#elif defined(__FreeBSD__)
+	TAILQ_FOREACH(page, &vma->page_list, plinks.q) {
+#endif
+		xg_guc_log_part(part, at, len, page_address(page), from, PAGE_SIZE);
+		from += PAGE_SIZE;
+	}
+}
+
+/* The crash dump of the GuC, which a reset overwrites. Nothing after an ordinary hang (xg_guc_crash.h). */
+static void log_guc_crash(const struct intel_gt_coredump *gt)
+{
+	const struct intel_uc_coredump *uc = gt->uc;
+	struct intel_guc_log *log = &gt->_gt->uc.guc.log;
+	u32 states[XG_GUC_STATES * XG_GUC_STATE_DWORDS] = {}, h2g[XG_GUC_H2G_DWORDS] = {};
+	u32 status, section, bytes, i;
+	u32 *crash;
+
+	BUILD_BUG_ON(sizeof(states) != GUC_MAX_LOG_BUFFER * sizeof(struct guc_log_buffer_state));
+	BUILD_BUG_ON(GUC_CRASH_DUMP_LOG_BUFFER != 1);
+	if (!uc || !uc->guc.vma_log)
+		return;
+
+	status = intel_uncore_read(gt->_gt->uncore, GUC_STATUS);
+	copy_vma_part(states, 0, sizeof(states), uc->guc.vma_log);
+	if (!xg_guc_crashed(status, states))
+		return;
+
+	printk("GT%u: " XG_GUC_STATUS_FMT "\n", gt->info.id, XG_GUC_STATUS_ARGS(status));
+	section = intel_guc_get_log_buffer_size(log, GUC_CRASH_DUMP_LOG_BUFFER);
+	bytes = min(section, XG_GUC_CRASH_LIMIT);
+	crash = kzalloc(bytes, ALLOW_FAIL);
+	if (!crash)
+		bytes = 0;
+	copy_vma_part(crash, intel_guc_get_log_buffer_offset(log, GUC_CRASH_DUMP_LOG_BUFFER), bytes, uc->guc.vma_log);
+	xg_guc_crash_lines(states, crash, bytes, section, log_error_line);
+	kfree(crash);
+
+	if (uc->guc.vma_ctb && uc->guc.ctb[0].size >= XG_GUC_H2G_DWORDS) {
+		const struct intel_ctb_coredump *ring = &uc->guc.ctb[0];
+
+		for (i = 0; i < XG_GUC_H2G_DWORDS; i += 8)
+			copy_vma_part(h2g + i, ring->cmds_offset +
+				      xg_guc_h2g_at(ring->raw_head, ring->size, i) * sizeof(u32),
+				      8 * sizeof(u32), uc->guc.vma_ctb);
+		xg_guc_h2g_lines(h2g, ring->raw_head, ring->raw_tail, ring->size, log_error_line);
+	}
+}
+
 static void log_error_registers(struct i915_gpu_coredump *error)
 {
 	struct drm_i915_error_state_buf m = {
@@ -880,6 +940,9 @@ static void log_error_registers(struct i915_gpu_coredump *error)
 		.size = XG_ERROR_LOG_LIMIT + 1,
 	};
 	struct intel_gt_coredump *gt;
+
+	for (gt = error->gt; gt; gt = gt->next)
+		log_guc_crash(gt);
 
 	m.buf = kmalloc(m.size, ALLOW_FAIL);
 	if (!m.buf) {
@@ -1147,6 +1210,7 @@ i915_vma_coredump_create(const struct intel_gt *gt,
 	const u64 slot = ggtt->error_capture.start;
 	struct i915_vma_coredump *dst;
 	struct sgt_iter iter;
+	bool direct;
 	int ret;
 
 	might_sleep();
@@ -1176,13 +1240,27 @@ i915_vma_coredump_create(const struct intel_gt *gt,
 	dst->gtt_page_sizes = vma_res->page_sizes_gtt;
 	dst->unused = 0;
 
+	/*
+	 * Meteor Lake: the GuC of every GT is asked for each page that goes through the aperture, and one that has crashed
+	 * lets each question wait for 2 s; the log of the GuC has more than 250 pages. So system memory is read directly.
+	 * Linux does that too, it does not use the aperture there.
+	 */
+	direct = HAS_GUC_TLB_INVALIDATION(gt->i915) && vma_res->mr && vma_res->mr->type == INTEL_MEMORY_SYSTEM;
+
 	ret = -EINVAL;
-	if (drm_mm_node_allocated(&ggtt->error_capture)) {
+	if (!direct && drm_mm_node_allocated(&ggtt->error_capture)) {
 		void __iomem *s;
 		dma_addr_t dma;
 
 		for_each_sgt_daddr(dma, iter, vma_res->bi.pages) {
+			unsigned long asked;
+
+			/* The reset waits for this record: one wait of 2 s is enough, the rest goes without the aperture's buffers. */
+			ret = -ETIME;
+			if (compress->deaf)
+				break;
 			mutex_lock(&ggtt->error_mutex);
+			asked = jiffies;
 			if (ggtt->vm.raw_insert_page)
 				ggtt->vm.raw_insert_page(&ggtt->vm, dma, slot,
 							 i915_gem_get_pat_index(gt->i915,
@@ -1195,11 +1273,14 @@ i915_vma_coredump_create(const struct intel_gt *gt,
 						     0);
 			mb();
 
-			s = io_mapping_map_wc(&ggtt->iomap, slot, PAGE_SIZE);
-			ret = compress_page(compress,
-					    (void  __force *)s, dst,
-					    true);
-			io_mapping_unmap(s);
+			compress->deaf = HAS_GUC_TLB_INVALIDATION(gt->i915) && time_after(jiffies, asked + HZ);
+			if (!compress->deaf) {
+				s = io_mapping_map_wc(&ggtt->iomap, slot, PAGE_SIZE);
+				ret = compress_page(compress,
+						    (void  __force *)s, dst,
+						    true);
+				io_mapping_unmap(s);
+			}
 
 			mb();
 			ggtt->vm.clear_range(&ggtt->vm, slot, PAGE_SIZE);
@@ -1232,11 +1313,14 @@ i915_vma_coredump_create(const struct intel_gt *gt,
 		struct page *page;
 
 		for_each_sgt_page(page, iter, vma_res->bi.pages) {
-			void *s;
+			void *s = kmap_local_page(page);
 
+			if (!s) {		/* XNU has no map of all memory: a page can be without an address */
+				ret = -ENOMEM;
+				break;
+			}
 			drm_clflush_pages(&page, 1);
 
-			s = kmap_local_page(page);
 			ret = compress_page(compress, s, dst, false);
 			kunmap_local(s);
 
@@ -2148,6 +2232,7 @@ i915_vma_capture_prepare(struct intel_gt_coredump *gt)
 		kfree(compress);
 		return NULL;
 	}
+	compress->deaf = false;
 
 	return compress;
 }

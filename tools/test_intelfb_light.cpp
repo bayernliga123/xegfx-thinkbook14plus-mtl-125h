@@ -147,6 +147,11 @@ static void powerAndConnections()
     // sleep: the registers are out of reach for a while, the level comes later
     m.handler(K::Power, kXifbBlOff); m.reachable = false; m.handler(K::Power, kXifbBlOn); m.setDynamicLinear(0.2, 0);
     assert(m.pending == m.st.level); m.reachable = true; m.duty = xifbBlDuty(m.pending, m.period); assert(std::fabs(m.light() - want(0.2)) < 2e-5);
+    // a fade: the 0 that comes with the panel dimmed or off is not the user's, the panel comes back with its level
+    for (uint32_t p : {1u, 0u}) {
+        Machine f; f.attach(); f.setDynamicLinear(0.4, 0); const uint32_t d = f.duty;
+        f.set(K::Power, p); f.set(K::Linear, 0); f.set(K::Power, 0); f.set(K::Power, 2); assert(d && f.duty == d);
+    }
     // slider at the bottom: dark, and it stays dark over a new display object until macOS asks for light
     m.refreshUserBrightness(0); assert(m.duty == 0 && m.getUserBrightness() == 0); m.attach(); m.handler(K::Power, kXifbBlOn); assert(m.duty == 0);
     m.refreshUserBrightness(1 / 16.0); assert(m.light() > 0.01 && m.light() < 0.02);

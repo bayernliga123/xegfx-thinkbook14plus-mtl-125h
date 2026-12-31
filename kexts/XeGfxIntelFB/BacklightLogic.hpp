@@ -70,18 +70,25 @@ static inline uint32_t xifbBlOut(const XifbBlState &s)
     return s.power == kXifbBlDimmed && s.level > kXifbBlDim ? kXifbBlDim : s.level;
 }
 
+// A 0 is the user's only while the panel is on. One that comes with the panel dimmed or off is a fade: the panel comes back with its level.
+static inline void xifbBlDark(XifbBlState &s, uint32_t v)
+{
+    if (v) s.dark = false;
+    else if (s.power == kXifbBlOn) s.dark = true;
+}
+
 static inline XifbBlStep xifbBlSetKey(XifbBlState &s, XifbBlKey key, uint32_t v)
 {
     switch (key) {
     case XifbBlKey::User:
         // IODisplay writes every parameter again from time to time; the same place must not round the level.
         if (v && v != xifbBlUser(s.level)) s.level = xifbBlLevel(v);
-        s.dark = !v;
+        xifbBlDark(s, v);
         return { true, true, XifbBlKey::Linear, v ? s.level : 0u };
     case XifbBlKey::Linear:
         if (v > kXifbBlMax) v = kXifbBlMax;
         if (v) s.level = v;
-        s.dark = !v;
+        xifbBlDark(s, v);
         return { true, true, XifbBlKey::User, xifbBlUser(v) };
     case XifbBlKey::UserProbe:
         return { true, false, XifbBlKey::LinearProbe, xifbBlLevel(v) };

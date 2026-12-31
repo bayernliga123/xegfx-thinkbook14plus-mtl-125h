@@ -84,6 +84,7 @@ static bool nvaccel_hdr() {
 #define NVACCEL_HAS_CRC 1
 #endif
 #include <sys/sysctl.h>
+#include <libkern/version.h>
 #include <sys/kauth.h>
 #include <libkern/OSAtomic.h>
 #include "nvrm_caller_policy.h"
@@ -121,6 +122,7 @@ void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
 }
 #include "nvrm_lograte.h"
+#include "layout_check.h"
 #ifdef NMX_XEGFX
 static void nvXeGtOnAccounting(uint64_t deltaNs);
 static void nvXeGtOnUtilSample(uint64_t deltaAccNs, uint64_t deltaWallNs);
@@ -188,7 +190,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.33", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.34", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -484,6 +486,36 @@ public:
 };
 OSDefineMetaClassAndStructors(IOAccelXeGfxDRMClient, IOUserClient)
 #endif
+
+// May the accelerator run on this macOS? The answer stands on the device as XeGfxAccelLayout, also when it is no.
+static bool nvLayoutFits(IOService *device) {
+#define NV_LAYOUT(c) { #c, (unsigned)sizeof(c) }
+    static const NVLayoutClass k[] = {
+        NV_LAYOUT(IOGraphicsAccelerator2), NV_LAYOUT(IOAccelLegacyDisplayMachine), NV_LAYOUT(IOAccelLegacyDisplayPipe),
+        NV_LAYOUT(IOAccelEventMachineFast2), NV_LAYOUT(IOAccelTask), NV_LAYOUT(IOAccelMemoryMap), NV_LAYOUT(IOAccelResource2),
+        NV_LAYOUT(IOAccelSysMemory), NV_LAYOUT(IOAccelVidMemory), NV_LAYOUT(IOAccelLegacySurface), NV_LAYOUT(IOAccelGLContext2),
+        NV_LAYOUT(IOAccel2DContext2), NV_LAYOUT(IOAccelCLContext2), NV_LAYOUT(IOAccelVideoContext2),
+        // Not ours: the base of the object of XeGfxAGDC, which does not start with another size. Without that object
+        // WindowServer finds no pipe for the framebuffer of an accelerator, so the two start together or not at all.
+        { "AppleGraphicsDeviceControl", 0x110, true },
+    };
+#undef NV_LAYOUT
+    char text[512];
+    const unsigned bad = nvLayoutDiffers(k, sizeof k / sizeof *k, [](const char *name) -> unsigned {
+        const OSSymbol *s = OSSymbol::withCStringNoCopy(name);
+        const OSMetaClass *m = s ? OSMetaClass::getMetaClassWithName(s) : nullptr;
+        if (s) s->release();
+        return m ? m->getClassSize() : 0;
+    }, text, sizeof text);
+    if (device) device->setProperty("XeGfxAccelLayout", text);
+    if (!bad) return true;
+    // shortcut: this kext has run on the kernel of macOS 26.7.3 (25G342) since November, so a difference there does no harm;
+    // take this out once XeGfxAccelLayout has been read on that kernel and the sizes above are its sizes.
+    // The kernel's own version string: kern.osversion is empty until launchd has written it.
+    const bool seen = nvHasText(version, "xnu-12377.161.15.701.48~2/");
+    ALOG("this macOS has other class sizes: %s%s", text, seen ? "" : " - NOT starting, the display works without acceleration");
+    return seen;
+}
 
 class NVAccel : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(NVAccel)
@@ -1296,6 +1328,7 @@ public:
     }
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         { if (nvrm_driver_off()) return false; }
+        if (!nvLayoutFits(provider)) return false;
 #ifdef NMX_ACCEL
         // NMXGPU decides which AMD/Intel GPUs are driven (nmxamd=1 / nmxintel=1 / nullmoth-gpu); this accelerator only
         // starts on a device it has claimed, so a GPU macOS drives itself never gets a second accelerator

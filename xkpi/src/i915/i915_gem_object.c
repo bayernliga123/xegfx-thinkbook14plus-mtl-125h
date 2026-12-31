@@ -350,9 +350,11 @@ static struct {
 	atomic64_t pages, peak;
 	atomic64_t given_up;		/* pages given back without a confirmation */
 	atomic_t rounds, silent, resets;
-	unsigned int pause_ms;		/* these three belong to the worker */
-	unsigned int resets_in_a_row;
-	unsigned long mute_since;	/* jiffies when a GuC first left its question unanswered, 0: none does */
+	unsigned int pause_ms;		/* written by the worker alone, like the next three */
+	unsigned int resets_in_a_row[I915_MAX_GT];
+	unsigned long mute_since[I915_MAX_GT];	/* jiffies when its GuC first left the question unanswered, 0: it did not */
+	long long others[I915_MAX_GT];	/* of pages, after a round: what this GT does not owe, only other GTs do */
+	unsigned long judged;		/* jiffies after the last round */
 	bool asleep;			/* the Mac sleeps: the GPU may be off, so no reset */
 	bool stopped;			/* the driver goes */
 } xg_tlb = { .stopped = true };
@@ -470,8 +472,8 @@ static void xg_gem_hold(struct drm_i915_private *i915, struct drm_i915_gem_objec
 }
 
 /*
- * Has the worker ask the GTs that owe an answer. now: something has changed (a reset has finished, the Mac is awake
- * again), so do not wait for the end of its pause.
+ * Has the worker ask the GTs that owe an answer, after its pause if it is in one. now: something has changed (a reset
+ * has finished, the Mac is awake again), so do not wait for the end of the pause.
  */
 void xg_i915_tlb_retry(struct drm_i915_private *i915, int now)
 {
@@ -480,7 +482,7 @@ void xg_i915_tlb_retry(struct drm_i915_private *i915, int now)
 	if (now)
 		mod_delayed_work(i915->unordered_wq, &xg_tlb.work, 0);
 	else
-		queue_delayed_work(i915->unordered_wq, &xg_tlb.work, 0);
+		queue_delayed_work(i915->unordered_wq, &xg_tlb.work, msecs_to_jiffies(READ_ONCE(xg_tlb.pause_ms)));
 }
 
 /* wedged, and its engines did not stop: it will never confirm anything */
@@ -536,6 +538,7 @@ static unsigned int xg_tlb_round(struct drm_i915_private *i915, long wait, long 
 	int err;
 
 	*mute = 0;
+	memset(xg_tlb.others, 0, sizeof(xg_tlb.others));
 	while (node) {		/* turned round: oldest first */
 		struct llist_node *next = node->next;
 
@@ -583,6 +586,9 @@ static unsigned int xg_tlb_round(struct drm_i915_private *i915, long wait, long 
 		 * the other GT works on, and with every closed buffer kept the Mac would run out of memory in minutes.
 		 */
 		if (owes && ((owes & ~dead) || atomic64_read(&xg_tlb.pages) <= limit)) {
+			for_each_gt(gt, i915, id)
+				if (!(owes & BIT(id)))
+					xg_tlb.others[id] += pages;
 			llist_add(&obj->freed, &xg_tlb.held);
 			continue;
 		}
@@ -602,60 +608,81 @@ static void xg_tlb_work(struct work_struct *work)
 {
 	struct drm_i915_private *i915 = xg_tlb.i915;
 	const long long limit = xg_tlb_held_limit_pages(xg_vm_x_memsize(), xg_vm_x_memory_tight());
+	bool asleep = READ_ONCE(xg_tlb.asleep);
 	unsigned int silent, mute, id, patience = 0;
 	struct intel_engine_cs *engine;
 	enum intel_engine_id eid;
 	struct intel_gt *gt;
+	unsigned long now;
+	long long waiting;
 
 	if (READ_ONCE(xg_tlb.stopped))
 		return;
 
 	atomic_inc(&xg_tlb.rounds);
 	silent = xg_tlb_round(i915, intel_guc_ct_max_queue_time_jiffies(), limit, &mute);
-	if (!mute)
-		xg_tlb.mute_since = 0;
-	else if (!xg_tlb.mute_since)
-		xg_tlb.mute_since = jiffies | 1;
-	if (!silent) {
-		xg_tlb.pause_ms = 0;
-		xg_tlb.resets_in_a_row = 0;
-		return;
-	}
-	atomic_inc(&xg_tlb.silent);
+	asleep |= READ_ONCE(xg_tlb.asleep);
+	/* What this round has found counts for all: the record and the reset of one GT take time, and the others are not asked then. */
+	now = jiffies;
+	waiting = atomic64_read(&xg_tlb.pages);
 
 	/*
 	 * An engine that hangs can keep the GuC from answering (seen on Meteor Lake). The GuC finds the program at fault
-	 * after the engine's own time and resets that one alone; a reset from here would hit every program.
+	 * after the engine's own time and resets that one alone; a reset from here would hit every program. The GTs share
+	 * the memory, so the slowest engine of all of them counts.
 	 */
 	for_each_gt(gt, i915, id)
 		for_each_engine(engine, gt, eid)
 			patience = max_t(unsigned int, patience, READ_ONCE(engine->props.preempt_timeout_ms));
 
-	/* mute leaves out a GT that was not asked because there was no memory for the question: a reset does not give any */
-	if (atomic64_read(&xg_tlb.pages) <= limit &&
-	    (!mute || time_before(jiffies, xg_tlb.mute_since + msecs_to_jiffies(xg_tlb_silent_limit_ms() + patience))))
-		mute = 0;
-
 	/*
 	 * Too much waits, or a GuC says nothing for seconds. A reset empties the TLBs and restarts the GuC; if that does not
-	 * help either, the GT is wedged.
+	 * help either, the GT is wedged. Every GT has its own time, its own count and its own pages: one that is dead or
+	 * that fails again and again must not take the other one with it.
 	 */
-	if (mute && !READ_ONCE(xg_tlb.asleep) && !READ_ONCE(xg_tlb.stopped)) {
-		for_each_gt(gt, i915, id) {
-			if (!(mute & BIT(id)) || intel_gt_is_wedged(gt))
-				continue;
-			atomic_inc(&xg_tlb.resets);
-			if (xg_tlb.resets_in_a_row < 2)
-				intel_gt_handle_error(gt, ALL_ENGINES, 0, "a silent TLB invalidation, %lld pages wait",
-						      (long long)atomic64_read(&xg_tlb.pages));
-			else
-				intel_gt_set_wedged(gt);
-		}
-		xg_tlb.resets_in_a_row++;
-		xg_tlb.mute_since = 0;
-	}
+	for_each_gt(gt, i915, id) {
+		const bool wedged = intel_gt_is_wedged(gt);
 
-	xg_tlb.pause_ms = xg_tlb_pause_ms(xg_tlb.pause_ms);
+		/* A wedged GT that comes back starts anew. */
+		if (!(silent & BIT(id)) || wedged)
+			xg_tlb.resets_in_a_row[id] = 0;
+		/* The time asleep is not a silence, and the GPU may be off: no reset. */
+		if (!(silent & BIT(id)) || wedged || asleep) {
+			xg_tlb.mute_since[id] = 0;
+			continue;
+		}
+		/* No memory for the question: a reset does not give any. Neither an answer nor a silence: the clock stands still. */
+		if (!(mute & BIT(id))) {
+			if (xg_tlb.mute_since[id])
+				xg_tlb.mute_since[id] = (xg_tlb.mute_since[id] + (now - xg_tlb.judged)) | 1;
+			continue;
+		}
+		if (!xg_tlb.mute_since[id])
+			xg_tlb.mute_since[id] = now | 1;
+
+		if (waiting - xg_tlb.others[id] <= limit &&
+		    time_before(now, xg_tlb.mute_since[id] + msecs_to_jiffies(xg_tlb_silent_limit_ms() + patience)))
+			continue;
+		if (READ_ONCE(xg_tlb.stopped))
+			continue;
+
+		atomic_inc(&xg_tlb.resets);
+		if (xg_tlb.resets_in_a_row[id]++ < 2)
+			intel_gt_handle_error(gt, ALL_ENGINES, I915_ERROR_CAPTURE, "a silent TLB invalidation, %lld pages wait",
+					      (long long)atomic64_read(&xg_tlb.pages));
+		else
+			intel_gt_set_wedged(gt);
+		memset(xg_tlb.mute_since, 0, sizeof(xg_tlb.mute_since));
+	}
+	xg_tlb.judged = now;
+
+	if (!silent) {
+		WRITE_ONCE(xg_tlb.pause_ms, 0);
+		return;
+	}
+	atomic_inc(&xg_tlb.silent);
+
+	WRITE_ONCE(xg_tlb.pause_ms, xg_tlb_pause_ms(xg_tlb.pause_ms));
 	if (!READ_ONCE(xg_tlb.stopped))
 		queue_delayed_work(i915->unordered_wq, &xg_tlb.work, msecs_to_jiffies(xg_tlb.pause_ms));
 }
@@ -668,7 +695,8 @@ void xg_i915_tlb_sleep(struct drm_i915_private *i915)
 {
 	WRITE_ONCE(xg_tlb.asleep, true);
 	cancel_delayed_work_sync(&xg_tlb.work);
-	xg_tlb.mute_since = 0;		/* the time asleep is not a silence */
+	memset(xg_tlb.mute_since, 0, sizeof(xg_tlb.mute_since));
+	memset(xg_tlb.resets_in_a_row, 0, sizeof(xg_tlb.resets_in_a_row));	/* the wake resets every GT */
 }
 
 void xg_i915_tlb_wake(struct drm_i915_private *i915)

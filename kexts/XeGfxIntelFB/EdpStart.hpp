@@ -29,7 +29,8 @@ struct Panel {
     Caps caps;
     bool table;
     uint8_t laneCaps, spreadCaps, interval;
-    unsigned maxBpp, minHz, maxHz, vbtLimit;
+    unsigned maxBpp, vbtLimit;
+    XifbPanel::Allow allow;  // the caller's word on a variable refresh rate
     Delays vbt;              // units of 100 us
     unsigned count;
     Timing modes[8];
@@ -65,10 +66,6 @@ inline bool panelData(Panel &p, const uint8_t *edid, unsigned len, unsigned w, u
     if (!edid || !(p.count = XifbPanel::edidRates(edid, len, w, h, p.modes))) return false;
     unsigned depth = (edid[20] >> 4) & 7;
     if ((edid[20] & 128) && depth && depth < 7) p.maxBpp = 3 * (4 + 2 * depth);
-    for (unsigned i = 54; i < 126; i += 18)
-        if (!edid[i] && !edid[i+1] && edid[i+3] == 0xfd) {
-            p.minHz = edid[i+5]; p.maxHz = edid[i+6];
-        }
     unsigned type = 16;
     XifbPanel::vbtDrrs(vbt, bytes, edid, &type);
     if (type >= 16) return false;
@@ -707,9 +704,7 @@ template<class Io> struct Engine {
             }
             if (index == 8) return Why::Rate;
         }
-        unsigned hz = (m.t.mHz+500)/1000;
-        bool variable = p.minHz && p.minHz < p.maxHz && hz >= p.minHz && hz <= p.maxHz;
-        uint8_t config[] = {uint8_t(variable ? 128 : 0),1};
+        uint8_t config[] = {uint8_t(XifbPanel::inRange(p.allow,m.t) ? 128 : 0),1};
         if (!aux(0x107,config,2)) return Why::Aux;
         uint8_t bw[] = {uint8_t(m.rate/27000),uint8_t(m.lanes | (enhanced ? 128 : 0))};
         if (p.table ? (!put(0x101,bw[1]) || !put(0x115,index)) : !aux(0x100,bw,2)) return Why::Aux;

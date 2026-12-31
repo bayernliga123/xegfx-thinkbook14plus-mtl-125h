@@ -127,7 +127,7 @@ int main() {
     { Screen s; s.cta({0x41, 97, 0xe7, 0x79, 0, 0, 1, 120, 0x80, 5}).read();
       say(s.c.hasHdmi && s.c.scdc && s.c.dc420 == 5 && s.c.maxTmdsKhz == 600000 &&
           s.c.linkLimitKhz() == 594000 && s.has(3840, 2160, 60000), "1 SCDB alone offers 4K60", &s);
-      say(forum(s.c) && !s.c.hasHdmiVsdb, "1 SCDB identifies a Forum sink without a licensing block"); }
+      say(forum(s.c) && s.c.vendorFrame, "1 SCDB identifies a Forum sink without a licensing block, which knows the vendor frame"); }
     { Screen s; s.cta({0x65, 0xd8, 0x5d, 0xc4, 1, 100}).read();
       say(!s.c.hasHdmi && !forum(s.c), "2 a Forum block that is cut short is not used");
       s.cta({0x67, HDMI, 0, 60, 0x66, 0xd8, 0x5d, 0xc4, 1, 20, 0}).read();

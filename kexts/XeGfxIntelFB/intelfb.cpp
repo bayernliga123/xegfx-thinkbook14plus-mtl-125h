@@ -82,6 +82,24 @@ static void xifbGuardClear()
     if (OSData *d = OSData::withBytes(&z, 1)) { if (o->setProperty(XIFB_GUARD_VAR, d)) XIFBLOG("boot guard cleared: still up 120 s after start"); d->release(); }
     o->release();
 }
+// The guard is for boots that hang: still running 120 s after start clears it. No framebuffer owns this timer, so _stop ends it.
+static thread_call_t gGuardCall;
+static bool gGuardRuns;              // armed, or its function has not returned
+static void xifbGuardFire(thread_call_param_t, thread_call_param_t) { xifbGuardClear(); __atomic_store_n(&gGuardRuns, false, __ATOMIC_RELEASE); }
+static void xifbGuardArm()
+{
+    if (!gGuardCall) gGuardCall = thread_call_allocate(xifbGuardFire, nullptr);
+    if (!gGuardCall) return;
+    __atomic_store_n(&gGuardRuns, true, __ATOMIC_RELEASE);
+    uint64_t dl; clock_interval_to_deadline(120, kSecondScale, &dl); thread_call_enter_delayed(gGuardCall, dl);
+}
+static bool xifbGuardEnd()           // false: it runs right now, the code has to stay
+{
+    if (!gGuardCall) return true;
+    if (!thread_call_cancel(gGuardCall) && __atomic_load_n(&gGuardRuns, __ATOMIC_ACQUIRE)) return false;
+    if (thread_call_free(gGuardCall)) gGuardCall = nullptr;
+    return true;
+}
 
 // <probe> Enumeration probe (2026-11-21): with boot-arg xeintelfbprobe=1, append ONE synthetic display mode
 // (2304x1440, described with the panel's native timing) to the NDRV mode list, to learn whether
@@ -99,9 +117,9 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.69", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.70", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
-extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return xifbGuardEnd() ? KERN_SUCCESS : KERN_FAILURE; }
 
 
 // The panel's EDID over the eDP AUX channel (AUX A, display version 14 layout), which the firmware left powered for
@@ -408,7 +426,7 @@ static bool xifbBlSetZero()
     IOLockUnlock(l);
     return ok;
 }
-static bool xifbBlSet(uint32_t v)
+static bool xifbBlSet(uint32_t v, bool dark = false)   // dark: power and PWM come on as for v, the light does not
 {
     IOLock *l = xifbBlGetLock();
     if (!l) return false;
@@ -420,10 +438,10 @@ static bool xifbBlSet(uint32_t v)
         return ok;
     }
     if (v > kXifbBlMax) v = kXifbBlMax;
-    if (gBlHold) { gBlHeld = v; IOLockUnlock(l); return true; }
+    if (gBlHold) { gBlHeld = dark ? 0u : v; IOLockUnlock(l); return true; }
     // Levels come in that time too: IODisplay::setProperties does not ask for the power, CoreDisplay writes one 0.1 s after it was told of the
     // switch-off, and a new display object gets all of them again. Below, that would switch the panel's power and its PWM on.
-    if (gBlAway) { gBlPendingWakePwm = v; IOLockUnlock(l); return false; }
+    if (gBlAway) { gBlPendingWakePwm = dark ? 0u : v; IOLockUnlock(l); return false; }
     const uint32_t curCtl  = gBlRegs[XIFB_BL_CTL / 4];
     const uint32_t curFreq = gBlRegs[XIFB_BL_FREQ / 4];
     bool needFreq = false, needCtl = false;
@@ -455,7 +473,7 @@ static bool xifbBlSet(uint32_t v)
         gBlRegs[XIFB_BL_CTL / 4] = useCtl;
         (void)gBlRegs[XIFB_BL_CTL / 4];
     }
-    gBlRegs[XIFB_BL_DUTY / 4] = xifbBlDuty(v, useFreq);
+    gBlRegs[XIFB_BL_DUTY / 4] = dark ? 0u : xifbBlDuty(v, useFreq);
     (void)gBlRegs[XIFB_BL_DUTY / 4];
     gBlPendingWakePwm = 0;
     IOLockUnlock(l);
@@ -468,10 +486,10 @@ static void xifbBlAway(bool away)
     gBlAway = away;
     if (l) IOLockUnlock(l);
 }
-static uint32_t xifbBlWish()         // after a wake: the panel is on, whatever "dsyp" said before the sleep
+static bool xifbBlWake()             // the panel is on, whatever "dsyp" said before the sleep; with the slider at the bottom it stays dark
 {
     if (gBl.power == kXifbBlOff) gBl.power = kXifbBlOn;
-    return gBlPendingWakePwm ? gBlPendingWakePwm : gBl.level;
+    return xifbBlSet(gBlPendingWakePwm ? gBlPendingWakePwm : gBl.level, gBl.dark);
 }
 static void xifbBlHold()
 {
@@ -1161,8 +1179,32 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         }
         return r;
     }
+    // The boot NDRV cannot power off, so initForPM() marks all three states with "no system sleep" before it registers them. This
+    // driver brings the picture back at a wake, so the Mac may sleep. XNU copies the table before it returns.
+    IOReturn registerPowerDriver(IOService *driver, IOPMPowerState *states, unsigned long n) override {
+        IOPMPowerState own[8];
+        if (!states || n > sizeof own / sizeof own[0]) return IONDRVFramebuffer::registerPowerDriver(driver, states, n);
+        for (unsigned long i = 0; i < n; i++) { own[i] = states[i]; own[i].capabilityFlags &= ~(IOPMPowerFlags)kIOPMPreventSystemSleep; }
+        const IOReturn r = IONDRVFramebuffer::registerPowerDriver(driver, own, n);
+        setProperty("XeGfxSleepFlagCleared", r == kIOReturnSuccess);        // S0ixStandby 0.5.28 reads it
+        return r;
+    }
+    // 1: XIFBHDMIInit is at work, or PanelLink.inc holds the place; 2: fHdmiMgr is there; 3: the driver stops. Whoever finds the
+    // other one's mark ends the manager: stop() after 2, XIFBHDMIInit after 3.
     volatile UInt32 fTrialStarted = 0;
     HdmiB::HdmiManager *fHdmiMgr = nullptr;
+    void hdmiEnd() {
+        if (!fHdmiMgr->shutdown()) return;
+        IOFree(fHdmiMgr, sizeof(HdmiB::HdmiManager));
+        fHdmiMgr = nullptr;
+        gRegs = nullptr;
+    }
+    IOReturn hdmiReady(HdmiB::HdmiManager *mgr, IOReturn r) {
+        fHdmiMgr = mgr;
+        if (OSCompareAndSwap(1, 2, &fTrialStarted)) return r;
+        hdmiEnd();
+        return kIOReturnNotReady;
+    }
     IOLock *fGmbusLock = nullptr; // Shared with the manager after the boot EDID probe.
 public:
     void stop(IOService *provider) override {
@@ -1206,13 +1248,7 @@ public:
         } else if (gBlRegs == fR) {
             gBlRegs = nullptr;
         }
-        if (fHdmiMgr) {
-            if (fHdmiMgr->shutdown()) {
-                IOFree(fHdmiMgr, sizeof(HdmiB::HdmiManager));
-                fHdmiMgr = nullptr;
-                gRegs = nullptr;
-            }
-        }
+        if (__atomic_exchange_n(&fTrialStarted, 3u, __ATOMIC_SEQ_CST) == 2u) hdmiEnd();
         IONDRVFramebuffer::stop(provider);
     }
     void free() override {
@@ -1308,14 +1344,12 @@ public:
                 gRegs = nullptr;
                 OSCompareAndSwap(1, 0, &fTrialStarted);
             } else {
-                fHdmiMgr = mgr;
+                (void)hdmiReady(mgr, kIOReturnError);
             }
             setProperty("XIFBHDMIExit", 1ull, 32);
             return kIOReturnError;
         }
-        fHdmiMgr = mgr;
-        OSCompareAndSwap(1, 2, &fTrialStarted);
-        return kIOReturnSuccess;
+        return hdmiReady(mgr, kIOReturnSuccess);
     }
 
     IOReturn getAttribute(IOSelect attr, uintptr_t *value) override {
@@ -1452,11 +1486,9 @@ public:
             }
             if (mb) { provider->setProperty("VRAM,totalMB", (unsigned long long)mb, 32); XIFBLOG("VRAM,totalMB %u", mb); }
         }
-        // the guard is for boots that hang: still running 120 s after start clears it. IOGraphics keeps the
-        // WindowServer-active attribute and WindowServer's connection skips newUserClient here (N-282 to N-284)
-        static thread_call_t tc;
-        if (!tc) tc = thread_call_allocate([](thread_call_param_t, thread_call_param_t) { xifbGuardClear(); }, nullptr);
-        if (tc) { uint64_t dl; clock_interval_to_deadline(120, kSecondScale, &dl); thread_call_enter_delayed(tc, dl); }
+        // Time is the only sign here: IOGraphics keeps the WindowServer-active attribute and WindowServer's connection
+        // skips newUserClient (N-282 to N-284)
+        xifbGuardArm();
         if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
             int off = 0;
             if (!PE_parse_boot_argn("-xeintelfbnoedid", &off, sizeof off))
@@ -1534,6 +1566,7 @@ public:
             if (IOLock *bl = xifbBlGetLock()) {
                 IOLockLock(bl);
                 gBlRegs = fR;
+                gBlHold = false;                        // a driver that stopped in the dark left it held
                 IOLockUnlock(bl);
             } else {
                 gBlRegs = fR;
@@ -1744,7 +1777,7 @@ public:
             const uint32_t curDuty = rd(XIFB_BL_DUTY);
             const uint32_t curCtl  = rd(XIFB_BL_CTL);
             if (gBlPendingWakePwm > 0 || curDuty == 0u || !(curCtl & XifbWake::kBlPwmEnableBit)) {
-                (void)xifbBlSet(xifbBlWish());
+                (void)xifbBlWake();
             }
         }
         XIFBLOG("wake: Pipe A TCONF=0x%08x P1CTL=0x%08x P1SURF=0x%08x PP=0x%08x/0x%08x BL=0x%08x/%u/%u FRM=%u",
@@ -2178,7 +2211,7 @@ public:
             if ((wasPowerOff || gBlPendingWakePwm > 0) && link != LinkDark && link != LinkBusy)
                 xifbVerifyAndRestorePipeAOnWake();
             else if (wasPowerOff && xifbBlGet() <= 0 && gBlPresent && !xifbBlOff())   // step 6 for the light that PanelLink.inc holds
-                (void)xifbBlSet(xifbBlWish());
+                (void)xifbBlWake();
             IOReturn r = IONDRVFramebuffer::setAttribute(attribute, value);
             if (wasPowerOff) {
                 xifbResumePipeAVbl();
