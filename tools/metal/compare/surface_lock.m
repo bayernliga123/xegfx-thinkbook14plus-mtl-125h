@@ -168,19 +168,31 @@ static void lockThenSignal(id<MTLSharedEvent> ev, uint64_t v, uint32_t want, Sta
   dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ if (dispatch_semaphore_wait(back, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHelpAfter * 1e6)))) { helped = 1; ev.signaledValue = v; } });
   lockRead(kIOSurfaceLockReadOnly, want, 0, s); dispatch_semaphore_signal(back); dispatch_group_wait(g, DISPATCH_TIME_FOREVER); ev.signaledValue = v; s->helped += helped;
 }
-static void caseEvent(const char *name, int inHandler, id<MTLCommandQueue> later) {
+static void caseEvent(const char *name, int inHandler, id<MTLCommandQueue> later, int waitApart) {   // waitApart: the wait stands in a buffer of its own in between
   Stat s = {0}, *sp = &s; id<MTLSharedEvent> ev = [D newSharedEvent]; int slow = 0;
   for (double t0 = now(); s.n < gFrames && now() - t0 < kCaseLimit && !s.helped; s.n++) @autoreleasepool {
     uint32_t a = nextTag(), b = nextTag(); uint64_t v = s.n + 1; double t = now(); dispatch_semaphore_t done = dispatch_semaphore_create(0);
     id<MTLCommandBuffer> A = [Q commandBuffer], B = [later commandBuffer]; encodeBusy(A, a, gLoops); encodeWrite(A, Draw, a);
     if (inHandler) [A addCompletedHandler:^(id<MTLCommandBuffer> finished) { (void)finished; lockThenSignal(ev, v, a, sp); dispatch_semaphore_signal(done); }];
-    [B encodeWaitForEvent:ev value:v]; encodeBusy(B, b, 1); encodeWrite(B, Draw, b); [A commit]; [B commit];
+    id<MTLCommandBuffer> gate = waitApart ? [later commandBuffer] : B; [gate encodeWaitForEvent:ev value:v]; if (waitApart) encodeBusy(gate, b, 1);
+    encodeBusy(B, b, 1); encodeWrite(B, Draw, b); [A commit]; if (waitApart) [gate commit]; [B commit];
     if (inHandler) dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     else { [A waitUntilScheduled]; s.unfinished += A.status < MTLCommandBufferStatusCompleted; lockThenSignal(ev, v, a, &s); }
     slow += s.lock[s.n] > kStall; finish(A, t, &s); [B waitUntilCompleted]; s.bad += B.status == MTLCommandBufferStatusError;
     uint32_t p[3]; IOSurfaceLock(S, kIOSurfaceLockReadOnly, NULL); look(S, p); IOSurfaceUnlock(S, kIOSurfaceLockReadOnly, NULL); if (p[0] != (b | 0xff000000u) || p[2] != p[0]) s.bad++;   // the later frame arrives in the end
   }
   report(name, &s, s.n && !s.stale && !s.helped && !slow && !s.bad && !s.refused);
+}
+
+// The frame waits for an event; the event is set, the buffer is scheduled, then comes the lock.
+static void caseReleased(const char *name) {
+  Stat s = {0}; id<MTLSharedEvent> ev = [D newSharedEvent];
+  for (double t0 = now(); s.n < gFrames && now() - t0 < kCaseLimit; s.n++) @autoreleasepool {
+    uint32_t tag = nextTag(); double t = now(); id<MTLCommandBuffer> c = [Q commandBuffer]; [c encodeWaitForEvent:ev value:s.n + 1]; encodeBusy(c, tag, gLoops); encodeWrite(c, Draw, tag); [c commit];
+    ev.signaledValue = s.n + 1; [c waitUntilScheduled]; MTLCommandBufferStatus st = c.status; s.unfinished += st < MTLCommandBufferStatusCompleted;
+    lockRead(kIOSurfaceLockReadOnly, tag, st < MTLCommandBufferStatusScheduled, &s); finish(c, t, &s);
+  }
+  report(name, &s, s.n && s.stale == s.unscheduled && !s.bad && !s.refused);
 }
 
 // ---- lock for writing ----
@@ -228,9 +240,11 @@ int main(int argc, char **argv) { @autoreleasepool {
   caseRead("d2 blit write, lock after waitUntilScheduled", Blit, AtScheduled, RO, 1);
   caseRead("e1 draw, AvoidSync lock after waitUntilScheduled", Draw, AtScheduled, AS, 1);
   caseRead("e2 draw, AvoidSync lock after waitUntilCompleted", Draw, AtCompleted, AS, 1);
-  caseEvent("f1 handler locks, later buffer waits for it", 1, Q);
-  caseEvent("f2 the same, later buffer in another queue", 1, Q2);
-  caseEvent("f3 thread locks a scheduled frame, later one waits", 0, Q);
+  caseEvent("f1 handler locks, later buffer waits for it", 1, Q, 0);
+  caseEvent("f2 the same, later buffer in another queue", 1, Q2, 0);
+  caseEvent("f3 thread locks a scheduled frame, later one waits", 0, Q, 0);
+  caseEvent("f4 like f1, the wait in a buffer between the two", 1, Q, 1);
+  caseReleased("f5 frame waited for an event, lock when scheduled");
   caseWrite("g1 CPU writes under a lock, GPU reads it", Idle);
   caseWrite("g2 CPU writes while a GPU write is scheduled", WhileGpuWrites);
   caseWrite("h  CPU writes while a GPU read is scheduled", WhileGpuReads);
