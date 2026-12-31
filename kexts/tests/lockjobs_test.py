@@ -41,6 +41,7 @@ parts = {
 
 # case that has to notice, original, broken
 mutations = [
+    ('off', 'static int gLockWait = 0;', 'static int gLockWait = 1;'),
     ('later', 'const uint64_t last = gLockJobs.number;', 'const uint64_t last = ~0ull;'),
     ('write', '(writing || t->use[i].writes)', 't->use[i].writes'),
     ('read', 'nvXeLockWait(_ZNK9IOSurface12getSurfaceIDEv(surf), writing != 0u)', 'nvXeLockWait(_ZNK9IOSurface12getSurfaceIDEv(surf), true)'),

@@ -728,6 +728,8 @@ int main(int argc, char **argv)
         {"prepare", testPrepare}, {"meanwhile", testMeanwhile}, {"foreign", testForeign}, {"held", testHeld},
     };
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (gLockWait) { puts("FAIL default: the wait is off until somebody switches it on"); return 1; }
+    gLockWait = 1;
     static_assert(offsetof(IOGraphicsAccelerator2, lock) == 0x88 && offsetof(IOGraphicsAccelerator2, id) == 0x178, "accelerator");
     static_assert(offsetof(IOAccelResource2, flags) == 0xc && offsetof(IOAccelResource2, type) == 0x14 && offsetof(IOAccelResource2, valid) == 0x30 &&
                   offsetof(IOAccelResource2, cache) == 0xe0, "resource");

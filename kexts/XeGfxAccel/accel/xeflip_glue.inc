@@ -651,8 +651,9 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_lift_mhz, CTLFLAG_RD | CTLFLAG_LOCK
            "GT floor MHz on battery while a display misses refreshes because of the GPU (0 = none)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_ac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeOnAC, 0,
            "cached AC power state (1=AC, 0=Battery) refreshed every 5s from IOPMPowerSource");
-// A CPU lock of a surface waits for the GPU jobs that use it (xeflip_lock_jobs.h).
-static int gLockWait = 1;
+// A CPU lock of a surface waits for the GPU jobs that use it (xeflip_lock_jobs.h). OFF: while it is on, NVResource::gartEvent()
+// and nvXeLockCacheDone() count references without the accelerator lock, and the kernel panicked (2027-01-01, CHANGELOG.md, r115).
+static int gLockWait = 0;
 static struct XfJobs gLockJobs;
 static IOLock *gLockJobsLock;
 static uint32_t gLockJobsUsed;   // gLockJobs.used, for a look without the lock
@@ -675,7 +676,7 @@ static int nvlock_wait_sysctl SYSCTL_HANDLER_ARGS
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_lock_wait, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nvlock_wait_sysctl, "I",
-            "1 = IOSurfaceLock waits for the GPU jobs that use the surface (default), 0 = never. Also a boot-arg");
+            "1 = IOSurfaceLock waits for the GPU jobs that use the surface (caused a kernel panic, see CHANGELOG.md), 0 = never (default). Also a boot-arg");
 static IOLock *xfForeignLock(void);
 static int nvforeign_on_sysctl SYSCTL_HANDLER_ARGS
 {

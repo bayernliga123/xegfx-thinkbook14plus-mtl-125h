@@ -2,33 +2,33 @@
 
 ## ThinkBook r115 — XeGfx 0.0.74, XeGfxAccel 0.9.36, Metal driver, translator, Mesa and video encoder
 
-This is the r115 source. As a trial build it passed the GPU tests on the ThinkBook on 1 January 2027. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
+This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on top of r114. The check script reported no fault. Three window tests at 90 Hz on AC power gave 90, 90 and 85 frames per second. Five minutes after the start, a test of the new CPU lock wait ended in a kernel panic. **The wait is off in this source**, see Known limits. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
 
 ### What you notice
 
-- A program that reads a shared picture right after the GPU drew into it now gets the new picture, not the old one. The CPU lock of the surface waits for the GPU work handed over before it, for at most 2.5 seconds. Older CPU pixels are no longer copied over a result of the GPU.
 - When the Mac is short of memory, the GPU gives back graphics memory that it is not using.
 - The AV1 encoder takes every size from 65 to 4096 pixels. Before, both sides had to be a multiple of 8. A side of 64 or less is refused, because it hung the GPU.
 - Shaders with null pointers, and shaders that choose between two buffers beside textures, now give the right results. The second kind read zeros.
 - A texture view that changes the order of the channels, also of a depth texture, now behaves as on Apple silicon. A view that names no order reads the stored channels.
-- Pictures that the GPU can use only as a copy (4:2:2 formats, and row sizes that are no multiple of a pixel) show the newest pixels when a program writes them while the GPU work still waits. In 360 random sequences r114 gets 197 wrong; r115 gets none wrong when the kernel announces the GPU jobs, which needs XeGfxAccel 0.9.36.
 - Drawings with large vertex strides, which WebGPU allows, are now right. So are vertices in the shared-exponent format RGB9E5, and vertices whose 32-bit integers the shader reads as floats.
 - A shader may choose between two textures that it keeps in variables. Such shaders were refused before.
 
 ### What changed
 
-- `XeGfxAccel 0.9.36`: the kernel learns of each GPU job that writes a shared surface, and `IOSurfaceLock` waits for it. `sudo sysctl debug.nvaccel_lock_wait=0` switches the wait off.
+- `XeGfxAccel 0.9.36`: the kernel can learn of each GPU job that writes a shared surface, and `IOSurfaceLock` can wait for it, for at most 2.5 seconds. This is **off by default** (`debug.nvaccel_lock_wait=0`), see Known limits. It is meant for programs that read a shared picture right after the GPU drew into it, and for pictures that the GPU can use only as a copy (4:2:2 formats, and row sizes that are no multiple of a pixel). In 360 random sequences with such copies r114 got 197 wrong. r115 got none wrong with a stand-in for the kernel part. This was not measured with the kernel part itself.
 - `XeGfx 0.0.74`: idle graphics memory goes back to macOS in a memory shortage (`debug.xegfx_reclaim=0` switches this off). Five LinuxKPI functions gave wrong answers without a message, for example success after a GPU hang. The build stops when FreeBSD's headers are not the revision that was checked.
 - Metal driver: the smallest mip levels of BC5 3D textures no longer read as 0 (with Mesa), edges of compressed textures and 16-bit depth can be copied, a vertex function can write draw commands, and the handlers of a command buffer that is dropped without a commit run once.
 - Metal driver: vertex attributes that the fixed vertex fetch cannot load (stride or offset beyond the Vulkan limits, a format without vertex support) are loaded by the vertex shader. An attribute that is declared and never read no longer needs a buffer.
-- Metal driver: images that are copies of a surface are asked again right before the GPU gets the work, in the order of the queues.
+- Metal driver: images that are copies of a surface are asked again right before the GPU gets the work, in the order of the queues. This happens only while the lock wait is on.
 - Translator: null pointers in comparisons, after merges and after a reload, one address table for all buffer arguments, and textures that a select or a phi chooses.
 - Mesa: at most six levels in one mip tail for 3D images of 16-byte texels with Tile64, and three repairs of AV1 encode sizes.
 - Video encoder: AV1 sizes off the 8-pixel grid.
 
 ### Known limits
 
-- For a picture that the GPU itself chooses to write (draw commands made on the GPU), a reader may not wait. A program that loses track of 3 jobs is no longer waited for, and after 9 such jobs the wait is off for the whole Mac until the next restart.
+- **Leave `debug.nvaccel_lock_wait` at 0.** While the wait is on, `NVResource::gartEvent()` in `kexts/XeGfxAccel/accel/nvrm-accel.cpp` retains and releases a resource of IOAcceleratorFamily2 without the accelerator lock. The count of that class is not atomic, so it can go wrong, and the resource is freed while WindowServer still uses it. This fits the kernel panic of 1 January 2027, a page fault in `IOAccelDisplayPipeTransaction2::set_transaction_args`. `nvXeLockCacheDone()` has a similar fault: it can give back the last reference of a device cache without that lock. The cause comes from the panic report and from reading the code. The panic was not repeated. The repair is not in this source.
+- With the wait off, a program that reads a shared picture right after the GPU drew into it can still get the old picture, as in r114.
+- With the wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU). A program that loses track of 3 jobs is no longer waited for, and after 9 such jobs the wait is off for the whole Mac until the next restart.
 - Two 4:2:2 images on one surface can still give old pixels.
 - A pointer to a constant table inside a shader is still refused.
 
