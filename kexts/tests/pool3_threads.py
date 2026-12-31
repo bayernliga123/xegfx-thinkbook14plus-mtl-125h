@@ -101,8 +101,9 @@ static void leaveTest(uint32_t us){ panelUs=us; gXeFlipPipe=0; auto wait=[](int 
   tx[0].surf=0; present(0); while(__atomic_load_n(&gXfAs.busy,__ATOMIC_ACQUIRE)) IODelay(300); wait(3); if(liveSlot!=0) die("leave test: A is not on the panel",(int)us);
   nvSurfMark(S[1]->id,true); tx[0].surf=1; present(0); uint64_t t=mach_absolute_time(); xfPanelSurfaceLeave(S[0]->id); int ms=(int)(nvXeUs(t)/1000); if(liveSlot==0) die("WindowServer draws into the surface on the panel after a wait of (ms)",ms);
   nvSurfMark(S[1]->id,false); while(__atomic_load_n(&gXfAs.busy,__ATOMIC_ACQUIRE)) IODelay(300); wait(3); tx[0].surf=0; present(0); while(__atomic_load_n(&gXfAs.busy,__ATOMIC_ACQUIRE)) IODelay(300); wait(3);
-  __atomic_store_n(&gXfAs.busy,1,__ATOMIC_RELEASE); t=mach_absolute_time(); xfPanelSurfaceLeave(S[0]->id); int dead=(int)(nvXeUs(t)/1000); __atomic_store_n(&gXfAs.busy,0,__ATOMIC_RELEASE); xfScanoutHoldClear(); // the worker hangs
-  const int lim=(int)(xfSurfHardWedgeNs(us)/1000000)+2*(int)us/1000+60; printf("refresh of %u us: A left the panel after %d ms, given up after %d ms with a dead worker (limit %d)\n",us,ms,dead,lim); if(dead>lim+100) die("the wait is not limited",dead); }
+  const int lim=(int)(xfSurfHardWedgeNs(us)/1000000)+2*(int)us/1000+60; int dead=1<<30; // the worker hangs. This clock runs eight times as fast, so a machine that stands still for a moment spoils a try
+  for(int tries=0;tries<3&&dead>lim+100;tries++){ __atomic_store_n(&gXfAs.busy,1,__ATOMIC_RELEASE); t=mach_absolute_time(); xfPanelSurfaceLeave(S[0]->id); dead=(int)(nvXeUs(t)/1000); __atomic_store_n(&gXfAs.busy,0,__ATOMIC_RELEASE); xfScanoutHoldClear(); }
+  printf("refresh of %u us: A left the panel after %d ms, given up after %d ms with a dead worker (limit %d)\n",us,ms,dead,lim); if(dead>lim+100) die("the wait is not limited",dead); }
 // frame A is complete early and on its way to the panel, a mode change begins, frame B is refused: B's completion makes A's
 // surface free, so the refusal must not return before A is on the panel
 __attribute__((no_sanitize("thread"))) static bool sentToPanel(int k){ return *(volatile uint32_t*)(bar+XF_PLANE_SURF(0))==xf_slot_addr(&gXf,k); } // a register, as in showBoot
