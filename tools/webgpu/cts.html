@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>CTS</title><script type=module>
+// The cases of a query run in the order of a hash of their names, so that two machines with different speed run the same sample.
+// One line per case: P pass, W warning, F fail | first message, S skipped. SPEC = totals of one query. CUT = the time for one query was over.
+let q = Promise.resolve(); const out = s => window.webkit?.messageHandlers?.log ? webkit.messageHandlers.log.postMessage(String(s)) : (q = q.then(() => fetch('/log', {method: 'POST', body: String(s)})));
+const [ms, ...queries] = '@QUERY@'.split(' '), B = 'https://gpuweb.github.io/cts/out/';
+try { const {DefaultTestFileLoader} = await import(B + 'common/internal/file_loader.js'), {Logger} = await import(B + 'common/internal/logging/logger.js'), {parseQuery} = await import(B + 'common/internal/query/parseQuery.js');
+  const loader = new DefaultTestFileLoader(), hash = t => { let h = 2166136261; for (let i = 0; i < t.length; i++) h = Math.imul(h ^ t.charCodeAt(i), 16777619); return h >>> 0; };
+  for (const s of queries) { const t0 = performance.now(), n = {pass: 0, warn: 0, fail: 0, skip: 0}; let cut = '', total = 0;
+    try { const all = [...await loader.loadCases(parseQuery(s))].map(c => [hash(c.query.toString()), c]).sort((a, b) => a[0] - b[0]); total = all.length;
+      for (const [, c] of all) { if (performance.now() - t0 > +ms) { cut = ' CUT'; break; }
+        const name = c.query.toString(), [rec, res] = new Logger().record(name); out('> ' + name); await c.run(rec, []); n[res.status] = (n[res.status] ?? 0) + 1;
+        const m = res.status == 'pass' || res.status == 'skip' ? '' : ' | ' + (res.logs ?? []).map(x => x.toJSON?.() ?? String(x)).join(' ').replace(/\s+/g, ' ').slice(0, 300); out((res.status[0] ?? '?').toUpperCase() + ' ' + name + m); }
+    } catch (e) { out('ERROR ' + s + ' ' + e); }
+    out(`SPEC ${s} pass ${n.pass} warn ${n.warn} fail ${n.fail} skip ${n.skip} of ${total} ms ${Math.round(performance.now() - t0)}${cut}`); }
+} catch (e) { out('ERROR ' + e); }
+out('DONE');
+</script>

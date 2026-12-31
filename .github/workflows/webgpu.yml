@@ -1,0 +1,34 @@
+# The WebGPU conformance suite in WKWebView and Chrome on GitHub's Macs, with Apple's own Metal driver: what fails there as well is no fault of the driver in this repository.
+name: webgpu
+on:
+  push:
+    branches: [ci]
+    paths: ["tools/webgpu/**", ".github/workflows/webgpu.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: webgpu-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    name: ${{ matrix.engine }} on ${{ matrix.os }}, part ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+        engine: [webkit, chrome]
+        part: [0, 1]
+    env:
+      CHROME_FLAGS: --enable-unsafe-webgpu --ignore-gpu-blocklist
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tools/webgpu/run.sh ${{ matrix.engine }} ${{ matrix.part }} 2 15000 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: webgpu-${{ matrix.os }}-${{ matrix.engine }}-${{ matrix.part }}
+          path: out/webgpu/*.txt
+          retention-days: 14

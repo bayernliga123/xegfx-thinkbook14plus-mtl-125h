@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>adapter</title><script type=module>
+let q = Promise.resolve(); const out = s => window.webkit?.messageHandlers?.log ? webkit.messageHandlers.log.postMessage(String(s)) : (q = q.then(() => fetch('/log', {method: 'POST', body: String(s)})));
+try { if (!navigator.gpu) throw 'no navigator.gpu, secure ' + isSecureContext; const a = await navigator.gpu.requestAdapter({powerPreference: 'high-performance'}); if (!a) throw 'no adapter';
+  const i = a.info; out('info ' + JSON.stringify({vendor: i.vendor, architecture: i.architecture, device: i.device, description: i.description, sgMin: i.subgroupMinSize, sgMax: i.subgroupMaxSize, fallback: i.isFallbackAdapter ?? a.isFallbackAdapter}));
+  out('features ' + [...a.features].sort().join(' ')); out('wgsl ' + [...(navigator.gpu.wgslLanguageFeatures ?? [])].sort().join(' ')); const l = {}; for (const k in a.limits) l[k] = a.limits[k]; out('limits ' + JSON.stringify(l)); out('canvas ' + navigator.gpu.getPreferredCanvasFormat());
+  const d = await a.requestDevice({requiredFeatures: [...a.features]}); out('device ok'); d.destroy(); } catch (e) { out('ERROR ' + e); }
+out('DONE');
+</script>
