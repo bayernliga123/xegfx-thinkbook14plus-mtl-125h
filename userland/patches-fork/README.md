@@ -2,7 +2,7 @@
 
 | Patch | Base commit | Files |
 |---|---|---|
-| `mesa-anv-xegfx-fork.patch` | Mesa `bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel) | 121 |
+| `mesa-anv-xegfx-fork.patch` | Mesa `bffd91947efc1932da99aca69fc540d6d4201b0c` (26.3.0-devel) | 253 |
 | `libdrm-xegfx-fork.patch` | libdrm `b97cbde15c5c3abfe44d78e8f57139e50f612fec` (2.4.134) | 7 |
 
 Each patch is complete: do not apply the ones in `../patches/` first.
@@ -22,9 +22,11 @@ Each patch is complete: do not apply the ones in `../patches/` first.
 | Submission lists | IOSurface memory and the private fast clear memory of images are listed only with the command buffers that use them. With 1500 surfaces alive and 20 in use, one command buffer took 1.28 instead of 9.9 million CPU instructions. The Metal driver asks for this through private structures and `nvmtlCmdUseImages`. |
 | Register allocation | Shaders that must spill compile faster: 5.0 s became about 1 s and 6.0 s became 1.2 s in two large compute shaders. |
 | Barycentrics | Before Xe2 the hardware may start at any vertex of a triangle. The driver now puts the vertices in API order, except after geometry shaders. |
-| Video | Fixes for H.264, HEVC, VP9 and AV1 decode and for the encoder, among them HEVC pictures with many slices and AV1 super-resolution. |
+| Video | Fixes for H.264, HEVC, VP9 and AV1 decode and for the encoder, among them HEVC pictures with many slices, AV1 super-resolution, 10-bit AV1 encode, AV1 encode sizes that are not a multiple of 8, and temporal layers. |
 
 Test switches: `ANV_LIST_CHECK=1` refuses a submission whose list lacks a buffer it uses (`ANV_LIST_CHECK_LOG=<file>` also writes a log), `ANV_FORCE_SLAB=1` turns the slab allocator on.
+
+Since r115, 3D images of 16-byte texels with Tile64 use at most six levels in one mip tail.
 
 ## Compiler errors repaired here
 
@@ -53,5 +55,7 @@ Each one gave a wrong result without a message, unless the line says otherwise. 
 - `nir_opt_loop_unroll`: nested loops over small arrays grew until a compile took minutes; the growth is now capped.
 
 ## Fixes taken from later Mesa versions
+
+Since r114 the patch holds about 180 repairs from later Mesa versions. 25 of them were rewritten by hand for this tree. The first ones were:
 
 `17e0d46b`, `d361fa5f`, `1de349c3`, `30eaefb9`, `3a260ae6`, `b674f36c`, `c9a875b5`, `8b053136`, `4aba0fec`, `d278d773`, `807e901f`, `ca234ccb`, `d05cf0de`, `1991790a`, `c52bc9a7`, `99c1fd04`, `3a8ab87f`, `da813a4f`, and further small fixes in `brw_opt_mac`, `brw_opt_combine_constants`, `nir_opcodes`, `nir_opt_algebraic`, `nir_lower_continue_constructs`, `nir_opt_shrink_vectors` and `spirv`.
