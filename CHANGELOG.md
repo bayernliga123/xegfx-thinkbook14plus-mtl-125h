@@ -1,5 +1,65 @@
 # Changelog
 
+## ThinkBook r115 — XeGfx 0.0.74, XeGfxAccel 0.9.36, Metal driver, translator, Mesa and video encoder
+
+This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on top of r114. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
+
+### What you notice
+
+- A program that reads a shared picture right after the GPU drew into it now gets the new picture, not the old one. The CPU lock of the surface waits for the GPU work handed over before it, for at most 2.5 seconds. Older CPU pixels are no longer copied over a result of the GPU.
+- When the Mac is short of memory, the GPU gives back graphics memory that it is not using.
+- The AV1 encoder takes every size from 65 to 4096 pixels. Before, both sides had to be a multiple of 8. A side of 64 or less is refused, because it hung the GPU.
+- Shaders with null pointers, and shaders that choose between two buffers beside textures, now give the right results. The second kind read zeros.
+- A texture view that changes the order of the channels, also of a depth texture, now behaves as on Apple silicon.
+
+### What changed
+
+- `XeGfxAccel 0.9.36`: the kernel learns of each GPU job that writes a shared surface, and `IOSurfaceLock` waits for it. `sudo sysctl debug.nvaccel_lock_wait=0` switches the wait off.
+- `XeGfx 0.0.74`: idle graphics memory goes back to macOS in a memory shortage (`debug.xegfx_reclaim=0` switches this off). Five LinuxKPI functions gave wrong answers without a message, for example success after a GPU hang. The build stops when FreeBSD's headers are not the revision that was checked.
+- Metal driver: the smallest mip levels of BC5 3D textures no longer read as 0 (with Mesa), edges of compressed textures and 16-bit depth can be copied, a vertex function can write draw commands, and the handlers of a command buffer that is dropped without a commit run once.
+- Translator: null pointers in comparisons, after merges and after a reload, and one address table for all buffer arguments.
+- Mesa: at most six levels in one mip tail for 3D images of 16-byte texels with Tile64, and three repairs of AV1 encode sizes.
+- Video encoder: AV1 sizes off the 8-pixel grid.
+
+### Known limits
+
+- For a picture that the GPU itself chooses to write (draw commands made on the GPU), a reader may not wait. A program that loses track of 3 jobs is no longer waited for, and after 9 such jobs the wait is off for the whole Mac until the next restart.
+- A few rare orders between threads can still give old pixels for surfaces that have to be copied.
+- A pointer to a constant table inside a shader is still refused. Vertex strides of 4096 bytes or more are still wrong, as with Apple's Intel driver.
+
+## ThinkBook r114 — XeGfx 0.0.73, XeGfxAccel 0.9.35, XeGfxIntelFB 0.9.71, Metal driver, translator, Mesa and video encoder
+
+This is the r114 source. It was installed on the ThinkBook on 31 December 2026 on top of r113. The check script reported no fault, and sound, sleep, touchpad, Bluetooth, HDMI and restart worked in a test by hand. Headphones were not tried. Three window tests on battery, in Lenovo's Quiet mode, gave 90, 90 and 81 frames per second.
+
+### What you notice
+
+- WebGPU multisample masks work, and RealityKit keeps textures that r113 dropped.
+- OpenGL geometry shaders and transform feedback run on the GPU.
+- Programs can run with Metal's debug layer, shader validation and frame capture.
+- Video encoding follows the requested bit rate better. The first 4K frame takes 0.1 s (0.9 to 1.4 s before). HDR10 and HLG information, low latency with temporal layers and several sessions at once work. 4K H.264 ran at 104 and HEVC at 105 frames per second.
+- 10-bit AV1 encoding is right.
+- A program that is killed no longer leaves GPU sessions open.
+
+### What changed
+
+- Metal driver: a refused shader is simplified with LLVM and tried again, arguments decided by function constants, indexed compute stage input, and event waits with a time limit (a wait that runs out still does not end by itself).
+- Translator: threadgroup records byte by byte, `[[index(n)]]` and `[[id(n)]]`, `[[primitive_id]]` written by a vertex function. Of 18,933 test shaders none was lost and 8 more are accepted.
+- Mesa: about 180 repairs from later Mesa versions, 25 of them rewritten by hand for this tree.
+- Video encoder: new rate control, right level, bounded waits.
+- `XeGfx 0.0.73`: time limits longer than one second are computed right, the GuC always gets the request to refresh its address cache whatever FreeBSD version was used to build (this was the fault on another laptop in issue #42), and waits on fence chains and cancelled tasks end correctly.
+- `XeGfxAccel 0.9.35`: a switch for `IOSurfaceLock` to wait for pending GPU writes (off in r114).
+- `XeGfxIntelFB 0.9.71`: display timing for tall modes and fixed variable refresh rate, and the cursor waits a whole frame.
+- Outside this repository, for this ThinkBook only: `LatSOFAudio 1.6.20`, `VoodooI2C 2.9.2`, `BTLEAdvFixup 0.9.16` and `S0ixStandby 0.5.29`.
+
+## ThinkBook r113 — drivers outside this repository
+
+Nothing in this repository changed. The release was installed on the ThinkBook on 31 December 2026 and holds four drivers of this laptop:
+
+- `BayHubSDXC 1.0.5`: a card that was ejected and swapped while the Mac slept is found at the wake. No real card was tried.
+- `IntelISHALS 0.3.5`: the light sensor can no longer hold up sleep for up to 4 seconds, and the first reading after a start or wake arrives at once.
+- `ForbiddenItlwm 0.7.3`: repairs for a failed start and for unloading the Wi-Fi driver.
+- `MeteorLakeTopo 1.3.16`: it recognises the macOS kernel at the start and does nothing on a kernel that does not match.
+
 ## ThinkBook r112 — XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34, XeGfxAGDC 0.1.6
 
 This is the r112 source. It has passed the host tests and has run on the ThinkBook since 31 December 2026 (macOS 26.7.3). Seen after that restart:
