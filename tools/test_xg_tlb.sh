@@ -91,7 +91,20 @@ static int atomic_add_unless(atomic_t *a, int x, int u) { int o = atomic_read(a)
 #define IS_ERR(p) ((unsigned long)(p) >= (unsigned long)-4095)
 #define IS_ERR_OR_NULL(p) (!(p) || IS_ERR(p))
 /* time: 1 jiffy = 1 ms; the queue of the GuC is full for 60 ms at the most, not 2 s */
-static u64 ktime_get_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+/* All threads share one timeline. Discard excess stall time once, even on concurrent reads. */
+static u64 ktime_get_ns(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static u64 last, now;
+	pthread_mutex_lock(&lock);
+	u64 raw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	u64 elapsed = raw - last;
+	now += elapsed > 50000000 ? 50000000 : elapsed;
+	last = raw;
+	u64 result = now;
+	pthread_mutex_unlock(&lock);
+	return result;
+}
 #define jiffies ((unsigned long)(ktime_get_ns() / 1000000))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define msecs_to_jiffies(m) (m)
@@ -144,7 +157,18 @@ static bool queue_at(struct work_struct *w, long delay, bool move) { mutex_lock(
 #define queue_work(q, w) queue_at(w, 0, false)
 #define queue_delayed_work(q, d, t) queue_at(&(d)->work, (long)(t), false)
 #define mod_delayed_work(q, d, t) queue_at(&(d)->work, (long)(t), true)
-static void cancel_delayed_work_sync(struct delayed_work *d) { struct work_struct *w = &d->work; mutex_lock(&w->m); w->pending = false; while (w->running) pthread_cond_wait(&w->c, &w->m); mutex_unlock(&w->m); }
+static void cancel_delayed_work_sync(struct delayed_work *d)
+{
+	struct work_struct *w = &d->work;
+	mutex_lock(&w->m);
+	do {
+		/* A running callback can requeue itself while cancellation waits. */
+		w->pending = false;
+		if (!w->running) break;
+		pthread_cond_wait(&w->c, &w->m);
+	} while (true);
+	mutex_unlock(&w->m);
+}
 /* the driver's structures, as far as the functions need them */
 enum { I915_MAX_GT = 2, I915_WEDGED = 63, ALL_ENGINES = -1, I915_MADV_WILLNEED = 0 };
 enum mode { ANSWERS, SILENT, LATE };
