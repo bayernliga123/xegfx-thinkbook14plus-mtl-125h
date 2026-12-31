@@ -17,7 +17,9 @@ int main(void) { @autoreleasepool {
         if (w == 0) two = [one newTextureViewWithPixelFormat:t.pixelFormat];
         if (w == 1) two = [one newTextureViewWithPixelFormat:t.pixelFormat textureType:t.textureType levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
         if (w == 2) { Class V = NSClassFromString(@"MTLTextureViewDescriptor"); SEL m = sel_registerName("newTextureViewWithDescriptor:"); if (!V || ![one respondsToSelector:m]) { printf("ask  %s %s, %s: no such call\n", own ? "texture" : "view   ", N[a], W[w]); continue; }
-            id v = [V new]; [v setValue:@(t.pixelFormat) forKey:@"pixelFormat"]; [v setValue:@(t.textureType) forKey:@"textureType"]; [v setValue:[NSValue valueWithRange:NSMakeRange(0, 1)] forKey:@"levelRange"]; [v setValue:[NSValue valueWithRange:NSMakeRange(0, 1)] forKey:@"sliceRange"];
+            id v = [V new]; const NSRange first = NSMakeRange(0, 1);   // by message: the SDK of macOS 15 does not know the class
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(v, sel_registerName("setPixelFormat:"), t.pixelFormat); ((void (*)(id, SEL, NSUInteger))objc_msgSend)(v, sel_registerName("setTextureType:"), t.textureType);
+            ((void (*)(id, SEL, NSRange))objc_msgSend)(v, sel_registerName("setLevelRange:"), first); ((void (*)(id, SEL, NSRange))objc_msgSend)(v, sel_registerName("setSliceRange:"), first);
             two = ((id (*)(id, SEL, id))objc_msgSend)(one, m, v); }
         id<MTLBuffer> in = [d newBufferWithLength:1024 options:0], o = [d newBufferWithLength:16 options:0]; for (int k = 0; k < 256; k++) ((uint32_t *)in.contents)[k] = 0xFF99CC33;
         id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLBlitCommandEncoder> b = [c blitCommandEncoder]; [b copyFromBuffer:in sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:1024 sourceSize:MTLSizeMake(4, 4, 1) toTexture:x destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; [b endEncoding];
