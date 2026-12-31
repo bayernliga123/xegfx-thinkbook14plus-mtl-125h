@@ -1376,7 +1376,7 @@ fn local_table_bda_retry<T>(
 fn texture_choice_retry<T>(ll: &str, translate: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
     let first = translate(ll);
     if first.as_ref().is_err_and(|e| !needs_the_caller(e)) {
-        for rewrite in [native::texture_slots::rewrite_choices, native::array_elements::rewrite] {
+        for rewrite in [native::texture_slots::rewrite_choices, native::array_elements::rewrite, native::texture_places::rewrite] {
             if let Some(Ok(done)) = rewrite(ll).map(|text| translate(&text)) {
                 return Ok(done);
             }

@@ -5,6 +5,7 @@ mod async_copy;
 mod byte_locals;
 pub(crate) mod array_elements;
 pub(crate) mod texture_slots;
+pub(crate) mod texture_places;
 mod constant_reads;
 pub(crate) use constant_reads::constant_reads;
 mod matrix_memory;
