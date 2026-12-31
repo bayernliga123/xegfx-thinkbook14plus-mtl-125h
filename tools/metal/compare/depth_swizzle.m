@@ -1,6 +1,7 @@
 // depth_swizzle: a view of a depth texture with swizzled channels, read and sampled as texture2d<float>. The view without swizzle gives the four base values.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <simd/simd.h>
 int main(void) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue]; NSError *e = nil; int bad = 0, all = 0;
   id<MTLLibrary> l = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void k(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]]) { constexpr sampler s(filter::nearest); o[0] = t.read(uint2(1, 1)); o[1] = t.sample(s, float2(.5), level(0)); }" options:nil error:&e]; id<MTLComputePipelineState> p = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e]; if (!p) { printf("FAIL pipeline %s\n", e.localizedDescription.UTF8String); return 1; }
   struct { const char *n; MTLPixelFormat f; } F[] = {{"d16", MTLPixelFormatDepth16Unorm}, {"d32", MTLPixelFormatDepth32Float}, {"d32s8", MTLPixelFormatDepth32Float_Stencil8}}; MTLTextureSwizzle S[][4] = {{2, 3, 4, 5}, {0, 0, 0, 0}, {1, 1, 1, 1}, {5, 2, 0, 1}, {3, 2, 5, 4}};
