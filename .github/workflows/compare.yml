@@ -1,0 +1,34 @@
+# The framework tests on GitHub's Macs, with Apple's own Metal driver: what differs there as well is no fault of the driver in this repository.
+name: compare
+on:
+  push:
+    branches: [ci]
+    paths: ["tools/metal/compare/**", ".github/workflows/compare.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compare-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  run:
+    name: run on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tools/metal/compare/run.sh 3
+      - run: cat out/compare/summary.md >> "$GITHUB_STEP_SUMMARY"
+        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: compare-${{ matrix.os }}
+          path: |
+            out/compare/log
+            out/compare/summary.md
+          retention-days: 14
