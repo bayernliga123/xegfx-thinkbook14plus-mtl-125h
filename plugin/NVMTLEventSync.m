@@ -46,6 +46,8 @@
     _Atomic int foreignInputsReady;
     uint64_t submittedNs;
     uint32_t lockJob;                    // see nvmtl_lock_job_start
+    BOOL jobAsked;                       // at the commit
+    NSMutableArray<NVMTLTexture *> *imagesLive;   // see nvmtl_images_submitting
 }
 @end
 static pthread_mutex_t g_ahead_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -110,7 +112,6 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 // Queue keys and command-buffer references are weak. An abandoned recording is
 // never registered; completion removes committed entries without retaining VRAM.
 static NSMapTable *nvmtl_surface_writers;
-static NSMutableDictionary *nvmtl_surface_starting;   // key -> its seed before a job start that is under way: a write of that seed holds for the next one too
 static uint64_t nvmtl_write_order;   // the order of nvmtl_pending_buffers, under the same lock
 // <wtl>
 // surface id and plane in one tagged NSNumber: no allocation on the per-bind path (it was a formatted string)
@@ -118,32 +119,31 @@ static id nvmtl_surface_writer_key(NVMTLTexture *t) {
     return @(((unsigned long long)IOSurfaceGetID(t->_surf) << 8) | ((unsigned long long)t->_plane & 0xff));
 }
 // </wtl>
-static BOOL nvmtl_surface_copied(NVMTLTexture *t) { return t->_surf && !t->_hostImg && !t->_xescaleTiled; }   // its image is not the pages of the surface
+static BOOL nvmtl_surface_copied(NVMTLTexture *t) { return t->_y422Surf || (t->_surf && !t->_hostImg && !t->_xescaleTiled); }   // its image is not the pages of the surface
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t || !t->_surf) return NO;
     nvmtl_cb_lock();
     BOOL found = NO;
     id key = nvmtl_surface_writer_key(t);   // <wtl>
-    const uint32_t seed = IOSurfaceGetSeed(t->_surf);
-    NSNumber *starting = nvmtl_surface_starting[key];
     for (id queue in nvmtl_surface_writers.keyEnumerator) {
         NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
         NVMTLPendingSurfaceWrite *write = writes[key];
         NVMTLCommandBuffer *writer = write ? write->buffer : nil;
         NVMTLTexture *backing = write ? write->texture : nil;
         const BOOL sameBacking = backing && (backing == t || (backing->_vramOn && t->_vramOn));
-        if (writer && writer != cb && sameBacking &&
-            (write->seed == seed || (starting && write->seed == starting.unsignedIntValue && write->seed + 1u == seed))) { found = YES; break; }
+        if (writer && writer != cb && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) { found = YES; break; }
     }
     nvmtl_cb_unlock();
     return found;
 }
+// This and the next one: without the kernel's jobs. With them nothing is copied before nvmtl_images_submitting.
 static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
+    if (nvmtl_surface_jobs()) return;
     nvmtl_cb_lock();
     if (!nvmtl_surface_writers) nvmtl_surface_writers = [NSMapTable weakToStrongObjectsMapTable];
     NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
     for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces) {
-        if (!nvmtl_surface_copied(t)) continue;
+        if (!t->_surf || !nvmtl_surface_copied(t)) continue;
         if (!writes) { writes = [NSMutableDictionary new]; [nvmtl_surface_writers setObject:writes forKey:cb->_queue]; }
         NVMTLPendingSurfaceWrite *write = [NVMTLPendingSurfaceWrite new];
         write->buffer = cb; write->texture = t; write->seed = IOSurfaceGetSeed(t->_surf);
@@ -153,6 +153,7 @@ static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
 }
 // A copy of CPU pixels into an image that this buffer writes, begun before the write was registered, ends before the GPU gets the buffer.
 static void nvmtl_surface_settle_copies(NVMTLCommandBuffer *cb) {
+    if (nvmtl_surface_jobs()) return;
     for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces)
         if (nvmtl_surface_copied(t)) @synchronized (nvmtl_surface_sync(t)) {}
 }
@@ -461,14 +462,6 @@ static BOOL nvmtl_foreign_mark_pending(NVMTLCommandBuffer *cb) {
     }
     return NO;
 }
-// The write of `t` that was registered at this seed belongs to the next seed now. Under nvmtl_cb_lock.
-static void nvmtl_surface_writer_follows(NVMTLTexture *t, uint32_t seed) {
-    if (!nvmtl_surface_copied(t)) return;
-    for (NSDictionary *writes in nvmtl_surface_writers.objectEnumerator) {
-        NVMTLPendingSurfaceWrite *write = writes[nvmtl_surface_writer_key(t)];
-        if (write && write->seed == seed) write->seed = seed + 1u;
-    }
-}
 // The kernel makes CPU locks of a surface wait for the jobs that use it. It hears of a job at the commit, or right before the GPU
 // gets it if the program still holds the buffer back (nvmtl_lock_jobs_at_commit). Core Graphics keeps its own wait (_cgWait) either way. Not in here: the
 // work of WindowServer, and layer drawables, which no program locks. The reads are those of the whole command buffer.
@@ -499,57 +492,61 @@ static void nvmtl_lock_job_start(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *pa
     const uint32_t written = n;
     if (cb->_surfUse) for (id s in cb->_surfUse->_surfs)
         nvmtl_foreign_sid_append(sids, &n, limit, (uint32_t)IOSurfaceGetID((__bridge IOSurfaceRef)s));
-    // The start gives the surface its next seed at any moment, and it can wait for the GPU: never under nvmtl_cb_lock. Whoever asks
-    // for the registered write meanwhile accepts both seeds.
-    BOOL copied = NO;
-    for (uint32_t k = 0; k < written; k++) copied |= nvmtl_surface_copied(own[k]);
-    if (copied) {
-        nvmtl_cb_lock();
-        if (!nvmtl_surface_starting) nvmtl_surface_starting = [NSMutableDictionary new];
-        for (uint32_t k = 0; k < written; k++) if (nvmtl_surface_copied(own[k])) nvmtl_surface_starting[nvmtl_surface_writer_key(own[k])] = @(before[k]);
-        nvmtl_cb_unlock();
-    }
     if (n) part->lockJob = nvmtl_vk_surface_job_start(sids, n, written);
     // The start gave each written surface a new seed. That is our own write, no reason to copy the surface in again.
-    if (copied) nvmtl_cb_lock();
     if (part->lockJob) for (uint32_t k = 0; k < written; k++) {
         NVMTLTexture *r = own[k];
         if (r->_y422Surf) { if (r->_y422Seed == before[k] && IOSurfaceGetSeed(r->_y422Surf) == before[k] + 1u) r->_y422Seed = before[k] + 1u; continue; }
         if (IOSurfaceGetSeed(r->_surf) != before[k] + 1u) continue;
-        nvmtl_surface_writer_follows(r, before[k]);
         if (r->_surfSeed != before[k]) continue;
         r->_surfSeed = before[k] + 1u;
         uint64_t tag = 1ull << 32 | before[k];
         atomic_compare_exchange_strong(&r->_selfWriteTag, &tag, 1ull << 32 | (before[k] + 1u));
-    }
-    if (copied) {
-        for (uint32_t k = 0; k < written; k++) if (nvmtl_surface_copied(own[k])) [nvmtl_surface_starting removeObjectForKey:nvmtl_surface_writer_key(own[k])];
-        nvmtl_cb_unlock();
     }
     if (storage) free(storage);
 }
 // A program that commits and then locks a surface expects what the GPU made of it, so the kernel hears of the jobs before the commit
 // returns. Not while something that only the program can do stands before this buffer - an open event, or a buffer that was enqueued
 // and not committed: a lock that waited for that could wait for its own thread.
-static BOOL nvmtl_program_holds_locked(NVMTLCommandBuffer *cb) {
+static void nvmtl_lock_jobs_at_commit(NVMTLCommandBuffer *cb, BOOL runs) {   // runs: no error in it. With one it still frees those behind it
+    if (!nvmtl_surface_jobs()) return;
+    // The buffers that were enqueued behind this one and committed before it are free now as well. Nothing submits them before this one is pending.
+    NSMutableArray<NSArray *> *ready = [NSMutableArray new];
+    BOOL behind = NO;
+    nvmtl_cb_lock();
     for (NVMTLQueueReservation *r in cb->_queue->_reservations) {
         NVMTLCommandBuffer *b = r->buffer;
         if (!b) continue;
-        if (!b->_committed) return YES;
-        for (NSUInteger i = b->_nextPart; i < b->_parts.count; i++) if (nvmtl_part_has_unmet_wait_locked(b->_parts[i])) return YES;   // the finished ones are gone
-        if (b == cb) break;
+        BOOL held = !b->_committed;
+        for (NSUInteger i = b->_nextPart; i < b->_parts.count && !held; i++) held = nvmtl_part_has_unmet_wait_locked(b->_parts[i]);   // the finished ones are gone
+        if (held) break;
+        if (b == cb ? runs : behind && !b->_commitMarking) for (NVMTLSubmissionPart *part in b->_parts) if (part->commands.cb && !part->jobAsked) { part->jobAsked = YES; [ready addObject:@[b, part]]; }
+        behind |= b == cb;
     }
-    return NO;
-}
-static void nvmtl_lock_jobs_at_commit(NVMTLCommandBuffer *cb) {
-    if (cb->_recordingUnavailable || !nvmtl_surface_jobs()) return;
-    nvmtl_cb_lock();
-    const BOOL held = nvmtl_program_holds_locked(cb);
     nvmtl_cb_unlock();
-    if (!held) for (NVMTLSubmissionPart *part in cb->_parts) if (part->commands.cb) nvmtl_lock_job_start(cb, part);
+    for (NSArray *e in ready) nvmtl_lock_job_start(e[0], e[1]);
+}
+// Right before the GPU gets a part, in the order of the submissions. The kernel has heard of its job, so no CPU write can come in between any more: an image
+// that is a copy of a surface takes the pages in now if they are newer. While the GPU writes such an image, nothing is newer than the image, whatever the seed
+// says: other jobs move it too, and that of a surface that the kernel cannot mark moves late.
+static void nvmtl_images_submitting(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    if (part->imagesLive || !nvmtl_surface_jobs()) return;
+    for (NVMTLTexture *t in cb->_surfCopied) [t nvmtlSurfaceRefresh];
+    for (int i = 0; i < 2; i++) for (NVMTLTexture *t in i ? part->y422Outputs : part->surfaces) {
+        NVMTLTexture *r = t->_parent ? t->_parent : t;
+        if (!nvmtl_surface_copied(r)) continue;
+        @synchronized (r->_y422Surf ? r : nvmtl_surface_sync(r)) {
+            atomic_fetch_add(&r->_gpuWrites, 1);
+            if (r->_y422Surf) r->_y422Synced = NO; else r->_surfSynced = NO;   // until it is copied out: a write that fails leaves nothing of worth
+        }
+        if (!part->imagesLive) part->imagesLive = [NSMutableArray new];
+        [part->imagesLive addObject:r];
+    }
 }
 // After everything the CPU copies for this part. A part that never finishes ends its job too, with its last reference.
 static void nvmtl_lock_job_end(NVMTLSubmissionPart *part) {
+    for (NVMTLTexture *t in part->imagesLive) atomic_fetch_sub(&t->_gpuWrites, 1);   // before CPU locks go on
+    part->imagesLive = nil;
     if (part->lockJob) (void)nvmtl_vk_surface_job_end(part->lockJob, NULL, 0, NULL);
     part->lockJob = 0;
 }
@@ -1947,6 +1944,7 @@ static inline CFTimeInterval nvmtl_now_media_time(void) {
                 }
                 nvmtl_cb_unlock();
             }
+            nvmtl_lock_job_end(p);
             continue;
         }
         int result = nvmtl_gsub_finish(p);
@@ -2065,7 +2063,7 @@ static inline CFTimeInterval nvmtl_now_media_time(void) {
     [(NVMTLResSet *)_resources removeAllObjects]; [_writeResources removeAllObjects]; [_stTwins removeAllObjects];
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
-    [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
+    [_surfOverwrites removeAllObjects]; _surfOverwrites = nil; _surfCopied = nil;
     if (!error) nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
 }
@@ -2326,6 +2324,7 @@ static BOOL nvmtl_submit_ahead_cb(NVMTLCommandBuffer *cb) {
         [cb nvmtlRecordKernelStart:nvmtl_now_media_time()];
         nvmtl_mips_submitting(part);
         nvmtl_lock_job_start(cb, part);
+        nvmtl_images_submitting(cb, part);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         if (!r) { nvmtl_mips_submitted(part); [cb nvmtlRecordKernelEnd:nvmtl_now_media_time()]; }
         else { nvmtl_ws_part_foreign_release(part); nvmtl_lock_job_end(part); }
@@ -2482,6 +2481,7 @@ static void nvmtl_submit_ahead_queue_chain(NSArray<NVMTLCommandBuffer *> *cbs) {
                 for (NVMTLBuffer *buffer in batchPart[k]->copyInputs) nvmtl_buffer_sync_in(buffer);
                 nvmtl_mips_submitting(batchPart[k]);
                 nvmtl_lock_job_start(batchCb[k], batchPart[k]);
+                nvmtl_images_submitting(batchCb[k], batchPart[k]);
                 atomic_store_explicit(&batchPart[k]->foreignInputsReady, 1, memory_order_release);
             }
             const CFTimeInterval tStart = nvmtl_now_media_time();
@@ -2680,6 +2680,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             [self nvmtlRecordKernelEnd:kSubmit];
             nvmtl_mips_submitting(part);
             nvmtl_lock_job_start(self, part);
+            nvmtl_images_submitting(self, part);
             result = nvmtl_vk_submit_wait(&part->commands);
             if (!result) nvmtl_mips_submitted(part);
             nvmtl_ws_part_foreign_release(part);
@@ -3012,7 +3013,7 @@ void nvmtl_retain_queue_sets(NVMTLCommandBuffer *cb);
     const BOOL foreignOk = (skipForeign || deferForeign) ? YES : nvmtl_foreign_mark_pending(self);
     nvmtl_surface_register_writes(self);
     nvmtl_surface_settle_copies(self);
-    nvmtl_lock_jobs_at_commit(self);
+    nvmtl_lock_jobs_at_commit(self, !skipForeign);
     nvmtl_cb_lock();
     _deferPresent = !wsMarkOk || !foreignOk;
     _commitMarking = NO;
@@ -3062,7 +3063,7 @@ void nvmtl_retain_queue_sets(NVMTLCommandBuffer *cb);
     const BOOL foreignOk = (skipForeign || deferForeign) ? YES : nvmtl_foreign_mark_pending(self);
     nvmtl_surface_register_writes(self);
     nvmtl_surface_settle_copies(self);
-    nvmtl_lock_jobs_at_commit(self);
+    nvmtl_lock_jobs_at_commit(self, !skipForeign);
     nvmtl_cb_lock();
     _deferPresent = !wsMarkOk || !foreignOk;
     _commitMarking = NO;

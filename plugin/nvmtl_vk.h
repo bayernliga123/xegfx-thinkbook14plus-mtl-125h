@@ -43,7 +43,7 @@ typedef struct { uint8_t tex, first, count; } nvk_level_run;
 typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2], stex_array[2]; nvk_level_run levels[2][NVK_LEVEL_RUNS];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
-    uint32_t vin_mask;
+    uint32_t vin_mask, vin_pull;
     uint32_t samples;
     uint32_t tess, tess_n, tess_cpidx, tess_nvb, tess_vb[8];
     uint32_t ncol, cfmts[NVMTL_NCOL], has_stencil, rmask;
@@ -170,6 +170,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *tab_out[2];      /* the table page buffer that set's descriptor names */
                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
                  void *pushed_layout; nvmtl_sample_position pushed_positions[NVMTL_MAX_SAMPLE_POSITIONS];   // what the fragment stage holds
+                 uint32_t graphics_pull;
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[2];
                  /* <barrierregion> what the open pass drew since its colour target was last copied into the self-read snapshot:
@@ -706,6 +707,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
                               uint32_t start, uint32_t count, uint32_t instances, uint32_t baseInstance, nvk_buffer *ind, size_t indoff);
 int nvmtl_vk_pipeline_create_vin(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const nvk_blend_state *blend,
                                  const nvk_vertex_input *vin, nvk_pipeline *out);
+uint32_t nvmtl_vk_vertex_stride_limit(void);
 int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint32_t *vstride, uint32_t vset);
 int  nvmtl_vk_pipeline_create_ex2(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, nvk_pipeline *out);
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p);

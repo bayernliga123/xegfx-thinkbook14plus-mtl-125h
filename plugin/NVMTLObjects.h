@@ -162,6 +162,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   void *_pinNext;
   uint8_t _pinInList;
   _Atomic uint64_t _selfWriteTag;
+  _Atomic uint32_t _gpuWrites;   // parts that the GPU has and that write this image, which is a copy of a surface
   uint64_t _pinLastUseNs;
   _Atomic uint64_t _uniqueId;
   BOOL _stex;
@@ -308,7 +309,7 @@ uint64_t nvmtl_display_wake_epoch(void);
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 typedef struct { uint16_t v[16], f[16]; __unsafe_unretained id sel; } nvmtl_sv_fast_t;
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
-  NVMTLRenderPipelineState *_multiViewportPSO, *_anyOffsetPSO[2];   // [1]: buffers at any even offset
+  NVMTLRenderPipelineState *_multiViewportPSO, *_inputPSO[5];   // offset units 1, 2 and dynamic pull with units 0, 1, 2
   NSMutableDictionary *_passVariants;   // built for passes that bind something else than the pipeline names: nvmtlFitPipeline
   uint32_t _anyUnit;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
@@ -346,6 +347,7 @@ BOOL nvmtl_has_held_queues(void);
   NSMutableSet *_surfDirty, *_y422Outputs;
   NVMTLSurfaceUse *_surfUse;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+  NSMutableSet<NVMTLTexture *> *_surfCopied; // what it uses of images that are copies of a surface: asked again before the GPU gets them
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
   CFTimeInterval _gpuStart, _gpuEnd;
@@ -632,7 +634,7 @@ NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 MTLSize nvmtl_air_required_tg(NVMTLFunction *fn);
 NSUInteger nvmtl_air_static_tg(NVMTLFunction *fn);
 @interface NVMTLRenderCommandEncoder () { @public NSString *_label; } @end
-@interface NVMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet; } @end
+@interface NVMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet, _vstrideLarge; } @end
 @interface NVMTLComputeCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLBlitCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLAccelerationStructureCommandEncoder () { @public NSString *_label; } @end
@@ -655,6 +657,7 @@ typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_p
 @interface NVMTLTexture () { @public uint32_t _y422; nvk_buffer _y422Raw; IOSurfaceRef _y422Surf; NSUInteger _y422Plane; uint32_t _y422Seed; BOOL _y422Synced; }
 - (BOOL)nvmtlY422SurfaceIn;
 - (BOOL)nvmtlY422SurfaceCopy:(BOOL)out;
+- (void)nvmtlSurfaceRefresh;
 - (BOOL)nvmtlY422Upload:(uint32_t)y0 rows:(uint32_t)n;
 @end   // GBGR422 / BGRG422: _y422 is the Metal format, _y422Raw the packed bytes
 /* Metal keeps what lives in a heap readable while a command buffer that declared the heap runs, even after the app has

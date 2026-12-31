@@ -156,6 +156,7 @@ static VkInstance g_inst; static VkPhysicalDevice g_pdev; static VkDevice g_dev;
 static int g_global_prio_active; /* 0=default, 1=LOW, 2=MEDIUM, 3=HIGH */
 static int g_host_query_reset, g_occlusion_precise;
 static int g_atomic64_buffer, g_atomic64_shared;
+static int g_storage8, g_draw_parameters;
 static int g_coop_matrix, g_float16, g_simd_shuffle, g_vulkan_memory_model, g_vulkan_memory_device_scope, g_storage16, g_uniform_storage16;
 static int g_bindless, g_heap_features;
 static VkPhysicalDeviceMemoryProperties g_memp;
@@ -1219,6 +1220,9 @@ static int nvmtl_vk_initialize(void)
         if (gpf2) gpf2(g_pdev, &f2);
         v12.shaderFloat16 = q12.shaderFloat16;
         v12.shaderInt8 = q12.shaderInt8;
+        v12.storageBuffer8BitAccess = q12.storageBuffer8BitAccess;
+        g_storage8 = q12.storageBuffer8BitAccess;
+        g_draw_parameters = q11.shaderDrawParameters;
         v12.vulkanMemoryModel = q12.vulkanMemoryModel;
         v12.vulkanMemoryModelDeviceScope = q12.vulkanMemoryModelDeviceScope;
         v11.storageBuffer16BitAccess = q11.storageBuffer16BitAccess;
@@ -6114,24 +6118,34 @@ int nvmtl_vk_pipeline_create_ex2(const void *vs, size_t vn, const void *fs, size
 {
     return nvmtl_vk_pipeline_create_blend(vs, vn, fs, fn, vkfmt, depthfmt, NULL, out);
 }
-static void nvmtl_spv_input_kinds(const void *spv, size_t n, uint8_t kind[32])
+// kind: what the shader wants at each location, 0 where it does nothing with the value. The translator loads every declared input, so a load alone does not count.
+static int nvmtl_spv_input_kinds(const void *spv, size_t n, uint8_t kind[32])
 {
     const uint32_t *w = (const uint32_t *)spv; size_t nw = n / 4; memset(kind, 0, 32);
-    if (nw < 5 || w[0] != 0x07230203u) return;
-    uint32_t bound = w[3]; if (!bound || bound > (1u << 22)) return;
+    if (nw < 5 || w[0] != 0x07230203u) return -1;
+    uint32_t bound = w[3]; if (!bound || bound > (1u << 22)) return -1;
     uint8_t *tk = calloc(bound, 1), *loc = calloc(bound, 1);
-    if (tk && loc) for (size_t i = 5; i < nw; ) {
-        uint32_t len = w[i] >> 16, op = w[i] & 0xffffu; if (!len || i + len > nw) break;
+    if (!tk || !loc) { free(tk); free(loc); return -1; }
+    for (size_t i = 5; i < nw; ) {
+        uint32_t len = w[i] >> 16, op = w[i] & 0xffffu; if (!len || i + len > nw) { free(tk); free(loc); return -1; }
         const uint32_t *a = w + i + 1;
         if (op == 71 && len >= 4 && a[0] < bound && a[1] == 30 && a[2] < 32) loc[a[0]] = (uint8_t)(a[2] + 1);
         else if (op == 22 && len >= 3 && a[0] < bound) tk[a[0]] = 1;
         else if (op == 21 && len >= 4 && a[0] < bound) tk[a[0]] = a[2] ? 2 : 3;
         else if (op == 23 && len >= 4 && a[0] < bound && a[1] < bound) tk[a[0]] = tk[a[1]];
         else if (op == 32 && len >= 4 && a[0] < bound && a[2] < bound) tk[a[0]] = tk[a[2]];
-        else if (op == 59 && len >= 4 && a[0] < bound && a[1] < bound && a[2] == 1 && loc[a[1]]) kind[loc[a[1]] - 1] = tk[a[0]] ? tk[a[0]] : 1;
+        else if (op == 59 && len >= 4 && a[0] < bound && a[1] < bound && a[2] == 1 && loc[a[1]]) tk[a[1]] = tk[a[0]] ? tk[a[0]] : 1;
+        else if (op == 61 && len >= 4 && a[1] < bound && a[2] < bound && loc[a[2]] && tk[a[2]]) { loc[a[1]] = loc[a[2]]; tk[a[1]] = tk[a[2]]; }
         i += len;
     }
-    free(tk); free(loc);
+    int body = 0;
+    for (size_t i = 5; i < nw; i += w[i] >> 16) {   // a second pass: a loop can name a value above its load
+        const uint32_t len = w[i] >> 16, op = w[i] & 0xffffu, *a = w + i + 1;
+        if (op == 54) body = 1;
+        if (!body || (op == 61 && len >= 4 && a[2] < bound && loc[a[2]] && tk[a[2]])) continue;
+        for (uint32_t j = 0; j + 1 < len; j++) if (a[j] < bound && loc[a[j]] && tk[a[j]]) kind[loc[a[j]] - 1] = tk[a[j]];
+    }
+    free(tk); free(loc); return 0;
 }
 static int nvmtl_vk_format_is_vertex(VkFormat f)
 {
@@ -6143,8 +6157,7 @@ static int nvmtl_vk_format_is_vertex(VkFormat f)
 _Static_assert(VK_FORMAT_R8G8_UINT - 2 == VK_FORMAT_R8G8_USCALED && VK_FORMAT_R8G8_SINT - 2 == VK_FORMAT_R8G8_SSCALED, "INT-2 = SCALED (8-bit)");
 _Static_assert(VK_FORMAT_R8_UINT - 2 == VK_FORMAT_R8_USCALED && VK_FORMAT_R8G8B8A8_SINT - 2 == VK_FORMAT_R8G8B8A8_SSCALED, "INT-2 = SCALED (8-bit)");
 _Static_assert(VK_FORMAT_R16_UINT - 2 == VK_FORMAT_R16_USCALED && VK_FORMAT_R16G16B16A16_SINT - 2 == VK_FORMAT_R16G16B16A16_SSCALED, "INT-2 = SCALED (16-bit)");
-_Static_assert(VK_FORMAT_R8G8B8_UNORM + 14 == VK_FORMAT_R8G8B8A8_UNORM && VK_FORMAT_R8G8B8_SINT + 14 == VK_FORMAT_R8G8B8A8_SINT, "RGB8+14 = RGBA8");
-_Static_assert(VK_FORMAT_R16G16B16_UNORM + 7 == VK_FORMAT_R16G16B16A16_UNORM && VK_FORMAT_R16G16B16_SFLOAT + 7 == VK_FORMAT_R16G16B16A16_SFLOAT, "RGB16+7 = RGBA16");
+// VK_FORMAT_UNDEFINED: the device cannot fetch this for such a shader variable, the vertex shader has to load it
 static VkFormat nvmtl_vertex_vkformat(uint32_t mtl, int kind)
 {
     static const struct { uint8_t mtl, isint; VkFormat vk; } T[] = {
@@ -6167,30 +6180,50 @@ static VkFormat nvmtl_vertex_vkformat(uint32_t mtl, int kind)
     VkFormat v = VK_FORMAT_UNDEFINED; int isint = 0;
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (T[i].mtl == mtl) { v = T[i].vk; isint = T[i].isint; break; }
     if (v == VK_FORMAT_UNDEFINED) return v;
+    if (kind == 1 && isint == 2) return VK_FORMAT_UNDEFINED;   // Vulkan converts no 32 bit integers
     if (isint == 1 && kind == 1) v = (VkFormat)(v - 2);
-    else if (isint == 2 && kind == 1) { static int said; if (said++ < 4) nvlog("G16 vertex format %u: a 32-bit integer read as float has no Vulkan format — bound as integer, values will be WRONG", mtl); }
-    if (!nvmtl_vk_format_is_vertex(v)) {
-        VkFormat wide = (v >= VK_FORMAT_R8G8B8_UNORM && v <= VK_FORMAT_R8G8B8_SINT) ? (VkFormat)(v + 14)
-                      : (v >= VK_FORMAT_R16G16B16_UNORM && v <= VK_FORMAT_R16G16B16_SFLOAT) ? (VkFormat)(v + 7) : VK_FORMAT_UNDEFINED;
-        if (wide != VK_FORMAT_UNDEFINED && nvmtl_vk_format_is_vertex(wide)) return wide;
-        nvlog("G16 vertex format %u -> VkFormat %d is not a vertex-buffer format on this device", mtl, (int)v); return VK_FORMAT_UNDEFINED;
-    }
-    return v;
+    return nvmtl_vk_format_is_vertex(v) ? v : VK_FORMAT_UNDEFINED;
 }
 static int nvmtl_vertex_input_build_kinds(const nvk_vertex_input *vin, const uint8_t kind[32], VkVertexInputBindingDescription *vib, uint32_t *nvib,
                                           VkVertexInputAttributeDescription *via, uint32_t *nvia, VkVertexInputBindingDivisorDescriptionKHR *vdiv,
-                                          uint32_t *ndiv, uint32_t *mask, uint32_t *dyn, uint32_t stv[32])
+                                          uint32_t *ndiv, nvk_pipeline *p)
 {
+    uint32_t *mask = &p->vin_mask, *dyn = &p->vin_dyn, *stv = p->vin_stride;
+    p->vin_pull = 0;
     *nvib = *nvia = *ndiv = *mask = *dyn = 0; memset(stv, 0, 32 * sizeof *stv);
+    if (vin && vin->nattr > NVMTL_NVIN) return -1;
     uint32_t described = 0;
-    for (uint32_t k = 0; vin && k < vin->nattr && k < NVMTL_NVIN; k++) {
+    for (uint32_t k = 0; vin && k < vin->nattr; k++) {
         uint32_t loc = vin->attr[k].location, buf = vin->attr[k].buffer;
         if (loc >= NVMTL_NVIN || buf >= NVMTL_NVIN) { nvlog("G16 pipeline: vertex attribute %u / buffer %u is outside [0,%d)", loc, buf, NVMTL_NVIN); return -1; }
+        if (described & (1u << loc)) return -1;
         described |= 1u << loc;
         if (!kind[loc]) continue;
-        VkFormat f = nvmtl_vertex_vkformat(vin->attr[k].mtlfmt, kind[loc]);
-        if (f == VK_FORMAT_UNDEFINED) { nvlog("G16 pipeline: MTLVertexFormat %u at attribute %u is not carried", vin->attr[k].mtlfmt, loc); return -1; }
-        via[*nvia] = (VkVertexInputAttributeDescription){ loc, buf, f, vin->attr[k].offset }; (*nvia)++;
+        uint32_t stride = vin->layout[buf].stride;
+        if ((stride != NVMTL_STRIDE_DYNAMIC && stride > g_lim.maxVertexInputBindingStride) ||
+            vin->attr[k].offset > g_lim.maxVertexInputAttributeOffset || nvmtl_vertex_vkformat(vin->attr[k].mtlfmt, kind[loc]) == VK_FORMAT_UNDEFINED)
+            p->vin_pull |= 1u << buf;
+    }
+    for (uint32_t k = 0; vin && k < vin->nattr; k++) {
+        uint32_t loc = vin->attr[k].location, buf = vin->attr[k].buffer;
+        if (!kind[loc]) continue;
+        if (p->vin_pull & (1u << buf)) {
+            if (*mask & (1u << buf)) continue;
+            if (loc >= g_lim.maxVertexInputAttributes || buf >= g_lim.maxVertexInputBindings || vin->layout[buf].step > 2) {
+                static _Atomic int said;
+                if (!atomic_exchange(&said, 1)) nvlog("vertex pull: no usable input for location %u, binding %u, step %u — REFUSED",
+                    loc, buf, vin->layout[buf].step);
+                return -1;
+            }
+            // The first replaced input frees both a location and the binding for its address record.
+            via[(*nvia)++] = (VkVertexInputAttributeDescription){ loc, buf, VK_FORMAT_R32G32B32A32_UINT, 0 };
+            vib[(*nvib)++] = (VkVertexInputBindingDescription){ buf, 0, VK_VERTEX_INPUT_RATE_VERTEX };
+            *mask |= 1u << buf;
+            if (vin->layout[buf].step) stv[buf] = vin->layout[buf].stride;
+            if (stv[buf] == NVMTL_STRIDE_DYNAMIC) *dyn |= 1u << buf;
+            continue;
+        }
+        via[*nvia] = (VkVertexInputAttributeDescription){ loc, buf, nvmtl_vertex_vkformat(vin->attr[k].mtlfmt, kind[loc]), vin->attr[k].offset }; (*nvia)++;
         if (*mask & (1u << buf)) continue;
         *mask |= 1u << buf;
         uint32_t step = vin->layout[buf].step, stride = step == 0 ? 0 : vin->layout[buf].stride;
@@ -6209,14 +6242,7 @@ static int nvmtl_vertex_input_build_kinds(const nvk_vertex_input *vin, const uin
         nvlog("G16 pipeline: the vertex shader reads attribute %u and the vertex descriptor does not describe it — it reads undefined values", l); }
     return 0;
 }
-static int nvmtl_vertex_input_build(const nvk_vertex_input *vin, const void *vs, size_t vn, VkVertexInputBindingDescription *vib, uint32_t *nvib,
-                                    VkVertexInputAttributeDescription *via, uint32_t *nvia, VkVertexInputBindingDivisorDescriptionKHR *vdiv,
-                                    uint32_t *ndiv, uint32_t *mask, uint32_t *dyn, uint32_t stv[32], uint8_t out_kinds[32])
-{
-    uint8_t kind[32]; nvmtl_spv_input_kinds(vs, vn, kind);
-    if (out_kinds) memcpy(out_kinds, kind, 32);
-    return nvmtl_vertex_input_build_kinds(vin, kind, vib, nvib, via, nvia, vdiv, ndiv, mask, dyn, stv);
-}
+
 static uint32_t nvmtl_rt_shape(const nvk_pipeline *p, uint32_t cf[NVMTL_NCOL], uint32_t *rmask)
 {
     memset(cf, 0, NVMTL_NCOL * sizeof *cf);
@@ -6479,8 +6505,9 @@ static VkResult nvmtl_shared_render_pass(const nvk_pipeline *p, uint32_t load, V
 #define NVMTL_PSO_BIN_MAGIC 0x4250564Eu /* 'NVPB' */
 #define NVMTL_PSO_BIN_VER   11u
 #define NVMTL_PSO_BIN_MULTI 4u
-/* Render binaries predating dynamic depth clamp baked in a different raster state. */
-static uint32_t nvmtl_pso_bin_version(uint32_t kind) { return kind == 1u || kind == NVMTL_PSO_BIN_MULTI ? 12u : NVMTL_PSO_BIN_VER; }
+/* Render binaries predating dynamic depth clamp baked in a different raster state. Only those that load vertices in the shader need 13:
+   a driver without that must never run them, and everybody keeps the stored ones of ordinary layouts. */
+static uint32_t nvmtl_pso_bin_version(uint32_t kind, uint32_t pull) { return kind == 1u || kind == NVMTL_PSO_BIN_MULTI ? (pull ? 13u : 12u) : NVMTL_PSO_BIN_VER; }
 #define NVMTL_PSO_BIN_MAX_STAGES 8u
 
 typedef struct {
@@ -6497,7 +6524,7 @@ typedef struct {
     uint32_t bmask_ok;
     uint64_t gmask[2][4];
     uint32_t gmask_ok;
-    uint32_t compute_readonly_slots;
+    union { uint32_t compute_readonly_slots, vin_pull; };
     uint32_t storage16_bias;
     uint32_t ag_mask, ag_req, ag_by2[2], ag_by4[2];
     uint32_t lin;
@@ -6524,7 +6551,7 @@ static void nvmtl_pso_bin_describe(nvmtl_pso_bin_hdr_t *hdr, const nvk_pipeline 
 {
     memset(hdr, 0, sizeof *hdr);
     hdr->magic = NVMTL_PSO_BIN_MAGIC;
-    hdr->version = nvmtl_pso_bin_version(kind);
+    hdr->version = nvmtl_pso_bin_version(kind, p ? p->vin_pull : 0);
     hdr->kind = kind;
     hdr->nbins = nbins;
     if (p) {
@@ -6535,7 +6562,8 @@ static void nvmtl_pso_bin_describe(nvmtl_pso_bin_hdr_t *hdr, const nvk_pipeline 
         memcpy(hdr->vin_stride, p->vin_stride, sizeof hdr->vin_stride);
         memcpy(hdr->bmask, p->bmask, sizeof hdr->bmask); hdr->bmask_ok = p->bmask_ok;
         memcpy(hdr->gmask, p->gmask, sizeof hdr->gmask); hdr->gmask_ok = p->gmask_ok;
-        hdr->compute_readonly_slots = p->compute_readonly_slots;
+        if (kind == 1u || kind == NVMTL_PSO_BIN_MULTI) hdr->vin_pull = p->vin_pull;
+        else hdr->compute_readonly_slots = p->compute_readonly_slots;
         hdr->storage16_bias = p->storage16_bias;
         hdr->ag_mask = p->ag_mask; hdr->ag_req = p->ag_req; 
         memcpy(hdr->ag_by2, p->ag_by2, sizeof hdr->ag_by2); memcpy(hdr->ag_by4, p->ag_by4, sizeof hdr->ag_by4);
@@ -6646,7 +6674,7 @@ static int nvmtl_vk_unpack_pso_binaries(const void *blob, size_t blob_len, uint3
         return -1;
     nvmtl_pso_bin_hdr_t hdr;
     memcpy(&hdr, blob, sizeof hdr);
-    if (hdr.magic != NVMTL_PSO_BIN_MAGIC || hdr.version != nvmtl_pso_bin_version(want_kind) ||
+    if (hdr.magic != NVMTL_PSO_BIN_MAGIC || hdr.version != nvmtl_pso_bin_version(want_kind, hdr.vin_pull) ||
         hdr.kind != want_kind || (hdr.nbins == 0) != (want_kind == 2u) || hdr.nbins > NVMTL_PSO_BIN_MAX_STAGES)
         return -1;
     if ((hdr.has_heap & 1u) && (ensure_bindless_heap() || !!(hdr.has_heap & 32u) != nvmtl_vk_heap_extended() ||
@@ -6723,7 +6751,7 @@ static void nvt_str(nvtsb *b, uint32_t op, const uint32_t *pre, uint32_t npre, c
 typedef struct {
     nvtsb caps, ep, deco, glob, fn;
     uint32_t id, glsl, cur;
-    uint32_t t_void, t_fn, t_bool, t_u64, t_vec[3][5];
+    uint32_t t_void, t_fn, t_bool, t_u64, t_u8, t_vec[3][5];
     struct { uint32_t ty, lo, hi, id; } k[192]; int nk;
     struct { uint32_t sc, ty, id; } p[48]; int np;
     int err;
@@ -6756,21 +6784,28 @@ static uint32_t nvt_sel(nvtc *c, uint32_t ty, uint32_t cond, uint32_t a, uint32_
 static uint32_t nvt_ex(nvtc *c, uint32_t ty, uint32_t comp, uint32_t i) { uint32_t r = nvt_id(c); NVT(&c->fn, 81, ty, r, comp, i); return r; }
 static uint32_t nvt_add64(nvtc *c, uint32_t a, uint32_t b) { return nvt_op2(c, 128, c->t_u64, a, b); }
 static uint32_t nvt_widen(nvtc *c, uint32_t u32) { return nvt_op1(c, 113, c->t_u64, u32); }
-static uint32_t nvt_load32(nvtc *c, uint32_t addr) {
-    uint32_t pt = nvt_ptr(c, 5349, c->t_vec[NVT_U][1]), p = nvt_op1(c, 120, pt, addr), v = nvt_id(c);
-    NVT(&c->fn, 61, c->t_vec[NVT_U][1], v, p, 2, 4);
+static uint32_t nvt_load(nvtc *c, uint32_t addr, uint32_t ty, uint32_t align) {
+    uint32_t pt = nvt_ptr(c, 5349, ty), p = nvt_op1(c, 120, pt, addr), v = nvt_id(c);
+    NVT(&c->fn, 61, ty, v, p, 2, align);
     return v;
 }
+static uint32_t nvt_load32(nvtc *c, uint32_t addr) { return nvt_load(c, addr, c->t_vec[NVT_U][1], 4); }
 static void nvt_types(nvtc *c, int wide) {
-    c->id = 1;
-    c->t_void = nvt_id(c); NVT(&c->glob, 19, c->t_void);
-    c->t_fn = nvt_id(c); NVT(&c->glob, 33, c->t_fn, c->t_void);
-    c->t_bool = nvt_id(c); NVT(&c->glob, 20, c->t_bool);
-    c->t_vec[NVT_F][1] = nvt_id(c); NVT(&c->glob, 22, c->t_vec[NVT_F][1], 32);
-    c->t_vec[NVT_I][1] = nvt_id(c); NVT(&c->glob, 21, c->t_vec[NVT_I][1], 32, 1);
-    c->t_vec[NVT_U][1] = nvt_id(c); NVT(&c->glob, 21, c->t_vec[NVT_U][1], 32, 0);
-    if (wide) { c->t_u64 = nvt_id(c); NVT(&c->glob, 21, c->t_u64, 64, 0); }
-    for (int k = 0; k < 3; k++) for (uint32_t n = 2; n <= 4; n++) { c->t_vec[k][n] = nvt_id(c); NVT(&c->glob, 23, c->t_vec[k][n], c->t_vec[k][1], n); }
+    if (!c->id) {
+        c->id = 1;
+        c->t_void = nvt_id(c); NVT(&c->glob, 19, c->t_void);
+        c->t_fn = nvt_id(c); NVT(&c->glob, 33, c->t_fn, c->t_void);
+    }
+    if (!c->t_bool) { c->t_bool = nvt_id(c); NVT(&c->glob, 20, c->t_bool); }
+    for (int k = 0; k < 3; k++) if (!c->t_vec[k][1]) {
+        c->t_vec[k][1] = nvt_id(c);
+        if (k == NVT_F) NVT(&c->glob, 22, c->t_vec[k][1], 32);
+        else NVT(&c->glob, 21, c->t_vec[k][1], 32, k == NVT_I);
+    }
+    if (wide && !c->t_u64) { c->t_u64 = nvt_id(c); NVT(&c->glob, 21, c->t_u64, 64, 0); }
+    for (int k = 0; k < 3; k++) for (uint32_t n = 2; n <= 4; n++) if (!c->t_vec[k][n]) {
+        c->t_vec[k][n] = nvt_id(c); NVT(&c->glob, 23, c->t_vec[k][n], c->t_vec[k][1], n);
+    }
 }
 static uint32_t *nvt_link(nvtc *c, size_t *outn) {
     nvtsb *s[5] = { &c->caps, &c->ep, &c->deco, &c->glob, &c->fn };
@@ -6787,8 +6822,8 @@ static uint32_t *nvt_link(nvtc *c, size_t *outn) {
 
 typedef struct { uint32_t op, a, b; } nvt_def;
 typedef struct { uint32_t var, loc, patch, kind, comps, arrlen; } nvt_in;
-typedef struct { uint32_t model, domain, spacing_at, order_at, pid_deco_at, pid_var, pid_kind, maxloc; int has_loc; int nin; nvt_in in[40]; } nvt_tese;
-static int nvt_scan_tese(const uint32_t *w, size_t n, nvt_tese *t) {
+typedef struct { uint32_t model, domain, spacing_at, order_at, pid_deco_at, pid_var, pid_kind, maxloc; int has_loc; int nin; nvt_in in[40]; uint32_t builtin[3], builtin_ty[3]; } nvt_tese;
+static int nvt_scan_inputs(const uint32_t *w, size_t n, nvt_tese *t, nvtc *c) {
     memset(t, 0, sizeof *t); t->model = ~0u;
     if (n < 5 || w[0] != 0x07230203) return -1;
     uint32_t bound = w[3]; if (!bound || bound > (1u << 22)) return -1;
@@ -6800,7 +6835,10 @@ static int nvt_scan_tese(const uint32_t *w, size_t n, nvt_tese *t) {
         if (!wc || i + wc > n) { rc = -1; break; }
         const uint32_t *o = w + i + 1;
         #define NVT_ID_OK(x) ((x) < bound)
-        if (op == 15 && wc >= 3) t->model = o[0];
+        if (op == 15 && wc >= 3) {
+            if (c && t->model != ~0u) { rc = -1; break; }
+            t->model = o[0];
+        } else if (c && op == 20 && wc == 2) c->t_bool = o[0];
         else if (op == 16 && wc >= 3) {
             if (o[1] == 22 || o[1] == 24 || o[1] == 25) t->domain = o[1];
             else if (o[1] >= 1 && o[1] <= 3) t->spacing_at = (uint32_t)(i + 2);
@@ -6808,9 +6846,19 @@ static int nvt_scan_tese(const uint32_t *w, size_t n, nvt_tese *t) {
         } else if (op == 71 && wc >= 3 && NVT_ID_OK(o[0])) {
             if (o[1] == 30 && wc >= 4) loc[o[0]] = o[2] + 1;
             else if (o[1] == 15) fl[o[0]] |= 1;
-            else if (o[1] == 11 && wc >= 4) { fl[o[0]] |= 2; if (o[2] == 7) { t->pid_deco_at = (uint32_t)i; t->pid_var = o[0]; } }
+            else if (o[1] == 11 && wc >= 4) { fl[o[0]] |= 2;
+                if (o[2] == 42 || o[2] == 43 || o[2] == 4425) t->builtin[o[2] == 4425 ? 2 : o[2] - 42] = o[0];
+                if (o[2] == 7) { t->pid_deco_at = (uint32_t)i; t->pid_var = o[0]; } }
         } else if ((op == 21 || op == 22 || op == 23 || op == 28 || op == 32) && wc >= 3 && NVT_ID_OK(o[0])) {
             d[o[0]].op = op; d[o[0]].a = o[1]; d[o[0]].b = wc >= 4 ? o[2] : 0;
+            if (c && op == 22 && o[1] == 32) c->t_vec[NVT_F][1] = o[0];
+            if (c && op == 21 && wc == 4) {
+                if (o[1] == 32) c->t_vec[o[2] ? NVT_I : NVT_U][1] = o[0];
+                if (o[1] == 64 && !o[2]) c->t_u64 = o[0];
+                if (o[1] == 8 && !o[2]) c->t_u8 = o[0];
+            }
+            if (c && op == 23 && wc == 4 && o[2] >= 2 && o[2] <= 4)
+                for (int k = 0; k < 3; k++) if (c->t_vec[k][1] == o[1]) c->t_vec[k][o[2]] = o[0];
         } else if (op == 43 && wc >= 4 && NVT_ID_OK(o[1])) { d[o[1]].op = 43; d[o[1]].a = o[0]; d[o[1]].b = o[2]; }
         else if (op == 59 && wc >= 4 && NVT_ID_OK(o[1]) && o[2] == 1) { d[o[1]].op = 59; d[o[1]].a = o[0]; }
         i += wc;
@@ -6830,6 +6878,10 @@ static int nvt_scan_tese(const uint32_t *w, size_t n, nvt_tese *t) {
         else if (ty < bound && d[ty].op == 21 && d[ty].a == 32) e->kind = d[ty].b ? NVT_I : NVT_U;
         else e->kind = 99;
     }
+    for (int i = 0; c && i < 3; i++) if (t->builtin[i]) {
+        uint32_t pt = d[t->builtin[i]].a;
+        t->builtin_ty[i] = pt < bound && d[pt].op == 32 ? d[pt].b : 0;
+    }
     if (rc == 0 && t->pid_var) {
         uint32_t pt = t->pid_var < bound ? d[t->pid_var].a : 0, ty = pt < bound && d[pt].op == 32 ? d[pt].b : 0;
         t->pid_kind = ty < bound && d[ty].op == 21 && d[ty].a == 32 ? (d[ty].b ? NVT_I : NVT_U) : 99;
@@ -6839,7 +6891,7 @@ static int nvt_scan_tese(const uint32_t *w, size_t n, nvt_tese *t) {
     return rc;
 }
 int nvmtl_spirv_tess_info(const void *spv, size_t bytes, uint32_t *patchType, uint32_t *cps) {
-    nvt_tese t; if (!spv || nvt_scan_tese((const uint32_t *)spv, bytes / 4, &t) || t.model != 2) return 0;
+    nvt_tese t; if (!spv || nvt_scan_inputs((const uint32_t *)spv, bytes / 4, &t, NULL) || t.model != 2) return 0;
     *patchType = t.domain == 22 ? 1 : t.domain == 24 ? 2 : 0; *cps = 0;
     for (int i = 0; i < t.nin; i++) if (!t.in[i].patch && t.in[i].arrlen) { *cps = t.in[i].arrlen; break; }
     return *patchType != 0;
@@ -6847,7 +6899,7 @@ int nvmtl_spirv_tess_info(const void *spv, size_t bytes, uint32_t *patchType, ui
 
 static uint32_t *nvmtl_tess_patch_tese(const uint32_t *w, size_t n, uint32_t spacing, uint32_t order, size_t *outn, uint32_t *pidloc, const char **why) {
     nvt_tese t; *pidloc = ~0u;
-    if (nvt_scan_tese(w, n, &t)) { *why = "the post-tessellation module does not parse"; return NULL; }
+    if (nvt_scan_inputs(w, n, &t, NULL)) { *why = "the post-tessellation module does not parse"; return NULL; }
     if (t.model != 2) { *why = "the vertex function is not a post-tessellation (TessellationEvaluation) module"; return NULL; }
     if (!t.spacing_at || !t.order_at) { *why = "the post-tessellation module declares no spacing or vertex order to set"; return NULL; }
     uint32_t *o = (uint32_t *)malloc((n + 3) * 4); if (!o) { *why = "out of memory"; return NULL; }
@@ -6875,15 +6927,30 @@ static const nvt_fmt k_nvt_fmt[] = {
     { 31, 0, 32, 4, 0 }, { 32, 5, 32, 1, 0 }, { 33, 5, 32, 2, 0 }, { 34, 5, 32, 3, 0 }, { 35, 5, 32, 4, 0 }, { 36, 4, 32, 1, 0 },
     { 37, 4, 32, 2, 0 }, { 38, 4, 32, 3, 0 }, { 39, 4, 32, 4, 0 }, { 40, 3, 10, 4, 0 }, { 41, 2, 10, 4, 0 }, { 42, 2, 8, 4, 1 }, { 45, 4, 8, 1, 0 }, { 46, 5, 8, 1, 0 },
     { 47, 2, 8, 1, 0 }, { 48, 3, 8, 1, 0 }, { 49, 4, 16, 1, 0 }, { 50, 5, 16, 1, 0 }, { 51, 2, 16, 1, 0 }, { 52, 3, 16, 1, 0 },
-    { 53, 1, 16, 1, 0 },
+    { 53, 1, 16, 1, 0 }, { 54, 6, 11, 3, 0 }, { 55, 7, 9, 3, 0 },
 };
 static const nvt_fmt *nvt_fmt_of(uint32_t f) { for (size_t i = 0; i < sizeof k_nvt_fmt / sizeof k_nvt_fmt[0]; i++) if (k_nvt_fmt[i].fmt == f) return &k_nvt_fmt[i]; return NULL; }
-static int nvt_fmt_class(const nvt_fmt *f) { return f->kind <= 3 ? NVT_F : f->kind == 4 ? NVT_U : NVT_I; }
+static int nvt_fmt_class(const nvt_fmt *f) { return f->kind == 4 ? NVT_U : f->kind == 5 ? NVT_I : NVT_F; }
 
-// addr is a multiple of 4; the attribute starts bit0 bits after it
-static uint32_t nvt_pull(nvtc *c, const nvt_fmt *f, uint32_t addr, uint32_t bit0, uint32_t kind, uint32_t m) {
-    uint32_t wd[5] = { 0 }, comp[4] = { 0 }, nw = f->bits == 10 ? 1 : (bit0 + f->comps * f->bits + 31) / 32, F = c->t_vec[NVT_F][1], U = c->t_vec[NVT_U][1], I = c->t_vec[NVT_I][1];
-    for (uint32_t i = 0; i < nw; i++) wd[i] = nvt_load32(c, i ? nvt_add64(c, addr, nvt_k64(c, 4 * i)) : addr);
+static uint32_t nvt_bytes(const nvt_fmt *f) {
+    return f->bits == 10 || f->kind >= 6 ? 4 : f->comps * f->bits / 8;
+}
+
+static uint32_t nvt_pull(nvtc *c, const nvt_fmt *f, uint32_t addr, uint32_t bit0, uint32_t kind, uint32_t m, int exact) {
+    uint32_t wd[5] = {0}, comp[4] = {0}, bytes = bit0 / 8 + nvt_bytes(f);
+    uint32_t F = c->t_vec[NVT_F][1], U = c->t_vec[NVT_U][1], I = c->t_vec[NVT_I][1];
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        uint32_t a = i ? nvt_add64(c, addr, nvt_k64(c, i)) : addr;
+        if (!exact) wd[i/4] = nvt_load32(c, a);
+        else {
+            // Physical loads must be scalar-aligned even when the binding or stride is odd.
+            for (uint32_t j = 0; j < 4 && i + j < bytes; j++) {
+                uint32_t v = nvt_load(c, j ? nvt_add64(c, a, nvt_k64(c, j)) : a, c->t_u8, 1);
+                v = nvt_op1(c, 113, U, v);
+                wd[i/4] = j ? nvt_op2(c, 197, U, wd[i/4], nvt_op2(c, 196, U, v, nvt_ku(c, j * 8))) : v;
+            }
+        }
+    }
     for (uint32_t k = 0; k < f->comps; k++) {
         uint32_t at = bit0 + k * f->bits, word = wd[at / 32], off = at % 32, bits = f->bits == 10 && k == 3 ? 2 : f->bits;   // 10_10_10_2
         float scale = f->kind == 2 ? (float)((1u << bits) - 1) : f->kind == 3 ? (float)((1u << (bits - 1)) - 1) : 1.0f;
@@ -6894,6 +6961,16 @@ static uint32_t nvt_pull(nvtc *c, const nvt_fmt *f, uint32_t addr, uint32_t bit0
                     ({ uint32_t r = nvt_id(c); NVT(&c->fn, 203, U, r, word, nvt_ku(c, off), nvt_ku(c, bits)); r; })), nvt_kf(c, 1.0f / scale)); break;
         case 3: { uint32_t s = nvt_id(c); NVT(&c->fn, 202, I, s, nvt_op1(c, 124, I, word), nvt_ku(c, off), nvt_ku(c, bits));
                   comp[k] = nvt_ext2(c, F, 40, nvt_op2(c, 133, F, nvt_op1(c, 111, F, s), nvt_kf(c, 1.0f / scale)), nvt_kf(c, -1.0f)); break; }
+        case 6: { // RG11B10 has the half exponent and no sign.
+            if (k == 2) bits = 10;
+            uint32_t u = nvt_id(c); NVT(&c->fn, 203, U, u, word, nvt_ku(c, off), nvt_ku(c, bits));
+            u = nvt_op2(c, 196, U, u, nvt_ku(c, 15 - bits));
+            comp[k] = nvt_ex(c, F, nvt_ext1(c, c->t_vec[NVT_F][2], 62, u), 0); break; }
+        case 7: { // RGB9E5 scales each mantissa by 2^(exponent - 24).
+            uint32_t u = nvt_id(c); NVT(&c->fn, 203, U, u, word, nvt_ku(c, off), nvt_ku(c, 9));
+            uint32_t exp = nvt_op2(c, 194, U, word, nvt_ku(c, 27));
+            uint32_t factor = nvt_op2(c, 196, U, nvt_op2(c, 128, U, exp, nvt_ku(c, 127 - 24)), nvt_ku(c, 23));
+            comp[k] = nvt_op2(c, 133, F, nvt_op1(c, 112, F, u), nvt_op1(c, 124, F, factor)); break; }
         case 4: if (bits == 32) comp[k] = word; else { comp[k] = nvt_id(c); NVT(&c->fn, 203, U, comp[k], word, nvt_ku(c, off), nvt_ku(c, bits)); } break;
         default: { uint32_t iw = nvt_op1(c, 124, I, word); if (bits == 32) comp[k] = iw;
                    else { comp[k] = nvt_id(c); NVT(&c->fn, 202, I, comp[k], iw, nvt_ku(c, off), nvt_ku(c, bits)); } break; }
@@ -6902,7 +6979,7 @@ static uint32_t nvt_pull(nvtc *c, const nvt_fmt *f, uint32_t addr, uint32_t bit0
     if (f->bgra) { uint32_t s = comp[0]; comp[0] = comp[2]; comp[2] = s; }
     uint32_t have = (uint32_t)nvt_fmt_class(f), v[4];
     for (uint32_t j = 0; j < m; j++) {
-        if (j < f->comps) v[j] = have == kind ? comp[j] : nvt_op1(c, 124, c->t_vec[kind][1], comp[j]);
+        if (j < f->comps) v[j] = have == kind ? comp[j] : nvt_op1(c, kind == NVT_F ? (have == NVT_I ? 111 : 112) : 124, c->t_vec[kind][1], comp[j]);
         else v[j] = kind == NVT_F ? nvt_kf(c, j == 3 ? 1.0f : 0.0f) : kind == NVT_I ? nvt_ki(c, j == 3) : nvt_ku(c, j == 3);
     }
     if (m == 1) return v[0];
@@ -6912,6 +6989,147 @@ static uint32_t nvt_pull(nvtc *c, const nvt_fmt *f, uint32_t addr, uint32_t bit0
     else NVT(&c->fn, 80, c->t_vec[kind][4], r, v[0], v[1], v[2], v[3]);
     return r;
 }
+static uint32_t nvt_vertex_index(nvtc *c, uint32_t step, uint32_t rate, const uint32_t ids[3]) {
+    if (!step) return nvt_ku(c, 0);
+    if (step == 1) return ids[0];
+    if (rate <= 1) return ids[1];   // Metal calls 0 an error; it steps once per instance here too
+    uint32_t u = c->t_vec[NVT_U][1], relative = nvt_op2(c, 130, u, ids[1], ids[2]);
+    return nvt_op2(c, 128, u, ids[2], nvt_op2(c, 134, u, relative, nvt_ku(c, rate)));
+}
+
+static void nvt_vertex_fetch(nvtc *c, const nvt_in *e, const nvt_fmt *f, uint32_t record, uint32_t index, uint32_t offset) {
+    uint32_t u = c->t_vec[NVT_U][1], lo = nvt_ex(c, u, record, 0), hi = nvt_ex(c, u, record, 1);
+    uint32_t base = nvt_add64(c, nvt_widen(c, lo), nvt_op2(c, 196, c->t_u64, nvt_widen(c, hi), nvt_ku(c, 32)));
+    uint32_t stride = nvt_widen(c, nvt_ex(c, u, record, 3));
+    uint32_t start = nvt_add64(c, nvt_op2(c, 132, c->t_u64, nvt_widen(c, index), stride), nvt_k64(c, offset));
+    // Two uint32 factors plus a uint32 offset and at most 16 bytes fit in uint64.
+    uint32_t end = nvt_add64(c, start, nvt_k64(c, nvt_bytes(f)));
+    uint32_t fits = nvt_op2(c, 178, c->t_bool, end, nvt_widen(c, nvt_ex(c, u, record, 2)));
+    uint32_t read = nvt_id(c), merge = nvt_id(c);
+    NVT(&c->fn, 247, merge, 0); NVT(&c->fn, 250, fits, read, merge);
+    NVT(&c->fn, 248, read);
+    uint32_t val = nvt_pull(c, f, nvt_add64(c, base, start), 0, e->kind, e->comps, 1);
+    NVT(&c->fn, 62, e->var, val);
+    NVT(&c->fn, 249, merge); NVT(&c->fn, 248, merge);
+}
+
+static uint32_t *nvt_vertex_shader(const uint32_t *w, size_t n, const nvk_vertex_input *vin, const nvk_pipeline *p,
+                                   const VkVertexInputAttributeDescription *via, uint32_t nvia, size_t *outn) {
+    nvtc c = {0}; nvt_tese t;
+    if (nvt_scan_inputs(w, n, &t, &c) || t.model != 0 || w[1] < 0x10400 || !g_storage8) return NULL;
+    c.id = w[3];
+    uint32_t need = 0, extra[32 + 3], nextra = 0, ids[3] = {0}, records[32] = {0};
+    const nvt_in *inputs[32] = {0};
+    for (int i = 0; i < t.nin; i++) {
+        const nvt_in *e = &t.in[i];
+        if (e->loc >= 32 || inputs[e->loc]) return NULL;
+        inputs[e->loc] = e;
+    }
+    for (uint32_t i = 0; i < nvia; i++) {
+        uint32_t b = via[i].binding;
+        if (!(p->vin_pull & (1u << b))) continue;
+        if (vin->layout[b].step == 1) need |= 1;
+        if (vin->layout[b].step == 2) need |= vin->layout[b].rate > 1 ? 6 : 2;
+    }
+    nvt_types(&c, 1);
+    uint32_t u = c.t_vec[NVT_U][1];
+    NVT(&c.caps, 17, 11); NVT(&c.caps, 17, 5347); NVT(&c.caps, 17, 4448);
+    if (!c.t_u8) { c.t_u8 = nvt_id(&c); NVT(&c.glob, 21, c.t_u8, 8, 0); }
+    if ((need & 4) && !g_draw_parameters) goto refuse;
+    if (need & 4) NVT(&c.caps, 17, 4427);
+    for (int i = 0; i < 3; i++) if (need & (1u << i)) {
+        uint32_t v = t.builtin[i], ty = t.builtin_ty[i];
+        if (!v) {
+            v = extra[nextra++] = nvt_id(&c); ty = u;
+            NVT(&c.glob, 59, nvt_ptr(&c, 1, ty), v, 1);
+            NVT(&c.deco, 71, v, 11, i == 2 ? 4425 : 42 + i);
+        }
+        if (ty != u && ty != c.t_vec[NVT_I][1]) goto refuse;
+        ids[i] = nvt_op1(&c, 61, ty, v);
+        if (ty != u) ids[i] = nvt_op1(&c, 124, u, ids[i]);
+    }
+    for (uint32_t i = 0; i < nvia; i++) {
+        uint32_t b = via[i].binding;
+        if (!(p->vin_pull & (1u << b))) continue;
+        uint32_t v = extra[nextra++] = nvt_id(&c), ty = c.t_vec[NVT_U][4];
+        NVT(&c.glob, 59, nvt_ptr(&c, 1, ty), v, 1);
+        NVT(&c.deco, 71, v, 30, via[i].location);
+        records[b] = nvt_op1(&c, 61, ty, v);
+    }
+    c.glsl = nvt_id(&c);
+    for (uint32_t k = 0; k < vin->nattr; k++) {
+        uint32_t loc = vin->attr[k].location, b = vin->attr[k].buffer;
+        if (!records[b] || !p->vin_kinds[loc]) continue;
+        const nvt_in *e = inputs[loc];
+        const nvt_fmt *f = nvt_fmt_of(vin->attr[k].mtlfmt);
+        if (!e || !f || e->kind > NVT_U || !e->comps || e->comps > 4 || e->arrlen) goto refuse;
+        uint32_t ty = c.t_vec[e->kind][e->comps], zero = nvt_id(&c);
+        NVT(&c.glob, 46, ty, zero);
+        NVT(&c.glob, 59, nvt_ptr(&c, 6, ty), e->var, 6, zero);
+        uint32_t idx = nvt_vertex_index(&c, vin->layout[b].step, vin->layout[b].rate, ids);
+        nvt_vertex_fetch(&c, e, f, records[b], idx, vin->attr[k].offset);
+    }
+
+    // Keep the entry label on the original body so successor phis still name their predecessor.
+    nvtsb body = c.fn; c.fn = (nvtsb){0};
+    uint32_t entry = 0, fn = 0, label = 0;
+    nvtsb *dst = &c.ep;
+    int extensions = 0, inserted = 0;
+    for (size_t i = 5; i < n; i += w[i] >> 16) {
+        uint32_t wc = w[i] >> 16, op = w[i] & 65535;
+        const uint32_t *a = w + i + 1;
+        if (!extensions && op != 17) {
+            if (w[1] < 0x10500) {
+                nvt_str(dst, 10, NULL, 0, "SPV_KHR_physical_storage_buffer", NULL, 0);
+                nvt_str(dst, 10, NULL, 0, "SPV_KHR_8bit_storage", NULL, 0);
+            }
+            extensions = 1;
+        }
+        if (op == 14 && wc == 3) {
+            nvt_str(dst, 11, &c.glsl, 1, "GLSL.std.450", NULL, 0);
+            NVT(dst, 14, 5348, a[1]); continue;
+        }
+        if (op == 15 && wc >= 4) {
+            entry = a[1]; nvt_put(dst, w[i] + (nextra << 16));
+            for (uint32_t j = 1; j < wc; j++) nvt_put(dst, w[i+j]);
+            for (uint32_t j = 0; j < nextra; j++) nvt_put(dst, extra[j]);
+            continue;
+        }
+        if (op == 71 || op == 72 || (op >= 19 && op <= 39)) dst = &c.deco;
+        if (op == 54 && wc >= 5) { dst = &c.fn; fn = a[1]; }
+        if (op == 248 && entry && fn == entry && wc == 2) {
+            label = a[0]; entry = 0; NVT(dst, 248, nvt_id(&c)); continue;
+        }
+        if (label && op != 59 && op != 8 && op != 317) {
+            for (size_t j = 0; j < body.n; j++) nvt_put(dst, body.w[j]);
+            NVT(dst, 249, label); NVT(dst, 248, label); label = 0; inserted = 1;
+        }
+        if ((op == 71 && wc >= 3) || (op == 59 && wc >= 4 && a[2] == 1) || ((op == 65 || op == 66) && wc >= 5)) {
+            uint32_t var = op == 71 ? a[0] : op == 59 ? a[1] : a[2];
+            int replaced = 0;
+            for (uint32_t k = 0; k < vin->nattr; k++) {
+                const nvt_in *e = inputs[vin->attr[k].location];
+                if (!e || e->var != var || !records[vin->attr[k].buffer] || !p->vin_kinds[vin->attr[k].location]) continue;
+                if (op == 65 || op == 66) {
+                    nvt_put(dst, w[i]); nvt_put(dst, nvt_ptr(&c, 6, c.t_vec[e->kind][1]));
+                    for (uint32_t j = 2; j < wc; j++) nvt_put(dst, w[i+j]);
+                }
+                replaced = 1; break;
+            }
+            if (replaced) continue;
+        }
+        nvt_ins(dst, op, a, wc - 1);
+    }
+    if (body.bad || !inserted) c.err = 1;
+    free(body.w);
+    uint32_t *out = nvt_link(&c, outn);
+    if (out) out[1] = w[1];
+    return out;
+refuse:
+    free(c.caps.w); free(c.ep.w); free(c.deco.w); free(c.glob.w); free(c.fn.w);
+    return NULL;
+}
+
 static uint32_t nvt_load_if(nvtc *c, uint32_t cond, uint32_t addr, uint32_t other) {
     uint32_t lt = nvt_id(c), lm = nvt_id(c), from = c->cur;
     NVT(&c->fn, 247, lm, 0); NVT(&c->fn, 250, cond, lt, lm);
@@ -7042,7 +7260,7 @@ static uint32_t *nvmtl_tess_make_tcs(const nvt_tese *t, const nvk_tess_desc *td,
             uint32_t idx = pl[i].step == 4 ? cpv : pl[i].step == 3 ? pid : pl[i].step == 2 ? iid : nvt_ku(&c, 0);
             uint32_t vb = NVT_PC(pu64, U64, nvt_ku(&c, 5), nvt_ku(&c, pl[i].slot));
             uint32_t addr = nvt_add64(&c, nvt_add64(&c, vb, nvt_op2(&c, 132, U64, nvt_widen(&c, idx), nvt_k64(&c, pl[i].stride))), nvt_k64(&c, pl[i].off & ~3u));
-            val = nvt_pull(&c, pl[i].f, addr, (pl[i].off & 3) * 8, e->kind, e->comps);
+            val = nvt_pull(&c, pl[i].f, addr, (pl[i].off & 3) * 8, e->kind, e->comps, 0);
         }
         if (e->patch) NVT(&c.fn, 62, outv[i], val);
         else { uint32_t p_ = nvt_id(&c); NVT(&c.fn, 65, nvt_ptr(&c, 3, ty), p_, outv[i], inv); NVT(&c.fn, 62, p_, val); }
@@ -7172,7 +7390,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         g_tess_why[0] = 0;
         if (!g_tess) { nvlog("tess pipeline REFUSED: this device reports no tessellationShader"); return -1; }
         nvt_tese t0;
-        if (nvt_scan_tese((const uint32_t *)vs, vn / 4, &t0) || t0.model != 2) { nvlog("tess pipeline REFUSED: the vertex module is not a TessellationEvaluation module after address lowering"); return -1; }
+        if (nvt_scan_inputs((const uint32_t *)vs, vn / 4, &t0, NULL) || t0.model != 2) { nvlog("tess pipeline REFUSED: the vertex module is not a TessellationEvaluation module after address lowering"); return -1; }
         uint32_t spacing = td->partition == 2 ? 3 : td->partition == 3 ? 2 : 1;
         const char *flip = getenv("NVMTL_TESS_ORDER_FLIP"); int fl = flip && *flip == '1';
         uint32_t order = ((td->winding == 0) != fl) ? 5 : 4;
@@ -7195,9 +7413,22 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     }
     VkVertexInputBindingDescription vib[NVMTL_NVIN]; VkVertexInputAttributeDescription via[NVMTL_NVIN]; uint32_t nvib = 0, nvia = 0;
     VkVertexInputBindingDivisorDescriptionKHR vdiv[NVMTL_NVIN]; uint32_t ndiv = 0;
-    out->vin_dyn = 0;
-    if (!td && nvmtl_vertex_input_build(vin, vs, vn, vib, &nvib, via, &nvia, vdiv, &ndiv, &out->vin_mask, &out->vin_dyn, out->vin_stride, out->vin_kinds)) return -1;
-    if (out->vin_dyn && !pvkCmdBindVertexBuffers2) { nvlog("apps-dyn pipeline: layout(s) %#x are MTLBufferLayoutStrideDynamic and "
+    if (!td) {
+        if (nvmtl_spv_input_kinds(vs, vn, out->vin_kinds)) return -1;
+        if (nvmtl_vertex_input_build_kinds(vin, out->vin_kinds, vib, &nvib, via, &nvia, vdiv, &ndiv, out)) return -1;
+        if (out->vin_pull) {
+            size_t words = 0;
+            uint32_t *pulled = nvt_vertex_shader(vs, vn / 4, vin, out, via, nvia, &words);
+            if (!pulled) {
+                static _Atomic int said;
+                if (!atomic_exchange(&said, 1)) nvlog("vertex pull: cannot rewrite vertex inputs for bindings %#x — REFUSED", out->vin_pull);
+                return -1;
+            }
+            vdata = [NSData dataWithBytesNoCopy:pulled length:words * 4 freeWhenDone:YES];
+            vs = vdata.bytes; vn = vdata.length;
+        }
+    }
+    if ((out->vin_dyn & ~out->vin_pull) && !pvkCmdBindVertexBuffers2) { nvlog("apps-dyn pipeline: layout(s) %#x are MTLBufferLayoutStrideDynamic and "
         "vkCmdBindVertexBuffers2 is not loaded — REFUSED", out->vin_dyn); return -1; }
     int hasDepth = rt->dfmt != 0;
     out->has_depth = hasDepth; out->dfmt = rt->dfmt; out->cfmt = rt->ncol ? rt->cfmt[0] : 0u; out->samples = samples;
@@ -7302,7 +7533,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         if (g_provoking) dyn[ndyn++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
         if (g_clip) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
     }
-    if (out->vin_dyn) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    if (out->vin_dyn & ~out->vin_pull) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
     if (g_wide) dyn[ndyn++] = VK_DYNAMIC_STATE_LINE_WIDTH;
     if (g_sample_locations && samples > 1) dyn[ndyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
     VkPipelineDynamicStateCreateInfo dsci = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, ndyn, dyn };
@@ -7388,9 +7619,6 @@ int nvmtl_vk_replay_render_pso_binary(const void *blob, size_t blob_len, const v
     memcpy(pending.stex_hi, hdr.stex_hi, sizeof pending.stex_hi);
     memcpy(pending.stex_array, hdr.stex_array, sizeof pending.stex_array);
     memcpy(pending.levels, hdr.levels, sizeof pending.levels);
-    pending.vin_mask = hdr.vin_mask;
-    pending.vin_dyn = hdr.vin_dyn;
-    memcpy(pending.vin_stride, hdr.vin_stride, sizeof pending.vin_stride);
     memcpy(pending.vin_kinds, hdr.vin_kinds, sizeof pending.vin_kinds);
     memcpy(pending.gmask, hdr.gmask, sizeof pending.gmask);
     pending.gmask_ok = hdr.gmask_ok;
@@ -7421,9 +7649,10 @@ int nvmtl_vk_replay_render_pso_binary(const void *blob, size_t blob_len, const v
 
     VkVertexInputBindingDescription vib[NVMTL_NVIN]; VkVertexInputAttributeDescription via[NVMTL_NVIN]; uint32_t nvib = 0, nvia = 0;
     VkVertexInputBindingDivisorDescriptionKHR vdiv[NVMTL_NVIN]; uint32_t ndiv = 0;
-    if (!is_tess && vin && vin->nattr) {
-        uint32_t dummyMask = 0, dummyDyn = 0, dummyStride[32] = {0};
-        if (nvmtl_vertex_input_build_kinds(vin, hdr.vin_kinds, vib, &nvib, via, &nvia, vdiv, &ndiv, &dummyMask, &dummyDyn, dummyStride))
+    if (!is_tess) {
+        if (nvmtl_vertex_input_build_kinds(vin, hdr.vin_kinds, vib, &nvib, via, &nvia, vdiv, &ndiv, &pending) ||
+            pending.vin_pull != hdr.vin_pull || pending.vin_mask != hdr.vin_mask || pending.vin_dyn != hdr.vin_dyn ||
+            memcmp(pending.vin_stride, hdr.vin_stride, sizeof hdr.vin_stride))
             goto replay_fail;
     }
     VkPipelineShaderStageCreateInfo stages[4];
@@ -7452,7 +7681,7 @@ int nvmtl_vk_replay_render_pso_binary(const void *blob, size_t blob_len, const v
         if (g_provoking) dyn[ndyn++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
         if (g_clip) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
     }
-    if (pending.vin_dyn) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    if (pending.vin_dyn & ~pending.vin_pull) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
     if (g_wide) dyn[ndyn++] = VK_DYNAMIC_STATE_LINE_WIDTH;
     if (g_sample_locations && samples > 1) dyn[ndyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
     VkPipelineDynamicStateCreateInfo dsci = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, ndyn, dyn };
@@ -10396,6 +10625,7 @@ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     if (p->pipe && c->graphics_pipeline == p->pipe) return;
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
     c->graphics_pipeline = p->pipe;
+    c->graphics_pull = p->vin_pull;
     if (!p->has_depth) {
         c->depth_state_set = 0;
         c->stencil_state_set = 0;
@@ -10406,7 +10636,7 @@ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
         c->stencil_ops_set = 0;
         c->stencil_ref_set = 0;
     }
-    if (!p->vin_dyn) c->bound_vbo_dyn_mask = 0;
+    if (!(p->vin_dyn & ~p->vin_pull)) c->bound_vbo_dyn_mask = 0;
 }
 int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     static const VkPrimitiveTopology map[5] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
@@ -10423,11 +10653,50 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
+uint32_t nvmtl_vk_vertex_stride_limit(void) { return g_lim.maxVertexInputBindingStride; }
+
+static int nvmtl_bind_pulled(nvk_cmdbuf *c, const nvk_pipeline *p, const uint32_t *strides, uint32_t set) {
+    nvmtl_bindtable *t = c->table;
+    size_t slot;
+    nvk_buffer *page = nvmtl_upload_slot(c, &slot);
+    if (!page) return -1;
+    VkDeviceSize offset = slot;
+    _Static_assert(NVMTL_TABLE_BYTES >= NVMTL_NVIN * 16, "one uint4 per pulled vertex buffer");
+    uint32_t *data = (uint32_t *)((uint8_t *)page->map + offset);
+    VkBuffer buffer = page->buf;
+    VkDeviceSize zero = 0;
+    for (uint32_t m = c->graphics_pull; m; m &= m - 1) {
+        uint32_t i = __builtin_ctz(m), bit = 1u << i;
+        const nvmtl_slot *s = t ? &t->s[0][i] : NULL;
+        if (!s || s->kind != NVMTL_SLOT_BUF || !s->h || !s->address || s->off >= s->size ||
+            s->size - s->off > UINT32_MAX || s->size > UINT64_MAX - s->address) return -1;
+        if ((p->vin_dyn & bit) && (!strides || !(set & bit))) return -1;
+        uint64_t address = s->address + s->off;
+        data[0] = (uint32_t)address; data[1] = address >> 32;
+        data[2] = (uint32_t)(s->size - s->off);
+        data[3] = (p->vin_dyn & bit) ? strides[i] : p->vin_stride[i];
+        c->bound_vbo_mask &= ~bit;
+        c->bound_vbo_dyn_mask &= ~bit;
+        if (p->vin_dyn & ~c->graphics_pull) pvkCmdBindVertexBuffers2(c->cb, i, 1, &buffer, &offset, NULL, &zero);
+        else pvkCmdBindVertexBuffers(c->cb, i, 1, &buffer, &offset);
+        offset += 16; data += 4;
+    }
+    return 0;
+}
+
 int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint32_t *vstride, uint32_t vset)
 {
     if (c->nobind || !p || !p->vin_mask) return 0;
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    uint32_t m = p->vin_mask;
+    uint32_t m = p->vin_mask, dyn = p->vin_dyn;
+    if (c->graphics_pull) {
+        if (nvmtl_bind_pulled(c, p, vstride, vset)) {
+            static _Atomic int said;
+            if (!atomic_exchange(&said, 1)) nvlog("vertex pull: missing address, invalid range, unset stride or upload failure for bindings %#x — NOT drawn", c->graphics_pull);
+            return -1;
+        }
+        m &= ~c->graphics_pull; dyn &= ~c->graphics_pull;
+    }
     while (m) {
         const uint32_t i = (uint32_t)__builtin_ctz(m);
         m &= m - 1u;
@@ -10436,7 +10705,7 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
         if (!sl || sl->kind != NVMTL_SLOT_BUF || !sl->h) { static int said; if (said++ < 8) nvlog("G16 draw: the pipeline fetches vertex "
             "attributes from buffer index %u and nothing is bound there — NOT drawn", i); return -1; }
         VkBuffer b = (VkBuffer)sl->h; VkDeviceSize off = sl->off;
-        if (!p->vin_dyn) {
+        if (!dyn) {
             if ((c->bound_vbo_mask & bit) && c->bound_vbo[i] == (void *)b && c->bound_vbo_off[i] == (uint64_t)off)
                 continue;
             c->bound_vbo_mask |= bit;
@@ -10447,7 +10716,7 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
             continue;
         }
         VkDeviceSize st = p->vin_stride[i];
-        if (p->vin_dyn & bit) {
+        if (dyn & bit) {
             if (!vstride || !(vset & bit)) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
                 "(MTLBufferLayoutStrideDynamic) and no attributeStride was set there — NOT drawn", i); return -1; }
             st = vstride[i];

@@ -1522,6 +1522,7 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     [cb->_surfOverwrites addObject:r];
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+static BOOL nvmtl_surface_jobs(void);
 @implementation NVMTLSurfaceUse
 - (void)add:(IOSurfaceRef)surf {
     if ([_surfs containsObject:(__bridge id)surf]) return;
@@ -1536,10 +1537,16 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
 }
 - (void)dealloc { if (_armed) for (id surf in _surfs) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surf); }
 @end
+static void nvmtl_surface_copy_used(NVMTLCommandBuffer *cb, NVMTLTexture *r) {
+    if (!cb || [cb->_surfCopied containsObject:r]) return;
+    if (r->_y422Surf) { if (!cb->_surfUse) cb->_surfUse = [NVMTLSurfaceUse new]; [cb->_surfUse add:r->_y422Surf]; }   // a CPU write waits for it: the next copy goes into the same image
+    if (!cb->_surfCopied) cb->_surfCopied = [NSMutableSet new];
+    [cb->_surfCopied addObject:r];
+}
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
-    if (r->_y422Surf) { [r nvmtlY422SurfaceIn]; return; }
+    if (r->_y422Surf) { nvmtl_surface_copy_used(cb, r); if (!cb || !nvmtl_surface_jobs()) [r nvmtlY422SurfaceIn]; return; }
     if (!r->_surf) return;
     if (cb && !r->_wsScanoutPinned) {   /* scanout: nvmtl_ws_is_capture_surface counts its uses */
         if (!cb->_surfUse) cb->_surfUse = [NVMTLSurfaceUse new];
@@ -1573,6 +1580,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     }
     if (r->_hostImg) { r->_surfSynced = YES; return; }
     if (cb && [cb->_surfOverwrites containsObject:r]) return;
+    if (cb && !r->_xescaleTiled && nvmtl_surface_jobs()) { nvmtl_surface_copy_used(cb, r); return; }   // nvmtl_images_submitting
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
@@ -2220,15 +2228,17 @@ static uint32_t nvmtl_surface_new_seed(IOSurfaceRef surf) {
 }
 // A 4:2:2 texture wrapping an IOSurface plane (video frames): the surface's packed rows are copied and decoded whenever the
 // seed changes. Publish GPU writes only after their submission part has landed.
+static BOOL nvmtl_y422_current(NVMTLTexture *t) { return atomic_load(&t->_gpuWrites) || (t->_y422Synced && IOSurfaceGetSeed(t->_y422Surf) == t->_y422Seed); }
 - (BOOL)nvmtlY422SurfaceIn { return [self nvmtlY422SurfaceCopy:NO]; }
-- (BOOL)nvmtlY422SurfaceCopy:(BOOL)out {
-    const BOOL jobs = out && nvmtl_surface_jobs();
+- (BOOL)nvmtlY422SurfaceCopy:(BOOL)out { return [self nvmtlY422Pages:out unlocked:out && nvmtl_surface_jobs()]; }
+- (BOOL)nvmtlY422Pages:(BOOL)out unlocked:(BOOL)jobs {
     uint32_t seed = 0, flags = out ? 0 : kIOSurfaceLockReadOnly;
-    if (!out && _y422Synced && IOSurfaceGetSeed(_y422Surf) == _y422Seed) return YES;
+    if (!out && nvmtl_y422_current(self)) return YES;
     // Before the monitor: the lock can wait for a job that ends after its own copy out.
     if (!jobs && IOSurfaceLock(_y422Surf, flags, &seed) != kIOReturnSuccess) return NO;
     @synchronized (self) {
-        if (!out && _y422Synced && IOSurfaceGetSeed(_y422Surf) == _y422Seed) { IOSurfaceUnlock(_y422Surf, flags, NULL); return YES; }
+        if (!out && nvmtl_y422_current(self)) { if (!jobs) IOSurfaceUnlock(_y422Surf, flags, NULL); return YES; }
+        if (!out && jobs) seed = IOSurfaceGetSeed(_y422Surf);   // before the copy: a write meanwhile shows at the next question
         uint8_t *base = IOSurfaceGetBaseAddressOfPlane(_y422Surf, (uint32_t)_y422Plane);
         const size_t row = IOSurfaceGetBytesPerRowOfPlane(_y422Surf, (uint32_t)_y422Plane), span = nvmtl_y422_row_bytes(_i.w);
         const size_t rows = IOSurfaceGetHeightOfPlane(_y422Surf, (uint32_t)_y422Plane);
@@ -2245,8 +2255,8 @@ static uint32_t nvmtl_surface_new_seed(IOSurfaceRef surf) {
                 else memcpy(raw, base + y * row, span);
             }
         }
-        if (jobs) seed = nvmtl_surface_new_seed(_y422Surf);
-        else if (IOSurfaceUnlock(_y422Surf, flags, &seed) != kIOReturnSuccess) return NO;
+        if (jobs && out) seed = nvmtl_surface_new_seed(_y422Surf);
+        else if (!jobs && IOSurfaceUnlock(_y422Surf, flags, &seed) != kIOReturnSuccess) return NO;
         if (!ok) return NO;
         if (!out && ![self nvmtlY422Upload:0 rows:_i.h]) return NO;
         _y422Seed = seed;
@@ -2258,11 +2268,42 @@ static uint32_t nvmtl_surface_new_seed(IOSurfaceRef surf) {
 static BOOL nvmtl_surface_in_current(NVMTLTexture *r, uint32_t *vgen) {
     const uint32_t now = IOSurfaceGetSeed(r->_surf);
     *vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
+    if (atomic_load(&r->_gpuWrites)) return YES;   // the GPU writes it: nothing is newer
     if (r->_surfSynced && now == r->_surfSeed && (r->_vramOn || *vgen == r->_surfGen)) return YES;
     if (!r->_vramOn || !nvmtl_vram_tag_current(r->_surf, r->_plane, now)) return NO;
     r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
     static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
     return YES;
+}
+static int nvmtl_surface_pages_in(NVMTLTexture *r) {
+    void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+    const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+    if (!base || !row) return -1;
+    // <wtl> Intel/AMD: the surface's pages are imported once per texture; NVIDIA imports them per upload
+    int rc = nvmtl_surface_host_xfer(r, row, 1);
+    if (rc && nvmtl_vk_vendor() == 0x10de && nvmtl_surfin_import()) {
+        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off);
+    }
+    if (rc) rc = nvmtl_vk_image_write(r->_q, &r->_i, base, row);
+    // </wtl>
+#if !NVMTL_RELEASE
+    if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
+#endif
+    return rc;
+}
+// On the thread that hands a job to the GPU, right before the kernel hears of it. That thread may also be the one that ends the jobs, and a lock
+// waits for them: the pages are read as they are, and a CPU write meanwhile shows in the seed.
+- (void)nvmtlSurfaceRefresh {
+    if (_y422Surf) { for (int i = 0; i < 4 && !nvmtl_y422_current(self); i++) if (![self nvmtlY422Pages:NO unlocked:YES]) return; return; }
+    @synchronized (nvmtl_surface_sync(self)) {
+        uint32_t vgen;
+        for (int i = 0; i < 4 && !nvmtl_surface_in_current(self, &vgen); i++) {
+            const uint32_t seed = IOSurfaceGetSeed(_surf);
+            if (![self nvmtlSurfaceCopyable] || nvmtl_surface_pages_in(self)) return;
+            _surfSeed = seed; _surfSynced = YES; _surfGen = vgen; g_surfin_copy++;
+        }
+    }
 }
 - (void)nvmtlSurfaceIn { [self nvmtlSurfaceInFor:nil]; }
 - (void)nvmtlSurfaceInFor:(NVMTLCommandBuffer *)cb {
@@ -2291,22 +2332,7 @@ static BOOL nvmtl_surface_in_current(NVMTLTexture *r, uint32_t *vgen) {
         IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
         return;
     }
-    void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
-    size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
-    int rc = -1;
-    if (base && row) {
-        // <wtl> Intel/AMD: the surface's pages are imported once per texture; NVIDIA imports them per upload
-        rc = nvmtl_surface_host_xfer(r, row, 1);
-        if (rc && nvmtl_vk_vendor() == 0x10de && nvmtl_surfin_import()) {
-            const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
-            rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off);
-        }
-        if (rc) rc = nvmtl_vk_image_write(r->_q, &r->_i, base, row);
-        // </wtl>
-    }
-#if !NVMTL_RELEASE
-    if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
-#endif
+    const int rc = nvmtl_surface_pages_in(r);
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
     r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
@@ -2819,8 +2845,10 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     if (!t->_fmt || nvmtl_pixfmt_public(t->_fmt, &vk, &bpp, a8)) { *a8 = 0; return 0; }
     return vk;
 }
+// A view that names no swizzle has none: it reads the stored channels, whatever its source does (Apple silicon, tools/metal/compare/view_inherits.m).
+static const uint8_t nvmtl_plain_swizzle[4] = { 2u, 3u, 4u, 5u };
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f {
-    return [self nvmtlViewWithFormat:f levels:NSMakeRange(0, [self mipmapLevelCount]) effectiveSwizzle:NULL];
+    return [self nvmtlViewWithFormat:f levels:NSMakeRange(0, [self mipmapLevelCount]) effectiveSwizzle:nvmtl_plain_swizzle];
 }
 - (id<MTLTexture>)nvmtlNewTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
                                               levels:(NSRange)levels slices:(NSRange)slices
@@ -2885,7 +2913,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
                                          levels:(NSRange)levels slices:(NSRange)slices {
-    return [self nvmtlNewTextureViewWithPixelFormat:f textureType:tt levels:levels slices:slices effectiveSwizzle:NULL];
+    return [self nvmtlNewTextureViewWithPixelFormat:f textureType:tt levels:levels slices:slices effectiveSwizzle:nvmtl_plain_swizzle];
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
                                          levels:(NSRange)levels slices:(NSRange)slices
@@ -4678,6 +4706,12 @@ static NSString *nvmtl_sampvar_key(MTLRenderPipelineDescriptor *d, NVMTLFunction
     static NSRegularExpression *addr; static dispatch_once_t once;
     dispatch_once(&once, ^{ addr = [NSRegularExpression regularExpressionWithPattern:@"0x[0-9a-fA-F]+" options:0 error:NULL]; });
     ds = [addr stringByReplacingMatchesInString:ds options:0 range:NSMakeRange(0, ds.length) withTemplate:@"@"];
+    if (d.vertexDescriptor) {
+        NSMutableString *layout = [NSMutableString string];
+        nvk_vertex_input vin = {0};
+        if (!nvmtl_vertex_layout(d.vertexDescriptor, &vin, layout)) return nil;
+        ds = [ds stringByAppendingString:layout];
+    }
     if (nvmtl_logic_operation_enabled(d)) ds = [ds stringByAppendingFormat:@"|logic=%lu", (unsigned long)d.logicOperation];
     if (nvmtl_samples_off(d)) ds = [ds stringByAppendingFormat:@"|off=%x", nvmtl_samples_off(d)];
     NSString *sk = [[NSString alloc] initWithData:skey encoding:NSUTF8StringEncoding] ?: @"";
@@ -4913,15 +4947,24 @@ static uint32_t nvmtl_render_readonly(NVMTLRenderPipelineState *ps, unsigned sta
         }
     }
     const uint32_t unit = nvmtl_vk_any_offset_unit(&_cb->_c, &selected->_p);
-    if (unit) {
-        NVMTLRenderPipelineState *aligned = selected;
-        @synchronized (aligned) {
-            selected = aligned->_anyOffsetPSO[unit - 1];
+    const uint32_t large = _vstrideLarge & selected->_p.vin_dyn & ~selected->_p.vin_pull;
+    if (unit | large) {
+        NVMTLRenderPipelineState *base = selected;
+        const unsigned slot = large ? 2 + unit : unit - 1;
+        @synchronized (base) {
+            selected = base->_inputPSO[slot];
             if (!selected) {
+                MTLRenderPipelineDescriptor *d = base->_descriptor;
+                if (large) {
+                    // One variant covers all large strides. The draw supplies the actual strides.
+                    d = [d copy];
+                    for (uint32_t m = base->_p.vin_dyn; m; m &= m - 1)
+                        d.vertexDescriptor.layouts[__builtin_ctz(m)].stride = nvmtl_vk_vertex_stride_limit() + 1u;
+                }
                 NSError *error = nil;
-                selected = aligned->_anyOffsetPSO[unit - 1] = (id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:aligned->_descriptor
+                selected = base->_inputPSO[slot] = (id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:d
                     multiViewport:_vpCount > 1 anyOffset:unit options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:&error];
-                if (!selected) return [self nvmtlSamplePositionError:error.localizedDescription ?: @"cannot build a pipeline for these buffer offsets"];
+                if (!selected) return [self nvmtlSamplePositionError:error.localizedDescription ?: @"cannot build a pipeline for these buffer offsets and strides"];
             }
         }
     }
@@ -5413,7 +5456,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
     }
     if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
-    if (nvmtl_vk_bind_buffer(&_cb->_c, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
+    // A vertex pull must stop at this slice, even if more setBytes data follows on the ring.
+    nvk_buffer slice = nb->_b;
+    if (set == NVMTL_SET_VERTEX) slice.size = roff + len;
+    if (nvmtl_vk_bind_buffer(&_cb->_c, set, (uint32_t)i, &slice, roff)) nvlog("setBytes: bind FAILED");
     nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
     if (!ring) {
         if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
@@ -6267,7 +6313,7 @@ static inline nvk_rect nvmtl_clamp_scissor(NSUInteger x, NSUInteger y, NSUIntege
     for (unsigned i = 0; i < 16; i++) { _vPixDict[i] = nil; _fPixDict[i] = nil; }
     _pixClampCustom = NO; _svFastValid = NO;
     _tfb = nil; _tfbOff = 0; _tfbStride = 0; _tfScale = 0.0f; _tfScaleSet = NO;
-    _vstrideSet = 0; memset(_vstride, 0, sizeof _vstride);
+    _vstrideLarge = _vstrideSet = 0; memset(_vstride, 0, sizeof _vstride);
     _selfTexSnapSlots[0] = 0; _selfTexSnapSlots[1] = 0;
     memset(_selfTexSnapOrigView, 0, sizeof _selfTexSnapOrigView);
     _selfTexDirect = NO; _selfTexDirectSlots[0] = 0; _selfTexDirectSlots[1] = 0;
@@ -6481,9 +6527,11 @@ static inline nvk_rect nvmtl_clamp_scissor(NSUInteger x, NSUInteger y, NSUIntege
 }
 - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
     if (i >= NVMTL_NVIN) { nvlog("apps-dyn: attributeStride at vertex buffer index %lu is outside [0,%d) — ignored", (unsigned long)i, NVMTL_NVIN); return; }
+    _vstrideLarge &= ~(1u << i);
     if (st == MTLAttributeStrideStatic) { _vstrideSet &= ~(1u << i); return; }
     if (st > UINT32_MAX) { nvlog("apps-dyn: attributeStride %lu at vertex buffer index %lu does not fit — the index keeps NO stride", (unsigned long)st, (unsigned long)i);
         _vstrideSet &= ~(1u << i); return; }
+    if (st > nvmtl_vk_vertex_stride_limit()) _vstrideLarge |= 1u << i;
     _vstride[i] = (uint32_t)st; _vstrideSet |= 1u << i;
     nvtrace("VBSTRIDE[%lu] -> %lu", (unsigned long)i, (unsigned long)st);
 }
@@ -8360,7 +8408,9 @@ static NVMTLTexture *nvmtl_y422_texture(id tex) {
         row < span || off > b.length || span > b.length - off || size.height - 1 > (b.length - off - span) / row)) {
         [self nvmtlY422Error:@"Invalid packed 4:2:2 buffer or pitch"]; return;
     }
-    if ((s && s->_y422Surf && ![s nvmtlY422SurfaceIn]) || (d && d->_y422Surf && ![d nvmtlY422SurfaceIn])) {
+    if (s && s->_y422Surf) nvmtl_surface_copy_used(_cb, s);
+    if (d && d->_y422Surf) nvmtl_surface_copy_used(_cb, d);
+    if (!nvmtl_surface_jobs() && ((s && s->_y422Surf && ![s nvmtlY422SurfaceIn]) || (d && d->_y422Surf && ![d nvmtlY422SurfaceIn]))) {
         [self nvmtlY422Error:@"Cannot read packed 4:2:2 surface"]; return;
     }
     nvmtl_retain_resource(_cb, s); nvmtl_retain_resource(_cb, d); nvmtl_retain_resource(_cb, b);

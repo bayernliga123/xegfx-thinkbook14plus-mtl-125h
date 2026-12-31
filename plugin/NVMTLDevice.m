@@ -4473,6 +4473,21 @@ static BOOL nvmtl_rcp_enough(const uint8_t key[32], BOOL have) {
     nvmtl_fsc_t *fsc = nvmtl_fsc_global();
     return tl_rcp.stored = have && fsc && nvmtl_fsc_contains(fsc, NVMTL_FSC_REC_PSO_BINARY, key);
 }
+static BOOL nvmtl_vertex_layout(MTLVertexDescriptor *vd, nvk_vertex_input *vin, NSMutableString *vdesc) {
+    for (NSUInteger a = 0; vd && a < NVMTL_NVIN; a++) {
+        MTLVertexAttributeDescriptor *ad = vd.attributes[a]; if (!ad || ad.format == MTLVertexFormatInvalid) continue;
+        NSUInteger bi = ad.bufferIndex; if (bi >= NVMTL_NVIN) return NO;
+        MTLVertexBufferLayoutDescriptor *ld = vd.layouts[bi];
+        if (ad.offset > UINT32_MAX || (ld.stride >= NVMTL_STRIDE_DYNAMIC && ld.stride != MTLBufferLayoutStrideDynamic) ||
+            ld.stepRate > UINT32_MAX) return NO;
+        vin->attr[vin->nattr].location = (uint32_t)a; vin->attr[vin->nattr].buffer = (uint32_t)bi;
+        vin->attr[vin->nattr].mtlfmt = (uint32_t)ad.format; vin->attr[vin->nattr].offset = (uint32_t)ad.offset; vin->nattr++;
+        vin->layout[bi].stride = ld.stride == MTLBufferLayoutStrideDynamic ? NVMTL_STRIDE_DYNAMIC : (uint32_t)ld.stride; vin->layout[bi].step = (uint32_t)ld.stepFunction; vin->layout[bi].rate = (uint32_t)ld.stepRate;
+        [vdesc appendFormat:@" a%lu=fmt%lu@buf%lu+%lu(stride %lu step %lu/%lu)", (unsigned long)a, (unsigned long)ad.format, (unsigned long)bi,
+            (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
+    }
+    return YES;
+}
 BOOL nvmtl_compute_render_pso_key(MTLRenderPipelineDescriptor *d, NVMTLFunction *vf, NVMTLFunction *ff,
                                   const void *rt_, const void *vin_, uint32_t samples, uint32_t a8mask,
                                   const void *td_, uint8_t out_key[32])
@@ -5148,18 +5163,9 @@ void nvmtl_gl_tag_compute_reflection(id refl, id fn);
     rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled; rt.samples_off = nvmtl_samples_off(d);
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
 
-    nvk_vertex_input vin; memset(&vin, 0, sizeof vin); NSMutableString *vdesc = [NSMutableString string];
-    MTLVertexDescriptor *vd = d.vertexDescriptor;
-    for (NSUInteger a = 0; vd && a < NVMTL_NVIN; a++) {
-        MTLVertexAttributeDescriptor *ad = vd.attributes[a]; if (!ad || ad.format == MTLVertexFormatInvalid) continue;
-        NSUInteger bi = ad.bufferIndex; if (bi >= NVMTL_NVIN) return nvmtl_fail(err, @"pipeline: vertex attribute names a buffer index outside [0,31)");
-        MTLVertexBufferLayoutDescriptor *ld = vd.layouts[bi];
-        vin.attr[vin.nattr].location = (uint32_t)a; vin.attr[vin.nattr].buffer = (uint32_t)bi;
-        vin.attr[vin.nattr].mtlfmt = (uint32_t)ad.format; vin.attr[vin.nattr].offset = (uint32_t)ad.offset; vin.nattr++;
-        vin.layout[bi].stride = ld.stride == MTLBufferLayoutStrideDynamic ? NVMTL_STRIDE_DYNAMIC : (uint32_t)ld.stride; vin.layout[bi].step = (uint32_t)ld.stepFunction; vin.layout[bi].rate = (uint32_t)ld.stepRate;
-        [vdesc appendFormat:@" a%lu=fmt%lu@buf%lu+%lu(stride %lu step %lu/%lu)", (unsigned long)a, (unsigned long)ad.format, (unsigned long)bi,
-            (unsigned long)ad.offset, (unsigned long)ld.stride, (unsigned long)ld.stepFunction, (unsigned long)ld.stepRate];
-    }
+    nvk_vertex_input vin = {0}; NSMutableString *vdesc = [NSMutableString string];
+    if (!nvmtl_vertex_layout(d.vertexDescriptor, &vin, vdesc))
+        return nvmtl_fail(err, @"pipeline: vertex buffer index, offset, stride or step rate outside the supported range");
 
     uint8_t psoKey[32] = {0}, ramKey[32] = {0};
     // Identical generated vertex programs can own different mesh kernels and descriptor limits.
@@ -5500,17 +5506,8 @@ NSData *nvmtl_build_render_pso_blob_for_archive(id dev, MTLRenderPipelineDescrip
     rt.dfmt = nvmtl_pass_depth_format(dvk, d.stencilAttachmentPixelFormat); rt.discard = d.rasterizationEnabled ? 0u : 1u;
     rt.a2c = !noFrag && d.alphaToCoverageEnabled; rt.a2one = !noFrag && d.alphaToOneEnabled; rt.samples_off = nvmtl_samples_off(d);
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : d.sampleCount); if (!rsc) rsc = 1;
-    nvk_vertex_input vin; memset(&vin, 0, sizeof vin);
-    MTLVertexDescriptor *vd = d.vertexDescriptor;
-    for (NSUInteger a = 0; vd && a < NVMTL_NVIN; a++) {
-        MTLVertexAttributeDescriptor *ad = vd.attributes[a]; if (!ad || ad.format == MTLVertexFormatInvalid) continue;
-        NSUInteger bi = ad.bufferIndex; if (bi >= NVMTL_NVIN) return nil;
-        MTLVertexBufferLayoutDescriptor *ld = vd.layouts[bi];
-        vin.attr[vin.nattr].location = (uint32_t)a; vin.attr[vin.nattr].buffer = (uint32_t)bi;
-        vin.attr[vin.nattr].mtlfmt = (uint32_t)ad.format; vin.attr[vin.nattr].offset = (uint32_t)ad.offset; vin.nattr++;
-        vin.layout[bi].stride = ld.stride == MTLBufferLayoutStrideDynamic ? NVMTL_STRIDE_DYNAMIC : (uint32_t)ld.stride;
-        vin.layout[bi].step = (uint32_t)ld.stepFunction; vin.layout[bi].rate = (uint32_t)ld.stepRate;
-    }
+    nvk_vertex_input vin = {0};
+    if (!nvmtl_vertex_layout(d.vertexDescriptor, &vin, nil)) return nil;
     uint8_t baseKey[32] = {0}, svKey[32] = {0};
     if (!nvmtl_compute_render_pso_key(d, vf, ff, &rt, vin.nattr ? &vin : NULL, rsc, a8mask, NULL, baseKey)) return nil;
     CC_SHA256_CTX ctx; CC_SHA256_Init(&ctx);

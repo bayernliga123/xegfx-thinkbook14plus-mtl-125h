@@ -38,14 +38,14 @@ def build(work, src, legacy=False):
     emit('writers.h', event[start:event.index('// WindowServer frame completion', start)])
     emit('jobs.h', '#define LEGACY 1\n' if legacy else
          ''.join(definition(vk, f) for f in ('nvmtl_surface_job_call', 'nvmtl_vk_surface_job_start', 'nvmtl_vk_surface_job_end')) +
-         ''.join(definition(obj, f) for f in ('nvmtl_surface_jobs', 'nvmtl_surface_new_seed')) +
-         ''.join(definition(event, f) for f in ('nvmtl_surface_writer_follows', 'nvmtl_lock_job_start', 'nvmtl_lock_job_end')))
+         ''.join(definition(obj, f) for f in ('nvmtl_surface_jobs', 'nvmtl_surface_new_seed', *([] if legacy else ['nvmtl_y422_current', 'nvmtl_surface_in_current']))) +
+         ''.join(definition(event, f) for f in ('nvmtl_lock_job_start', 'nvmtl_lock_job_end')))
     emit('publish.h', ''.join(definition(obj, f) for f in (
-        'nvmtlSurfaceOut', 'nvmtlSurfaceOutDirtied:.*?bumpSeed', 'nvmtlY422SurfaceCopy')))
+        'nvmtlSurfaceOut', 'nvmtlSurfaceOutDirtied:.*?bumpSeed', 'nvmtlY422SurfaceCopy', *([] if legacy else ['nvmtlY422Pages', 'nvmtlSurfaceRefresh']))))
     finish = definition(event, 'nvmtlFinishExecution')
     # Stop after retirement, before unrelated device timing and client callbacks.
     emit('events.h', ''.join(definition(event, f) for f in (
-        'nvmtl_gsub_finish', 'nvmtl_part_has_unmet_wait_locked', *([] if legacy else ['nvmtl_program_holds_locked', 'nvmtl_lock_jobs_at_commit']), 'nvmtl_foreign_sid_contains',
+        'nvmtl_gsub_finish', 'nvmtl_part_has_unmet_wait_locked', *([] if legacy else ['nvmtl_lock_jobs_at_commit', 'nvmtl_images_submitting']), 'nvmtl_foreign_sid_contains',
         'nvmtl_foreign_mark_pending', *(['nvmtl_lock_arm'] if legacy else []),
         'nvmtl_submit_ahead_cb', 'nvmtl_submit_ahead_queue_chain', 'nvmtl_gsub_ahead_pass1',
         'nvmtlReserveQueue', 'nvmtlEvaluateSurfaceWaitLocked', 'nvmtlSubmitWithEvents',
@@ -69,14 +69,19 @@ edits = [
     ('read', 'if (cb->_surfUse) for', 'if (0) for'),
     ('alias', 'if (buf[i] == sid) return 0;', 'if (buf[i] == sid) continue;'),
     ('copy', 'if (!t->_y422Surf || ', 'if (YES || '),
-    ('copy', 'r->_y422Seed = before[k] + 1u; continue;', 'continue;'),
-    ('cleared', 'nvmtl_surface_writer_follows(r, before[k]);', ''),
-    ('cleared', 'nvmtl_surface_starting[nvmtl_surface_writer_key(own[k])] = @(before[k]);', '(void)0;'),
-    ('cleared', '@(before[k]);\n        nvmtl_cb_unlock();\n', '@(before[k]);\n'),
-    ('one', 'const BOOL held = nvmtl_program_holds_locked(cb);', 'const BOOL held = YES;'),
-    ('own', 'const BOOL held = nvmtl_program_holds_locked(cb);', 'const BOOL held = NO;'),
-    ('enqueue', 'if (!b->_committed) return YES;', ''),
-    ('earlier', 'if (nvmtl_part_has_unmet_wait_locked(b->_parts[i])) return YES;', '(void)i;'),
+    ('one', 'for (NSArray *e in ready) nvmtl_lock_job_start(e[0], e[1]);', ''),
+    ('own', 'held = nvmtl_part_has_unmet_wait_locked(b->_parts[i]);', '(void)i;'),
+    ('enqueue', 'BOOL held = !b->_committed;', 'BOOL held = NO;'),
+    ('reverse', 'if (b == cb ? runs : behind && !b->_commitMarking)', 'if (b == cb && (runs || behind))'),
+    ('behind-error', 'if (b == cb ? runs : behind && !b->_commitMarking)', 'if (runs && (b == cb || behind))'),
+    ('late', '[t nvmtlSurfaceRefresh];', ''),
+    ('gate', '[t nvmtlSurfaceRefresh];', ''),
+    ('gate422', '[t nvmtlSurfaceRefresh];', ''),
+    ('midcopy', 'const uint32_t seed = IOSurfaceGetSeed(_surf);\n            if (![self nvmtlSurfaceCopyable] || nvmtl_surface_pages_in(self)) return;', 'if (![self nvmtlSurfaceCopyable] || nvmtl_surface_pages_in(self)) return; const uint32_t seed = IOSurfaceGetSeed(_surf);'),
+    ('cleared', 'atomic_fetch_add(&r->_gpuWrites, 1);', ''),
+    ('twice', 'if (atomic_load(&r->_gpuWrites)) return YES;', ''),
+    ('copy', 'atomic_fetch_sub(&t->_gpuWrites, 1);', ''),
+    ('failed', 'else r->_surfSynced = NO;', ''),
     ('chunks', 'w << 16 | (uint64_t)job << 32', 'w << 16'),
     ('chunks', 'writes <= at ? 0u', 'writes <= at ? 1u'),
     ('chunks', 'sids[at + k] << (k & 1u', 'sids[k] << (k & 1u'),
@@ -86,7 +91,7 @@ edits = [
     ('enqueue', '                stopQueue = (batchN == 0);', '                idx++; continue;'),
     ('reject', 'nvmtl_ws_part_foreign_release(part); nvmtl_lock_job_end(part);', 'nvmtl_ws_part_foreign_release(part);'),
     ('batch-reject', 'nvmtl_lock_job_end(batchPart[k]);', 'nvmtl_lock_job_end(batchPart[0]);'),
-    ('retire', 'nvmtl_lock_job_end(p);', ''),
+    ('retire', 'int result = nvmtl_gsub_finish(p);\n        nvmtl_lock_job_end(p);', 'int result = nvmtl_gsub_finish(p);'),
     ('abandon', 'nvmtl_lock_job_end(self);', ''),
     ('sync', 'nvmtl_lock_job_start(self, part);', ''),
     ('batch', 'nvmtl_lock_job_start(batchCb[k], batchPart[k]);', 'nvmtl_lock_job_start(batchCb[0], batchPart[0]);'),
@@ -128,7 +133,7 @@ def mutations(work, src, exe):
 
 
 if __name__ == '__main__':
-    signal.alarm(58)
+    signal.alarm(110)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         work = Path(tmp)
         src = sources(here)

@@ -19,7 +19,7 @@ static _Thread_local BOOL completion;
 static dispatch_semaphore_t entered, finished;
 static int overlap;
 static _Thread_local int cbHeld;      // depth of nvmtl_cb_lock on this thread
-static void (^duringStart)(void);     // the kernel has moved the seeds, the driver has not seen its answer
+static void (^duringStart)(void), (^duringCopy)(void);     // the kernel has moved the seeds, the driver has not seen its answer
 static uint32_t sid(Plan *p, unsigned i) { return 0x81230001u + (p-plans)*Max + i; }
 
 @interface Surface : NSObject {
@@ -129,17 +129,21 @@ typedef int nvmtl_host_copy_bindings;
 @implementation NVMTLSurfaceSeed @end
 @interface NVMTLTexture : NSObject {
 @public NVMTLTexture *_parent; IOSurfaceRef _surf, _y422Surf;
-    uint32_t _surfSid, _surfSeed, _surfGen, _y422Seed, _raw, _plane;
+    uint32_t _surfSid, _surfSeed, _surfGen, _y422Seed, _raw, _plane, _y422Plane;
     _Atomic uint64_t _selfWriteTag;
     BOOL _isDrawable, _hostImg, _xescaleTiled, _xescaleNeedsReadback, _wsInternalCompanion,
          _fbo, _wsScanoutPinned, _surfSynced, _vramOn, _y422Synced;
+    _Atomic uint32_t _gpuWrites;
     struct { unsigned w,h,bpp; } _i;
     struct { void *map; } _y422Raw;
 }
 @end
+@interface NVMTLTexture ()
+- (BOOL)nvmtlSurfaceCopyable;
+@end
 @interface NVMTLCommandBuffer : NSObject {
 @public NVMTLCommandQueue *_queue; NSMutableArray *_parts; NSArray *_surfDirty, *_presentations;
-    NSUInteger _nextPart, _nextSubmit; NVMTLSurfaceUse *_surfUse; NSError *_cbError;
+    NSUInteger _nextPart, _nextSubmit; NVMTLSurfaceUse *_surfUse; NSError *_cbError; NSMutableSet<NVMTLTexture *> *_surfCopied;
     BOOL _executionDone, _partsRetiring, _committed, _commitMarking, _allPartsForeignMarked,
          _recordingUnavailable, _held, _uncappedHostPresent, _cgWait, _deferPresent, _gpuTimingInvalid, _lockArm;
     uint32_t _nForeignMarked, _foreignMarked[256], _foreignWriteId; os_unfair_lock _foreignLock;
@@ -178,8 +182,24 @@ static dispatch_block_t deferred;
 static pthread_mutex_t cbMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 #define nvmtl_cb_lock() (pthread_mutex_lock(&cbMutex), cbHeld++)
 #define nvmtl_cb_unlock() (cbHeld--, pthread_mutex_unlock(&cbMutex))
+#define nvmtl_vram_tag_current(...) NO
+static unsigned long long g_surfin_skip, g_surfin_copy;
+static BOOL nvmtl_surface_jobs(void);
 #include "writers.h"
+static int nvmtl_surface_pages_in(NVMTLTexture *r) {
+    r->_raw = SURF(r->_surf)->pixel;
+    void (^once)(void) = duringCopy; duringCopy = nil;
+    if (once) once();
+    return 0;
+}
 #include "jobs.h"
+#ifdef LEGACY
+#define nvmtlSurfaceRefresh self
+#else
+@interface NVMTLTexture ()
+- (void)nvmtlSurfaceRefresh;
+@end
+#endif
 #undef dispatch_async
 #ifdef LEGACY
 static int nvmtl_vk_surface_lock_arm(uint32_t *ids, unsigned n) {
@@ -296,6 +316,10 @@ static int nvmtl_vk_submit_wait(nvk_cmdbuf *cmd) {
 @end
 @implementation Event @end
 
+static NSMutableArray<NVMTLTexture *> *kept;   // the images of a case, after their buffer let go of them
+static BOOL among(const char *names) { char word[32]; snprintf(word, sizeof word, " %s ", test); return strstr(names, word) != NULL; }
+static BOOL copied(void) { return among(" copy cleared late gate midcopy twice unmarked failed "); }   // the image is a copy of the surface
+static BOOL asked(void) { return among(" late gate midcopy "); }                                       // and the buffer needs what is in it
 static NVMTLCommandBuffer *buffer(NVMTLCommandQueue *q, Plan *p) {
     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
     cb->_queue = q;
@@ -319,15 +343,24 @@ static NVMTLCommandBuffer *buffer(NVMTLCommandQueue *q, Plan *p) {
         t->_i.w = t->_i.h = 1; t->_i.bpp = 4;
         t->_surfSeed = p->stale ? 5 : 7;
         t->_selfWriteTag = (1ull<<32) | t->_surfSeed;
+        if (!strcmp(test,"gate422")) {
+            t->_y422Surf = (__bridge void *)s; t->_y422Raw.map = &t->_raw; t->_y422Seed = 7; t->_y422Synced = YES;
+            part->y422Outputs = cb->_surfCopied = [NSMutableSet setWithObject:t];
+            [kept addObject:t];
+            continue;
+        }
         if (!strcmp(test,"copy") && i == 1) {
             t->_y422Surf = (__bridge void *)s;
             t->_raw = 42; t->_y422Raw.map = &t->_raw; t->_y422Seed = 7;
             part->y422Outputs = [NSSet setWithObject:t];
+            [kept addObject:t];
             continue;
         }
         t->_surf = (__bridge void *)s;
-        t->_hostImg = strcmp(test,"copy") && strcmp(test,"cleared");
+        t->_hostImg = !copied();
         if (t->_hostImg) s->pixel = 42;
+        else { t->_surfSynced = !p->stale; [kept addObject:t]; }
+        if (asked()) cb->_surfCopied = [NSMutableSet setWithObject:t];
         [outputs addObject:t];
         if (!strcmp(test,"alias")) {
             NVMTLTexture *view = [NVMTLTexture new];
@@ -361,6 +394,7 @@ static void ahead(void) {
     pthread_mutex_unlock(&g_ahead_submit_mtx);
 }
 static BOOL is(const char *name) { return !strcmp(test,name); }
+static void cpuWrites(Plan *p, uint32_t pixel) { Surface *s = surfaces[@(sid(p,0))]; s->pixel = pixel; s->seed++; }
 static unsigned run(void) {
     NVMTLCommandQueue *q = [NVMTLCommandQueue new];
     Plan *a = plans, *b = plans+1;
@@ -376,7 +410,7 @@ static unsigned run(void) {
     a->unmarked = is("unmarked");
     a->stale = is("stale") || is("cleared");   // cleared: the CPU changed the surface, and the buffer overwrites all of it
     if (is("reject") || is("batch-reject") || is("sync-reject")) a->submitError = -1;
-    if (is("lost") || is("release-lost") || is("retire")) a->fenceError = -2;
+    if (is("lost") || is("release-lost") || is("retire") || is("failed")) a->fenceError = -2;
     a->publish = !a->submitError && !a->fenceError && !is("abandon");
     NVMTLCommandBuffer *cb = buffer(q,a);
     NVMTLCommandBuffer *prior = nil;
@@ -385,42 +419,56 @@ static unsigned run(void) {
         prior = buffer(q,NULL);
         [prior nvmtlReserveQueue];
     }
-    if (is("own") || is("earlier") || is("sync")) {
+    if (among(" own earlier sync gate gate422 ")) {
         NVMTLSubmissionPart *wait = [NVMTLSubmissionPart new];
         wait->waitEvent = event; wait->value = 1;
         [(prior ?: cb)->_parts insertObject:wait atIndex:0];
         if (prior) [prior nvmtlSubmitWithEvents];
     }
-    const BOOL held = prior || is("own") || is("sync");   // by the program: the kernel must not hear of the job before that ends
+    const BOOL held = prior || among(" own sync gate gate422 ");   // by the program: the kernel must not hear of the job before that ends
     a->ready = !held;
-    __block unsigned asked = 0;
-    if (is("cleared")) duringStart = ^{
-        NVMTLTexture *t = ((NSArray *)(id)((NVMTLSubmissionPart *)cb->_parts.lastObject)->surfaces).firstObject;
-        CHECK(nvmtl_surface_pending_write([NVMTLCommandBuffer new], t)); asked++;
-    };
+    if (is("twice")) duringStart = ^{ surfaces[@(sid(a,0))]->seed++; };   // a job of another queue that writes the same surface starts as well
+    if (is("late")) cpuWrites(a, 42);
+    if (is("midcopy")) {
+        cpuWrites(a, 41);
+        duringCopy = ^{ cpuWrites(a, 42); };
+    }
     const BOOL batch = is("batch") || is("batch-reject");
-    NVMTLCommandBuffer *second = nil;
-    if (batch) {   // committed first, but behind a buffer that is only enqueued: its job starts with the batch
+    NVMTLCommandBuffer *next = nil;
+    if (is("reverse") || is("behind-error")) {   // enqueued behind cb, committed before it
         [cb nvmtlReserveQueue];
-        *b = *a; b->reads = 1; b->ready = NO;
-        second = buffer(q,b);
-        [second nvmtlSubmitWithEvents];
+        *b = *a; b->ready = NO;
+        next = buffer(q,b);
+        [next nvmtlSubmitWithEvents];
         CHECK(!b->starts); b->ready = YES;
     }
+    if (is("behind-error")) { cb->_cbError = nvmtl_device_removed_error(); a->ready = NO; }
     [cb nvmtlSubmitWithEvents];
+    if (next) CHECK(b->starts == 1);
+    if (is("behind-error")) {   // the buffer with the error never runs, the one behind it does
+        CHECK(!a->starts); cb->_executionDone = YES; [nvmtl_pending_buffers removeObjectIdenticalTo:cb]; [q->_reservations removeObjectIdenticalTo:cb->_reservation];
+        ahead(); drain(next); plans[0] = *b;
+        return 1;
+    }
+    if (batch) {   // held back for a moment (commitAndHold), then flushed: its job starts with the batch
+        *b = *a; b->reads = 1; b->ready = YES; b->packets = b->starts = b->seen = 0;
+        next = buffer(q,b);
+        [next nvmtlReserveQueue]; next->_committed = next->_allPartsForeignMarked = YES;
+        [nvmtl_pending_buffers addObject:next];
+    }
     if (!held && !is("empty")) CHECK(a->starts == 1);   // a lock right after the commit waits for it
     if (held) {
         ahead();
         CHECK(!a->packets && !a->submits);
-        if (is("enqueue")) [prior nvmtlSubmitWithEvents];
-        else event.signaledValue = 1;
+        if (is("enqueue")) { a->ready = YES; [prior nvmtlSubmitWithEvents]; CHECK(a->starts == 1); }
+        else { if (is("gate") || is("gate422")) cpuWrites(a, 42); event.signaledValue = 1; }
     }
     a->ready = YES;
     if (is("sync") || is("sync-reject")) { drain(cb); return 1; }
     if (is("reject")) ((NVMTLSubmissionPart *)cb->_parts.lastObject)->nSampledForeign = 1;
     ahead();
     CHECK(a->submits == 1 && a->ends == !!a->submitError);
-    CHECK(asked == is("cleared")); duringStart = nil;
+    duringStart = nil;
     if (batch) CHECK(b->submits == 1 && b->ends == !!b->submitError);
     if (is("release-lost") || is("abandon")) {
         [nvmtl_pending_buffers removeAllObjects];
@@ -446,7 +494,7 @@ static unsigned run(void) {
         pthread_t thread;
         CHECK(!pthread_create(&thread,NULL,complete,(__bridge void *)cb));
         b->writes = 1; b->publish = YES;
-        NVMTLCommandBuffer *next = buffer(q,b);
+        next = buffer(q,b);
         b->ready = YES;
         [next nvmtlSubmitWithEvents];
         ahead();
@@ -458,23 +506,27 @@ static unsigned run(void) {
     NVMTLSubmissionPart *part = cb->_parts.lastObject;
     for (NVMTLTexture *t in part->surfaces) if (!t->_parent) {
         unsigned expected = a->stale ? 5 : 8;
-        CHECK(t->_surfSeed == expected && t->_selfWriteTag == ((1ull<<32)|expected));
-        // While it runs, a later buffer finds the write of an image that the driver copies.
-        if (!t->_hostImg) CHECK(nvmtl_surface_pending_write([NVMTLCommandBuffer new], t) && !nvmtl_surface_pending_write(cb, t));
+        if (t->_hostImg) { CHECK(t->_surfSeed == expected && t->_selfWriteTag == ((1ull<<32)|expected)); continue; }
+        if (asked()) CHECK(t->_raw == 42);   // the CPU's pixels came first
+        // While the GPU writes it nothing is copied over it: not with a seed that moves late, not with one that others move, not at the question of a later buffer.
+        SURF(t->_surf)->seed += 3; SURF(t->_surf)->pixel = 13;
+        (void)[t nvmtlSurfaceRefresh];
+        CHECK(t->_gpuWrites == 1 && t->_raw != 13);
     }
-    for (NVMTLTexture *t in part->y422Outputs) CHECK(t->_y422Seed == 8);
+    for (NVMTLTexture *t in part->y422Outputs) CHECK(t->_raw == 42 && t->_gpuWrites == 1);
     if (prior) drain(prior);
     drain(cb);
-    if (batch) drain(second);
+    if (next) drain(next);
     CHECK(a->ends == a->starts);
-    if (is("lost")) CHECK(nvmtl_quarantined_parts.count == 1);
-    return 1+batch;
+    if (is("lost") || is("failed")) CHECK(nvmtl_quarantined_parts.count == 1);
+    for (NVMTLTexture *t in kept) CHECK(!t->_gpuWrites && t->_surfSynced + t->_y422Synced == !a->fenceError);   // a failed write leaves nothing of worth
+    return 1+!!next;
 }
 int main(int argc, char **argv) {
     alarm(8);
     const char *cases[] = {"empty","one","read","mixed","alias","chunks","partial","large",
         "own","earlier","enqueue","reject","batch","batch-reject","sync","sync-reject","lost",
-        "retire","release","abandon","release-lost","overlap","copy","stale","cleared","seed-failure","off","unmarked"};
+        "retire","release","abandon","release-lost","overlap","copy","stale","cleared","late","gate","gate422","midcopy","twice","failed","reverse","behind-error","seed-failure","off","unmarked"};
     unsigned ran = 0;
     for (unsigned i=0; i<sizeof(cases)/sizeof(*cases); i++) {
         test = cases[i];
@@ -483,7 +535,7 @@ int main(int argc, char **argv) {
         memset(plans,0,sizeof plans);
         unsigned n;
         @autoreleasepool {
-            surfaces = [NSMutableDictionary new];
+            surfaces = [NSMutableDictionary new]; kept = [NSMutableArray new];
             n = run();
             nvmtl_pending_buffers = nil;
             nvmtl_quarantined_parts = nil;
@@ -500,9 +552,10 @@ int main(int argc, char **argv) {
         if (deferred) {
             deferred();
             deferred = nil;
+
             CHECK(plans->locks == 1);
         }
-        surfaces = nil;
+        surfaces = nil; kept = nil; nvmtl_surface_writers = nil; duringStart = duringCopy = nil;
         printf("%s %s\n", failures == before ? "PASS" : "FAIL", test);
         ran++;
     }
