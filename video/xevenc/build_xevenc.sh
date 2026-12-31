@@ -13,7 +13,7 @@ rm -rf "$OUT_BUNDLE"
 mkdir -p "$OUT_BUNDLE/Contents/MacOS"
 
 xcrun clang -arch x86_64 -march=x86-64-v3 -O3 -bundle -fobjc-arc -fvisibility=hidden \
-  -Wall -Wextra -Werror \
+  -Wall -Wextra -Werror ${XEVENC_CFLAGS:-} \
   -mmacosx-version-min=15.0 \
   -I"$VK_INC" \
   -Wl,-exported_symbols_list,"$R/video/xevenc/xevenc.exports" \

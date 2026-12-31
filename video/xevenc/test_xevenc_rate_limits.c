@@ -1,6 +1,7 @@
 #include <assert.h>
 
 #include "xevenc_rate_limits.h"
+#include "xevenc_bitstream.h"
 
 /* Bytes of the fullest window of `seconds` that ends at frame i. */
 static size_t fullest(const size_t *sent, int n, double fps, double seconds) {
@@ -24,6 +25,40 @@ int main(void) {
     assert(xevenc_rate_limit_target(limits, 0) == 768);
     assert(xevenc_rate_limit_target(limits, 1800) == 768);
     assert(xevenc_rate_limit_target(limits, 500) == 500);
+    assert(xevenc_rate_limit_peak(limits, 500) == 1600);
+    assert(xevenc_rate_limit_peak(limits, 1800) == 1800);
+    assert(xevenc_rate_limit_peak((XeVEncRateLimit[2]){{100, 1}, {120, 0.5}}, 0) == 1920);
+
+    assert(xevenc_h264_named_level("H264_High_4_1") == 41);
+    assert(xevenc_h264_named_level("H264_Main_AutoLevel") == 0);
+    assert(xevenc_h264_named_level("H264_High_2_1") < 0);
+    assert(xevenc_h264_named_level("H264_High_4_1x") < 0);
+    assert(xevenc_h264_named_level("H264_High_x_4_1") < 0);
+    assert(xevenc_h264_named_level("H264_Unknown_4_1") < 0);
+    assert(xevenc_h264_fps(0, 1.0 / 120) == 120);
+    assert(xevenc_h264_fps(24, 1.0 / 120) == 24 && xevenc_h264_fps(0, NAN) == 30);
+    /* 1920x1080 is 120x68 macroblocks. A named level is a floor, subject to device support. */
+    assert(xevenc_choose_h264_level(8160, 30, 20000000, false, 0, 52) == 40);
+    assert(xevenc_choose_h264_level(8160, 30, 20000001, false, 40, 52) == 41);
+    assert(xevenc_choose_h264_level(8160, 30, 25000000, true, 40, 52) == 40);
+    assert(xevenc_choose_h264_level(8160, 30, 25000001, true, 40, 52) == 41);
+    assert(xevenc_choose_h264_level(8160, 30, 62500000, true, 0, 52) == 41);
+    assert(xevenc_choose_h264_level(8160, 30, 62500001, true, 41, 52) == 50);
+    assert(xevenc_choose_h264_level(8160, 30, 62500001, true, 41, 42) == 42);
+    assert(xevenc_choose_h264_level(8160, 30, 50000000, true, 50, 52) == 50);
+    assert(xevenc_choose_h264_level(8160, 60, 0, false, 0, 52) == 42);
+    assert(xevenc_choose_h264_level(8160, 120, 0, true, 0, 52) == 51);
+    assert(xevenc_choose_h264_level(32400, 60, 300000000, true, 51, 52) == 52);
+    assert(xevenc_choose_h264_level(32400, 60, 300000001, true, 0, 52) == 52);
+    /* Past what the device names: 3840x2160 at 60, 4096x2160 and 4096x2304 at 30 on level 5.1 still encode. */
+    assert(xevenc_choose_h264_level(32400, 60, 40000000, true, 0, 51) == 51);
+    assert(xevenc_choose_h264_level(34560, 30, 40000000, true, 0, 51) == 51);
+    assert(xevenc_choose_h264_level(36864, 30, 6000000, true, 41, 51) == 51);
+    assert(xevenc_choose_h264_level(36864, 30, 6000000, true, 0, 0) < 0);
+    assert(xevenc_choose_h264_level(3600, 30, 14000001, false, 31, 52) == 32);
+    assert(xevenc_choose_h264_level(3600, 30, 0, true, 52, 41) == 41);
+    assert(xevenc_choose_h264_level(396, 30, 768000, false, 13, 52) == 13);
+    assert(xevenc_choose_h264_level(396, 30, 768001, false, 13, 52) == 30);
 
     /* Frame rate as announced (30), twice and half of it. Greedy: every frame takes all it may. Otherwise the frames ask for
      * what the rate control aims at, key frames for eight times as much, and must get it. */
@@ -58,6 +93,20 @@ int main(void) {
     }
 
     XeVEncRateWindow window = {0};
+    /* A key after 29 padded frames gets only its share of the remaining bytes. */
+    XeVEncRateCtrl rc;
+    xevenc_rc_init(&rc, false, false, 1280, 720, 30, 2400000, true, -1, 0, 0);
+    xevenc_rate_window_configure(&window, (XeVEncRateLimit[2]){{375000, 1}});
+    for (int i = 0; i < 29; i++) {
+        CMTime pts = CMTimeMake(i, 30);
+        xevenc_rate_window_allowance(&window, pts, 30, false, &left);
+        xevenc_rc_advance(&rc, 1.0 / 30);
+        size_t total = 100 + xevenc_rc_filler(&rc, 100, left);
+        xevenc_rc_after_frame(&rc, 100, total, false, 24, false);
+        xevenc_rate_window_record(&window, pts, total);
+    }
+    assert(xevenc_rate_window_allowance(&window, CMTimeMake(29, 30), 30, true, &left) < 85000 && left == 85000);
+    xevenc_rate_window_clear(&window);
     xevenc_rate_window_configure(&window, limits);
     xevenc_rate_window_record(&window, CMTimeMake(0, 4), 500); /* a frame that had to go out over the limit */
     assert(xevenc_rate_window_allowance(&window, CMTimeMake(1, 4), 4.0, false, &left) == 0);

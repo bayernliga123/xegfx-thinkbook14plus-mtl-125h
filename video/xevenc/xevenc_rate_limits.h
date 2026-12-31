@@ -32,6 +32,13 @@ static inline bool xevenc_rate_limit_set(XeVEncRateLimit *limit, double bytes, d
     return true;
 }
 
+/* The level must cover the full window rates, before allowance for rate-control headroom. */
+static inline double xevenc_rate_limit_peak(const XeVEncRateLimit limits[2], double average) {
+    for (int i = 0; i < 2 && limits[i].bytes; ++i)
+        average = fmax(average, (double)limits[i].bytes * 8.0 / limits[i].seconds);
+    return average;
+}
+
 static inline int64_t xevenc_rate_limit_target(const XeVEncRateLimit limits[2], int64_t average) {
     for (int i = 0; i < 2 && limits[i].bytes; ++i) {
         /* 80 % of the limit: the average then gets about half of what the window allows a single frame. */

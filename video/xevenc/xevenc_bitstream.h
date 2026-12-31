@@ -34,10 +34,15 @@ typedef struct XeVEncRateCtrl {
     int      minQp;
     int      maxQp;
 
-    double   curQp;          /* floating-point QP / QIndex */
-    double   bufSizeBits;
-    double   bufFullBits;
-    double   emaBits;
+    double   curQp;          /* floating-point QP / QIndex of the last predicted frame */
+    double   debtBits;       /* bits sent beyond the target so far; negative: saved */
+    double   keyDebtBits;    /* the part of debtBits that is the last key frame, paid back until the next one is due */
+    double   keyDebtStep;    /* what each following frame pays back of it */
+    double   keyCost;        /* size a frame of this kind would have at QP / QIndex 0; 0 = not seen yet */
+    double   interCost;
+    int      gop;            /* frames between key frames */
+    bool     offline;        /* nobody waits for the stream: a debt is paid back slowly, so that the picture stays even */
+    bool     afterCut;
     uint64_t frameCount;
 } XeVEncRateCtrl;
 
@@ -67,6 +72,12 @@ static inline double xevenc_rc_quality_seed_qp(bool isAv1, double quality) {
     return isAv1 ? (200.0 - 172.0 * q) : (42.0 - 28.0 * q);
 }
 
+/* Steps of QP / QIndex that halve the size of a frame. */
+static inline double xevenc_rc_halving(const XeVEncRateCtrl *rc) { return rc->isAv1 ? 28.0 : 6.0; }
+
+/* Key frames are coded a little finer: every frame up to the next one is predicted from them. */
+static inline double xevenc_rc_key_gain(const XeVEncRateCtrl *rc) { return rc->isAv1 ? 10.0 : 2.0; }
+
 static inline void xevenc_rc_init(XeVEncRateCtrl *rc,
                                   bool isAv1, bool isHevc,
                                   int width, int height,
@@ -86,8 +97,9 @@ static inline void xevenc_rc_init(XeVEncRateCtrl *rc,
     rc->targetBitrate = targetBitrate > 0 ? targetBitrate : 0;
     rc->cbr = cbr;
     rc->quality = isfinite(quality) ? quality : -1.0;
+    rc->gop = (int)llround(rc->fps * 2.0);
 
-    const int hwMin = isAv1 ? 8 : (cbr ? 14 : 10);
+    const int hwMin = isAv1 ? 8 : 10;
     const int hwMax = isAv1 ? 248 : 51;
     rc->minQp = (minQpOverride > 0) ? xevenc_clamp_int(minQpOverride, hwMin, hwMax) : hwMin;
     rc->maxQp = (maxQpOverride > 0) ? xevenc_clamp_int(maxQpOverride, rc->minQp, hwMax) : hwMax;
@@ -96,10 +108,6 @@ static inline void xevenc_rc_init(XeVEncRateCtrl *rc,
         rc->curQp = xevenc_clamp_double(
             xevenc_rc_bpp_seed_qp(isAv1, isHevc, rc->width, rc->height, rc->fps, rc->targetBitrate),
             (double)rc->minQp, (double)rc->maxQp);
-        rc->bufSizeBits = (double)rc->targetBitrate * (cbr ? 1.0 : 1.5);
-        if (!isfinite(rc->bufSizeBits) || rc->bufSizeBits < 65536.0) rc->bufSizeBits = 65536.0;
-        rc->bufFullBits = rc->bufSizeBits * 0.5;
-        rc->emaBits = (double)rc->targetBitrate / rc->fps;
     } else {
         rc->curQp = xevenc_clamp_double(
             xevenc_rc_quality_seed_qp(isAv1, rc->quality),
@@ -158,33 +166,21 @@ static inline void xevenc_rc_update_target(XeVEncRateCtrl *rc,
     const double q = isfinite(newQuality) ? newQuality : -1.0;
 
     if (target > 0) {
-        const bool fromQuality = (rc->targetBitrate <= 0) ||
-                                 (!isfinite(rc->bufSizeBits) || rc->bufSizeBits < 65536.0);
-        const bool changed = fromQuality || (rc->targetBitrate != target) || (rc->cbr != cbr);
+        if (rc->targetBitrate <= 0) {
+            rc->debtBits = rc->keyDebtBits = rc->keyDebtStep = 0.0;
+        } else if (rc->targetBitrate != target) {
+            /* What was sent at the old rate weighs as much time as before at the new one. */
+            const double scale = (double)target / (double)rc->targetBitrate;
+            rc->debtBits *= scale;
+            rc->keyDebtBits *= scale;
+            rc->keyDebtStep *= scale;
+        }
+        if (!isfinite(rc->curQp))
+            rc->curQp = xevenc_rc_bpp_seed_qp(rc->isAv1, rc->isHevc, rc->width, rc->height, rc->fps, target);
         rc->targetBitrate = target;
         rc->cbr = cbr;
         rc->quality = q;
-
-        if (changed) {
-            double newBuf = (double)target * (cbr ? 1.0 : 1.5);
-            if (!isfinite(newBuf) || newBuf < 65536.0) newBuf = 65536.0;
-            if (fromQuality) {
-                rc->bufSizeBits = newBuf;
-                rc->bufFullBits = newBuf * 0.5;
-                rc->emaBits = (double)target / rc->fps;
-                if (!isfinite(rc->curQp)) {
-                    rc->curQp = xevenc_rc_bpp_seed_qp(rc->isAv1, rc->isHevc,
-                                                      rc->width, rc->height, rc->fps, target);
-                }
-            } else {
-                const double fillRatio = xevenc_clamp_double(rc->bufFullBits / rc->bufSizeBits, 0.0, 1.5);
-                rc->bufSizeBits = newBuf;
-                rc->bufFullBits = fillRatio * newBuf;
-                if (!isfinite(rc->emaBits) || rc->emaBits <= 0.0)
-                    rc->emaBits = (double)target / rc->fps;
-            }
-            rc->curQp = xevenc_clamp_double(rc->curQp, (double)rc->minQp, (double)rc->maxQp);
-        }
+        rc->curQp = xevenc_clamp_double(rc->curQp, (double)rc->minQp, (double)rc->maxQp);
     } else {
         const bool changed = (rc->targetBitrate > 0) || (rc->quality != q);
         rc->targetBitrate = 0;
@@ -198,55 +194,198 @@ static inline void xevenc_rc_update_target(XeVEncRateCtrl *rc,
     }
 }
 
-static inline int xevenc_rc_next_qp(const XeVEncRateCtrl *rc, bool isKeyFrame) {
-    if (!rc) return 24;
-    double qp = isfinite(rc->curQp) ? rc->curQp : (rc->isAv1 ? 108.0 : 26.0);
-    if (isKeyFrame) {
-        qp -= rc->isAv1 ? 10.0 : 2.0;
-    }
-    qp = xevenc_clamp_double(qp, (double)rc->minQp, (double)rc->maxQp);
-    return xevenc_clamp_int((int)llround(qp), rc->minQp, rc->maxQp);
+static inline bool xevenc_should_prepare(bool opened, bool lost, bool hung) {
+    return !hung && (!opened || lost);
 }
 
-static inline void xevenc_rc_after_frame(XeVEncRateCtrl *rc, size_t encodedBytes, bool isKeyFrame) {
+#define XEVENC_VK_WAIT_TIMEOUT_NS (5ULL * 1000000000ULL)
+
+static inline bool xevenc_wait_for_transfer(uint64_t elapsedNs, bool invalidated) {
+    return !invalidated && elapsedNs < XEVENC_VK_WAIT_TIMEOUT_NS;
+}
+
+static inline bool xevenc_lost_reference(bool key, bool coded, bool droppable) {
+    return key || (coded && !droppable);
+}
+
+static inline bool xevenc_key_due(double sinceLast, double sinceKey, bool newEpoch, double duration,
+                                  int interval, int gop, int64_t frames) {
+    if (newEpoch || sinceLast < 0 || sinceKey < 0) return true;
+    const bool timed = duration > 0 && isfinite(sinceKey) && sinceKey > 0;
+    const bool byTime = timed && interval <= 0 && gop > 1 && isfinite(sinceLast) && sinceLast > 0;
+    return (!byTime && frames >= gop) || (timed && sinceKey >= duration);
+}
+
+/* Frame rate as the time stamps show it. */
+typedef struct {
+    double   mean;  /* seconds between frames */
+    uint32_t count;
+    uint32_t slow;
+} XeVEncFrameClock;
+
+/* The frame rate to plan with: the announced one, unless the last frames came at least a tenth faster or slower. */
+static inline double xevenc_frame_clock_tick(XeVEncFrameClock *clock, double seconds, double announced) {
+    /* Keep pauses out of the normal mean. Four slow intervals confirm a sparse source. */
+    if (seconds > 0.5 && seconds <= 4.0) {
+        if (clock->slow < 4u) clock->slow++;
+        if (clock->slow == 4u) return fmax(1.0, 1.0 / seconds);
+    } else {
+        clock->slow = 0;
+    }
+    if (seconds > 0.0 && seconds <= 0.5) {
+        clock->count++;
+        clock->mean += (seconds - clock->mean) / (double)(clock->count < 16u ? clock->count : 16u);
+    }
+    if (clock->count < 4u) return announced;
+    const double seen = xevenc_clamp_double(1.0 / clock->mean, 1.0, 240.0);
+    return fabs(seen / announced - 1.0) > 0.1 ? seen : announced;
+}
+
+/* Called before each frame with the time since the one before it (0 or less: unknown). The frame rate a client announces
+ * is often not the one it delivers, and a screen recording has none: the budget follows the time stamps. */
+static inline void xevenc_rc_advance(XeVEncRateCtrl *rc, double seconds) {
+    if (!rc || rc->targetBitrate <= 0 || rc->frameCount == 0) return;
+    if (!(seconds > 0.0 && seconds < 3600.0)) seconds = 1.0 / rc->fps;
+    /* Filler restores one nominal frame of debt. Keep the extra elapsed time until then, at most one second in total. */
+    const double rate = (double)rc->targetBitrate;
+    const double floorBits = rc->cbr ? rate * fmin(0.0, 1.0 / rc->fps - fmin(seconds, 1.0)) : -0.5 * rate;
+    rc->debtBits -= rate * seconds;
+    if (rc->debtBits < floorBits) rc->debtBits = floorBits;
+    const double step = rc->keyDebtStep * seconds * rc->fps;
+    rc->keyDebtBits = rc->keyDebtBits > step ? rc->keyDebtBits - step : 0.0;
+}
+
+/*
+ * One quantiser for all frames of a key frame interval is what looks steady, so a key frame is chosen with the frames that
+ * follow it: together they take the budget of the interval, whatever the key frame costs. Each predicted frame then aims at
+ * its share, corrected by what the frames before it took too much or too little.
+ */
+static inline double xevenc_rc_plan_qp(const XeVEncRateCtrl *rc, bool isKeyFrame) {
+    const double k = xevenc_rc_halving(rc), gain = xevenc_rc_key_gain(rc);
+    double qp = isfinite(rc->curQp) ? rc->curQp : (rc->isAv1 ? 108.0 : 26.0);
+    if (rc->targetBitrate > 0 && (isKeyFrame ? rc->keyCost : rc->interCost) > 0.0) {
+        const double rate = (double)rc->targetBitrate, frameBits = rate / rc->fps;
+        /* Time in which a debt is paid back, in frames. */
+        const double window = fmax(rc->fps * (rc->cbr ? 0.5 : rc->offline ? 4.0 : 1.0), 1.0);
+        const double debt = rc->debtBits - rc->keyDebtBits;
+        if (isKeyFrame) {
+            const double interCost = rc->interCost > 0.0 ? rc->interCost : rc->keyCost / 8.0;
+            const double n = xevenc_clamp_double((double)rc->gop, 1.0, fmax(rc->fps * 4.0, 1.0));
+            const double budget = fmax(n * frameBits - rc->debtBits * fmin(1.0, n / window), 0.25 * n * frameBits);
+            qp = k * log2((rc->keyCost * exp2(gain / k) + (n - 1.0) * interCost) / budget) - gain;
+            /* No key frame longer than 1.5 seconds (one at a constant rate), as far as its size can be foreseen. */
+            const double most = fmax(rate * (rc->cbr ? 1.0 : 1.5), frameBits);
+            const double least = k * log2(rc->keyCost / most);
+            if (qp < least) qp = least;
+        } else {
+            const double share = frameBits - rc->keyDebtStep * (rc->keyDebtBits > 0.0 ? 1.0 : 0.0);
+            const double bits = xevenc_clamp_double(share - debt / window, 0.2 * frameBits, 4.0 * frameBits);
+            const double want = k * log2(rc->interCost / bits);
+            qp = xevenc_clamp_double(want, qp - k / 4.0, qp + k / (debt > 0.25 * rate ? 1.5 : 3.0));
+        }
+    } else if (isKeyFrame) {
+        qp -= gain;
+    }
+    return xevenc_clamp_double(qp, (double)rc->minQp, (double)rc->maxQp);
+}
+
+static inline int xevenc_rc_next_qp(const XeVEncRateCtrl *rc, bool isKeyFrame) {
+    return rc ? xevenc_clamp_int((int)llround(xevenc_rc_plan_qp(rc, isKeyFrame)), rc->minQp, rc->maxQp) : 24;
+}
+
+static inline int xevenc_frame_qp(const XeVEncRateCtrl *rc, int frameQp, bool key) {
+    return frameQp < 0 ? xevenc_rc_next_qp(rc, key) : xevenc_clamp_int(frameQp, rc->minQp, rc->maxQp);
+}
+
+/* Bytes a constant rate has to add to a frame of this size so that the rate does not fall. */
+static inline size_t xevenc_rc_filler(const XeVEncRateCtrl *rc, size_t encodedBytes, size_t left) {
+    if (!rc->cbr || rc->targetBitrate <= 0 || encodedBytes >= left) return 0u;
+    const double budget = (double)rc->targetBitrate / rc->fps - rc->debtBits;
+    size_t total = budget > 0.0 ? (size_t)fmin(budget / 8.0, 1u << 27) : 0u;
+    if (total > left) total = left;
+    return total > encodedBytes ? total - encodedBytes : 0u;
+}
+
+static inline void xevenc_rc_after_frame(XeVEncRateCtrl *rc, size_t encodedBytes, size_t totalBytes,
+                                         bool isKeyFrame, int qp, bool ownQp) {
     if (!rc) return;
     rc->frameCount++;
     if (rc->targetBitrate <= 0) return;
 
-    if (!isfinite(rc->fps) || rc->fps < 1.0 || rc->fps > 240.0)
-        rc->fps = 30.0;
-    if (!isfinite(rc->bufSizeBits) || rc->bufSizeBits < 65536.0) {
-        rc->bufSizeBits = (double)rc->targetBitrate * (rc->cbr ? 1.0 : 1.5);
-        if (!isfinite(rc->bufSizeBits) || rc->bufSizeBits < 65536.0) rc->bufSizeBits = 65536.0;
-        rc->bufFullBits = rc->bufSizeBits * 0.5;
-        rc->emaBits = (double)rc->targetBitrate / rc->fps;
+    const double plan = ownQp ? xevenc_rc_plan_qp(rc, isKeyFrame) : 0.0;
+    rc->debtBits += (double)totalBytes * 8.0;
+    if (!ownQp) return;
+    const double k = xevenc_rc_halving(rc);
+    const double bits = fmax((double)encodedBytes * 8.0, 1.0), cost = bits * exp2((double)qp / k);
+    const double frameBits = (double)rc->targetBitrate / rc->fps;
+    /* A scene cut makes one predicted frame as large as a key frame and says nothing about the ones after it. */
+    const bool cut = !isKeyFrame && !rc->afterCut && rc->interCost > 0.0 && cost > rc->interCost * 4.0;
+    if (isKeyFrame || cut) {
+        const double n = xevenc_clamp_double((double)rc->gop, 1.0, fmax(rc->fps * 4.0, 1.0));
+        rc->keyDebtBits = fmax(rc->keyDebtBits + bits - frameBits, 0.0);
+        rc->keyDebtStep = fmin(rc->keyDebtBits / n, 0.7 * frameBits);
     }
-    if (!isfinite(rc->bufFullBits)) rc->bufFullBits = rc->bufSizeBits * 0.5;
-    if (!isfinite(rc->emaBits) || rc->emaBits <= 0.0) rc->emaBits = (double)rc->targetBitrate / rc->fps;
-    if (!isfinite(rc->curQp)) {
-        rc->curQp = xevenc_clamp_double(
-            xevenc_rc_bpp_seed_qp(rc->isAv1, rc->isHevc, rc->width, rc->height, rc->fps, rc->targetBitrate),
-            (double)rc->minQp, (double)rc->maxQp);
+    if (isKeyFrame) {
+        rc->keyCost = rc->keyCost > 0.0 ? rc->keyCost * 0.3 + cost * 0.7 : cost;
+        rc->curQp = xevenc_clamp_double((double)qp + xevenc_rc_key_gain(rc), (double)rc->minQp, (double)rc->maxQp);
+    } else {
+        if (rc->afterCut && cost > rc->interCost * 4.0) {
+            /* Two expensive pictures in a row confirm a new scene. */
+            rc->interCost = cost;
+        } else if (!cut) {
+            const double seen = rc->interCost > 0.0 ? fmin(cost, rc->interCost * 4.0) : cost;
+            rc->interCost = rc->interCost > 0.0 ? rc->interCost * 0.7 + seen * 0.3 : seen;
+        }
+        /* The plan has fractions, the frame has not; keep them unless the frame was coded again with another quantiser. */
+        rc->curQp = (int)llround(plan) == qp ? plan : (double)qp;
+        /* After a still, start the next picture at the measured cost instead of climbing from the QP floor. */
+        if (cut && qp == rc->minQp && bits > frameBits)
+            rc->curQp = fmin(rc->maxQp, k * log2(cost / frameBits));
     }
+    rc->afterCut = cut;
+}
 
-    const double targetFrameBits = (double)rc->targetBitrate / rc->fps;
-    const double actualBits = (double)encodedBytes * 8.0;
-    const double alpha = (rc->frameCount < 8u) ? 0.35 : 0.18;
+/* Supported H.264 levels, Table A-1. MaxBR is in units of 1000 bits/s (1250 for High). */
+static const struct { int name, maxFS, maxMBPS, maxBR; } xevenc_h264_levels[] = {
+    { 13,   396,   11880,    768 }, { 30,  1620,   40500,  10000 },
+    { 31,  3600,  108000,  14000 }, { 32,  5120,  216000,  20000 },
+    { 40,  8192,  245760,  20000 }, { 41,  8192,  245760,  50000 },
+    { 42,  8704,  522240,  50000 }, { 50, 22080,  589824, 135000 },
+    { 51, 36864,  983040, 240000 }, { 52, 36864, 2073600, 240000 }
+};
 
-    /* Amortize IDR spike so keyframes don't slam following P-frames to worst QP. */
-    const double effectiveBits = isKeyFrame ? (actualBits * 0.55) : actualBits;
-    rc->emaBits = rc->emaBits * (1.0 - alpha) + effectiveBits * alpha;
-    rc->bufFullBits += (actualBits - targetFrameBits);
-    rc->bufFullBits = xevenc_clamp_double(rc->bufFullBits, 0.0, rc->bufSizeBits * 1.5);
+/* Zero means AutoLevel, negative means unsupported. */
+static inline int xevenc_h264_named_level(const char *s) {
+    static const char *const kinds[] = { "H264_Baseline_", "H264_ConstrainedBaseline_", "H264_Main_", "H264_High_", "H264_ConstrainedHigh_" };
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+        const size_t n = strlen(kinds[i]);
+        if (strncmp(s, kinds[i], n)) continue;
+        s += n;
+        if (!strcmp(s, "AutoLevel")) return 0;
+        if (strlen(s) != 3 || s[1] != '_') return -1;
+        for (size_t j = 0; j < sizeof xevenc_h264_levels / sizeof xevenc_h264_levels[0]; j++) {
+            const int name = xevenc_h264_levels[j].name;
+            if (s[0] == '0' + name / 10 && s[2] == '0' + name % 10) return name;
+        }
+        break;
+    }
+    return -1;
+}
 
-    const double bufErr = (rc->bufFullBits - rc->bufSizeBits * 0.5) / rc->bufSizeBits;
-    const double ratio = xevenc_clamp_double(rc->emaBits / (targetFrameBits > 1.0 ? targetFrameBits : 1.0), 0.25, 4.0);
-    const double rateErr = log2(ratio);
+static inline double xevenc_h264_fps(double announced, double duration) {
+    if (announced >= 1.0 && announced <= 240.0) return announced;
+    return duration >= 1.0 / 240.0 && duration <= 1.0 ? 1.0 / duration : 30.0;
+}
 
-    const double gain = rc->isAv1 ? (rc->cbr ? 10.0 : 7.0) : (rc->cbr ? 2.2 : 1.5);
-    const double maxStep = rc->isAv1 ? 14.0 : 3.0;
-    const double delta = xevenc_clamp_double((bufErr * 1.2 + rateErr * 0.65) * gain, -maxStep, maxStep);
-    rc->curQp = xevenc_clamp_double(rc->curQp + delta, (double)rc->minQp, (double)rc->maxQp);
+static inline int xevenc_choose_h264_level(int mbs, double fps, double rate, bool high, int named, int maxLevel) {
+    const int floor = named > maxLevel ? maxLevel : named;
+    for (size_t i = 0; i < sizeof xevenc_h264_levels / sizeof xevenc_h264_levels[0]; i++) {
+        const int level = xevenc_h264_levels[i].name;
+        if (level >= floor && level <= maxLevel && mbs <= xevenc_h264_levels[i].maxFS &&
+            mbs * fps <= xevenc_h264_levels[i].maxMBPS && rate <= xevenc_h264_levels[i].maxBR * (high ? 1250 : 1000))
+            return level;
+    }
+    return maxLevel > 0 ? maxLevel : -1; /* past every level (4K at 60 on a level 5.1 device): name the highest, still encode */
 }
 
 /* ============================================================================
@@ -839,6 +978,104 @@ static inline bool xevenc_av1_filter_obus_and_build_av1c(const uint8_t *src, siz
 
     res->outLen = outPos;
     return outPos > 0u;
+}
+
+/* ============================================================================
+ * HDR metadata and filler
+ * ============================================================================ */
+
+static inline bool xevenc_hdr_size_valid(bool mastering, size_t bytes) {
+    return bytes == (mastering ? 24u : 4u);
+}
+
+/* HEVC prefix SEI with mastering display (payload type 137) and content light level (144). VideoToolbox hands both over in
+ * the byte layout of the SEI payload. Written with a 4-byte length in front; returns its size. */
+static inline size_t xevenc_hevc_hdr_sei(const uint8_t *mdcv, const uint8_t *clli, uint8_t out[80]) {
+    if (!mdcv && !clli) return 0u;
+    size_t n = 4u;
+    unsigned zeros = 0u;
+    out[n++] = 39u << 1;
+    out[n++] = 1u;
+    uint8_t raw[2 + 24 + 2 + 4 + 1];
+    size_t r = 0u;
+    if (mdcv) { raw[r++] = 137u; raw[r++] = 24u; memcpy(raw + r, mdcv, 24u); r += 24u; }
+    if (clli) { raw[r++] = 144u; raw[r++] = 4u; memcpy(raw + r, clli, 4u); r += 4u; }
+    raw[r++] = 0x80u;
+    for (size_t i = 0; i < r; i++) {
+        if (zeros == 2u && raw[i] <= 3u) { out[n++] = 3u; zeros = 0u; }
+        out[n++] = raw[i];
+        zeros = raw[i] ? 0u : zeros + 1u;
+    }
+    xevenc_be32_write(out, (uint32_t)(n - 4u));
+    return n;
+}
+
+static inline uint32_t xevenc_be(const uint8_t *p, int n) {
+    uint32_t v = 0u;
+    while (n--) v = v << 8 | *p++;
+    return v;
+}
+
+/* AV1 metadata OBUs of the same data: primaries in red, green, blue order and 0.16 fixed point, luminance in 24.8 and 18.14. */
+static inline size_t xevenc_av1_hdr_obus(const uint8_t *mdcv, const uint8_t *clli, uint8_t out[40]) {
+    size_t n = 0u;
+    if (clli) {
+        const uint8_t head[4] = { 5u << 3 | 2u, 6u, 1u };
+        memcpy(out, head, 3u);
+        memcpy(out + 3, clli, 4u);
+        out[7] = 0x80u;
+        n = 8u;
+    }
+    if (mdcv) {
+        static const int order[4] = { 2, 0, 1, 3 }; /* the SEI has green, blue, red, white */
+        out[n++] = 5u << 3 | 2u;
+        out[n++] = 26u;
+        out[n++] = 2u;
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 2; j++) {
+                uint32_t v = (xevenc_be(mdcv + 4 * order[i] + 2 * j, 2) * 65536u + 25000u) / 50000u;
+                if (v > 65535u) v = 65535u;
+                out[n++] = (uint8_t)(v >> 8);
+                out[n++] = (uint8_t)v;
+            }
+        const uint64_t most = ((uint64_t)xevenc_be(mdcv + 16, 4) * 256u + 5000u) / 10000u;
+        const uint64_t least = ((uint64_t)xevenc_be(mdcv + 20, 4) * 16384u + 5000u) / 10000u;
+        xevenc_be32_write(out + n, (uint32_t)most);
+        xevenc_be32_write(out + n + 4u, (uint32_t)least);
+        n += 8u;
+        out[n++] = 0x80u;
+    }
+    return n;
+}
+
+/* Filler that makes a frame `bytes` longer (a constant bit rate sends something even when the picture stands still). */
+static inline size_t xevenc_write_filler(uint8_t *out, size_t bytes, bool isAv1, bool isHevc) {
+    if (bytes < 16u || bytes > (1u << 27)) return 0u;
+    size_t n;
+    if (isAv1) {
+        uint32_t payload = (uint32_t)bytes - 5u;
+        out[0] = 15u << 3 | 2u;
+        for (int i = 0; i < 4; i++, payload >>= 7) out[1 + i] = (uint8_t)((payload & 0x7Fu) | (i < 3 ? 0x80u : 0u));
+        n = 5u;
+    } else {
+        xevenc_be32_write(out, (uint32_t)bytes - 4u);
+        n = 4u;
+        out[n++] = isHevc ? 38u << 1 : 12u;
+        if (isHevc) out[n++] = 1u;
+    }
+    memset(out + n, isAv1 ? 0x00 : 0xFF, bytes - n - 1u);
+    out[bytes - 1u] = 0x80u;
+    return bytes;
+}
+
+/* Is the coded picture one that later pictures may use? nal_ref_idc of the first slice in Annex-B data. */
+static inline bool xevenc_h264_is_reference(const uint8_t *src, size_t len) {
+    size_t pos = 0u, sc = 0u, at = 0u;
+    while (xevenc_find_start_code(src, len, at, &pos, &sc)) {
+        at = pos + sc;
+        if (at < len && ((src[at] & 0x1Fu) == 1u || (src[at] & 0x1Fu) == 5u)) return (src[at] & 0x60u) != 0u;
+    }
+    return true;
 }
 
 #ifdef __cplusplus

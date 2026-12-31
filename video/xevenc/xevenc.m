@@ -368,8 +368,6 @@ static void xevenc_ctor(void) {
  * Direct Vulkan Device Singleton (shared across encoder sessions in-process)
  * ============================================================================ */
 
-#define XEVENC_VK_WAIT_TIMEOUT_NS (5ULL * 1000000000ULL)
-
 /* Pages of this process that the GPU uses as VkDeviceMemory. */
 typedef struct XeHostMem {
     vm_address_t addr;
@@ -969,18 +967,12 @@ static uint8_t xevenc_bit_width_u32(uint32_t v) {
     return bits;
 }
 
-static StdVideoH264LevelIdc xevenc_choose_h264_level(int w, int h, double fps, StdVideoH264LevelIdc maxLvl) {
-    uint64_t mbs = (uint64_t)((w + 15) / 16) * (uint64_t)((h + 15) / 16);
-    uint64_t mbps = (uint64_t)((double)mbs * (fps > 1.0 ? fps : 30.0));
-    StdVideoH264LevelIdc lvl = STD_VIDEO_H264_LEVEL_IDC_5_1;
-    if (mbs <= 1620 && mbps <= 40500)       lvl = STD_VIDEO_H264_LEVEL_IDC_3_0;
-    else if (mbs <= 3600 && mbps <= 108000) lvl = STD_VIDEO_H264_LEVEL_IDC_3_1;
-    else if (mbs <= 5120 && mbps <= 216000) lvl = STD_VIDEO_H264_LEVEL_IDC_3_2;
-    else if (mbs <= 8192 && mbps <= 245760) lvl = STD_VIDEO_H264_LEVEL_IDC_4_1;
-    else if (mbs <= 8704 && mbps <= 522240) lvl = STD_VIDEO_H264_LEVEL_IDC_4_2;
-    else if (mbs <= 22080 && mbps <= 589824) lvl = STD_VIDEO_H264_LEVEL_IDC_5_0;
-    else                                    lvl = STD_VIDEO_H264_LEVEL_IDC_5_1;
-    return (lvl > maxLvl) ? maxLvl : lvl;
+static int xevenc_h264_profile_level(CFStringRef name) {
+    if (!name) return 0;
+    char s[64];
+    if (!CFStringGetCString(name, s, sizeof s, kCFStringEncodingASCII) || (CFIndex)strlen(s) != CFStringGetLength(name))
+        return -1;
+    return xevenc_h264_named_level(s);
 }
 
 static StdVideoH265LevelIdc xevenc_choose_h265_level(int w, int h, double fps, StdVideoH265LevelIdc maxLvl) {
@@ -1052,7 +1044,6 @@ typedef struct XeVEncCtx {
     pthread_cond_t              frameEmitted;
     pthread_cond_t              emitDrained;
     BOOL                        forceMain10;
-    BOOL                        useCavlc;
     BOOL                        rcDirty;
     CFStringRef                 profileLevel;
     CFStringRef                 h264EntropyMode;
@@ -1071,9 +1062,13 @@ typedef struct XeVEncCtx {
     _Atomic uintptr_t           encodeOwnerThread;
     _Atomic uintptr_t           emitOwnerThread;
     _Atomic BOOL                invalidated;
+    _Atomic bool                lostReference; /* emitQueue rejected a reference */
     BOOL                        codecOpened;
     BOOL                        want10Bit;
     XeColorTags                 color;
+    uint8_t                     mdcv[24];  /* HDR10 metadata as in the HEVC SEI payloads */
+    uint8_t                     clli[4];
+    bool                        haveMdcv, haveClli;
     int                         gopSize;
 
     /* Hung GPU wait quarantine (never unlock/free dmaPb while GPU still active) */
@@ -1116,6 +1111,7 @@ typedef struct XeVEncCtx {
     VkImageLayout               srcLayout;
     XeDpbSlotState              dpb[2];
     int                         lastRefSlot; /* -1 before first keyframe */
+    bool                        droppable;   /* no later picture refers to the one just coded */
 
     /* Bitstream output buffer (dstBufferOffset = 0, targeted invalidate #2) */
     VkBuffer                    bitstreamBuf;
@@ -1161,6 +1157,8 @@ typedef struct XeVEncCtx {
 
     /* VTPixelTransferSession color converter (replaces libswscale #22) */
     VTPixelTransferSessionRef   xferSess;
+    VTPixelTransferSessionRef   startSess; /* converts on the CPU until the GPU path of xferSess is ready */
+    _Atomic bool               *gpuReady;  /* shared with the warm-up; its reference count lies behind it */
     CVPixelBufferRef            convBuf;
     OSType                      convBufFmt;
 
@@ -1171,6 +1169,8 @@ typedef struct XeVEncCtx {
     int64_t                     framesSinceKey;
     CMTime                      lastKeyPts;
     BOOL                        haveLastKeyPts;
+    CMTime                      lastPts;
+    XeVEncFrameClock            frameClock;
 } XeVEncCtx;
 
 /* What encoding a frame moves on; put back when the result is thrown away. */
@@ -1228,51 +1228,21 @@ static void xevenc_resolve_color_tags(XeVEncCtx *c, CVImageBufferRef pb) {
         if (ymOwned && CFGetTypeID(ymOwned) == CFStringGetTypeID()) ym = (CFStringRef)ymOwned;
     }
 
-    XeColorTags t;
-    memset(&t, 0, sizeof(t));
-    if (cp) {
-        if (CFEqual(cp, kCVImageBufferColorPrimaries_ITU_R_2020)) {
-            t.primaries = 9u; t.cfPrimaries = kCVImageBufferColorPrimaries_ITU_R_2020;
-        } else if (CFEqual(cp, kCVImageBufferColorPrimaries_P3_D65)) {
-            t.primaries = 12u; t.cfPrimaries = kCVImageBufferColorPrimaries_P3_D65;
-        } else if (CFEqual(cp, kCVImageBufferColorPrimaries_SMPTE_C)) {
-            t.primaries = 6u; t.cfPrimaries = kCVImageBufferColorPrimaries_SMPTE_C;
-        } else {
-            t.primaries = 1u; t.cfPrimaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
-        }
-    } else if (c->height >= 720) {
-        t.primaries = 1u; t.cfPrimaries = kCVImageBufferColorPrimaries_ITU_R_709_2;
-    } else {
-        t.primaries = 6u; t.cfPrimaries = kCVImageBufferColorPrimaries_SMPTE_C;
-    }
-
-    if (tf) {
-        if (CFEqual(tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
-            t.transfer = 16u; t.cfTransfer = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
-        } else if (CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) {
-            t.transfer = 18u; t.cfTransfer = kCVImageBufferTransferFunction_ITU_R_2100_HLG;
-        } else if (CFEqual(tf, kCVImageBufferTransferFunction_sRGB)) {
-            t.transfer = 13u; t.cfTransfer = kCVImageBufferTransferFunction_sRGB;
-        } else {
-            t.transfer = 1u; t.cfTransfer = kCVImageBufferTransferFunction_ITU_R_709_2;
-        }
-    } else {
-        t.transfer = 1u; t.cfTransfer = kCVImageBufferTransferFunction_ITU_R_709_2;
-    }
-
-    if (ym) {
-        if (CFEqual(ym, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
-            t.matrix = 9u; t.cfMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
-        } else if (CFEqual(ym, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
-            t.matrix = 6u; t.cfMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
-        } else {
-            t.matrix = 1u; t.cfMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-        }
-    } else if (c->height >= 720) {
-        t.matrix = 1u; t.cfMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-    } else {
-        t.matrix = 6u; t.cfMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
-    }
+    /* CoreVideo knows the code points of all its colour names; 2 means "unspecified". */
+    XeColorTags t = {0};
+    const bool hd = c->height >= 720;
+    int cpCode = cp ? CVColorPrimariesGetIntegerCodePointForString(cp) : 2;
+    int tfCode = tf ? CVTransferFunctionGetIntegerCodePointForString(tf) : 2;
+    int ymCode = ym ? CVYCbCrMatrixGetIntegerCodePointForString(ym) : 2;
+    if (cpCode == 2) cpCode = hd ? 1 : 6;
+    if (tfCode == 2) tfCode = 1;
+    if (ymCode == 2) ymCode = hd ? 1 : 6;
+    t.primaries   = (uint8_t)cpCode;
+    t.transfer    = (uint8_t)tfCode;
+    t.matrix      = (uint8_t)ymCode;
+    t.cfPrimaries = CVColorPrimariesGetStringForIntegerCodePoint(cpCode);
+    t.cfTransfer  = CVTransferFunctionGetStringForIntegerCodePoint(tfCode);
+    t.cfMatrix    = CVYCbCrMatrixGetStringForIntegerCodePoint(ymCode);
 
     if (cpOwned) CFRelease(cpOwned);
     if (tfOwned) CFRelease(tfOwned);
@@ -1281,6 +1251,46 @@ static void xevenc_resolve_color_tags(XeVEncCtx *c, CVImageBufferRef pb) {
     OSType pf = pb ? CVPixelBufferGetPixelFormatType(pb) : 0;
     t.fullRange = xevenc_is_full_range_cv_format(pf);
     c->color = t;
+}
+
+static OSStatus xevenc_resolve_hdr(XeVEncCtx *c, CVImageBufferRef pb) {
+    /* HDR10 data set on the session counts first, then what the frame carries. */
+    CFDataRef hdr[2] = { NULL, NULL };
+    pthread_mutex_lock(&c->propLock);
+    if (c->masteringDisplay)  hdr[0] = (CFDataRef)CFRetain(c->masteringDisplay);
+    if (c->contentLightLevel) hdr[1] = (CFDataRef)CFRetain(c->contentLightLevel);
+    pthread_mutex_unlock(&c->propLock);
+    const CFStringRef hdrKeys[2] = { kCVImageBufferMasteringDisplayColorVolumeKey, kCVImageBufferContentLightLevelInfoKey };
+    const CFStringRef extKeys[2] = { kCMFormatDescriptionExtension_MasteringDisplayColorVolume, kCMFormatDescriptionExtension_ContentLightLevelInfo };
+    CFMutableDictionaryRef ext = NULL;
+    uint8_t *const hdrTo[2] = { c->mdcv, c->clli };
+    bool *const hdrHave[2] = { &c->haveMdcv, &c->haveClli };
+    for (int i = 0; i < 2; i++) {
+        if (!hdr[i] && pb) hdr[i] = (CFDataRef)CVBufferCopyAttachment(pb, hdrKeys[i], NULL);
+        const CFIndex length = hdr[i] && CFGetTypeID(hdr[i]) == CFDataGetTypeID() ? CFDataGetLength(hdr[i]) : 0;
+        *hdrHave[i] = xevenc_hdr_size_valid(i == 0, length);
+        if (*hdrHave[i]) CFDataGetBytes(hdr[i], CFRangeMake(0, length), hdrTo[i]);
+        /* Keep the configuration atom and all other extensions when HDR changes on a key frame. */
+        CFTypeRef old = c->outFmtDesc ? CMFormatDescriptionGetExtension(c->outFmtDesc, extKeys[i]) : NULL;
+        if (c->outFmtDesc && (*hdrHave[i] ? !old || !CFEqual(old, hdr[i]) : old != NULL)) {
+            if (!ext) ext = CFDictionaryCreateMutableCopy(NULL, 0, CMFormatDescriptionGetExtensions(c->outFmtDesc));
+            if (!ext) {
+                for (; i < 2; i++) if (hdr[i]) CFRelease(hdr[i]);
+                return kVTAllocationFailedErr;
+            }
+            if (*hdrHave[i]) CFDictionarySetValue(ext, extKeys[i], hdr[i]);
+            else CFDictionaryRemoveValue(ext, extKeys[i]);
+        }
+        if (hdr[i]) CFRelease(hdr[i]);
+    }
+    if (!ext) return noErr;
+    CMVideoFormatDescriptionRef fmt = NULL;
+    OSStatus st = CMVideoFormatDescriptionCreate(NULL, c->codecType, c->width, c->height, ext, &fmt);
+    CFRelease(ext);
+    if (st != noErr) return st;
+    CFRelease(c->outFmtDesc);
+    c->outFmtDesc = fmt;
+    return noErr;
 }
 
 /* ---- Vulkan Image & Resource Allocation Helpers ---- */
@@ -1462,6 +1472,26 @@ static bool xevenc_try_reap_hung_gpu_locked(XeVEncCtx *c, uint64_t timeoutNs) {
 }
 
 /* ---- Session Teardown (100% Idempotent, Zeroes All Handles) ---- */
+
+static _Atomic int *xevenc_ready_refs(_Atomic bool *ready) {
+    return (_Atomic int *)(void *)((char *)ready + sizeof(int));
+}
+
+static void xevenc_release_ready(_Atomic bool *ready) {
+    if (atomic_fetch_sub_explicit(xevenc_ready_refs(ready), 1, memory_order_acq_rel) == 1) free((void *)ready);
+}
+
+static void xevenc_drop_start_transfer(XeVEncCtx *c) {
+    if (c->startSess) {
+        VTPixelTransferSessionInvalidate(c->startSess);
+        CFRelease(c->startSess);
+        c->startSess = NULL;
+    }
+    if (c->gpuReady) {
+        xevenc_release_ready(c->gpuReady);
+        c->gpuReady = NULL;
+    }
+}
 
 static void xevenc_close_codec_locked(XeVEncCtx *c) {
     if (!c) return;
@@ -1669,8 +1699,10 @@ static void xevenc_close_codec_locked(XeVEncCtx *c) {
         CFRelease(c->outFmtDesc);
         c->outFmtDesc = NULL;
     }
+    const bool warming = c->gpuReady && !atomic_load_explicit(c->gpuReady, memory_order_acquire);
+    xevenc_drop_start_transfer(c);
     if (c->xferSess) {
-        VTPixelTransferSessionInvalidate(c->xferSess);
+        if (!warming) VTPixelTransferSessionInvalidate(c->xferSess); /* else the warm-up holds the last reference */
         CFRelease(c->xferSess);
         c->xferSess = NULL;
     }
@@ -1721,9 +1753,11 @@ static CFDictionaryRef xevenc_copy_format_extensions(XeVEncCtx *c, CFStringRef a
     if (ym) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_YCbCrMatrix, ym);
     if (c->color.fullRange)
         CFDictionarySetValue(ext, kCMFormatDescriptionExtension_FullRangeVideo, kCFBooleanTrue);
-    if (c->masteringDisplay)  CFDictionarySetValue(ext, kCMFormatDescriptionExtension_MasteringDisplayColorVolume, c->masteringDisplay);
-    if (c->contentLightLevel) CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ContentLightLevelInfo, c->contentLightLevel);
     pthread_mutex_unlock(&c->propLock);
+    CFDataRef mdcv = c->haveMdcv ? CFDataCreate(NULL, c->mdcv, sizeof c->mdcv) : NULL;
+    CFDataRef clli = c->haveClli ? CFDataCreate(NULL, c->clli, sizeof c->clli) : NULL;
+    if (mdcv) { CFDictionarySetValue(ext, kCMFormatDescriptionExtension_MasteringDisplayColorVolume, mdcv); CFRelease(mdcv); }
+    if (clli) { CFDictionarySetValue(ext, kCMFormatDescriptionExtension_ContentLightLevelInfo, clli); CFRelease(clli); }
     if (c->want10Bit) {
         int32_t bits = 10;
         CFNumberRef bn = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bits);
@@ -1749,7 +1783,7 @@ static bool xevenc_set_requested_format_size(XeVEncCtx *c) {
     return st == noErr && fmt != NULL;
 }
 
-static bool xevenc_init_session_params_and_fmtdesc(XeVEncCtx *c, double fps, BOOL useCavlc) {
+static bool xevenc_init_session_params_and_fmtdesc(XeVEncCtx *c, double fps, BOOL useCavlc, double peakRate) {
     XeVkDevice *vkd = c->vkd;
     const uint32_t fpsNum = (uint32_t)llround((fps >= 1.0 && fps <= 240.0 ? fps : 30.0) * 1000.0);
     const uint32_t fpsDen = 1000u;
@@ -1763,6 +1797,25 @@ static bool xevenc_init_session_params_and_fmtdesc(XeVEncCtx *c, double fps, BOO
         const bool isBaseline = (profIdc == STD_VIDEO_H264_PROFILE_IDC_BASELINE);
         const bool isHigh = (profIdc == STD_VIDEO_H264_PROFILE_IDC_HIGH);
         const bool useCabac = (!isBaseline && !useCavlc);
+        const bool constrainedHigh = c->openProfile && CFStringFind(c->openProfile, CFSTR("ConstrainedHigh"), 0).location != kCFNotFound;
+
+        /* Vulkan uses an enum, not the level_idc written to the SPS. */
+        static const StdVideoH264LevelIdc levels[] = {
+            STD_VIDEO_H264_LEVEL_IDC_1_3, STD_VIDEO_H264_LEVEL_IDC_3_0, STD_VIDEO_H264_LEVEL_IDC_3_1,
+            STD_VIDEO_H264_LEVEL_IDC_3_2, STD_VIDEO_H264_LEVEL_IDC_4_0, STD_VIDEO_H264_LEVEL_IDC_4_1,
+            STD_VIDEO_H264_LEVEL_IDC_4_2, STD_VIDEO_H264_LEVEL_IDC_5_0, STD_VIDEO_H264_LEVEL_IDC_5_1,
+            STD_VIDEO_H264_LEVEL_IDC_5_2 };
+        const size_t count = sizeof levels / sizeof levels[0];
+        _Static_assert(sizeof levels / sizeof levels[0] == sizeof xevenc_h264_levels / sizeof xevenc_h264_levels[0], "H.264 levels");
+        int maxLevel = 0;
+        for (size_t i = 0; i < count && levels[i] <= c->h264Caps.maxLevelIdc; i++)
+            maxLevel = xevenc_h264_levels[i].name;
+        const int named = xevenc_h264_profile_level(c->openProfile);
+        const int chosen = xevenc_choose_h264_level(mbW * mbH, fps, peakRate, isHigh, named, maxLevel);
+        size_t index = 0;
+        while (index < count && xevenc_h264_levels[index].name != chosen) index++;
+        if (index == count) return false;
+        const StdVideoH264LevelIdc level = levels[index];
 
         c->h264Log2MaxFrameNum = 8u; /* log2_max_frame_num_minus4 = 4 -> mod 256 */
         c->h264Log2MaxPocLsb   = 10u; /* log2_max_pic_order_cnt_lsb_minus4 = 6 -> mod 1024 */
@@ -1789,13 +1842,15 @@ static bool xevenc_init_session_params_and_fmtdesc(XeVEncCtx *c, double fps, BOO
             .flags = {
                 .constraint_set0_flag        = isBaseline ? 1u : 0u,
                 .constraint_set1_flag        = (isBaseline || profIdc == STD_VIDEO_H264_PROFILE_IDC_MAIN) ? 1u : 0u,
+                .constraint_set4_flag        = constrainedHigh ? 1u : 0u,
+                .constraint_set5_flag        = constrainedHigh ? 1u : 0u,
                 .direct_8x8_inference_flag   = 1u,
                 .frame_mbs_only_flag         = 1u,
                 .frame_cropping_flag         = (codedW > (uint32_t)c->width || codedH > (uint32_t)c->height) ? 1u : 0u,
                 .vui_parameters_present_flag = 1u,
             },
             .profile_idc                        = profIdc,
-            .level_idc                          = xevenc_choose_h264_level(c->width, c->height, fps, c->h264Caps.maxLevelIdc),
+            .level_idc                          = level,
             .chroma_format_idc                  = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420,
             .seq_parameter_set_id               = 0u,
             .log2_max_frame_num_minus4          = (uint8_t)(c->h264Log2MaxFrameNum - 4u),
@@ -2087,10 +2142,10 @@ static bool xevenc_init_session_params_and_fmtdesc(XeVEncCtx *c, double fps, BOO
                 .enable_order_hint = 1u,
             },
             .seq_profile                    = STD_VIDEO_AV1_PROFILE_MAIN,
-            .frame_width_bits_minus_1       = (uint8_t)(xevenc_bit_width_u32((uint32_t)(c->imgWidth - 1u)) - 1u),
-            .frame_height_bits_minus_1      = (uint8_t)(xevenc_bit_width_u32((uint32_t)(c->imgHeight - 1u)) - 1u),
-            .max_frame_width_minus_1        = (uint16_t)(c->imgWidth - 1u),
-            .max_frame_height_minus_1       = (uint16_t)(c->imgHeight - 1u),
+            .frame_width_bits_minus_1       = (uint8_t)(xevenc_bit_width_u32((uint32_t)(c->width - 1)) - 1u),
+            .frame_height_bits_minus_1      = (uint8_t)(xevenc_bit_width_u32((uint32_t)(c->height - 1)) - 1u),
+            .max_frame_width_minus_1        = (uint16_t)(c->width - 1),
+            .max_frame_height_minus_1       = (uint16_t)(c->height - 1),
             .order_hint_bits_minus_1        = 7u, /* 8-bit order_hint (mod 256) */
             .seq_force_integer_mv           = STD_VIDEO_AV1_SELECT_INTEGER_MV,
             .seq_force_screen_content_tools = STD_VIDEO_AV1_SELECT_SCREEN_CONTENT_TOOLS,
@@ -2351,11 +2406,11 @@ static void xevenc_configure_profile(XeVEncCtx *c, BOOL want10Bit, CFStringRef p
 }
 
 static bool xevenc_profile_size_supported(const XeVEncCtx *c, CMVideoDimensions dimensions) {
-    const bool hevc = c->codecType == kCMVideoCodecType_HEVC;
+    const bool h264 = c->codecType == kCMVideoCodecType_H264;
     const VkExtent2D min = c->videoCaps.minCodedExtent, max = c->videoCaps.maxCodedExtent;
-    return xevenc_edge_fits((uint32_t)dimensions.width, xevenc_image_edge((uint32_t)dimensions.width, hevc),
+    return xevenc_edge_fits((uint32_t)dimensions.width, xevenc_image_edge((uint32_t)dimensions.width, h264),
                             min.width, max.width) &&
-           xevenc_edge_fits((uint32_t)dimensions.height, xevenc_image_edge((uint32_t)dimensions.height, hevc),
+           xevenc_edge_fits((uint32_t)dimensions.height, xevenc_image_edge((uint32_t)dimensions.height, h264),
                             min.height, max.height);
 }
 
@@ -2441,9 +2496,9 @@ static OSStatus xevenc_open_resources_locked(XeVEncCtx *c, BOOL want10Bit) {
         xevenc_close_codec_locked(c);
         return kVTVideoEncoderNotAvailableNowErr;
     }
-    const bool hevc = c->codecType == kCMVideoCodecType_HEVC;
-    c->imgWidth = xevenc_image_edge((uint32_t)c->width, hevc);
-    c->imgHeight = xevenc_image_edge((uint32_t)c->height, hevc);
+    const bool h264 = c->codecType == kCMVideoCodecType_H264;
+    c->imgWidth = xevenc_image_edge((uint32_t)c->width, h264);
+    c->imgHeight = xevenc_image_edge((uint32_t)c->height, h264);
 
     /* Create VkVideoSessionKHR & bind all required session memory */
     VkVideoSessionCreateInfoKHR sessInfo = {
@@ -2680,7 +2735,7 @@ static OSStatus xevenc_open_resources_locked(XeVEncCtx *c, BOOL want10Bit) {
     return noErr;
 }
 
-static OSStatus xevenc_ensure_codec_open_locked(XeVEncCtx *c, CVImageBufferRef firstFrame) {
+static OSStatus xevenc_ensure_codec_open_locked(XeVEncCtx *c, CVImageBufferRef firstFrame, CMTime duration) {
     if (c->gpuHung) {
         if (!xevenc_try_reap_hung_gpu_locked(c, 0u))
             return kVTVideoEncoderMalfunctionErr;
@@ -2701,7 +2756,9 @@ static OSStatus xevenc_ensure_codec_open_locked(XeVEncCtx *c, CVImageBufferRef f
     const int minQp = c->minAllowedQp;
     const int maxQp = c->maxAllowedQp;
     const BOOL allowTemporal = c->allowTemporalCompression;
-    const BOOL useCavlc = c->useCavlc;
+    const BOOL useCavlc = c->h264EntropyMode && CFEqual(c->h264EntropyMode, kVTH264EntropyMode_CAVLC);
+    const double headerFps = c->codecType == kCMVideoCodecType_H264
+        ? xevenc_h264_fps(c->expectedFrameRate, CMTIME_IS_NUMERIC(duration) ? CMTimeGetSeconds(duration) : 0.0) : fps;
     int gopSize = c->maxKeyFrameInterval;
     if (gopSize <= 0 && c->maxKeyFrameIntervalDuration > 0.0)
         gopSize = (int)llround(c->maxKeyFrameIntervalDuration * fps);
@@ -2715,9 +2772,11 @@ static OSStatus xevenc_ensure_codec_open_locked(XeVEncCtx *c, CVImageBufferRef f
     if (st != noErr) return st;
     c->gopSize = gopSize;
     xevenc_resolve_color_tags(c, firstFrame);
+    st = xevenc_resolve_hdr(c, firstFrame);
+    if (st != noErr) return st;
 
     /* Session parameters + immediate CMVideoFormatDescription from vkGetEncodedVideoSessionParametersKHR */
-    if (!xevenc_init_session_params_and_fmtdesc(c, fps, useCavlc)) {
+    if (!xevenc_init_session_params_and_fmtdesc(c, headerFps, useCavlc, xevenc_rate_limit_peak(limits, bitrate))) {
         os_log_error(OS_LOG_DEFAULT, "XeVEnc: session parameters / format desc init failed for %{public}s",
                      xevenc_codec_name(c->codecType));
         xevenc_close_codec_locked(c);
@@ -2754,6 +2813,30 @@ static OSStatus xevenc_ensure_codec_open_locked(XeVEncCtx *c, CVImageBufferRef f
 }
 
 /* ---- Color-Space-Accurate VTPixelTransferSession Conversion (Zero libswscale #22) ---- */
+
+static VTPixelTransferSessionRef xevenc_create_transfer(XeVEncCtx *c, CVPixelBufferRef srcPb) {
+    VTPixelTransferSessionRef sess = NULL;
+    if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &sess) != noErr || !sess) return NULL;
+    (void)VTSessionSetProperty(sess, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
+    if (c->color.cfMatrix)
+        (void)VTSessionSetProperty(sess, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, c->color.cfMatrix);
+    CFTypeRef srcCp = CVBufferCopyAttachment(srcPb, kCVImageBufferColorPrimariesKey, NULL);
+    CFTypeRef srcTf = CVBufferCopyAttachment(srcPb, kCVImageBufferTransferFunctionKey, NULL);
+    const bool needColorMatch =
+        (srcCp && c->color.cfPrimaries && !CFEqual(srcCp, c->color.cfPrimaries)) ||
+        (srcTf && c->color.cfTransfer  && !CFEqual(srcTf, c->color.cfTransfer));
+    if (srcCp) CFRelease(srcCp);
+    if (srcTf) CFRelease(srcTf);
+    if (needColorMatch) {
+        if (c->color.cfPrimaries)
+            (void)VTSessionSetProperty(sess, kVTPixelTransferPropertyKey_DestinationColorPrimaries, c->color.cfPrimaries);
+        if (c->color.cfTransfer)
+            (void)VTSessionSetProperty(sess, kVTPixelTransferPropertyKey_DestinationTransferFunction, c->color.cfTransfer);
+    }
+    if (c->realTime)
+        (void)VTSessionSetProperty(sess, kVTPixelTransferPropertyKey_RealTime, kCFBooleanTrue);
+    return sess;
+}
 
 static CVPixelBufferRef xevenc_prepare_dma_pixelbuffer(XeVEncCtx *c, CVPixelBufferRef srcPb) {
     if (!c || !srcPb) return NULL;
@@ -2838,27 +2921,52 @@ static CVPixelBufferRef xevenc_prepare_dma_pixelbuffer(XeVEncCtx *c, CVPixelBuff
      * DestinationColorPrimaries/TransferFunction when source explicitly differs from target, avoiding slow
      * ColorSync/Metal gamut-remapping passes on matching SDR/HDR buffers. */
     if (!c->xferSess) {
-        if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &c->xferSess) != noErr || !c->xferSess)
-            return NULL;
-        (void)VTSessionSetProperty(c->xferSess, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
-        if (c->color.cfMatrix)
-            (void)VTSessionSetProperty(c->xferSess, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, c->color.cfMatrix);
-        CFTypeRef srcCp = CVBufferCopyAttachment(srcPb, kCVImageBufferColorPrimariesKey, NULL);
-        CFTypeRef srcTf = CVBufferCopyAttachment(srcPb, kCVImageBufferTransferFunctionKey, NULL);
-        const bool needColorMatch =
-            (srcCp && c->color.cfPrimaries && !CFEqual(srcCp, c->color.cfPrimaries)) ||
-            (srcTf && c->color.cfTransfer  && !CFEqual(srcTf, c->color.cfTransfer));
-        if (srcCp) CFRelease(srcCp);
-        if (srcTf) CFRelease(srcTf);
-        if (needColorMatch) {
-            if (c->color.cfPrimaries)
-                (void)VTSessionSetProperty(c->xferSess, kVTPixelTransferPropertyKey_DestinationColorPrimaries, c->color.cfPrimaries);
-            if (c->color.cfTransfer)
-                (void)VTSessionSetProperty(c->xferSess, kVTPixelTransferPropertyKey_DestinationTransferFunction, c->color.cfTransfer);
+        c->xferSess = xevenc_create_transfer(c, srcPb);
+        if (!c->xferSess) return NULL;
+        /* The GPU path of a new session compiles its shaders first: 100 ms, and seconds the first time ever. Until it is
+         * ready the same session type converts on the CPU, which starts at once. */
+        c->startSess = xevenc_create_transfer(c, srcPb);
+        if (c->startSess && VTSessionSetProperty(c->startSess, CFSTR("EnableGPUAcceleratedTransfer"), kCFBooleanFalse) != noErr) {
+            CFRelease(c->startSess);
+            c->startSess = NULL;
         }
-        if (c->realTime)
-            (void)VTSessionSetProperty(c->xferSess, kVTPixelTransferPropertyKey_RealTime, kCFBooleanTrue);
+        if (c->startSess) {
+            _Atomic bool *ready = c->gpuReady = (_Atomic bool *)malloc(2u * sizeof(int));
+            if (ready) {
+                atomic_init(ready, false);
+                atomic_init(xevenc_ready_refs(ready), 2);
+                CVPixelBufferRef scratch = NULL;
+                VTPixelTransferSessionRef sess = (VTPixelTransferSessionRef)CFRetain(c->xferSess);
+                (void)CVPixelBufferCreate(NULL, CVPixelBufferGetWidth(c->convBuf), CVPixelBufferGetHeight(c->convBuf), dstFmt,
+                                          (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} }, &scratch);
+                CFRetain(srcPb);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        if (scratch) (void)VTPixelTransferSessionTransferImage(sess, srcPb, scratch);
+                        atomic_store_explicit(ready, true, memory_order_release);
+                        xevenc_release_ready(ready);
+                        CFRelease(srcPb);
+                        if (scratch) CFRelease(scratch);
+                        CFRelease(sess);
+                    }
+                });
+            } else {
+                CFRelease(c->startSess);
+                c->startSess = NULL;
+            }
+        }
     }
+    if (c->startSess && !atomic_load_explicit(c->gpuReady, memory_order_acquire)) {
+        if (VTPixelTransferSessionTransferImage(c->startSess, srcPb, c->convBuf) == noErr)
+            return (CVPixelBufferRef)CFRetain(c->convBuf);
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (!atomic_load_explicit(c->gpuReady, memory_order_acquire)) {
+            if (!xevenc_wait_for_transfer(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start, atomic_load(&c->invalidated)))
+                return NULL; /* Both sessions stay alive for the next frame. */
+            usleep(1000);
+        }
+    }
+    xevenc_drop_start_transfer(c);
 
     if (VTPixelTransferSessionTransferImage(c->xferSess, srcPb, c->convBuf) != noErr) {
         os_log_error(OS_LOG_DEFAULT, "XeVEnc: VTPixelTransferSessionTransferImage failed (srcFmt=0x%08x)", (unsigned)pf);
@@ -2872,6 +2980,7 @@ static CVPixelBufferRef xevenc_prepare_dma_pixelbuffer(XeVEncCtx *c, CVPixelBuff
 static bool xevenc_encode_one_frame_vk(XeVEncCtx *c,
                                        CVPixelBufferRef dmaPb,
                                        bool isKey,
+                                       bool wantDroppable,
                                        int qp,
                                        uint64_t *outOffset,
                                        uint64_t *outBytes) {
@@ -2903,6 +3012,7 @@ static bool xevenc_encode_one_frame_vk(XeVEncCtx *c,
     /* Helper to drain submitted transfer if encode recording/submit fails before fence wait */
     bool encSubmitted = false;
     bool ok = false;
+    c->droppable = false;
     bool deviceLost = false;
     bool gpuTimedOut = false;
 
@@ -3181,7 +3291,7 @@ static bool xevenc_encode_one_frame_vk(XeVEncCtx *c,
         h264PicInfo = (StdVideoEncodeH264PictureInfo){
             .flags = {
                 .IdrPicFlag   = isIdr ? 1u : 0u,
-                .is_reference = 1u,
+                .is_reference = (wantDroppable && !isIdr) ? 0u : 1u,
             },
             .seq_parameter_set_id = 0u,
             .pic_parameter_set_id = 0u,
@@ -3367,8 +3477,8 @@ static bool xevenc_encode_one_frame_vk(XeVEncCtx *c,
         av1PicInfo.order_hint                 = nextAv1OrderHint;
         av1PicInfo.primary_ref_frame          = isIntra ? STD_VIDEO_AV1_PRIMARY_REF_NONE : 0u; /* 0 = LAST_FRAME */
         av1PicInfo.refresh_frame_flags        = isIntra ? 0xFFu : (uint8_t)(1u << curSlot);
-        av1PicInfo.render_width_minus_1       = (uint16_t)(c->imgWidth - 1u);
-        av1PicInfo.render_height_minus_1      = (uint16_t)(c->imgHeight - 1u);
+        av1PicInfo.render_width_minus_1       = (uint16_t)(c->width - 1);
+        av1PicInfo.render_height_minus_1      = (uint16_t)(c->height - 1);
         av1PicInfo.interpolation_filter       = STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP;
         av1PicInfo.TxMode                     = STD_VIDEO_AV1_TX_MODE_SELECT;
         av1PicInfo.pTileInfo                  = &av1TileInfo;
@@ -3587,7 +3697,9 @@ static bool xevenc_encode_one_frame_vk(XeVEncCtx *c,
 
     /* Commit codec POC/frame_num/order_hint and DPB reference metadata ONLY on verified COMPLETE feedback. */
     if (c->codecType == kCMVideoCodecType_H264) {
-        c->h264FrameNum = nextH264FrameNum;
+        /* The stream decides: a driver that marks the picture as a reference anyway makes it one for the decoder. */
+        c->droppable = wantDroppable && !xevenc_h264_is_reference(c->bitstreamMap + qOff, (size_t)qBytes);
+        if (!c->droppable) c->h264FrameNum = nextH264FrameNum;
         c->h264Poc      = nextH264Poc;
         c->h264IdrPicId = nextH264IdrPicId;
         c->dpb[curSlot].h264Ref = nextH264Ref;
@@ -3600,7 +3712,7 @@ static bool xevenc_encode_one_frame_vk(XeVEncCtx *c,
         c->dpb[curSlot].av1Ref = nextAv1Ref;
         c->dpb[curSlot].av1Ref.pExtensionHeader = &c->dpb[curSlot].av1Ext;
     }
-    c->lastRefSlot = curSlot;
+    if (!c->droppable) c->lastRefSlot = curSlot;
     *outOffset = qOff;
     *outBytes  = qBytes;
     ok = true;
@@ -3644,8 +3756,11 @@ static OSStatus xevenc_build_sample_buffer(XeVEncCtx *c,
                                            const uint8_t *rawData,
                                            size_t rawLen,
                                            bool forcedKey,
+                                           bool droppable,
                                            CMTime pts,
                                            CMTime dur,
+                                           size_t left,
+                                           size_t *outCodedBytes,
                                            size_t *outSampleBytes,
                                            bool *outIsKey,
                                            CMSampleBufferRef *outSampleBuf) {
@@ -3653,13 +3768,25 @@ static OSStatus xevenc_build_sample_buffer(XeVEncCtx *c,
         return kVTVideoEncoderMalfunctionErr;
 
     *outSampleBuf = NULL;
-    const size_t prefixLen = (c->codecType == kCMVideoCodecType_AV1 && forcedKey) ? c->av1SeqHdrObuLen : 0u;
-    const size_t allocCap = prefixLen + rawLen + 64u;
+    const bool isAv1 = c->codecType == kCMVideoCodecType_AV1, isHevc = c->codecType == kCMVideoCodecType_HEVC;
+    uint8_t meta[80];
+    size_t metaLen = 0u;
+    if (forcedKey && isHevc)
+        metaLen = xevenc_hevc_hdr_sei(c->haveMdcv ? c->mdcv : NULL, c->haveClli ? c->clli : NULL, meta);
+    else if (forcedKey && isAv1)
+        metaLen = xevenc_av1_hdr_obus(c->haveMdcv ? c->mdcv : NULL, c->haveClli ? c->clli : NULL, meta);
+    const size_t seqLen = (isAv1 && forcedKey) ? c->av1SeqHdrObuLen : 0u;
+    const size_t prefixLen = seqLen + metaLen;
+    const size_t padded = xevenc_rc_filler(&c->rc, 0, left);
+    const size_t packed = prefixLen + rawLen + 64u;
+    const size_t allocCap = packed > padded ? packed : padded;
     uint8_t *mem = (uint8_t *)malloc(allocCap);
     if (!mem) return kVTAllocationFailedErr;
 
     size_t sampleBytes = 0u;
     bool isKey = forcedKey;
+    if (seqLen > 0u) memcpy(mem, c->av1SeqHdrObu, seqLen);
+    if (metaLen > 0u) memcpy(mem + seqLen, meta, metaLen);
 
     if (c->codecType == kCMVideoCodecType_H264) {
         XeVEncH264PackResult pr;
@@ -3671,16 +3798,13 @@ static OSStatus xevenc_build_sample_buffer(XeVEncCtx *c,
         isKey = pr.isKeyframe;
     } else if (c->codecType == kCMVideoCodecType_HEVC) {
         XeVEncHEVCPackResult pr;
-        if (!xevenc_hevc_annexb_to_hvcc(rawData, rawLen, mem, allocCap, &pr)) {
+        if (!xevenc_hevc_annexb_to_hvcc(rawData, rawLen, mem + prefixLen, allocCap - prefixLen, &pr)) {
             free(mem);
             return kVTVideoEncoderMalfunctionErr;
         }
-        sampleBytes = pr.outLen;
+        sampleBytes = prefixLen + pr.outLen;
         isKey = pr.isKeyframe;
     } else if (c->codecType == kCMVideoCodecType_AV1) {
-        if (prefixLen > 0u) {
-            memcpy(mem, c->av1SeqHdrObu, prefixLen);
-        }
         XeVEncAV1PackResult pr;
         if (!xevenc_av1_filter_obus_and_build_av1c(rawData, rawLen, mem + prefixLen, allocCap - prefixLen, &pr)) {
             free(mem);
@@ -3697,6 +3821,11 @@ static OSStatus xevenc_build_sample_buffer(XeVEncCtx *c,
         free(mem);
         return kVTVideoEncoderMalfunctionErr;
     }
+
+    *outCodedBytes = sampleBytes;
+    const size_t filler = xevenc_rc_filler(&c->rc, sampleBytes, left);
+    sampleBytes += xevenc_write_filler(mem + sampleBytes, filler, isAv1, isHevc);
+    *outSampleBytes = sampleBytes;
 
     /* Zero-extra-copy ownership transfer of mem into CMBlockBuffer (freed via kCFAllocatorMalloc) */
     CMBlockBufferRef blockBuf = NULL;
@@ -3728,9 +3857,9 @@ static OSStatus xevenc_build_sample_buffer(XeVEncCtx *c,
         } else {
             CFDictionarySetValue(att, kCMSampleAttachmentKey_DependsOnOthers, kCFBooleanFalse);
         }
+        if (droppable) CFDictionarySetValue(att, kCMSampleAttachmentKey_IsDependedOnByOthers, kCFBooleanFalse);
     }
 
-    if (outSampleBytes) *outSampleBytes = sampleBytes;
     if (outIsKey)       *outIsKey       = isKey;
     *outSampleBuf = sbuf;
     return noErr;
@@ -3896,6 +4025,11 @@ static OSStatus xevenc_copy_property(CMBaseObjectRef obj, CFStringRef key,
         return noErr;
     }
 
+    if (CFEqual(key, kVTCompressionPropertyKey_SupportsBaseFrameQP)) {
+        *(CFBooleanRef *)valOut = kCFBooleanTrue;
+        return noErr;
+    }
+
     pthread_mutex_lock(&c->propLock);
     OSStatus st = kVTPropertyNotSupportedErr;
     if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
@@ -3908,12 +4042,11 @@ static OSStatus xevenc_copy_property(CMBaseObjectRef obj, CFStringRef key,
         *(CFBooleanRef *)valOut = c->allowTemporalCompression ? kCFBooleanTrue : kCFBooleanFalse;
         st = noErr;
     } else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
-        int32_t br = (int32_t)c->averageBitRate;
-        *(CFNumberRef *)valOut = CFNumberCreate(alloc, kCFNumberSInt32Type, &br);
+        *(CFNumberRef *)valOut = CFNumberCreate(alloc, kCFNumberSInt64Type, &c->averageBitRate);
         st = noErr;
     } else if (CFEqual(key, kVTCompressionPropertyKey_ConstantBitRate)) {
-        int32_t br = c->constantBitRate ? (int32_t)c->averageBitRate : 0;
-        *(CFNumberRef *)valOut = CFNumberCreate(alloc, kCFNumberSInt32Type, &br);
+        const int64_t br = c->constantBitRate ? c->averageBitRate : 0;
+        *(CFNumberRef *)valOut = CFNumberCreate(alloc, kCFNumberSInt64Type, &br);
         st = noErr;
     } else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
         NSMutableArray *limits = [NSMutableArray arrayWithCapacity:4];
@@ -3946,30 +4079,40 @@ static OSStatus xevenc_copy_property(CMBaseObjectRef obj, CFStringRef key,
     } else if (CFEqual(key, CFSTR("MaxAllowedFrameQP"))) {
         *(CFNumberRef *)valOut = CFNumberCreate(alloc, kCFNumberSInt32Type, &c->maxAllowedQp);
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && c->profileLevel) {
-        *(CFStringRef *)valOut = (CFStringRef)CFRetain(c->profileLevel);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+        *(CFStringRef *)valOut = c->profileLevel ? (CFStringRef)CFRetain(c->profileLevel) : NULL;
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode) && c->h264EntropyMode) {
-        *(CFStringRef *)valOut = (CFStringRef)CFRetain(c->h264EntropyMode);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode) && c->codecType == kCMVideoCodecType_H264) {
+        *(CFStringRef *)valOut = c->h264EntropyMode ? (CFStringRef)CFRetain(c->h264EntropyMode) : NULL;
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) && c->colorPrimaries) {
-        *(CFStringRef *)valOut = (CFStringRef)CFRetain(c->colorPrimaries);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) {
+        *(CFStringRef *)valOut = c->colorPrimaries ? (CFStringRef)CFRetain(c->colorPrimaries) : NULL;
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction) && c->transferFunction) {
-        *(CFStringRef *)valOut = (CFStringRef)CFRetain(c->transferFunction);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) {
+        *(CFStringRef *)valOut = c->transferFunction ? (CFStringRef)CFRetain(c->transferFunction) : NULL;
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix) && c->ycbcrMatrix) {
-        *(CFStringRef *)valOut = (CFStringRef)CFRetain(c->ycbcrMatrix);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) {
+        *(CFStringRef *)valOut = c->ycbcrMatrix ? (CFStringRef)CFRetain(c->ycbcrMatrix) : NULL;
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_MasteringDisplayColorVolume) && c->masteringDisplay) {
-        *(CFDataRef *)valOut = (CFDataRef)CFRetain(c->masteringDisplay);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_MasteringDisplayColorVolume)) {
+        *(CFDataRef *)valOut = c->masteringDisplay ? (CFDataRef)CFRetain(c->masteringDisplay) : NULL;
         st = noErr;
-    } else if (CFEqual(key, kVTCompressionPropertyKey_ContentLightLevelInfo) && c->contentLightLevel) {
-        *(CFDataRef *)valOut = (CFDataRef)CFRetain(c->contentLightLevel);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ContentLightLevelInfo)) {
+        *(CFDataRef *)valOut = c->contentLightLevel ? (CFDataRef)CFRetain(c->contentLightLevel) : NULL;
         st = noErr;
     }
     pthread_mutex_unlock(&c->propLock);
     return st;
+}
+
+static bool xevenc_profile_name_supported(CMVideoCodecType codec, CFTypeRef name) {
+    if (!name) return true;
+    if (CFGetTypeID(name) != CFStringGetTypeID()) return false;
+    if (codec == kCMVideoCodecType_HEVC)
+        return CFEqual(name, kVTProfileLevel_HEVC_Main_AutoLevel) || CFEqual(name, kVTProfileLevel_HEVC_Main10_AutoLevel);
+    if (codec == kCMVideoCodecType_AV1) /* no names in the SDK: anything that says Main, with 10 bit for Main10 */
+        return CFStringFind((CFStringRef)name, CFSTR("Main"), 0).location != kCFNotFound;
+    return xevenc_h264_profile_level((CFStringRef)name) >= 0;
 }
 
 static OSStatus xevenc_set_property(CMBaseObjectRef obj, CFStringRef key, CFTypeRef val) {
@@ -4062,21 +4205,17 @@ static OSStatus xevenc_set_property(CMBaseObjectRef obj, CFStringRef key, CFType
             c->rcDirty = YES;
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
-        if (c->codecType == kCMVideoCodecType_HEVC && val &&
-            !CFEqual(val, kVTProfileLevel_HEVC_Main_AutoLevel) && !CFEqual(val, kVTProfileLevel_HEVC_Main10_AutoLevel)) {
-            st = kVTParameterErr; /* 4:2:2 and monochrome would come out as Main */
+        if (!xevenc_profile_name_supported(c->codecType, val)) {
+            st = kVTParameterErr; /* as Apple's encoder: 4:2:2 and monochrome, for example, would come out as Main */
         } else {
-            if (c->profileLevel) { CFRelease(c->profileLevel); c->profileLevel = NULL; }
-            if (val && CFGetTypeID(val) == CFStringGetTypeID()) {
-                c->profileLevel = (CFStringRef)CFRetain(val);
-                c->forceMain10 = (CFStringFind(c->profileLevel, CFSTR("Main10"), 0).location != kCFNotFound);
-            }
+            if (c->profileLevel) CFRelease(c->profileLevel);
+            c->profileLevel = val ? (CFStringRef)CFRetain(val) : NULL;
+            c->forceMain10 = val && CFStringFind(c->profileLevel, CFSTR("Main10"), 0).location != kCFNotFound;
         }
-    } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
+    } else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode) && c->codecType == kCMVideoCodecType_H264) {
         if (c->h264EntropyMode) { CFRelease(c->h264EntropyMode); c->h264EntropyMode = NULL; }
         if (val && CFGetTypeID(val) == CFStringGetTypeID()) {
             c->h264EntropyMode = (CFStringRef)CFRetain(val);
-            c->useCavlc = CFEqual(c->h264EntropyMode, kVTH264EntropyMode_CAVLC);
         }
     } else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) {
         if (c->colorPrimaries) { CFRelease(c->colorPrimaries); c->colorPrimaries = NULL; }
@@ -4087,12 +4226,20 @@ static OSStatus xevenc_set_property(CMBaseObjectRef obj, CFStringRef key, CFType
     } else if (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix)) {
         if (c->ycbcrMatrix) { CFRelease(c->ycbcrMatrix); c->ycbcrMatrix = NULL; }
         if (val && CFGetTypeID(val) == CFStringGetTypeID()) c->ycbcrMatrix = (CFStringRef)CFRetain(val);
-    } else if (CFEqual(key, kVTCompressionPropertyKey_MasteringDisplayColorVolume)) {
-        if (c->masteringDisplay) { CFRelease(c->masteringDisplay); c->masteringDisplay = NULL; }
-        if (val && CFGetTypeID(val) == CFDataGetTypeID()) c->masteringDisplay = (CFDataRef)CFRetain(val);
-    } else if (CFEqual(key, kVTCompressionPropertyKey_ContentLightLevelInfo)) {
-        if (c->contentLightLevel) { CFRelease(c->contentLightLevel); c->contentLightLevel = NULL; }
-        if (val && CFGetTypeID(val) == CFDataGetTypeID()) c->contentLightLevel = (CFDataRef)CFRetain(val);
+    } else if (CFEqual(key, kVTCompressionPropertyKey_MasteringDisplayColorVolume) ||
+               CFEqual(key, kVTCompressionPropertyKey_ContentLightLevelInfo)) {
+        const bool mastering = CFEqual(key, kVTCompressionPropertyKey_MasteringDisplayColorVolume);
+        if (val && (CFGetTypeID(val) != CFDataGetTypeID() || !xevenc_hdr_size_valid(mastering, CFDataGetLength((CFDataRef)val)))) {
+            st = kVTParameterErr;
+        } else {
+            CFDataRef *slot = mastering ? &c->masteringDisplay : &c->contentLightLevel;
+            CFDataRef copy = val ? CFDataCreateCopy(NULL, (CFDataRef)val) : NULL;
+            if (val && !copy) st = kVTAllocationFailedErr;
+            else {
+                if (*slot) CFRelease(*slot);
+                *slot = copy;
+            }
+        }
     } else if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) {
         st = kVTPropertyReadOnlyErr;
     } else {
@@ -4110,8 +4257,7 @@ static OSStatus xevenc_start_session(VTVideoEncoderRef encoder,
     XeVEncCtx *c = xevenc_ctx(encoder);
     if (!c || !session) return kVTParameterErr;
     if (dimensions.width <= 0 || dimensions.height <= 0) return kVTParameterErr;
-    if (!xevenc_size_allowed(dimensions.width, dimensions.height, c->codecType == kCMVideoCodecType_H264,
-                             c->codecType == kCMVideoCodecType_AV1))
+    if (!xevenc_size_allowed(dimensions.width, dimensions.height, c->codecType == kCMVideoCodecType_H264))
         return kVTVideoEncoderNotAvailableNowErr;
     if (atomic_load_explicit(&c->invalidated, memory_order_acquire))
         return kVTInvalidSessionErr;
@@ -4174,6 +4320,17 @@ static OSStatus xevenc_start_session(VTVideoEncoderRef encoder,
     return noErr;
 }
 
+/* Delivery runs behind encoding. Suppress queued dependants until a key is accepted. */
+static void xevenc_emit_frame(XeVEncCtx *c, VTEncoderSessionRef session, VTEncoderFrameRef frame,
+                              OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample,
+                              bool key, bool droppable) {
+    if (sample && !key && atomic_load(&c->lostReference))
+        status = kVTVideoEncoderMalfunctionErr;
+    OSStatus result = VTEncoderSessionEmitEncodedFrame(session, frame, status, flags, status == noErr ? sample : NULL);
+    if (status == noErr && xevenc_lost_reference(key, sample != NULL, droppable))
+        atomic_store(&c->lostReference, result != noErr);
+}
+
 static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                                     VTEncoderFrameRef frameRef,
                                     CVImageBufferRef imageBuffer,
@@ -4185,9 +4342,21 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
     if (!c || !imageBuffer) return kVTParameterErr;
 
     BOOL forceKey = NO;
+    int32_t frameQp = -1;
+    bool droppable = false;
     if (frameProperties) {
         CFTypeRef fk = CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_ForceKeyFrame);
         if (fk && CFGetTypeID(fk) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)fk))
+            forceKey = YES;
+        /* The low latency rate control of VideoToolbox (video calls) chooses quantiser and temporal layer of every frame. */
+        CFTypeRef fq = CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_BaseFrameQP);
+        int32_t q = 0;
+        if (fq && CFGetTypeID(fq) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)fq, kCFNumberSInt32Type, &q) && q >= 0)
+            frameQp = q;
+        droppable = CFDictionaryGetValue(frameProperties, CFSTR("RequestNonReferenceFrame")) == kCFBooleanTrue;
+        /* We hand out no long term references, so a refresh from the last acknowledged one is a key frame. */
+        if (CFDictionaryContainsKey(frameProperties, CFSTR("EncoderFirstMbInRecvSlices")) ||
+            CFDictionaryGetValue(frameProperties, kVTEncodeFrameOptionKey_ForceLTRRefresh) == kCFBooleanTrue)
             forceKey = YES;
     }
 
@@ -4212,8 +4381,10 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
             VTEncodeInfoFlags callbackFlags = emitFlags;
             CMSampleBufferRef sbuf = NULL;
             CVPixelBufferRef dmaPb = NULL;
-            size_t sampleBytes = 0u;
-            bool emittedKey = false;
+            size_t codedBytes = 0u, sampleBytes = 0u;
+            bool emittedKey = false, emittedDroppable = false;
+            bool wantKey = forceKey;
+            bool encOk = false;
             double kfiDur = 0.0;
             int32_t kfiCount = 0;
             bool capped = false; /* MaxAllowedFrameQP: "the encoder may drop frames to maintain bitrate and QP goals" */
@@ -4224,7 +4395,7 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                 goto emit;
             }
 
-            st = xevenc_ensure_codec_open_locked(c, imageBuffer);
+            st = xevenc_ensure_codec_open_locked(c, imageBuffer, duration);
             if (st != noErr) goto emit;
 
             /* Snapshot runtime RC & GOP properties safely under propLock (#4, P2-1) */
@@ -4235,7 +4406,7 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                 const XeVEncRateLimit limits[2] = { c->dataRateLimits[0], c->dataRateLimits[1] };
                 const bool cbr = c->constantBitRate ? true : false;
                 const double q = c->quality;
-                const double fps = (c->expectedFrameRate >= 1.0 && c->expectedFrameRate <= 240.0) ? c->expectedFrameRate : 30.0;
+                double fps = (c->expectedFrameRate >= 1.0 && c->expectedFrameRate <= 240.0) ? c->expectedFrameRate : 30.0;
                 const int minQp = c->minAllowedQp;
                 const int maxQp = c->maxAllowedQp;
                 capped = maxQp > 0;
@@ -4245,16 +4416,33 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                 c->rcDirty = NO;
                 pthread_mutex_unlock(&c->propLock);
 
+                double sinceLast = 0.0, sinceKey = NAN;
+                bool newEpoch = false;
+                if (CMTIME_IS_NUMERIC(presentationTimeStamp)) {
+                    if (CMTIME_IS_NUMERIC(c->lastPts)) {
+                        newEpoch = c->lastPts.epoch != presentationTimeStamp.epoch;
+                        if (!newEpoch) sinceLast = CMTimeGetSeconds(CMTimeSubtract(presentationTimeStamp, c->lastPts));
+                    }
+                    if (c->haveLastKeyPts && CMTIME_IS_NUMERIC(c->lastKeyPts) && c->lastKeyPts.epoch == presentationTimeStamp.epoch)
+                        sinceKey = CMTimeGetSeconds(CMTimeSubtract(presentationTimeStamp, c->lastKeyPts));
+                    c->lastPts = presentationTimeStamp;
+                }
+                fps = xevenc_frame_clock_tick(&c->frameClock, sinceLast, fps);
+
                 int effGop = kfiCount;
                 if (effGop <= 0 && kfiDur > 0.0) effGop = (int)llround(kfiDur * fps);
                 if (!allowTemp) effGop = 1;
                 else if (effGop <= 0) effGop = (int)llround(fps * 2.0);
                 if (effGop < 1) effGop = 1;
                 c->gopSize = effGop;
+                c->rc.gop = effGop;
+                c->rc.offline = !c->realTime;
+                wantKey |= xevenc_key_due(sinceLast, sinceKey, newEpoch, kfiDur, kfiCount, effGop, c->framesSinceKey);
 
-                if (dirty) {
+                if (dirty || fabs(fps - c->activeFps) > 0.1 * c->activeFps) {
                     xevenc_update_rc_mode_locked(c, br, cbr, q, fps, minQp, maxQp, limits);
                 }
+                xevenc_rc_advance(&c->rc, sinceLast);
             }
 
             dmaPb = xevenc_prepare_dma_pixelbuffer(c, imageBuffer);
@@ -4263,13 +4451,11 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                 goto emit;
             }
 
-            bool wantKey = forceKey || (c->frameIndex == 0) || (c->lastRefSlot < 0);
-            if (!wantKey && c->gopSize > 0 && c->framesSinceKey >= c->gopSize)
-                wantKey = true;
-            if (!wantKey && kfiDur > 0.0 && c->haveLastKeyPts &&
-                CMTIME_IS_NUMERIC(presentationTimeStamp) && CMTIME_IS_NUMERIC(c->lastKeyPts)) {
-                double dt = CMTimeGetSeconds(CMTimeSubtract(presentationTimeStamp, c->lastKeyPts));
-                if (dt >= kfiDur) wantKey = true;
+            wantKey |= c->frameIndex == 0 || c->lastRefSlot < 0 || atomic_load(&c->lostReference);
+
+            if (wantKey) {
+                st = xevenc_resolve_hdr(c, imageBuffer);
+                if (st != noErr) goto emit;
             }
 
             /* The stream has no reordering, so input PTS is also the emitted DTS. */
@@ -4277,22 +4463,18 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
             size_t left = SIZE_MAX;
             const size_t allowance = timedLimit
                 ? xevenc_rate_window_allowance(&c->rateWindow, presentationTimeStamp, c->activeFps, wantKey, &left) : SIZE_MAX;
-            int qp = xevenc_rc_next_qp(&c->rc, wantKey);
+            const bool ownQp = frameQp < 0;
+            int qp = xevenc_frame_qp(&c->rc, frameQp, wantKey);
             const uint64_t acctSub = nvmtl_gpu_accounting_submit_stamp();
             const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
             uint64_t bsOff = 0u, bsLen = 0u;
-            bool encOk = false;
             for (int attempt = 0; ; attempt++) {
                 const XeVEncCodingState before = {
                     c->h264FrameNum, c->h264Poc, c->h264IdrPicId, c->hevcPoc, c->av1OrderHint, c->lastRefSlot };
-                encOk = xevenc_encode_one_frame_vk(c, dmaPb, wantKey, qp, &bsOff, &bsLen);
-                if (!encOk) {
-                    /* Attempt 0 of a keyframe already overwrote dpb[0]; invalidate ref slot before bailing out. */
-                    if (wantKey && attempt > 0) c->lastRefSlot = -1;
-                    break;
-                }
-                if (bsLen <= allowance) break;
+                encOk = xevenc_encode_one_frame_vk(c, dmaPb, wantKey, droppable, qp, &bsOff, &bsLen);
+                if (!encOk) break;
+                if (!ownQp || bsLen <= allowance) break;
                 const bool lastTry = qp >= c->rc.maxQp;
                 /* Every frame goes out, even over the limit. Only a client that capped the quantiser has asked for drops. */
                 if (lastTry && (wantKey || !capped || bsLen <= left)) break;
@@ -4313,6 +4495,9 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
             }
 
             const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#ifdef XEVENC_TRACE
+            fprintf(stderr, "frame %lld%s qp %d bytes %llu ms %.1f\n", (long long)c->frameIndex, wantKey ? " key" : "", qp, (unsigned long long)bsLen, (double)(t1 - t0) * 1e-6);
+#endif
             if (acctSub && t1 > t0)
                 nvmtl_gpu_accounting_complete((double)t0 * 1e-9, (double)t1 * 1e-9, t1, acctSub);
 
@@ -4324,17 +4509,17 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
 
             if (callbackFlags & kVTEncodeInfo_FrameDropped) goto emit;
 
-            st = xevenc_build_sample_buffer(c, c->bitstreamMap + bsOff, (size_t)bsLen, wantKey,
-                                            presentationTimeStamp, duration,
-                                            &sampleBytes, &emittedKey, &sbuf);
+            emittedDroppable = c->droppable;
+            st = xevenc_build_sample_buffer(c, c->bitstreamMap + bsOff, (size_t)bsLen, wantKey, emittedDroppable,
+                                            presentationTimeStamp, duration, left,
+                                            &codedBytes, &sampleBytes, &emittedKey, &sbuf);
             if (st != noErr || !sbuf) {
                 os_log_error(OS_LOG_DEFAULT, "XeVEnc: build_sample_buffer failed (%d)", (int)st);
                 if (st == noErr) st = kVTVideoEncoderMalfunctionErr;
                 goto emit;
             }
 
-            if (!c->hwBrcActive)
-                xevenc_rc_after_frame(&c->rc, sampleBytes, emittedKey);
+            xevenc_rc_after_frame(&c->rc, codedBytes, sampleBytes, emittedKey, qp, !c->hwBrcActive && ownQp);
 
             if (timedLimit)
                 xevenc_rate_window_record(&c->rateWindow, presentationTimeStamp, sampleBytes);
@@ -4349,6 +4534,9 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
             c->frameIndex++;
 
         emit:
+            /* Keys may overwrite slot zero even on the first try. A sample build failure also loses any new reference. */
+            if (st != noErr && xevenc_lost_reference(wantKey, encOk, emittedDroppable))
+                c->lastRefSlot = -1;
             if (dmaPb) CFRelease(dmaPb);
             CFRelease(imageBuffer);
             /* VTEncoderSessionRef is an internal non-CF VideoToolbox struct (not a CFTypeRef);
@@ -4379,9 +4567,7 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                              * compressionQueue on top of emitQueue, shadowing dispatch_get_specific),
                              * xevenc_on_emit_queue() still detects queue ownership reliably! */
                             atomic_store_explicit(&c->emitOwnerThread, (uintptr_t)pthread_self(), memory_order_release);
-                            (void)VTEncoderSessionEmitEncodedFrame(emitSession, frameRef, st,
-                                                                   callbackFlags,
-                                                                   (st == noErr) ? sbuf : NULL);
+                            xevenc_emit_frame(c, emitSession, frameRef, st, callbackFlags, sbuf, emittedKey, emittedDroppable);
                             atomic_store_explicit(&c->emitOwnerThread, 0, memory_order_release);
                         }
                         pthread_mutex_lock(&c->propLock);
@@ -4396,9 +4582,7 @@ static OSStatus xevenc_encode_frame(VTVideoEncoderRef encoder,
                 });
             } else {
                 if (!atomic_load_explicit(&c->invalidated, memory_order_acquire) && emitSession) {
-                    (void)VTEncoderSessionEmitEncodedFrame(emitSession, frameRef, st,
-                                                           callbackFlags,
-                                                           (st == noErr) ? sbuf : NULL);
+                    xevenc_emit_frame(c, emitSession, frameRef, st, callbackFlags, sbuf, emittedKey, emittedDroppable);
                 }
                 atomic_store_explicit(&c->encodeOwnerThread, 0, memory_order_release);
                 if (sbuf) CFRelease(sbuf);
@@ -4426,11 +4610,10 @@ static OSStatus xevenc_prepare_to_encode_frames(VTVideoEncoderRef encoder) {
     dispatch_async(c->encodeQueue, ^{
         atomic_store_explicit(&c->encodeOwnerThread, (uintptr_t)pthread_self(), memory_order_release);
         @autoreleasepool {
-            if (!atomic_load_explicit(&c->invalidated, memory_order_acquire) &&
-                c->width > 0 && c->height > 0 && !c->gpuHung) {
-                if (c->vkd && __atomic_load_n(&c->vkd->deviceLost, __ATOMIC_ACQUIRE)) {
-                    xevenc_close_codec_locked(c);
-                }
+            const bool lost = c->vkd && __atomic_load_n(&c->vkd->deviceLost, __ATOMIC_ACQUIRE);
+            if (!atomic_load_explicit(&c->invalidated, memory_order_acquire) && c->width > 0 && c->height > 0 &&
+                xevenc_should_prepare(c->codecOpened, lost, c->gpuHung)) {
+                if (lost) xevenc_close_codec_locked(c);
                 pthread_mutex_lock(&c->propLock);
                 const BOOL want10Bit = c->codecType != kCMVideoCodecType_H264 && c->forceMain10;
                 pthread_mutex_unlock(&c->propLock);
@@ -4474,9 +4657,9 @@ static OSStatus xevenc_complete_frames(VTVideoEncoderRef encoder, CMTime complet
 }
 
 static OSStatus xevenc_copy_supported_properties(VTVideoEncoderRef encoder, CFDictionaryRef *outDict) {
-    (void)encoder;
+    const XeVEncCtx *c = xevenc_ctx(encoder);
     if (!outDict) return kVTParameterErr;
-    static CFDictionaryRef sProps = NULL;
+    static CFDictionaryRef sProps[2]; /* [1]: H.264 */
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         @autoreleasepool {
@@ -4502,6 +4685,7 @@ static OSStatus xevenc_copy_supported_properties(VTVideoEncoderRef encoder, CFDi
             NSDictionary *d = @{
                 (__bridge NSString *)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: roBool,
                 (__bridge NSString *)kVTCompressionPropertyKey_NumberOfPendingFrames: roNum,
+                (__bridge NSString *)kVTCompressionPropertyKey_SupportsBaseFrameQP: roBool,
                 (__bridge NSString *)kVTCompressionPropertyKey_RealTime: rwBool,
                 (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: rwBool,
                 (__bridge NSString *)kVTCompressionPropertyKey_AllowTemporalCompression: rwBool,
@@ -4523,10 +4707,13 @@ static OSStatus xevenc_copy_supported_properties(VTVideoEncoderRef encoder, CFDi
                 (__bridge NSString *)kVTCompressionPropertyKey_MasteringDisplayColorVolume: rwAny,
                 (__bridge NSString *)kVTCompressionPropertyKey_ContentLightLevelInfo: rwAny,
             };
-            sProps = (CFDictionaryRef)CFBridgingRetain(d);
+            NSMutableDictionary *others = [d mutableCopy];
+            [others removeObjectForKey:(__bridge NSString *)kVTCompressionPropertyKey_H264EntropyMode];
+            sProps[0] = (CFDictionaryRef)CFBridgingRetain(others);
+            sProps[1] = (CFDictionaryRef)CFBridgingRetain(d);
         }
     });
-    *outDict = (CFDictionaryRef)CFRetain(sProps);
+    *outDict = (CFDictionaryRef)CFRetain(sProps[c && c->codecType == kCMVideoCodecType_H264]);
     return noErr;
 }
 
@@ -4588,7 +4775,7 @@ static OSStatus xevenc_create_common(CMVideoCodecType codecType,
     c->allowTemporalCompression = YES;
     c->allowFrameReordering     = NO;
     c->quality                  = -1.0;
-    c->expectedFrameRate        = 30.0;
+    c->expectedFrameRate        = 0.0; /* Unset: use the first frame duration for H.264 headers if available. */
     c->maxFrameDelayCount       = kVTUnlimitedFrameDelayCount;
     c->lastRefSlot              = -1;
     pthread_mutex_init(&c->propLock, NULL);
