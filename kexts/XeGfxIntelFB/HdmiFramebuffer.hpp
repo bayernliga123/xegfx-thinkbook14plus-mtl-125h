@@ -17,6 +17,7 @@
 #include "CacheFlush.hpp"
 #include "Edid.hpp"
 #include "HdmiStateMachine.hpp"
+#include "VblLogic.hpp"
 #include "HdmiEvents.hpp"
 #include "Plane.hpp"
 #include "HdmiHdr.hpp"
@@ -359,9 +360,9 @@ class XeGfxHDMIFramebuffer : public IOFramebuffer {
             for (int k = 0; k < 120 && !fStopping && !fAbortFlip && c == fVblLock.lastFrameCount; ++k) {
                 line = xr(0x71000u) & 0xfffffu;
                 if (line >= fVblVVis) { c = xr(0x71040u); break; }
-                const uint32_t remLines = fVblVVis - line;
-                if (remLines > 220u) break;
-                IODelay(remLines > 45u ? 50 : 12);
+                const uint64_t remNs = XifbVbl::hwRemAbs(line, fVblVVis, fVblVTot, periodNs);
+                if (!remNs || remNs > XifbVbl::kStage1ThreshNs) break;
+                IODelay(remNs > XifbVbl::kStage2ThreshNs ? 50 : 12);
                 c = xr(0x71040u);
             }
             line = xr(0x71000u) & 0xfffffu;
@@ -698,6 +699,8 @@ public:
         }
         fAbortFlip = true;
         fGate.modeSwitching = true;
+        // A claimed flip may already be armed. Keep its latch fence until bindActiveSlots replaces the link.
+        if (fGate.committing && fGate.activeGen == fGate.generation) ++fGate.activeGen;
         ++fGate.generation;
         for (unsigned i = 0; i < 120u && (fGate.inFlight > 0u || fVblMmio > 0u); ++i) {
             uint64_t dl = 0;

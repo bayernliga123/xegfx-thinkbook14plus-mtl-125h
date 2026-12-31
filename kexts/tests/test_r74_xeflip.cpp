@@ -113,17 +113,17 @@ static void test_r74_autogt_rp0_and_util_tier(void)
         assert(tgt == expectT3);
 
         uint64_t t = 1000000000ull;
-        int mhz = xf_autogt_on_flip_ex(&st, t, 4096ull, onAC, 0, 2200, 2200, 0, 600, 1500);
+        int mhz = xf_autogt_on_flip_ex(&st, t, 4096ull, 2560ull * 1600, onAC, 0, 2200, 2200, 0, 600, 1500);
         assert(mhz == expectT3 && st.utilTier == 3 && xf_autogt_effective_tier(&st) == 3);
         t += 2000000000ull; /* 2 s static WS gap while /dev/dri benchmark runs */
         xf_autogt_record_ws_ready_at(&st, 200, t, 11111u);
-        mhz = xf_autogt_on_flip_ex(&st, t, 4096ull, onAC, 0, 2200, 2200, 0, 600, 1500);
+        mhz = xf_autogt_on_flip_ex(&st, t, 4096ull, 2560ull * 1600, onAC, 0, 2200, 2200, 0, 600, 1500);
         assert(mhz == expectT3 && st.utilTier == 3 && xf_autogt_effective_tier(&st) == 3);
         for (int f = 0; f < 50; f++) {
             t += 11111000ull;
             xf_autogt_record_ws_ready_at(&st, 200, t, 11111u);
             assert(xf_autogt_on_ready_ex(&st, t, onAC, 0, 2200, 2200, 0, 1500, &tgt) == 0);
-            mhz = xf_autogt_on_flip_ex(&st, t, 4096ull, onAC, 0, 2200, 2200, 0, 600, 1500);
+            mhz = xf_autogt_on_flip_ex(&st, t, 4096ull, 2560ull * 1600, onAC, 0, 2200, 2200, 0, 600, 1500);
             assert(mhz == expectT3 && st.utilTier == 3);
         }
 
@@ -571,7 +571,7 @@ static void test_r74_source_contracts(void)
     std::free(glue);
 
     char *accel = load_src("XeGfxAccel/accel/nvrm-accel.cpp");
-    assert(std::strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") != nullptr);
+    assert(std::strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") != nullptr);
     assert(std::strstr(accel, "systemWillShutdown(IOOptionBits specifier)") != nullptr);
     assert(std::strstr(accel, "nvXeWsDirtyMarkNoArgIfRelevant(") != nullptr);
     assert(std::strstr(accel, "nvXeGtOnUtilSample(delta_acc_ns, delta_wall_ns);") != nullptr);
@@ -599,8 +599,8 @@ static void test_r74_source_contracts(void)
     std::free(acc);
 
     char *plist = load_src("XeGfxAccel/accel/xe/Info.plist");
-    assert(std::strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") != nullptr);
-    assert(std::strstr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") != nullptr);
+    assert(std::strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") != nullptr);
+    assert(std::strstr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") != nullptr);
     std::free(plist);
 
     /* r75 xfWsDirtyHasSid & offscreen no_arg non-eviction invariant */

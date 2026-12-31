@@ -190,7 +190,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.34", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.36", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -312,6 +312,7 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
 static uint64_t nvXeForeignAllocToken(void);
 static void nvXeForeignSurfClientClose(uint64_t clientToken);
 static void nvXeForeignWakeWaiters(void);
+static void nvXeLockJobsDrop(uint64_t client);
 static void nvXeGtOnExecbuf(void);
 static IOSurface *nvXeScaleLookup(unsigned int srcSid);
 // WindowServer's sandbox lets it open /dev/dri read-only but never ioctl(2) a device node; it may open IOAccel*
@@ -517,6 +518,10 @@ static bool nvLayoutFits(IOService *device) {
     return seen;
 }
 
+#ifdef NMX_XEGFX
+static thread_t gAccelLockOwner;
+static uint32_t gXeSystemSleeping; // Display power also drives gXfSleeping.
+#endif
 class NVAccel : public IOGraphicsAccelerator2 {
     OSDeclareDefaultStructors(NVAccel)
     NM_TAHOE_FWD(NVAccel)
@@ -559,6 +564,18 @@ public:
         }
 #endif
     }
+#ifdef NMX_XEGFX
+    // gartEvent must never wait on the thread holding the accelerator lock.
+    // The family calls these two right after it has taken the lock and right before it gives it back, as nvFamLock does.
+    void acceleratorDidLock(char const *who, int line) APPLE_KEXT_OVERRIDE {
+        __atomic_store_n(&gAccelLockOwner, current_thread(), __ATOMIC_RELAXED);
+        IOGraphicsAccelerator2::acceleratorDidLock(who, line);
+    }
+    void acceleratorWillUnlock(char const *who, int line) APPLE_KEXT_OVERRIDE {
+        IOGraphicsAccelerator2::acceleratorWillUnlock(who, line);
+        __atomic_store_n(&gAccelLockOwner, (thread_t)nullptr, __ATOMIC_RELAXED);
+    }
+#endif
     uint64_t  getStampMemory(unsigned int *p) APPLE_KEXT_OVERRIDE {
         IOBufferMemoryDescriptor *st = __atomic_load_n(&fStamps, __ATOMIC_ACQUIRE);
         if (!st) { preallocResources(); st = __atomic_load_n(&fStamps, __ATOMIC_ACQUIRE); }
@@ -1828,15 +1845,20 @@ public:
             case kIOMessageCanSystemSleep:
                 return kIOReturnSuccess;
             case kIOMessageSystemWillSleep:
+                __atomic_store_n(&gXeSystemSleeping, 1u, __ATOMIC_RELEASE);
+                nvXeLockJobsDrop(0ull);
                 nvXeAccelWillSleep(me, "kIOMessageSystemWillSleep");
                 return kIOReturnSuccess;
             case kIOMessageSystemWillNotSleep:
+                __atomic_store_n(&gXeSystemSleeping, 0u, __ATOMIC_RELEASE);
                 nvXeAccelDidWake(me, "kIOMessageSystemWillNotSleep", false, true);
                 return kIOReturnSuccess;
             case kIOMessageSystemWillPowerOn:
+                __atomic_store_n(&gXeSystemSleeping, 0u, __ATOMIC_RELEASE);
                 nvXeAccelDidWake(me, "kIOMessageSystemWillPowerOn", true, true);
                 return kIOReturnSuccess;
             case kIOMessageSystemHasPoweredOn:
+                __atomic_store_n(&gXeSystemSleeping, 0u, __ATOMIC_RELEASE);
                 nvXeAccelDidWake(me, "kIOMessageSystemHasPoweredOn", true, true);
                 return kIOReturnSuccess;
             case kIOMessageSystemWillPowerOff:
@@ -1848,11 +1870,14 @@ public:
         }
     }
     virtual void systemWillSleep() APPLE_KEXT_OVERRIDE {
+        __atomic_store_n(&gXeSystemSleeping, 1u, __ATOMIC_RELEASE);
+        nvXeLockJobsDrop(0ull);
         nvXeAccelWillSleep(this, "systemWillSleep");
         IOGraphicsAccelerator2::systemWillSleep();
     }
     virtual void systemDidWake() APPLE_KEXT_OVERRIDE {
         IOGraphicsAccelerator2::systemDidWake();
+        __atomic_store_n(&gXeSystemSleeping, 0u, __ATOMIC_RELEASE);
         nvXeAccelDidWake(this, "systemDidWake", true, true);
     }
     virtual void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE {
@@ -2159,6 +2184,8 @@ public:
     unsigned long long  getBytesPerRow() const;
     unsigned int        getPixelFormat() const;
     unsigned int        getSurfaceID() const;
+    uint32_t            getLockSeed() const;
+    uint32_t            getUnlockSeed() const;
 };
 /* Tahoe 25G342 IOAcceleratorFamily2 ABI, recovered read-only from the exact
  * SystemKernelExtensions.kc with kcabi. Integer-only accessors (zero float/SSE in -mkernel). */
@@ -2243,6 +2270,7 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id, bool hdmi = false, unsigned hdmiWaitMs = 70u);
 #ifdef NMX_XEGFX
+static void nvSurfTakeSeed(uint32_t id, IOSurface *s, struct XfClwbStamp *stamp);
 static bool nvSurfSnapshotReadyGen(uint32_t id, uint64_t *outGen);
 static bool nvSurfVerifyReadyGen(uint32_t id, uint64_t readyGen);
 #endif
@@ -2913,6 +2941,7 @@ static IOReturn nvPresentFrame(NVDisplayPipe *pipe, NVAccel *a, IOService *fb, u
         }
     }
 #ifdef NMX_XEGFX
+    // HDMI always wrote the framebuffer, regardless of the source IOSurface seed.
     if (head == 3) __asm__ __volatile__("sfence" ::: "memory");
     const uint64_t hdmiCopyUs = hdmiStart ? nvXeUs(hdmiStart) : 0;
     if (hdmiStart) OSAddAtomic64((SInt64)hdmiCopyUs, &gHdmiCopyUs);
@@ -3234,8 +3263,12 @@ static IOLock *nvSurfLock()
 static void nvSurfPurgeOwner(uint64_t ownerToken)
 {
     IOLock *l = gSurfPendLock;
-    if (!ownerToken || !l || __atomic_load_n(&gSurfPendActive, __ATOMIC_ACQUIRE) == 0u) return;
+    if (!ownerToken || !l) return;
     IOLockLock(l);
+#ifdef NMX_XEGFX
+    for (auto &entry : gSurfWriteGen.slots)
+        if (entry.readyOwner == ownerToken) entry.readyTag = 0;
+#endif
     for (unsigned i = 0; i < 32; i++) {
         if (gSurfPend[i].id != 0 && gSurfPend[i].ownerToken == ownerToken) {
             nvSurfPurgedRecordLocked(gSurfPend[i].id, gSurfPend[i].firstSeq, gSurfPend[i].seq);
@@ -3250,7 +3283,36 @@ static void nvSurfPurgeOwner(uint64_t ownerToken)
     }
     IOLockUnlock(l);
 }
-static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
+#ifdef NMX_XEGFX
+// gXfLock -> gSurfPendLock. A null surface discards the mark (id 0 clears all).
+static void nvSurfTakeSeed(uint32_t id, IOSurface *s, XfClwbStamp *stamp)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l) return;
+    IOLockLock(l);
+    if (stamp) stamp->modeEpoch = __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE);
+    for (auto &entry : gSurfWriteGen.slots) {
+        if (id && entry.sid != id) continue;
+        if (id && s && entry.readyTag && nvSurfGpuIsOn() &&
+            !__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE) &&
+            entry.readyEnableEpoch == __atomic_load_n(&gSurfEnableEpoch, __ATOMIC_ACQUIRE) &&
+            entry.readyEpoch == stamp->modeEpoch) {
+            // Sample locks last so a writer starting between reads forces a full pass.
+            const uint32_t unlocked = s->getUnlockSeed();
+            const uint32_t locked = s->getLockSeed();
+            if (locked == unlocked && locked == entry.readyRaw) {
+                stamp->tag = entry.readyTag;
+                stamp->owner = entry.readyOwner;
+            }
+        }
+        entry.readyTag = 0;
+        if (id) break;
+    }
+    IOLockUnlock(l);
+}
+#endif
+static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0, uint64_t seedTag = 0, uint32_t raw = 0)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return !pending;
@@ -3263,6 +3325,10 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
         if (slot == 32 && !gSurfPend[i].id) slot = i;
     }
 #ifdef NMX_XEGFX
+    // Refused submissions invalidate READY too, without advancing HDMI's generation.
+    if (pending)
+        for (auto &entry : gSurfWriteGen.slots)
+            if (entry.sid == id) { entry.readyTag = 0; break; }
     for (unsigned i = 0; i < 32 && pending && slot == 32; i++)   // table full: a lost mark gives its place away
         if (nowNs >= gSurfPend[i].markNs + XF_SURF_LOST_NS) {
             nvSurfPurgedRecordLocked(gSurfPend[i].id, gSurfPend[i].firstSeq, gSurfPend[i].seq);
@@ -3313,6 +3379,21 @@ static bool nvSurfMark(unsigned int id, bool pending, uint64_t ownerToken = 0)
             gSurfPend[slot].ownerToken != ownerToken) {
             late = true;
         } else {
+#ifdef NMX_XEGFX
+            if (seedTag && ownerToken && ownerToken == gSurfPend[slot].ownerToken &&
+                !__atomic_load_n(&gXfSleeping, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&gDisplayModeChanging, __ATOMIC_ACQUIRE)) {
+                for (auto &entry : gSurfWriteGen.slots) {
+                    if (entry.sid != id) continue;
+                    entry.readyRaw = raw;
+                    entry.readyEnableEpoch = __atomic_load_n(&gSurfEnableEpoch, __ATOMIC_ACQUIRE);
+                    entry.readyEpoch = __atomic_load_n(&gDisplayModeEpoch, __ATOMIC_ACQUIRE);
+                    entry.readyTag = seedTag;
+                    entry.readyOwner = ownerToken;
+                    break;
+                }
+            }
+#endif
             __atomic_store_n(&gSurfPend[slot].id, 0u, __ATOMIC_RELEASE);
             gSurfPend[slot].firstSeq = 0u;
             gSurfPend[slot].ownerToken = 0;
@@ -3426,7 +3507,8 @@ static bool nvSurfWaitReady(unsigned int id, bool hdmi, unsigned hdmiWaitMs)
                 const uint32_t ln = xf_rd(pollBar, XF_PIPEDSL(pollPipe)) & 0xfffffu;
                 const uint32_t vtot = xf_vtotal_from_reg(vh, xf_rd(pollBar, XF_TRANS_VTOTAL(pollPipe)));
                 const uint32_t headUs = nvXeHeadFrameUs(4u);
-                if (xfSurfNearVblankEx(vh, ln, vtot, headUs)) {
+                const uint32_t edge = xf_blank_start(pollBar, pollPipe, vh, vtot);
+                if (xfSurfNearVblankEx(edge, ln, vtot, headUs)) {
                     didNearVblPoll = true;
                     IOLockUnlock(l);
                     for (unsigned p = 0u; p < XF_NEAR_VBLANK_POLL_ITERS; p++) {
@@ -3851,6 +3933,7 @@ static IOReturn nvAccelGpuVaCall(const char *fn, struct NVRMGpuVaRequest *g)
 extern "C" {
 void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
 void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *accel, void *surface, unsigned int plane);
+void *_ZN9IOSurface25deviceCacheForAcceleratorEPvjj(void *surface, void *accel, unsigned int accelID, unsigned int plane);
 void  _ZN16IOAccelVidMemory4wireEv(void *vidmem);
 void  _ZN20IOSurfaceDeviceCache10setCurrentEv(void *cache);
 void *_ZNK9IOSurface19getMemoryDescriptorEv(void *surface);
@@ -3915,7 +3998,20 @@ static void nvSVForgetResource(NVResource *resource)
     }
     IOSimpleLockUnlock(gNVSVPendLock);
 }
-static void    *gNVSVRoot;
+static void *nvSurfaceRoot(uint64_t timeoutNs)
+{
+    static IOService *root;
+    if (IOService *r = __atomic_load_n(&root, __ATOMIC_ACQUIRE)) return r;
+    OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
+    if (!m) return nullptr;
+    IOService *r = IOService::waitForMatchingService(m, timeoutNs);
+    m->release();
+    if (!r) return nullptr;
+    IOService *empty = nullptr;
+    if (!__atomic_compare_exchange_n(&root, &empty, r, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        r->release();
+    return __atomic_load_n(&root, __ATOMIC_ACQUIRE);
+}
 static unsigned gNVSVOk, gNVSVRefused;
 static inline void nvSVZero(void *p, unsigned long n) { volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
 
@@ -3939,6 +4035,42 @@ static unsigned nvAccelSurfDirty(void *cache, NVResource *res, unsigned plane)
     { NVVidMemory *vm = nvres_vidmem(res); res->fPluginWroteCookie = vm ? vm->fAllocationCookie : 0; }
     return 0;
 }
+#ifdef NMX_XEGFX
+// Our device cache on a surface makes a CPU lock ask NVResource::gartEvent() before it returns. The GPU writes the pages of
+// the surface itself, so there is never anything to copy.
+// True: *s holds the surface and its complete cache until nvXeLockCacheDone(). complete: a new cache is completed first.
+static bool nvXeLockCache(uint32_t sid, bool complete, struct XfLockSurf *s)
+{
+    NVAccelRef aRef;
+    NVAccel *a = aRef.p;
+    void *root = a ? nvSurfaceRoot(2ULL * 1000 * 1000 * 1000) : nullptr;
+    void *surf = root ? _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, sid, current_task()) : nullptr;
+    if (!surf) return false;
+    // +0x178 is the ID the family gives its caches. The accelerator lock is only needed once per surface, to complete a new
+    // cache: a flip can hold that lock for as long as the GPU draws.
+    void *cache = _ZN9IOSurface25deviceCacheForAcceleratorEPvjj(surf, a, *(volatile unsigned int *)((unsigned char *)a + 0x178), 0);
+    OSObject *volatile *ctx = cache ? (OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
+    if (complete && ctx && !*ctx && nvFamLock(a, false)) {
+        void *same = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(a, surf, 0);
+        nvFamUnlock(a);
+        if (same) ((OSObject *)same)->release();
+    }
+    NVResource *res = OSDynamicCast(NVResource, ctx ? *ctx : nullptr);
+    volatile unsigned char *r = (volatile unsigned char *)res;
+    const bool ok = res && r[0x14] == 0xc0 && !(*(volatile unsigned int *)(r + 0xc) & 0x8000) &&
+                    *(unsigned short *volatile *)(r + 0x30);
+    s->surf = surf;
+    s->cache = cache;
+    if (!ok) nvXeLockCacheDone(s, false);
+    return ok;
+}
+static void nvXeLockCacheDone(const struct XfLockSurf *s, bool changed)
+{
+    if (changed) _ZN20IOSurfaceDeviceCache10setCurrentEv(s->cache);
+    if (s->cache) ((OSObject *)s->cache)->release();
+    ((OSObject *)s->surf)->release();
+}
+#endif
 // The caller holds the accelerator family lock. The plugin can still write a
 // retained allocation after the family unwires it; make that same backing active
 // before marking the GPU copy current. Never allocate fresh memory for this case.
@@ -3964,7 +4096,7 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
-static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p, uint64_t ownerToken = 0)
+static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p, uint64_t ownerToken = 0, uint64_t seedTag = 0, uint32_t raw = 0)
 {
     if (!__atomic_load_n(&gSurfGpuOn, __ATOMIC_ACQUIRE)) return NVRM_SS_OFF;
     if (!nvrm_uid_privileged((uint32_t)kauth_getuid())) return NVRM_SS_OFF;
@@ -3978,7 +4110,7 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p, uint64_t owner
     if (p->surfaceID && (p->plane & 1u) != 0)
         xfPanelSurfaceLeave((uint32_t)p->surfaceID);
 #endif
-    if (p->surfaceID && !nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, ownerToken)) return 1;
+    if (p->surfaceID && !nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, ownerToken, seedTag, raw)) return 1;
     return 0;
 }
 #ifdef NMX_XEGFX
@@ -3990,13 +4122,16 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p, uint64_t owner
 // only, nothing while debug.nvaccel_surface_gpu_on is 0.
 static IOReturn nvXeWsMark(IOExternalMethodArguments *a, uint64_t clientToken)
 {
-    if (!a || (a->scalarInputCount < 2u || a->scalarInputCount > 4u) || a->scalarOutputCount != 1u)
+    uint64_t seedTag = 0;
+    if (!a || !a->scalarOutput || a->scalarOutputCount != 1u ||
+        a->structureInputSize || a->structureOutputSize || a->structureInputDescriptor || a->structureOutputDescriptor ||
+        !xfWsMarkDecode(a->scalarInput, a->scalarInputCount, &seedTag))
         return kIOReturnBadArgument;
     struct NVRMSurfShareEsc e; bzero(&e, sizeof e);
     e.version = NVRM_SURFSHARE_VERSION;
     e.surfaceID = (unsigned int)a->scalarInput[0];
     e.plane = NVRM_SS_PLANE_GPU_MARK | (a->scalarInput[1] ? 1u : 0u);
-    const unsigned st = nvSurfGpuEscape(&e, clientToken);
+    const unsigned st = nvSurfGpuEscape(&e, clientToken, seedTag, seedTag ? (uint32_t)a->scalarInput[3] : 0u);
     a->scalarOutput[0] = st;
     if (st == 0 && e.surfaceID != 0u && a->scalarInput[1] != 0ull) {
         if (a->scalarInputCount == 4u && a->scalarInput[3] != 0ull) {
@@ -4164,12 +4299,9 @@ static IOReturn nvXeScaleCtl(IOExternalMethodArguments *a, uint64_t clientToken)
         a->scalarOutput[0] = 0;
         return kIOReturnSuccess;
     }
-    if (!gNVSVRoot) {
-        OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
-        if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 2ULL * 1000 * 1000 * 1000); m->release(); }
-        if (!gNVSVRoot) { a->scalarOutput[0] = 1; return kIOReturnSuccess; }
-    }
-    IOSurface *surf = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gNVSVRoot, dstSid, current_task());
+    void *root = nvSurfaceRoot(2ULL * 1000 * 1000 * 1000);
+    if (!root) { a->scalarOutput[0] = 1; return kIOReturnSuccess; }
+    IOSurface *surf = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, dstSid, current_task());
     if (!surf) { a->scalarOutput[0] = 2; return kIOReturnSuccess; }
     if (surf->getPixelFormat() != 0x42475241u) {
         ((OSObject *)surf)->release();
@@ -4221,12 +4353,9 @@ static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigne
     NVAccel *a = aRef.p;
     struct NVRMRmHandles h; nvSVZero(&h, sizeof h);
     if (!task || !a || !nvAccelRmHandles(&h)) { p->status = NVRM_SS_OFF; return kIOReturnSuccess; }
-    if (!gNVSVRoot) {
-        OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
-        if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 5ULL * 1000 * 1000 * 1000); m->release(); }
-        if (!gNVSVRoot) { p->status = NVRM_SS_OFF; return kIOReturnSuccess; }
-    }
-    void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gNVSVRoot, p->surfaceID, task);
+    void *root = nvSurfaceRoot(5ULL * 1000 * 1000 * 1000);
+    if (!root) { p->status = NVRM_SS_OFF; return kIOReturnSuccess; }
+    void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, p->surfaceID, task);
     if (!surf) { p->status = NVRM_SS_NO_SURFACE; gNVSVRefused++; return kIOReturnSuccess; }
     if (!nvFamLock(a, tryOnly)) { ((OSObject *)surf)->release(); p->status = tryOnly ? NVRM_SS_BUSY : NVRM_SS_OFF; return kIOReturnSuccess; }
     void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, surf, p->plane);
@@ -4303,6 +4432,34 @@ static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len)
     return b;
 }
 
+#ifdef NMX_XEGFX
+// The family asks for the event of this resource and then waits for it. IOSurfaceLock() does so holding no lock, after it has
+// counted itself in the surface: +0x228 locks for reading, +0x22c locks for writing. Without either the surface is being
+// destroyed, and nobody has to wait.
+IOAccelEvent *NVResource::gartEvent()
+{
+    if (__atomic_load_n(&gLockJobsUsed, __ATOMIC_ACQUIRE) && __atomic_load_n(&gAccelLockOwner, __ATOMIC_RELAXED) != current_thread()) {
+        volatile unsigned char *r = (volatile unsigned char *)this;
+        void *cache = r[0x14] == 0xc0 ? *(void *volatile *)(r + 0xe0) : nullptr;
+        unsigned char *surf = cache ? *(unsigned char *volatile *)((unsigned char *)cache + 0x10) : nullptr;
+        const uint32_t reading = surf ? *(volatile uint32_t *)(surf + 0x228) : 0u;
+        const uint32_t writing = surf ? *(volatile uint32_t *)(surf + 0x22c) : 0u;
+        if (reading | writing) {
+            // The wait may be long, and nobody has to keep these two for this call.
+            ((OSObject *)surf)->retain();
+            this->retain();
+            if (nvXeLockWait(_ZNK9IOSurface12getSurfaceIDEv(surf), writing != 0u))
+                _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);   // the next lock has to ask again
+            IOAccelEvent *e = IOAccelResource2::gartEvent();
+            ((OSObject *)surf)->release();
+            this->release();
+            return e;
+        }
+    }
+    return IOAccelResource2::gartEvent();
+}
+#endif
+
 void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long long a3)
 {
     volatile unsigned char *r = (volatile unsigned char *)this;
@@ -4310,23 +4467,32 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     NVVidMemory *vm = nvres_vidmem(this);
     struct NVRMRmHandles h; nvSVZero(&h, sizeof h);
     void *surf = (r[0x14] == 0xc0 && cache) ? *(void *volatile *)((unsigned char *)cache + 0x10) : nullptr;
+    const uint32_t sid = surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u;
+    auto noteWrite = [sid](IOMemoryDescriptor *md) {
+#ifdef NMX_XEGFX
+        // The staging lock can be held. Compare both identities without taking xfLock.
+        for (int i = 0; (md || sid) && i < XF_SLOTS; ++i)
+            if ((md && __atomic_load_n(&gXfMd[i], __ATOMIC_ACQUIRE) == md) ||
+                (sid && __atomic_load_n(&gXfSlotDstSid[i], __ATOMIC_ACQUIRE) == sid))
+                __atomic_add_fetch(&gXfCpuWrites[i], 1ull, __ATOMIC_ACQ_REL);
+#endif
+    };
     if (nvSVDiag()) {
         volatile unsigned short *vd = *(unsigned short *volatile *)(r + 0x30);
-        ALOG("SVDIAG pageoff surface %u type 0x%x vm %d rm %d scanout %d valid0 %#x valid6 %#x", surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u,
+        ALOG("SVDIAG pageoff surface %u type 0x%x vm %d rm %d scanout %d valid0 %#x valid6 %#x", sid,
              (unsigned)r[0x14], vm ? 1 : 0, (vm && vm->fRmHandle) ? 1 : 0, vm ? (int)vm->fScanout : -1, vd ? vd[0] : 0xffff, vd ? vd[6] : 0xffff);
     }
-    if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(&h)) {
+    const bool canCopy = surf && vm && vm->fRmHandle && !vm->fScanout && vm->fBytes && nvAccelRmHandles(&h);
+    if (canCopy) nvSurfWaitReady(sid);
+    IOMemoryDescriptor *md = surf ? (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf) : nullptr;
+    if (!canCopy || !md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+        if (canCopy) {
+            gNVSVPageoffFail++;
+            ALOG("surfvram pageoff: res %p surface pages could not be wired (md %p) -- family pageoff instead", this, md);
+        }
+        noteWrite(md);
         IOAccelResource2::pageoff(ev, a1, out, a3);
-        return;
-    }
-    // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
-    // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
-    nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
-    IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
-    if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
-        gNVSVPageoffFail++;
-        ALOG("surfvram pageoff: res %p surface pages could not be wired (md %p) -- family pageoff instead", this, md);
-        IOAccelResource2::pageoff(ev, a1, out, a3);
+        noteWrite(md);
         return;
     }
     bool mayUnwire = true;
@@ -4353,7 +4519,9 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             st = q.status; usec = q.usec;
             if (st == 0) {
                 const uint64_t t0 = mach_absolute_time();
+                noteWrite(md);
                 const IOByteCount w = md->writeBytes(0, sb->getBytesNoCopy(), (IOByteCount)len);
+                noteWrite(md);
                 cpuUs = (mach_absolute_time() - t0) / 1000;
                 ok = (w == (IOByteCount)len);
                 if (!ok) st = NVRM_SS_TOO_SMALL;
@@ -4382,7 +4550,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             q.pages = pa; q.pageCount = pages; q.length = len;
             IOService *nvrm = nvAccelNVRM();
             const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
-            if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
+            if (nvrm && sym) {
+                noteWrite(md);
+                nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
+                noteWrite(md);
+            }
             if (sym) sym->release();
             st = q.status; usec = q.usec; ok = st == 0;
             if (st == 0x65u) mayUnwire = false;
@@ -4392,7 +4564,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     if (mayUnwire) md->complete(kIODirectionNone);
     else ALOG("surfvram pageoff: res %p CE copy TIMED OUT -- surface pages stay wired (%llu B)", this, len);
     if (ok) {
-        nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);
+        nvSVPend(sid, 0);
         volatile unsigned short *valid = *(unsigned short *volatile *)(r + 0x30);
         if (valid) valid[0] |= 1;
         gNVSVPageoff++;

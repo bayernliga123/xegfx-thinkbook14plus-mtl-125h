@@ -32,11 +32,15 @@
 #define XF_FOREIGN_OP_MARK_READY    2u
 #define XF_FOREIGN_OP_WAIT_READY    3u
 #define XF_FOREIGN_OP_WAIT_AND_MARK 4u
+/* 5 and the capability bits 18 and 19 belonged to a trial in 0.9.35 */
+#define XF_FOREIGN_OP_JOB_START     6u /* the GPU gets a job that uses these surfaces, see xeflip_lock_jobs.h */
+#define XF_FOREIGN_OP_JOB_END       7u /* the GPU is done with it */
 
 /* ABI-compatible in[0] flags (bits 16..31) & v2 capability bits (0.9.19+, #1041/#1043). */
 #define XF_FOREIGN_FLAG_READ_ONLY         (1u << 16)
 #define XF_FOREIGN_CAP_READ_ONLY          (1u << 16)
 #define XF_FOREIGN_CAP_NO_ACQUIRE_ON_FAIL (1u << 17)
+#define XF_FOREIGN_CAP_LOCK_JOBS          (1u << 20) /* JOB_START and JOB_END are there, and CPU locks wait for jobs */
 #define XF_FOREIGN_CAPS_V2                (XF_FOREIGN_CAP_READ_ONLY | XF_FOREIGN_CAP_NO_ACQUIRE_ON_FAIL)
 
 /* WAIT_READY never marks. On 0.9.19+, WAIT_AND_MARK acquires ONLY on status 0 (OK),
@@ -2181,9 +2185,32 @@ static inline int xfWsDirtyConsumePair(struct XfWsDirtyTable *t,
     return (xfWsDirtyConsumePairStatus(t, dstSid, srcSid, x0, y0, x1, y1) == XF_WS_DIRTY_PARTIAL) ? 1 : 0;
 }
 
+/* Selector 1 keeps the legacy 2..4 scalar layouts. Six-scalar READY uses
+ * [3..5] for raw lock count, CPU write number and validity. Zero is a valid write number. */
+static inline int xfWsMarkDecode(const uint64_t *in, uint32_t count, uint64_t *tag)
+{
+    if (!in || !tag || (count != 6u && (count < 2u || count > 4u)) ||
+        in[0] > 0xffffffffull || in[1] > 1u)
+        return 0;
+    *tag = 0;
+    if (count == 6u) {
+        if (in[1] || in[3] > 0xffffffffull || in[4] > 0xffffffffull || in[5] > 1u) return 0;
+        if (in[5]) *tag = (1ull << 32) | in[4];
+    }
+    return 1;
+}
+
 /* ---------------- Meteor Lake Xe_LPD+ DRAM scanout CLWB slot state machine ---------------- */
 
+struct XfClwbStamp {
+    uint64_t tag;       /* zero = unknown, otherwise valid bit plus uint32 seed */
+    uint64_t owner;     /* the subtraction is process-local */
+    uint64_t cpuWrites; /* kernel stores into this mapping */
+    uint32_t modeEpoch;
+};
+
 struct XfClwbRect {
+    struct XfClwbStamp before;
     uint32_t x0, y0, x1, y1;
     uint8_t  valid;
     uint8_t  isFull;
@@ -2192,11 +2219,27 @@ struct XfClwbRect {
 };
 
 struct XfClwbSlot {
+    struct XfClwbStamp clean;
     uint8_t fullFlushed;       /* 1 ONLY after a verified full [0..W)x[0..H) CLWB+sfence completed */
     uint8_t needFull;          /* 1 on map/home/clwb-off/invalid-dirty: forces next flush full */
     uint32_t gen;              /* bumped whenever needFull is re-armed so concurrent complete cannot clear a newer needFull */
     struct XfClwbRect pending; /* dirty bounds/bands accumulated for the next flush */
 };
+
+enum XfClwbReason {
+    XF_CLWB_SKIP, XF_CLWB_REQUIRED, XF_CLWB_UNKNOWN, XF_CLWB_CHANGED
+};
+
+static inline enum XfClwbReason xfClwbReason(const struct XfClwbSlot *sl,
+                                             struct XfClwbStamp now)
+{
+    if (!sl || !sl->fullFlushed || sl->needFull ||
+        sl->clean.modeEpoch != now.modeEpoch || sl->clean.cpuWrites != now.cpuWrites)
+        return XF_CLWB_REQUIRED;
+    if (!now.tag || !sl->clean.tag || !now.owner || sl->clean.owner != now.owner)
+        return XF_CLWB_UNKNOWN;
+    return sl->clean.tag != now.tag ? XF_CLWB_CHANGED : XF_CLWB_SKIP;
+}
 
 static inline void xfClwbSlotReset(struct XfClwbSlot *sl)
 {
@@ -2441,6 +2484,9 @@ static inline int xfClwbSlotTakeFlush(struct XfClwbSlot *sl,
 {
     if (!sl || !outRect)
         return 0;
+    const struct XfClwbStamp unknown = { 0, 0, 0, 0 };
+    outRect->before = unknown;
+    if (clwbMode != 3) sl->clean.tag = 0;
     outRect->x0 = 0u;
     outRect->y0 = 0u;
     outRect->x1 = 0u;
@@ -2538,6 +2584,7 @@ static inline void xfClwbSlotCompleteFlush(struct XfClwbSlot *sl,
             flushedRect.x0 == 0u && flushedRect.y0 == 0u &&
             flushedRect.x1 >= W && flushedRect.y1 >= H) {
             if (sl->gen == flushedRect.takeGen) {
+                sl->clean = flushedRect.before;
                 sl->fullFlushed = 1u;
                 sl->needFull = 0u;
             }

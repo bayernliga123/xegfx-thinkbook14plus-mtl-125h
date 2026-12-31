@@ -17,6 +17,7 @@ static bool xfShowShouldAbort(unsigned long long t0, unsigned int n);
 #include "xeflip_core.h"
 #include "xeflip_autogt.h"
 #include "xeflip_foreign_sync.h"
+#include "xeflip_lock_jobs.h"
 #include "xeflip_pipe.h"
 #include "xeflip_lift.h"
 
@@ -201,6 +202,8 @@ static uint32_t gXfSeenWakeEpoch = 0u;
 static uint32_t gXfRebindGen = 0u;
 static xf_u32 gXfSavedBoot = 0u;
 static SInt64 gCntXfClwbPartial, gCntXfClwbFull, gCntXfClwbLines;
+static SInt64 gCntXfClwbSkipped, gCntXfClwbSeed, gCntXfClwbUnknown;
+static uint64_t gXfCpuWrites[XF_SLOTS];
 struct XfScanoutHold {
     volatile uint32_t active;
     volatile uint32_t dstSid;
@@ -406,7 +409,7 @@ static IOLock *xfIdleLock(void);
 static void xfAsyncDrain(bool dropNext);
 static bool xfAsyncAnyBusy(void);
 #ifdef NMX_XEGFX
-static void nvXeGtOnFlip(uint64_t dirtyArea);
+static void nvXeGtOnFlip(uint64_t dirtyArea, uint64_t pixels);
 static void nvXeGtRecordReady(int readyUs);
 static void nvXeGtPromoteAfterReady(void);
 static void nvXeGtOnForeignWait(int waitUs);
@@ -519,20 +522,22 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_hold_max_us, CTLFLAG_RW | CTLFLAG_LO
            "max wait for frontbuffer scanout barrier, us (default 60000, clamped 1000..100000)");
 static int nvxeflip_clwb_sysctl SYSCTL_HANDLER_ARGS
 {
-    int v = gXeFlipClwb;
+    int v = __atomic_load_n(&gXeFlipClwb, __ATOMIC_ACQUIRE);
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || req->newptr == 0) return err;
-    const int prev = gXeFlipClwb;
-    gXeFlipClwb = v;
-    if ((v == 0 || prev == 0) && gXfLock) {
-        IOLockLock(gXfLock);
+    if (v < 0 || v > 3) return EINVAL;
+    IOLock *l = xfLock();
+    if (!l) return ENOMEM;
+    IOLockLock(l);
+    if (__atomic_exchange_n(&gXeFlipClwb, v, __ATOMIC_ACQ_REL) != v) {
+        nvSurfTakeSeed(0, nullptr, nullptr);
         for (int i = 0; i < XF_SLOTS; i++) xfClwbSlotOnClwbDisabled(&gXfClwbSlot[i]);
-        IOLockUnlock(gXfLock);
     }
+    IOLockUnlock(l);
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_xeflip_clwb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0,
-            nvxeflip_clwb_sysctl, "I", "0 = off, 1 = cached full clflushopt, 2 = cached dirty-rect clwb (default), 3 = cached full clwb");
+            nvxeflip_clwb_sysctl, "I", "0 = off, 1 = cached full clflushopt, 2 = cached dirty-rect clwb (default), 3 = full clwb on possible CPU writes");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_ws_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXfWsUs, 0,
            "last WindowServer performTransaction time in xeflip, us");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_xeflip_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeFlipIdleMs, 0,
@@ -580,6 +585,9 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_sleep_events, CTLFLAG_RD | CTLFLAG_
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_wake_events, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfWakeEvents, "wake/display-on transitions handled by XeGfxAccel");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_clwb_partial, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfClwbPartial, "CLWB flushes narrowed to verified partial dirty-rect bounds after first full flush");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_clwb_full, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfClwbFull, "full-surface CLWB/CLFLUSHOPT flushes (first-map/home/absent-dirty-rect/mode!=2)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_clwb_unknown, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfClwbUnknown, "mode 3 full write-backs without comparable CPU write numbers");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_clwb_seed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfClwbSeed, "mode 3 full write-backs for changed CPU write number");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_clwb_skipped, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfClwbSkipped, "mode 3 write-backs skipped on unchanged CPU write number");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_clwb_lines, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfClwbLines, "total 64-byte cache lines flushed by xeflip CLWB/CLFLUSHOPT");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_dirty_rx_partial, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfDirtyRxPartial, "Selector 1 pending marks received with valid packed partial dirty rect");
 SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_xeflip_dirty_rx_full, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntXfDirtyRxFull, "Selector 1 pending marks received without valid partial dirty rect (full)");
@@ -643,6 +651,31 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_lift_mhz, CTLFLAG_RD | CTLFLAG_LOCK
            "GT floor MHz on battery while a display misses refreshes because of the GPU (0 = none)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_ac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeOnAC, 0,
            "cached AC power state (1=AC, 0=Battery) refreshed every 5s from IOPMPowerSource");
+// A CPU lock of a surface waits for the GPU jobs that use it (xeflip_lock_jobs.h).
+static int gLockWait = 1;
+static struct XfJobs gLockJobs;
+static IOLock *gLockJobsLock;
+static uint32_t gLockJobsUsed;   // gLockJobs.used, for a look without the lock
+static SInt64 gCntLockWaits, gCntLockWaitUs, gCntLockWaitMaxUs, gCntLockWaitLimit, gCntLockLost, gCntLockRefused;
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_lock_wait_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntLockWaits, "CPU locks of a surface that waited for the GPU");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_lock_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntLockWaitUs, "total us of these waits");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_lock_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntLockWaitMaxUs, "longest of these waits, us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_lock_wait_limit, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntLockWaitLimit, "waits that gave up at the limit");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_lock_wait_jobs, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gLockJobsUsed, 0, "surfaces of the GPU jobs that run now");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_lock_wait_lost, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntLockLost, "GPU jobs whose end never came");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_lock_wait_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntLockRefused, "jobs without room in the list, and surfaces that cannot call for a wait");
+static void nvXeLockJobsDrop(uint64_t client);
+static int nvlock_wait_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gLockWait, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    __atomic_store_n(&gLockWait, v ? 1 : 0, __ATOMIC_RELEASE);
+    if (!v) nvXeLockJobsDrop(0ull);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_lock_wait, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, NULL, 0, nvlock_wait_sysctl, "I",
+            "1 = IOSurfaceLock waits for the GPU jobs that use the surface (default), 0 = never. Also a boot-arg");
 static IOLock *xfForeignLock(void);
 static int nvforeign_on_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -699,6 +732,11 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_pipe);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_surfaces);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_missed);
+    PE_parse_boot_argn("nvaccel_lock_wait", &gLockWait, sizeof gLockWait);
+    sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait);          sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_waits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_us);       sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_limit);    sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_jobs);
+    sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_lost);     sysctl_register_oid(&sysctl__debug_nvaccel_lock_wait_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_no_third);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_hold_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb);
@@ -736,6 +774,9 @@ static void nvXeFlipSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_wake_events);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb_partial);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb_full);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb_skipped);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb_seed);
+    sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb_unknown);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_clwb_lines);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_dirty_rx_partial);
     sysctl_register_oid(&sysctl__debug_nvaccel_xeflip_dirty_rx_full);
@@ -816,7 +857,8 @@ static void xfPausePipeBudget(volatile unsigned char *bar, int pipe, unsigned n,
     const xf_u32 vtot = xf_vtotal_from_reg(vh, xf_rd(bar, XF_TRANS_VTOTAL(pipe)));
     const xf_u32 frameUs = nvXeHeadFrameUs(4u);
     xf_u32 waitUs = 0u;
-    const int action = xf_latch_pause_plan_ex(vh, ln, n, frameUs, vtot, &waitUs);
+    const xf_u32 edge = xf_blank_start(bar, pipe, vh, vtot);
+    const int action = xf_latch_pause_plan_ex(edge, ln, n, frameUs, vtot, &waitUs);
     if ((uint64_t)waitUs > remUs)
         waitUs = (xf_u32)remUs;
     if (waitUs == 0u)
@@ -1146,6 +1188,31 @@ static void xfFlushPendingRebindInvalidate(void)
     }
     IOLockUnlock(l);
 }
+// Both paths consume damage even when mode 3 can skip. Freeze the sample
+// under xfLock before the worker releases it for the actual write-back.
+static bool xfTakeFlushLocked(int i, uint32_t w, uint32_t h, int mode,
+                              IOSurface *s, uint32_t waitSid, XfClwbRect *rect)
+{
+    XfClwbSlot *sl = &gXfClwbSlot[i];
+    if (!xfClwbSlotTakeFlush(sl, w, h, mode, rect)) return false;
+    if (mode != 3) return true;
+    XfClwbStamp stamp = {};
+    const uint32_t dstSid = s->getSurfaceID();
+    if (waitSid && waitSid != dstSid) nvSurfTakeSeed(waitSid, nullptr, nullptr);
+    const bool same = dstSid == waitSid && dstSid == gXfSlotDstSid[i] &&
+                      gXfMd[i] && s->getMemoryDescriptor() == gXfMd[i];
+    if (dstSid) nvSurfTakeSeed(dstSid, same ? s : nullptr, &stamp);
+    stamp.cpuWrites = __atomic_load_n(&gXfCpuWrites[i], __ATOMIC_ACQUIRE);
+    rect->before = stamp;
+    switch (xfClwbReason(sl, stamp)) {
+        case XF_CLWB_SKIP: OSAddAtomic64(1, &gCntXfClwbSkipped); return false;
+        case XF_CLWB_UNKNOWN: OSAddAtomic64(1, &gCntXfClwbUnknown); break;
+        case XF_CLWB_CHANGED: OSAddAtomic64(1, &gCntXfClwbSeed); break;
+        case XF_CLWB_REQUIRED: break;
+    }
+    return true;
+}
+
 static void xfAsyncRun(void *, void *)
 {
     IOLock *al = xfAsLock();
@@ -1212,20 +1279,22 @@ static void xfAsyncRun(void *, void *)
 #endif
         xfTimingAdd(&gXfReadyTotalUs, &gXfReadyMaxUs, (uint64_t)readyUsNow);
         if (gXf.bar) OSAddAtomic64((SInt64)(xf_rd(gXf.bar, XF_PIPEDSL(gXf.pipe)) & 0xfffffu), &gXfReadyDslTotal);
-        const int clwbMode = __atomic_load_n(&gXeFlipClwb, __ATOMIC_ACQUIRE);
+        int clwbMode = 0;
         uint64_t cacheUs = 0;
-        bool clwbMapOk = (clwbMode == 0);
+        bool clwbMapOk = false;
         if (slot >= 0 && slot < XF_SLOTS) {
             IOMemoryMap *m = nullptr;
             uintptr_t base = 0;
             size_t mapLen = 0, pitch = 0;
             uint32_t sw = 0, sh = 0;
             xf_u64 slotKey = 0;
-            XfClwbRect flushRect = { 0, 0, 0, 0, 0, 0, 0, 0ull };
+            XfClwbRect flushRect = {};
             int needFlush = 0;
             bool needComplete = false;
             if (IOLock *l = xfLock()) {
                 IOLockLock(l);
+                clwbMode = __atomic_load_n(&gXeFlipClwb, __ATOMIC_ACQUIRE);
+                clwbMapOk = (clwbMode == 0);
                 m = gXfMap[slot];
                 const uint64_t sw64 = gXfGeo[slot][0];
                 const uint64_t sh64 = gXfGeo[slot][1];
@@ -1243,10 +1312,10 @@ static void xfAsyncRun(void *, void *)
                     pitch = (size_t)pitch64;
                     slotKey = gXf.s[slot].key;
                     clwbMapOk = true;
-                    needFlush = xfClwbSlotTakeFlush(&gXfClwbSlot[slot], sw, sh, clwbMode, &flushRect);
+                    needFlush = xfTakeFlushLocked(slot, sw, sh, clwbMode, s, checkSid, &flushRect);
                     if (needFlush) {
                         m->retain();
-                        needComplete = flushRect.isFull && !wasFull;
+                        needComplete = flushRect.isFull && (clwbMode == 3 || !wasFull);
                     } else {
                         m = nullptr;
                     }
@@ -1530,12 +1599,23 @@ static void xfAsyncRun(void *, void *)
     __atomic_sub_fetch(&gXfAs.inRun, 1, __ATOMIC_ACQ_REL);
 }
 // lock held: the slot's surface is let go (its range keeps our entries until the slot is mapped again)
+static void xfForgetSlotSeedsLocked(int i)
+{
+    if (gXfSlotDstSid[i]) nvSurfTakeSeed(gXfSlotDstSid[i], nullptr, nullptr);
+    if (gXfSlotOrigSid[i] && gXfSlotOrigSid[i] != gXfSlotDstSid[i])
+        nvSurfTakeSeed(gXfSlotOrigSid[i], nullptr, nullptr);
+}
+
 static void xfRelease(int i)
 {
     if (gXfMap[i]) { gXfMap[i]->release(); gXfMap[i] = nullptr; }
-    if (gXfMd[i]) { gXfMd[i]->complete(); gXfMd[i]->release(); gXfMd[i] = nullptr; }
+    if (IOMemoryDescriptor *md = __atomic_exchange_n(&gXfMd[i], nullptr, __ATOMIC_ACQ_REL)) {
+        md->complete();
+        md->release();
+    }
+    xfForgetSlotSeedsLocked(i);
     xfClwbSlotReset(&gXfClwbSlot[i]);
-    gXfSlotDstSid[i] = 0u;
+    __atomic_store_n(&gXfSlotDstSid[i], 0u, __ATOMIC_RELEASE);
     gXfSlotOrigSid[i] = 0u;
     gXf.s[i].key = 0;
 }
@@ -1572,10 +1652,11 @@ static void xfQuarantineSlotLocked(int i, xf_u32 slotAddr)
 {
     IOMemoryDescriptor *md = gXfMd[i];
     IOMemoryMap *map = gXfMap[i];
-    gXfMd[i] = nullptr;
+    __atomic_store_n(&gXfMd[i], nullptr, __ATOMIC_RELEASE);
     gXfMap[i] = nullptr;
+    xfForgetSlotSeedsLocked(i);
     xfClwbSlotReset(&gXfClwbSlot[i]);
-    gXfSlotDstSid[i] = 0u;
+    __atomic_store_n(&gXfSlotDstSid[i], 0u, __ATOMIC_RELEASE);
     gXfSlotOrigSid[i] = 0u;
     gXf.s[i].key = 0;
     if (!md && !map) return;
@@ -2165,7 +2246,7 @@ static void nvXeCpuFloorOnHdmi(void)
     if (xfCadenceFast(&lastNs, &prevFast, nowNs, nvXeHeadFrameUs(3u)))
         for (int i = 0; i < 3; i++) nvXeCpuFloorOnFlip();
 }
-static void nvXeGtOnFlip(uint64_t dirtyArea)
+static void nvXeGtOnFlip(uint64_t dirtyArea, uint64_t pixels)
 {
     nvXeCpuFloorOnFlip();
     if (!gXeAutoGtBoost) return;
@@ -2191,7 +2272,7 @@ static void nvXeGtOnFlip(uint64_t dirtyArea)
     IOLockLock(l);
     __atomic_store_n(&gXeGtLastKickAbs, nowFlip, __ATOMIC_RELEASE);
     xf_autogt_set_frame_us(&gXeGtState, nvXeActiveFrameUs());
-    const int targetMhz = xf_autogt_on_flip_ex(&gXeGtState, nowNs, dirtyArea, onAC ? 1 : 0, scaleActive ? 1 : 0,
+    const int targetMhz = xf_autogt_on_flip_ex(&gXeGtState, nowNs, dirtyArea, pixels, onAC ? 1 : 0, scaleActive ? 1 : 0,
                                                highMhz, scaledMhz, idleMhz, idleMs, battMaxMhz);
     const int effTier = xf_autogt_effective_tier(&gXeGtState);
     const int boostMhz = xf_autogt_boost_for_target_ex(onAC ? 1 : 0, targetMhz, battMaxMhz);
@@ -2953,6 +3034,7 @@ static void nvXeForeignWakeWaiters(void)
 static void nvXeForeignSurfClientClose(uint64_t clientToken)
 {
     if (!clientToken) return;
+    nvXeLockJobsDrop(clientToken);
     IOLock *l = gForeignSurfLock;
     if (!l) return;
     IOLockLock(l);
@@ -2981,9 +3063,160 @@ static bool nvXeSelfIsWindowServer(void)
     proc_selfname(nm, sizeof nm);
     return strcmp(nm, "WindowServer") == 0;
 }
+// IOSurfaceLock() asks the device caches of the surface, so every surface of a job needs ours. "changed" makes it the current
+// one: only then does a lock for reading ask, and everybody who compares seeds sees a new picture.
+struct XfLockSurf { void *surf, *cache; };
+static bool nvXeLockCache(uint32_t sid, bool complete, struct XfLockSurf *s);   // nvrm-accel.cpp, needs NVResource
+static void nvXeLockCacheDone(const struct XfLockSurf *s, bool changed);
+static IOLock *xfLockJobsLock(void)
+{
+    if (!gLockJobsLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gLockJobsLock)) IOLockFree(l);
+    }
+    return gLockJobsLock;
+}
+static bool nvXeLockWaitOn(void)
+{
+    return __atomic_load_n(&gLockWait, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gXeSystemSleeping, __ATOMIC_ACQUIRE);
+}
+// gLockJobsLock held, the list has changed
+static void nvXeLockJobsNews(IOLock *l)
+{
+    __atomic_store_n(&gLockJobsUsed, gLockJobs.used, __ATOMIC_RELEASE);
+    if (gLockJobs.waiters) IOLockWakeup(l, (event_t)&gLockJobs, false);
+}
+// This client is gone; 0 = the machine goes to sleep, or nobody waits any more.
+static void nvXeLockJobsDrop(uint64_t client)
+{
+    IOLock *l = __atomic_load_n(&gLockJobsLock, __ATOMIC_ACQUIRE);
+    if (!l) return;
+    IOLockLock(l);
+    if (xfJobsDrop(&gLockJobs, client) || !client) nvXeLockJobsNews(l);
+    IOLockUnlock(l);
+}
+// gLockJobsLock held. The end of this job never came: say so and forget it. After the third one nobody waits for this program,
+// and after nine of several programs for none until the next start. A picture that is one frame old is better than programs
+// that stand still.
+static void nvXeLockJobLost(IOLock *l, uint32_t i, uint64_t nowNs)
+{
+    const struct XfJobUse job = gLockJobs.use[i];
+    const uint32_t lost = xfJobsOverdue(&gLockJobs, i);
+    OSAddAtomic64(1, &gCntLockLost);
+    const bool off = gLockJobs.overdue >= XF_JOBS_GIVE_UP;
+    if (off) {
+        __atomic_store_n(&gLockWait, 0, __ATOMIC_RELEASE);
+        xfJobsDrop(&gLockJobs, 0ull);
+    }
+    ALOG("lock wait: the GPU job on surface %u has not ended in %llu ms (%u)%s", job.sid,
+         (unsigned long long)((nowNs - job.ns) / 1000000ull), lost,
+         off ? ", CPU locks do not wait any more until the next start"
+             : lost >= XF_JOBS_MAX_OVERDUE ? ", no CPU lock waits for this program any more" : "");
+    nvXeLockJobsNews(l);
+}
+// The CPU locks surface sid, for writing or only for reading: wait for the jobs that were here before. True when the lock
+// goes on although some of them still run.
+static bool nvXeLockWait(uint32_t sid, bool writing)
+{
+    IOLock *l = __atomic_load_n(&gLockJobsLock, __ATOMIC_ACQUIRE);
+    if (!l || !sid || !nvXeLockWaitOn() || proc_exiting(current_proc())) return false;
+    // WindowServer shows the last picture again rather than miss a refresh because of another program.
+    const bool ws = nvXeSelfIsWindowServer();
+    uint32_t capUs = (uint32_t)(XF_JOBS_LIMIT_NS / 1000ull);
+    if (ws) {
+        const uint32_t frameUs = nvXeForeignFrameUs(&sid, 1u), stepUs = nvXeForeignWaitMaxUs(frameUs);
+        capUs = stepUs < frameUs * 85u / 100u ? stepUs : frameUs * 85u / 100u;
+    }
+    const uint64_t t0 = mach_absolute_time();
+    uint64_t limit = 0ull;
+    clock_interval_to_deadline(capUs, kMicrosecondScale, &limit);
+    bool waited = false;
+    uint32_t i;
+    IOLockLock(l);
+    const uint64_t last = gLockJobs.number;
+    while ((i = xfJobsBlocking(&gLockJobs, sid, last, writing, ws)) != 0u && nvXeLockWaitOn()) {
+        waited = true;
+        const uint64_t now = mach_absolute_time();
+        uint64_t nowNs = 0ull;
+        absolutetime_to_nanoseconds(now, &nowNs);
+        if (nowNs > gLockJobs.use[i].ns + XF_JOBS_DEAD_NS) {
+            nvXeLockJobLost(l, i, nowNs);
+            continue;
+        }
+        if (now >= limit) {
+            if (ws) {   // once for each job, not in every frame
+                while ((i = xfJobsBlocking(&gLockJobs, sid, last, writing, ws)) != 0u) gLockJobs.use[gLockJobs.use[i].first].passed = 1u;
+                break;
+            }
+            OSAddAtomic64(1, &gCntLockWaitLimit);
+            nvXeLockJobLost(l, i, nowNs);
+            while ((i = xfJobsBlocking(&gLockJobs, sid, last, writing, ws)) != 0u) xfJobsLeave(&gLockJobs, i);   // nor for those behind it
+            break;
+        }
+        gLockJobs.waiters++;
+        IOLockSleepDeadline(l, (event_t)&gLockJobs, limit, THREAD_UNINT);
+        gLockJobs.waiters--;
+    }
+    const bool running = xfJobsBlocking(&gLockJobs, sid, last, writing, false) != 0u;
+    IOLockUnlock(l);
+    if (waited) {
+        OSAddAtomic64(1, &gCntLockWaits);
+        xfTimingAdd(&gCntLockWaitUs, &gCntLockWaitMaxUs, nvXeUs(t0));
+    }
+    return running;
+}
+// JOB_START and JOB_END. The upper half of the first word names the job to add to or to end, bits 16 to 23 say how many of
+// the surfaces are written (they come first). A start answers with the job, or 0 when it is not in the list. An end first
+// marks its surfaces as changed: bit k of the answer when that worked for surface k, bit 31 while CPU locks wait at all.
+static uint32_t nvXeLockJobCtl(uint64_t client, uint32_t op, uint32_t job, const uint32_t *sids, uint32_t count, uint32_t writes)
+{
+    IOLock *l = xfLockJobsLock();
+    const bool on = l && nvXeLockWaitOn();
+    uint64_t nowNs = 0ull;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (op == XF_FOREIGN_OP_JOB_START) {
+        // Without WindowServer's own work: its main thread never waits for itself.
+        if (!on || !count || nvXeSelfIsWindowServer()) return 0u;
+        // The caches come first: to complete one may take the accelerator lock, and no CPU lock may wait meanwhile for a job
+        // that the GPU does not have. A surface that this program cannot open does not get into the list.
+        struct XfLockSurf surf[XF_FOREIGN_MAX_SIDS];
+        uint32_t own[XF_FOREIGN_MAX_SIDS], n = 0u, w = 0u;
+        for (uint32_t k = 0u; k < count; k++) {
+            if (!nvXeLockCache(sids[k], true, &surf[n])) { OSAddAtomic64(1, &gCntLockRefused); continue; }
+            own[n++] = sids[k];
+            if (k < writes) w = n;
+        }
+        IOLockLock(l);
+        if (const uint32_t i = xfJobsForgotten(&gLockJobs, nowNs)) nvXeLockJobLost(l, i, nowNs);
+        job = nvXeLockWaitOn() ? xfJobsStart(&gLockJobs, client, job, nowNs, own, n, w) : 0u;   // sleep may have come meanwhile
+        __atomic_store_n(&gLockJobsUsed, gLockJobs.used, __ATOMIC_RELEASE);
+        IOLockUnlock(l);
+        if (!job) OSAddAtomic64(1, &gCntLockRefused);
+        // After the entry: a lock in between comes before the job, which the GPU does not have yet.
+        for (uint32_t k = 0u; k < n; k++) nvXeLockCacheDone(&surf[k], job && k < w);
+        return job;
+    }
+    // Before the entry goes: whoever waits for this job gets the seed of the finished picture. Without the accelerator lock,
+    // which a flip may hold for long; the start has completed the caches.
+    uint32_t marked = on ? 1u << 31 : 0u;
+    for (uint32_t k = 0u; on && k < count; k++)
+        if (struct XfLockSurf s; nvXeLockCache(sids[k], false, &s)) {
+            nvXeLockCacheDone(&s, true);
+            marked |= 1u << k;
+        }
+    if (!l) return 0u;
+    IOLockLock(l);
+    const uint32_t overdue = gLockJobs.overdue;
+    if (xfJobsEnd(&gLockJobs, client, job)) {
+        if (gLockJobs.overdue < overdue) OSAddAtomic64(-1, &gCntLockLost);   // it was only slow
+        nvXeLockJobsNews(l);
+    }
+    IOLockUnlock(l);
+    return marked;
+}
 static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t clientToken, uint64_t ownerTaskKey)
 {
-    if (!a || a->scalarInputCount < 1u || a->scalarInputCount > 15u || a->scalarOutputCount != 1u)
+    if (!a || !a->scalarInput || a->scalarInputCount < 1u || a->scalarInputCount > 15u || a->scalarOutputCount != 1u)
         return kIOReturnBadArgument;
     uint32_t op = 0u, flags = 0u;
     uint32_t sids[XF_FOREIGN_MAX_SIDS];
@@ -2994,10 +3227,15 @@ static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t client
             a->scalarOutput[0] = (uint64_t)XF_FOREIGN_STATUS_OFF;
         } else if ((flags & XF_FOREIGN_FLAG_READ_ONLY) != 0u) {
             /* v2 capability probe (#1041/#1043): bit 16 = READ_ONLY, bit 17 = NO_ACQUIRE_ON_FAIL. */
-            a->scalarOutput[0] = (uint64_t)XF_FOREIGN_CAPS_V2;
+            a->scalarOutput[0] = (uint64_t)XF_FOREIGN_CAPS_V2 | (nvXeLockWaitOn() ? XF_FOREIGN_CAP_LOCK_JOBS : 0u);
         } else {
             a->scalarOutput[0] = 0ull;
         }
+        return kIOReturnSuccess;
+    }
+    if (op == XF_FOREIGN_OP_JOB_START || op == XF_FOREIGN_OP_JOB_END) {
+        if (count != (a->scalarInput[0] >> 8 & 0xffu)) return kIOReturnBadArgument;   // a surface without a name would shift the written ones
+        a->scalarOutput[0] = nvXeLockJobCtl(clientToken, op, (uint32_t)(a->scalarInput[0] >> 32), sids, count, flags >> 16 & 0xffu);
         return kIOReturnSuccess;
     }
     if (op == XF_FOREIGN_OP_MARK_READY) {
@@ -3354,6 +3592,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
     if (s->getPixelFormat() != 0x42475241u) return xfNo(-9);   // 'BGRA': the plane's XRGB8888
     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
     if (!W || !H || W > 16384 || H > 16384 || P < 4 * W || (P & 63)) return xfNo(-10);
+    if (P > (uint64_t)XF_SLOT_PAGES * 4096u / H) return xfNo(XF_TOO_BIG);
     uint64_t dirtyForGt = 0ull;
     const uint64_t tws0 = mach_absolute_time();
     IOMemoryDescriptor *md = s->getMemoryDescriptor();
@@ -3633,7 +3872,8 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
                 IOLockUnlock(l);
                 return xfNo(r);
             }
-            md->retain(); gXfMd[i] = md;
+            md->retain();
+            __atomic_store_n(&gXfMd[i], md, __ATOMIC_RELEASE);
             gXfMap[i] = preMap; preMap = nullptr;
             gXfGeo[i][0] = W; gXfGeo[i][1] = H; gXfGeo[i][2] = P;
             xfClwbSlotOnMap(&gXfClwbSlot[i], (uint32_t)W, (uint32_t)H);
@@ -3644,15 +3884,26 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
                              s->getSurfaceID(), W, H, P, i, xf_slot_addr(&gXf, i), pages, gXfMapUs);
         }
     }
+    if (gXfGeo[i][0] != W || gXfGeo[i][1] != H || gXfGeo[i][2] != P) {
+        // Keep live and queued pages pinned until normal eviction, but force a fresh lookup.
+        gXf.s[i].key = 0u;
+        xfClwbSlotOnHome(&gXfClwbSlot[i]);
+        IOLockUnlock(l);
+        return xfNo(-10);
+    }
     if (__atomic_load_n(&gXeFlipClwb, __ATOMIC_ACQUIRE) != 0 &&
         (!gXfMap[i] || !gXfMap[i]->getVirtualAddress() || gXfMap[i]->getLength() < bytes)) {
         IOLockUnlock(l);
         return xfNo(-12);
     }
     const uint32_t dstSid = (uint32_t)s->getSurfaceID();
+    if (gXfSlotDstSid[i] && gXfSlotDstSid[i] != dstSid) {
+        xfForgetSlotSeedsLocked(i);
+        xfClwbSlotOnHome(&gXfClwbSlot[i]);
+    }
     const uint32_t effectiveOrigSid = origSid ? (uint32_t)origSid : dstSid;
     const uint32_t txnId = txn ? (uint32_t)txn->getTransactionID() : 0u;
-    gXfSlotDstSid[i] = dstSid;
+    __atomic_store_n(&gXfSlotDstSid[i], dstSid, __ATOMIC_RELEASE);
     gXfSlotOrigSid[i] = effectiveOrigSid;
     // Pure-integer per-slot dirty accumulation from Selector 1 (gWsDirtyTable).
     // Consume BOTH dstSid (s->getSurfaceID(), e.g. _wsCompSurf) and srcSid (checkSid / origSid,
@@ -3735,7 +3986,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
                 }
                 if (oldFb) oldFb->release();
 #ifdef NMX_XEGFX
-                nvXeGtOnFlip(dirtyForGt);
+                nvXeGtOnFlip(dirtyForGt, W * H);
 #endif
                 gXfWsUs = (int)nvXeUs(tws0);
                 return true;
@@ -3778,7 +4029,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
                     IOLockUnlock(al);
                     IOLockUnlock(l);
 #ifdef NMX_XEGFX
-                    nvXeGtOnFlip(dirtyForGt);
+                    nvXeGtOnFlip(dirtyForGt, W * H);
 #endif
                     gXfWsUs = (int)nvXeUs(tws0);
                     return true;
@@ -3851,10 +4102,11 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
             return xfNo(-12);
         }
         if (gXfMap[i] && gXfMap[i]->getVirtualAddress() != 0 && gXfMap[i]->getLength() >= bytes) {
-            XfClwbRect flushRect = { 0, 0, 0, 0, 0, 0, 0, 0ull };
+            XfClwbRect flushRect = {};
             const uint32_t sw = (uint32_t)gXfGeo[i][0], sh = (uint32_t)gXfGeo[i][1];
             const size_t pitch = (size_t)gXfGeo[i][2];
-            if (xfClwbSlotTakeFlush(&gXfClwbSlot[i], sw, sh, clwbMode, &flushRect)) {
+            gXfCacheUs = 0;
+            if (xfTakeFlushLocked(i, sw, sh, clwbMode, s, checkSid, &flushRect)) {
                 const uint64_t tCache = mach_absolute_time();
                 const size_t lines = xfFlushRegion((uintptr_t)gXfMap[i]->getVirtualAddress(),
                                                    (size_t)gXfMap[i]->getLength(),
@@ -3905,7 +4157,7 @@ static bool nvXeFlip(NVAccel *a, IOService *fb, unsigned head, IOSurface *s, voi
     IOLockUnlock(l);
     if (oldFbSync) oldFbSync->release();
 #ifdef NMX_XEGFX
-    nvXeGtOnFlip(dirtyForGt);
+    nvXeGtOnFlip(dirtyForGt, W * H);
 #endif
     gXfWsUs = (int)nvXeUs(tws0);
     if (r != XF_OK) return xfNo(r);

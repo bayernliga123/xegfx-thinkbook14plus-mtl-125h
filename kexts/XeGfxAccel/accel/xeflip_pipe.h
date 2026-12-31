@@ -29,6 +29,8 @@
 #ifndef XEFLIP_PIPE_H
 #define XEFLIP_PIPE_H
 
+#include "xeflip_vtotal.h"
+
 #include <stdint.h>
 
 #define XF_SCANOUT_HOLD_WAIT_MAX_US    60000u  /* 60 ms default cap (configurable via debug.nvaccel_xeflip_hold_max_us) */
@@ -102,7 +104,7 @@ static inline int xfSurfNearVblankEx(uint32_t vh, uint32_t ln, uint32_t vtot, ui
     uint32_t vt, nearLines;
     if (vh <= 400u || ln >= vh)
         return 0;
-    vt = (vtot >= vh && vtot <= vh + 2048u) ? vtot : (vh + 72u);
+    vt = xf_checked_vtotal(vh, vtot);
     nearLines = xfNearVblankLines(vt, frameUs);
     return ((vh - ln) <= nearLines) ? 1 : 0;
 }
@@ -517,7 +519,9 @@ static inline int xfScanoutOrHdmiHoldMatches(uint32_t holdActive, uint32_t holdD
 #define XF_SURF_WRITE_GEN_SLOTS 64u
 
 struct XfSurfWriteGenEntry {
-    uint32_t sid;
+    uint32_t readyRaw, readyEpoch;
+    uint64_t readyTag, readyOwner; /* One flip per READY, under gSurfPendLock. */
+    uint32_t sid, readyEnableEpoch;
     uint64_t gen;
 };
 
@@ -536,6 +540,7 @@ static inline void xfSurfWriteGenInit(struct XfSurfWriteGenTable *t)
     for (i = 0u; i < XF_SURF_WRITE_GEN_SLOTS; i++) {
         t->slots[i].sid = 0u;
         t->slots[i].gen = 0ull;
+        t->slots[i].readyTag = t->slots[i].readyOwner = 0ull;
     }
 }
 
@@ -549,6 +554,7 @@ static inline uint64_t xfSurfWriteGenBump(struct XfSurfWriteGenTable *t, uint32_
     for (i = 0u; i < XF_SURF_WRITE_GEN_SLOTS; i++) {
         if (t->slots[i].sid == sid) {
             t->slots[i].gen = nextGen;
+            t->slots[i].readyTag = t->slots[i].readyOwner = 0ull;
             return nextGen;
         }
         if (empty == XF_SURF_WRITE_GEN_SLOTS && t->slots[i].sid == 0u)
@@ -560,12 +566,14 @@ static inline uint64_t xfSurfWriteGenBump(struct XfSurfWriteGenTable *t, uint32_
     if (empty < XF_SURF_WRITE_GEN_SLOTS) {
         t->slots[empty].sid = sid;
         t->slots[empty].gen = nextGen;
+        t->slots[empty].readyTag = t->slots[empty].readyOwner = 0ull;
         return nextGen;
     }
     if (t->slots[lru].gen > t->evictMaxGen)
         t->evictMaxGen = t->slots[lru].gen;
     t->slots[lru].sid = sid;
     t->slots[lru].gen = nextGen;
+    t->slots[lru].readyTag = t->slots[lru].readyOwner = 0ull;
     return nextGen;
 }
 

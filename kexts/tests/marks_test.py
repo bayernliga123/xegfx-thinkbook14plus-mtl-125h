@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""marks_test.py <tree>: the kext's own surface marks (nvSurfMark, nvSurfWaitReady) with a made-up clock. Two overlapping
+"""marks_test.py [tree] [address|thread]: the kext's own surface marks (nvSurfMark, nvSurfWaitReady) with a made-up clock. Two overlapping
 command buffers send PENDING twice and READY once, as the driver does; afterwards no frame of three surfaces may be lost."""
 import os, subprocess, sys, tempfile
-root = os.path.abspath(sys.argv[1]); acc = root + '/XeGfxAccel/accel/'
+args = sys.argv[1:]
+san = args.pop() if args and args[-1] in ('address', 'thread', 'none') else 'address'
+root = os.path.abspath(args[0] if args else os.path.dirname(__file__) + '/..'); acc = root + '/XeGfxAccel/accel/'
 nv = open(acc + 'nvrm-accel.cpp', encoding='utf-8').read()
 a = 'static const unsigned kSurfGpuWaitMs'; b = 'static void nvDisplayModeWillChangeHook(void)'
 assert nv.count(a) == 1; i = nv.index(a); marks = nv[i:nv.index(b, i)]
@@ -25,15 +27,15 @@ static void IOLockSleepDeadline(IOLock*,event_t,uint64_t d,int){ if(!ev.empty()&
 static bool OSCompareAndSwapPtr(void*a,void*b,void*volatile*p){ if(*p==a){*p=b;return true;} return false; }
 static SInt64 OSAddAtomic64(SInt64 v,SInt64*p){SInt64 o=*p;*p+=v;return o;} static void IODelay(unsigned u){upto(T+u*1000ull);}
 #define ALOG(...) do{}while(0)
+#include "xeflip_core.h"
 #include "xeflip_pipe.h"
+#include "xeflip_foreign_sync.h"
+struct IOSurface { uint32_t getLockSeed(){return 0;} uint32_t getUnlockSeed(){return 0;} };
+static uint32_t gSurfEnableEpoch;
 static int gSurfGpuOn=1,gDisplayModeChanging; static uint32_t gXfSleeping,gDisplayModeEpoch; static struct{int hasNext,stop;}gXfAs;
 static SInt64 gCntSurfMarks,gCntSurfWaits,gCntSurfTimeouts,gCntSurfPend,gCntSurfReady,gCntSurfReadyLate,gHdmiDropped; static SInt32 gSurfLateLogged,gSurfToLogged;
 static bool nvSurfGpuIsOn(){return gSurfGpuOn;} static bool hdmiGiveWay(){return false;} static uint32_t nvXeHeadFrameUs(unsigned){return 11111;}
-static volatile xf_u8*gXfPollBar; static int gXfPollPipe; static int xf_pipe_on(volatile xf_u8*,int){return 0;} static uint32_t xf_rd(volatile xf_u8*,uint32_t){return 0;}
-#define XF_PLANE_SIZE(p) 0
-#define XF_PIPEDSL(p) 0
-#define XF_TRANS_VTOTAL(p) 0
-static uint32_t xf_vtotal_from_reg(uint32_t a,uint32_t){return a;}
+static volatile xf_u8*gXfPollBar; static int gXfPollPipe;
 static void nvSurfWaitMaxUpdate(uint64_t){} static void nvSurfToNote(unsigned){}
 static bool nvSurfWaitReady(unsigned int id, bool hdmi = false, unsigned hdmiWaitMs = 70u);
 ''' + marks + r'''
@@ -50,7 +52,12 @@ int main(){
   return lost?1:0;
 }
 '''
-d = tempfile.mkdtemp(prefix='marks.', dir=os.environ.get('TMPDIR', '/tmp')); open(d + '/t.cpp', 'w').write(src)
-r = subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-w', '-fsanitize=address,undefined', '-I' + acc, d + '/t.cpp', '-o', d + '/t'], capture_output=True, text=True)
-if r.returncode: print(r.stderr[:5000]); sys.exit(2)
-sys.exit(subprocess.run([d + '/t']).returncode)
+flags = {'none': [], 'address': ['-fsanitize=address,undefined'], 'thread': ['-fsanitize=thread']}
+output = os.path.join(os.path.dirname(root), 'out')
+os.makedirs(output, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix='marks.', dir=output) as d:
+    with open(d + '/t.cpp', 'w') as f:
+        f.write(src)
+    subprocess.run(['clang++', '-std=c++17', '-O1', '-g', *flags[san], '-I' + acc,
+                    d + '/t.cpp', '-o', d + '/t'], check=True, env=dict(os.environ, TMPDIR=d))
+    sys.exit(subprocess.run([d + '/t']).returncode)

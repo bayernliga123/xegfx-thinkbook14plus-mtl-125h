@@ -479,31 +479,31 @@ static void test_autogt_policy(void)
     struct xf_autogt st;
     xf_autogt_init(&st);
     const uint64_t smallDirty = 64000ull;
-    const uint64_t largeDirty = XF_AUTOGT_DIRTY_T1_PX;
+    const uint64_t largeDirty = 1638400ull;
     uint64_t t = 1000000000ull; /* 1 s */
 
     /* 1. AC parity (100% identical to R9): Tier 0 -> Tier 1 (1350) -> Tier 2 (1950/2000) -> Tier 3 (2200 RP0). */
     xf_autogt_record_ready(&st, 1800);
-    int mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+    int mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 1 && mhz == XF_AUTOGT_T1_AC_MHZ);
 
     /* Single 3300 us frame on AC -> consecT2 == 1 -> still NOT Tier 2! */
     t += 11000000ull;
     xf_autogt_record_ready(&st, 3300);
-    mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 1 && st.consecT2 == 1 && mhz == XF_AUTOGT_T1_AC_MHZ);
 
     /* Second consecutive 3300 us frame on AC -> consecT2 == 2 -> Tier 2 (1950 MHz)! */
     t += 11000000ull;
     xf_autogt_record_ready(&st, 3300);
-    mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 2 && mhz == 1950);
 
     /* Calm 1400 us frames on AC step down smoothly from Tier 2 -> Tier 1 after 250 ms. */
     for (int i = 0; i < 35; i++) {
         t += 11000000ull;
         xf_autogt_record_ready(&st, 1400);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     }
     assert(st.tier == 1 && mhz == XF_AUTOGT_T1_AC_MHZ);
 
@@ -511,25 +511,25 @@ static void test_autogt_policy(void)
     for (int i = 0; i < 45; i++) {
         t += 11000000ull;
         xf_autogt_record_ready(&st, 800);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     }
     assert(st.tier == 0 && mhz == 0);
 
     /* 2. AC heavy interactive 90 Hz burst scales up to Arc 125H RP0 (2200 MHz)! */
     t += 11000000ull;
     xf_autogt_record_ready(&st, 4900); /* single burst >= 4800 -> immediate Tier 2 (1950 MHz on AC) */
-    mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 2 && mhz == 1950);
 
     /* Scaled AC at Tier 2 -> 2000 MHz */
     t += 11000000ull;
-    mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 1, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 1, 1950, 2000, 0, 600);
     assert(st.tier == 2 && mhz == 2000);
 
     /* Heavy GPU burst (>= 6800 us) on AC -> Tier 3 -> 2200 MHz (Arc 125H RP0)! */
     t += 11000000ull;
     xf_autogt_record_ready(&st, 7000);
-    mhz = xf_autogt_on_flip(&st, t, largeDirty, 1, 0, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t, largeDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 3 && mhz == XF_AUTOGT_T3_AC_RP0_MHZ);
 
     /* Same Tier 3 on battery stays capped at XF_AUTOGT_T3_BATT_MHZ (1500 MHz). */
@@ -545,7 +545,7 @@ static void test_autogt_policy(void)
     for (int i = 0; i < 30; i++) {
         t += 11000000ull;
         xf_autogt_record_ready(&st, 2200);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     }
     assert(st.tier == 2 && mhz == 1950);
 
@@ -557,10 +557,10 @@ static void test_autogt_policy(void)
 
     /* 4. Idle timeout >= idleMs (600 ms) drops cleanly to Tier 0 -> idleMhz=0. */
     t = 10000000000ull;
-    xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+    xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 3);
     t += 650000000ull; /* 650 ms idle gap */
-    mhz = xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(st.tier == 0 && mhz == 0 && st.emaUs == 0 && st.consecT2 == 0 && st.consecT3 == 0 &&
            st.consecBattT2 == 0 && st.consecBattT3 == 0);
 
@@ -573,7 +573,7 @@ static void test_autogt_policy(void)
     for (int i = 0; i < 45; i++) {
         t += 11000000ull;
         xf_autogt_record_ready(&st, 500);
-        xf_autogt_on_flip(&st, t, smallDirty, 1, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     }
     assert(st.tier == 0 && st.emaInit == 1);
     t += 50000000ull; /* 50 ms: r73 removed 100 ms gate so sandboxed execbufs don't stall at RPn */
@@ -590,7 +590,7 @@ static void test_autogt_policy(void)
     assert(st.tier == 1 && mhz == XF_AUTOGT_T1_AC_MHZ);
 
     /* 6. Backwards timestamp never underflows. */
-    mhz = xf_autogt_on_flip(&st, t - 1000ull, smallDirty, 0, 0, 1950, 2000, 0, 600);
+    mhz = xf_autogt_on_flip(&st, t - 1000ull, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
     assert(mhz >= 0);
 
     printf("PASS: test_autogt_policy\n");
@@ -988,19 +988,19 @@ static void test_sleep_wake_pipe_off_and_autogt(void)
 
         /* Active before display sleep, then idle/sleep gap (60 s >> 600 ms). */
         xf_autogt_init(&st);
-        xf_autogt_on_flip(&st, t, fullWakeDirty, 1, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, fullWakeDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
         xf_autogt_on_idle(&st);
         assert(st.tier == 0);
 
         /* AC display wake hook: full-panel wake flip immediately promotes Tier 0 -> Tier 1 (1350 MHz)
          * and refreshes prevFlipNs so the first WindowServer wake composite restores 1950 MHz without idle wipe. */
         t += 60000000000ull; /* 60 s display sleep */
-        int mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 1, 0, 1950, 2000, 0, 600);
+        int mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1 && mhz == XF_AUTOGT_T1_AC_MHZ);
 
         t += 11000000ull; /* first post-wake 90 Hz frame -> immediate Tier 2 (1950 MHz) restore on AC */
         xf_autogt_record_ready(&st, 3000);
-        mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 1, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
         assert(st.tier == 2 && mhz == 1950);
 
         /* Battery display wake after another 60 s sleep: wake resets to Tier 0 (0 MHz);
@@ -1008,16 +1008,16 @@ static void test_sleep_wake_pipe_off_and_autogt(void)
          * damage promotes Battery Tier 1 (1050 MHz) and heavy 4200 us promotes Battery Tier 2 (1350 MHz). */
         t += 60000000000ull;
         xf_autogt_on_idle(&st);
-        mhz = xf_autogt_on_flip(&st, t, 0ull, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, 0ull, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
 
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1 && mhz == XF_AUTOGT_T1_BATT_MHZ);
 
         t += 11000000ull;
         xf_autogt_record_ready(&st, 4200);
-        mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, fullWakeDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ);
     }
 
@@ -1048,7 +1048,7 @@ static void test_r11_battery_autogt(void)
         /* After a calm flip + 50 ms: r73 removed 100 ms gate so active execbufs wake Tier 1 cleanly. */
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 600);
-        mhz = xf_autogt_on_flip(&st, t, 0ull, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, 0ull, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
         t += 50000000ull;
         mhz = xf_autogt_on_execbuf(&st, t, 0, 0, 1950, 2000, 0, 600);
@@ -1062,7 +1062,7 @@ static void test_r11_battery_autogt(void)
         /* Active Tier 1 on battery + >= 600 ms idle gap -> resets EMA then wakes Tier 1 (1050 MHz) for the new burst. */
         t += 11000000ull;
         xf_autogt_record_ready(&st, 2400);
-        mhz = xf_autogt_on_flip(&st, t, 0ull, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, 0ull, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1 && mhz == XF_AUTOGT_T1_BATT_MHZ);
         t += 700000000ull;
         mhz = xf_autogt_on_execbuf(&st, t, 0, 0, 1950, 2000, 0, 600);
@@ -1095,7 +1095,7 @@ static void test_r11_battery_autogt(void)
 
         uint64_t t = 2000000000ull;
         xf_autogt_record_ready(&st, 900);
-        int mhz = xf_autogt_on_flip(&st, t, dirtyForGt, 0, 0, 1950, 2000, 0, 600);
+        int mhz = xf_autogt_on_flip(&st, t, dirtyForGt, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
 
         /* Genuine partial WindowServer damage covering >= 40% (2000x1000 = 2,000,000 px). */
@@ -1106,7 +1106,7 @@ static void test_r11_battery_autogt(void)
         assert(dirtyArea == 2000000ull);
         dirtyForGt = hasWsDirty ? dirtyArea : 0ull;
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, dirtyForGt, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, dirtyForGt, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1 && mhz == XF_AUTOGT_T1_BATT_MHZ);
     }
 
@@ -1119,24 +1119,24 @@ static void test_r11_battery_autogt(void)
 
         /* Calm desktop: ready=1600, ema=1600 (< 1800/2200) stays Tier 0 (0 MHz RPn) on battery! */
         xf_autogt_record_ready(&st, 1600);
-        int mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        int mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
 
         /* Single 2100 us spike on calm 800 us baseline (ema < 1800, ready < 2200) stays Tier 0! */
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 800);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
         xf_autogt_record_ready(&st, 2100);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
 
         /* Ready >= 2200 us promotes to Battery Tier 1 (1050 MHz). */
         xf_autogt_record_ready(&st, 2200);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1 && mhz == XF_AUTOGT_T1_BATT_MHZ);
 
         /* Moderate 2500 us consecutive frames stay < Battery T2 ready (3000 us) if EMA stays < 2200,
@@ -1144,100 +1144,100 @@ static void test_r11_battery_autogt(void)
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 2200);
         t += 11000000ull;
-        xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         /* Battery T2 requires 2 consecutive >= 3000 us frames (or burst >= 4600 / ema >= 2200). */
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 1500);
         t += 11000000ull;
-        xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         t += 11000000ull;
         xf_autogt_record_ready(&st, 3000); /* consecBattT2 == 1, ema = 1875 < 2200 -> promotes to T1 (ready>=2200), NOT T2 */
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.consecBattT2 == 1 && st.tier == 1 && mhz == XF_AUTOGT_T1_BATT_MHZ);
 
         t += 11000000ull;
         xf_autogt_record_ready(&st, 3000); /* consecBattT2 == 2 -> Battery Tier 2 (1350 MHz)! */
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.consecBattT2 == 2 && st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ);
 
         /* Single 4600 us burst from Tier 0 immediately promotes to Battery Tier 2 (1350 MHz). */
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 1000);
         t += 11000000ull;
-        xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         xf_autogt_record_ready(&st, 4600);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ);
 
         /* Battery T3: single 6000 us -> consecBattT3==1 (stays T2), 2nd 6000 us -> Tier 3 (1650 MHz). */
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 1000);
         t += 11000000ull;
-        xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         xf_autogt_record_ready(&st, 6000);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.consecBattT3 == 1 && st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ);
         xf_autogt_record_ready(&st, 6000);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.consecBattT3 == 2 && st.tier == 3 && mhz == XF_AUTOGT_T3_BATT_MHZ);
 
         /* Single 7600 us burst from Tier 0 immediately promotes to Battery Tier 3 (1650 MHz). */
         xf_autogt_init(&st);
         xf_autogt_record_ready(&st, 1000);
         t += 11000000ull;
-        xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         xf_autogt_record_ready(&st, 7600);
         t += 11000000ull;
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 3 && mhz == XF_AUTOGT_T3_BATT_MHZ);
 
         /* Fast step-down T3 -> T2: ema < 3800 for 180 ms. */
         t += 11000000ull;
         xf_autogt_record_ready(&st, 3000); /* ema = (2650*3 + 3000)>>2 = 2737 < 3800 -> starts T3 timer */
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 3 && st.belowT3Active == 1);
         t += 170000000ull; /* 170 ms < 180 ms */
         xf_autogt_record_ready(&st, 3000);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 3);
         t += 10000000ull; /* 180 ms -> drops to T2 (1350 MHz)! */
         xf_autogt_record_ready(&st, 3000);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ);
 
         /* Fast step-down T2 -> T1: ema < 1750 for 180 ms (r55 hysteresis band 1750..2200 us). */
         for (int i = 0; i < 8; i++) {
             t += 11000000ull;
             xf_autogt_record_ready(&st, 1400);
-            mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+            mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         }
         assert(st.tier == 2 && st.emaUs < XF_AUTOGT_BATT_STEPDOWN_T2_EMA_US && st.belowT2Active == 1);
         t = st.belowT2SinceNs + 170000000ull;
         xf_autogt_record_ready(&st, 1400);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 2);
         t = st.belowT2SinceNs + 180000000ull;
         xf_autogt_record_ready(&st, 1400);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1 && mhz == XF_AUTOGT_T1_BATT_MHZ);
 
         /* Step-down T1 -> T0 on battery: ready < 2200 && ema < 1300 for 320 ms (R26 scroll flick hold). */
         for (int i = 0; i < 6; i++) {
             t += 11000000ull;
             xf_autogt_record_ready(&st, 900);
-            mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+            mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         }
         assert(st.tier == 1 && st.emaUs < XF_AUTOGT_BATT_STEPDOWN_T1_EMA_US && st.belowT1Active == 1);
         t = st.belowT1SinceNs + 310000000ull;
         xf_autogt_record_ready(&st, 900);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 1);
         t = st.belowT1SinceNs + 320000000ull;
         xf_autogt_record_ready(&st, 900);
-        mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+        mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 0 && mhz == 0);
     }
 
@@ -1259,7 +1259,7 @@ static void test_r11_battery_autogt(void)
         fclose(fp);
 
         assert(count_substr(src, "dirtyForGt = hasWsDirty ? dirtyArea\n                   : (dirtyStatus == XF_WS_DIRTY_FULL ? ((uint64_t)W * (uint64_t)H) : 0ull);") == 1u);
-        assert(count_substr(src, "nvXeGtOnFlip(dirtyForGt);") == 3u);
+        assert(count_substr(src, "nvXeGtOnFlip(dirtyForGt, W * H);") == 3u);
         assert(count_substr(src, "nvXeGtOnFlip(dirtyArea);") == 0u);
         assert(count_substr(src, "\"xgGtSetBoost\"") == 1u);
         assert(count_substr(src, "gXeGtBoostAppliedMhz") >= 4u);
@@ -1610,7 +1610,7 @@ static void test_r27_accel_fixes(void)
         /* Next flip BEFORE a new record_ready must NOT re-trigger wantT3 from stale lastReadyUs=12000! */
         t += 150000000ull; /* 150 ms later (light ~6.6 Hz load, < 600 ms idle) */
         st.emaUs = 3686;   /* simulate light EMA < 3800 while stale lastReadyUs is still 12000 */
-        int mhz = xf_autogt_on_flip(&st, t, 0ull, 0, 0, 1950, 2000, 0, 600);
+        int mhz = xf_autogt_on_flip(&st, t, 0ull, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         assert(st.tier == 3 && mhz == XF_AUTOGT_T3_BATT_MHZ);
         assert(st.belowT3Active == 1 && st.belowT3SinceNs == t); /* armed instead of reset by stale lastReadyUs! */
 
@@ -1714,7 +1714,7 @@ static void test_r27_accel_fixes(void)
         assert(count_substr(src, "m->release();") >= 1u);
         assert(count_substr(src, "clock_interval_to_deadline(600, kMillisecondScale, &dl);") == 1u);
         assert(count_substr(src, "async flip worker still busy: not placed") == 1u);
-        assert(count_substr(src, "needComplete = flushRect.isFull && !wasFull;") == 1u);
+        assert(count_substr(src, "needComplete = flushRect.isFull && (clwbMode == 3 || !wasFull);") == 1u);
         assert(count_substr(src, "xf_autogt_on_ready_ex(&gXeGtState,") == 1u);
         assert(count_substr(src, "nvXeWsDirtyClear") == 0u);
         free(src);
@@ -1920,10 +1920,10 @@ static void test_r47_security_uaf_foreign_autogt(void)
         struct xf_autogt st0, st1;
         xf_autogt_init(&st0);
         xf_autogt_init(&st1);
-        const int mhz0 = xf_autogt_on_flip(&st0, 1000000000ull, 0ull, 1, 0, 1950, 2000, 0, 600);
+        const int mhz0 = xf_autogt_on_flip(&st0, 1000000000ull, 0ull, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
         assert(st0.tier == 0 && mhz0 == 0);
         const uint64_t fullArea = 2560ull * 1600ull;
-        const int mhz1 = xf_autogt_on_flip(&st1, 1000000000ull, fullArea, 1, 0, 1950, 2000, 0, 600);
+        const int mhz1 = xf_autogt_on_flip(&st1, 1000000000ull, fullArea, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
         assert(st1.tier >= 1 && mhz1 > 0);
     }
 
@@ -1947,7 +1947,7 @@ static void test_r47_security_uaf_foreign_autogt(void)
         assert(count_substr(accel, "if (!gXeVaLock) gXeVaLock = IOLockAlloc();") == 0u);
         /* #17e: timer stops in NVAccel::stop() + version 0.9.16 (r61) */
         assert(count_substr(accel, "nvXeTraceStop();") == 1u);
-        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") == 1u);
+        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") == 1u);
         free(accel);
 
         char *glue = load_accel_src("XeGfxAccel/accel/xeflip_glue.inc");
@@ -2020,12 +2020,12 @@ static void test_r52_vp9_and_safari_tile_cap(void)
     assert(count_substr(accel, "svc->setProperty(\"IOGVAXDecode\", kOSBooleanTrue);") == 1u);
     assert(count_substr(accel, "IOAVDHEVCDecodeCapabilities") == 0u);
     assert(count_substr(accel, "IOAVDH264DecodeCapabilities") == 0u);
-    assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") == 1u);
+    assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") == 1u);
     free(accel);
 
     char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-    assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") == 1u);
-    assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") == 1u);
+    assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") == 1u);
+    assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") == 1u);
     free(plist);
 
     printf("PASS: test_r52_vp9_and_safari_tile_cap\n");
@@ -2044,7 +2044,7 @@ static void test_r53_async_autogt_and_flip_latency(void)
 
     /* 2. Hot flip/execbuf paths (nvXeGtOnFlip, nvXeGtPromoteAfterReady, nvXeGtOnExecbuf) must NEVER
      *    call synchronous nvXeGtSyncFloor() or IORegistry nvXeRefreshOnAC() directly. */
-    const char *pFlip = strstr(glue, "static void nvXeGtOnFlip(uint64_t dirtyArea)\n{");
+    const char *pFlip = strstr(glue, "static void nvXeGtOnFlip(uint64_t dirtyArea, uint64_t pixels)\n{");
     const char *pShut = strstr(glue, "static void nvXeGtShutdown(void)\n{");
     assert(pFlip != NULL && pShut != NULL && pShut > pFlip);
     size_t hotLen = (size_t)(pShut - pFlip);
@@ -2180,7 +2180,7 @@ static void test_r55_vbl_guard_battery_autogt_and_drrs_edge(void)
         for (int i = 0; i < 6; i++) {
             t += 11111000ull;
             xf_autogt_record_ready(&st, 2500);
-            mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+            mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         }
         assert(st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ);
         assert(st.emaUs >= XF_AUTOGT_BATT_T2_EMA_US);
@@ -2189,7 +2189,7 @@ static void test_r55_vbl_guard_battery_autogt_and_drrs_edge(void)
         for (int i = 0; i < 30; i++) {
             t += 11111000ull;
             xf_autogt_record_ready(&st, 1950);
-            mhz = xf_autogt_on_flip(&st, t, smallDirty, 0, 0, 1950, 2000, 0, 600);
+            mhz = xf_autogt_on_flip(&st, t, smallDirty, 2560ull * 1600, 0, 0, 1950, 2000, 0, 600);
         }
         assert(st.tier == 2 && mhz == XF_AUTOGT_T2_BATT_MHZ && st.belowT2Active == 0);
 
@@ -2205,7 +2205,7 @@ static void test_r55_vbl_guard_battery_autogt_and_drrs_edge(void)
      *    - Gate #118 preserved (gXeAutoGtIdleMhz = 0, IOGVAXDecode = kOSBooleanTrue, no IOAVDHEVC/IOAVDH264) */
     {
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") != NULL);
+        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") != NULL);
         assert(strstr(accel, "svc->setProperty(\"IOGVAXDecode\", kOSBooleanTrue);") != NULL);
         assert(strstr(accel, "setProperty(\"IOAVDHEVC") == NULL);
         assert(strstr(accel, "setProperty(\"IOAVDH264") == NULL);
@@ -2222,8 +2222,8 @@ static void test_r55_vbl_guard_battery_autogt_and_drrs_edge(void)
         free(glue);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") != NULL);
-        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") != NULL);
         free(plist);
     }
 
@@ -2531,7 +2531,7 @@ static void test_r56_pipelined_90hz_and_scanout_barrier(void)
           assert(d != NULL && d < strstr(accel, "if (!nvSurfWaitReady(origSid ? origSid : s->getSurfaceID(), hdmi, hdmiWaitMs)") && d > strstr(accel, "XEFLIP_TRY(a, fb, head, s, pipe, txn, origSid)")); }
         assert(strstr(accel, "xfPanelSurfaceLeave((uint32_t)p->surfaceID);") != NULL); /* waits for the barrier, then for the panel */
         { char *g = load_accel_src("XeGfxAccel/accel/xeflip_glue.inc"); assert(strstr(g, "for (;;) {\n        xfScanoutHoldWait(sid);") != NULL); free(g); }
-        assert(strstr(accel, "xfSurfNearVblankEx(vh, ln, vtot, headUs)") != NULL);
+        assert(strstr(accel, "xfSurfNearVblankEx(edge, ln, vtot, headUs)") != NULL);
         free(accel);
 
         char *glue = load_accel_src("XeGfxAccel/accel/xeflip_glue.inc");
@@ -2958,7 +2958,7 @@ static void test_r57_sleep_wake_pipelined_90hz_and_ggtt_rebind(void)
     /* 4. R57 source contracts: sleep/wake interest, systemWillSleep/DidWake, Gate #118, YouTube 4K, GGTT rebind. */
     {
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(strstr(accel, "0.9.34") != NULL);
+        assert(strstr(accel, "0.9.36") != NULL);
         assert(strstr(accel, "registerSleepWakeInterest") != NULL);
         assert(strstr(accel, "void systemWillSleep() APPLE_KEXT_OVERRIDE") != NULL);
         assert(strstr(accel, "void systemDidWake() APPLE_KEXT_OVERRIDE") != NULL);
@@ -3361,8 +3361,8 @@ static void test_r59_fifo_active_deque_and_clwb_multibuf(void)
         free(glue);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") != NULL);
-        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") != NULL);
         free(plist);
     }
 
@@ -3540,7 +3540,7 @@ static void test_r61_scanout_drain_scale_band_clwb(void)
         free(glue);
 
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") != NULL);
+        assert(strstr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") != NULL);
         assert(strstr(accel, "closeOpenMinors()") != NULL);
         assert(strstr(accel, "nvXeScaleClientClose(fClientToken)") != NULL);
         assert(strstr(accel, "gXeScaleMap[slot].ownerToken = clientToken") != NULL);
@@ -3548,8 +3548,8 @@ static void test_r61_scanout_drain_scale_band_clwb(void)
         free(accel);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") != NULL);
-        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") != NULL);
+        assert(strstr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") != NULL);
         free(plist);
     }
 
@@ -3582,12 +3582,12 @@ static void test_r71_antiflicker_scanout_and_foreign_progress(void)
         free(glue);
 
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") == 1u);
+        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") == 1u);
         free(accel);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") == 1u);
-        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") == 1u);
         free(plist);
     }
 
@@ -3905,7 +3905,7 @@ static void test_r72_withhold_publish_and_disarm(void)
     /* (b) Source & Info.plist contracts for r72 (XeGfxAccel 0.9.20). */
     {
         char *accel = load_accel_src("XeGfxAccel/accel/nvrm-accel.cpp");
-        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.34\"") == 1u);
+        assert(count_substr(accel, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, \"0.9.36\"") == 1u);
 
         /* onCountGrewLocked: deliverModeChange -> IOGLBundleName -> MetalPluginName (+ IOGL rollback) -> gNvAccelArmed=1 -> registerService */
         const char *pGrow = strstr(accel, "void onCountGrewLocked()");
@@ -3963,8 +3963,8 @@ static void test_r72_withhold_publish_and_disarm(void)
         free(accel);
 
         char *plist = load_accel_src("XeGfxAccel/accel/xe/Info.plist");
-        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.34</string>") == 1u);
-        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.34</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleShortVersionString</key><string>0.9.36</string>") == 1u);
+        assert(count_substr(plist, "<key>CFBundleVersion</key><string>0.9.36</string>") == 1u);
         assert(count_substr(plist, "<key>MetalPluginName</key><string>NVMTLDriver</string>") == 1u);
         assert(strstr(plist, "../../../Library/GPUBundles/NVMTLDriver") == NULL);
         free(plist);

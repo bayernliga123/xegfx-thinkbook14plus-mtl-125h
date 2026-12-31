@@ -15,7 +15,7 @@ static constexpr uint64_t kStage2GuardNs  =  400000ull; // leave 0.40 ms margin 
 static constexpr uint64_t kPollNs         =   80000ull; // 80 us minimum reschedule floor
 static constexpr uint64_t kBackoffNs      = 50000000ull; // 50 ms backoff when BAR0 is in D3/DC6
 
-static constexpr uint32_t kFineMaxLines   = 360u;       // ~2.4 ms at 90 Hz (strictly > kStage1GuardNs)
+static constexpr uint32_t kFineMaxNs      = 2400000u;   // 2.4 ms
 static constexpr uint32_t kFineMaxIters   = 360u;       // bounded fine-catch loop iterations
 static constexpr uint32_t kEdgeMaxWaits   =  64u;       // up to ~640 us inside VBlank (covers 471.8 us TRANS_VRR_CTL_A guardband)
 static constexpr uint32_t kMaxSleepSteps  =   3u;       // bounded sleep iterations inside a single vblTick()
@@ -52,9 +52,9 @@ static inline int planSleep(uint64_t now, uint64_t remAbs,
 // Decide one iteration of the fine-catch loop when c == fVblCount.
 // Returns:
 //   1 -> call IODelay(*delayUsOut) and re-check FRMCOUNT
-//   2 -> too far from VBlank (remLines > kFineMaxLines); exit fine-catch cleanly
+//   2 -> too far from VBlank (outside the fine polling window); exit fine-catch cleanly
 //   0 -> stuck inside VBlank past kEdgeMaxWaits; exit fine-catch cleanly
-static inline int planFineStep(uint32_t line, uint32_t vVis,
+static inline int planFineStep(uint32_t line, uint32_t vVis, uint32_t vTot, uint64_t periodNs,
                                uint32_t *edgeWaits, uint32_t *delayUsOut)
 {
     if (line >= vVis) {
@@ -65,11 +65,11 @@ static inline int planFineStep(uint32_t line, uint32_t vVis,
         return 1;
     }
     if (edgeWaits) *edgeWaits = 0u;
-    const uint32_t remLines = vVis - line;
-    if (remLines > kFineMaxLines)
+    const uint64_t remNs = hwRemAbs(line, vVis, vTot, periodNs);
+    if (!remNs || remNs > kFineMaxNs)
         return 2;
     if (delayUsOut)
-        *delayUsOut = (remLines > 80u) ? 50u : ((remLines > 25u) ? 20u : 10u);
+        *delayUsOut = (remNs > kStage2ThreshNs) ? 50u : ((remNs > 2 * kPollNs) ? 20u : 10u);
     return 1;
 }
 

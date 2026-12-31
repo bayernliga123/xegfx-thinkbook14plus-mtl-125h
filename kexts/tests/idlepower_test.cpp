@@ -18,7 +18,7 @@ static double run(double flipHz, double execHz, int ac, int readyUs, int *writes
             if (!lone) { if (xf_autogt_effective_tier(&st) <= 0) want = xf_autogt_on_execbuf_ex(&st, t, ac, 0, 1950, 0, 0, 600, 1500); kick = t; } }
         if (flipHz > 0 && t >= nf) { nf += (u64)(1e9/flipHz);
             xf_autogt_record_ready_at(&st, readyUs, t, 11111); kick = t;
-            want = xf_autogt_on_flip_ex(&st, t, 2560ull*1600, ac, 0, 1950, 0, 0, 600, 1500); }
+            want = xf_autogt_on_flip_ex(&st, t, 2560ull*1600, 2560ull * 1600, ac, 0, 1950, 0, 0, 600, 1500); }
         if (mhz && t - kick >= idle) { xf_autogt_on_idle(&st); want = 0; }
         if (want != mhz) { mhz = want; w++; }
         if (t > 2000*MS) { tot++; up += mhz > 0; }

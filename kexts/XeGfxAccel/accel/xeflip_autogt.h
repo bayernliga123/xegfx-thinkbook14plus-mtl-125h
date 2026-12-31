@@ -6,7 +6,6 @@
 #ifndef XEFLIP_AUTOGT_H
 #define XEFLIP_AUTOGT_H
 
-#define XF_AUTOGT_DIRTY_T1_PX          1638400ull   /* 40% of 2560x1600 */
 #define XF_AUTOGT_READY_CLAMP_US       12000        /* ~1.08x 90 Hz frame: prevent stall/wake spikes from poisoning EWMA */
 
 #define XF_AUTOGT_T1_READY_US          1800
@@ -339,8 +338,7 @@ static inline int xf_autogt_tier_mhz_ex(int tier, int onAC, int scaleActive,
 
 static inline void xf_autogt_update_tier(struct xf_autogt *st,
                                          unsigned long long nowNs,
-                                         unsigned long long dirtyArea,
-                                         int allowDirtyT1,
+                                         int dirtyT1,
                                          int onAC)
 {
     const int fresh = st->readyFresh;
@@ -445,7 +443,7 @@ static inline void xf_autogt_update_tier(struct xf_autogt *st,
                 st->tier = 0;
                 st->belowT1Active = 0;
                 st->belowT1SinceNs = 0;
-                if (allowDirtyT1 && dirtyArea >= XF_AUTOGT_DIRTY_T1_PX)
+                if (dirtyT1)
                     st->dirtySteppedDown = 1;
             }
         } else {
@@ -455,7 +453,7 @@ static inline void xf_autogt_update_tier(struct xf_autogt *st,
     } else {
         /* Tier 0: promote immediately on moderate GPU load or Frame-1 large Liquid Glass update */
         if (readyUs >= t1ReadyUs || emaUs >= t1EmaUs ||
-            (allowDirtyT1 && dirtyArea >= XF_AUTOGT_DIRTY_T1_PX && !st->dirtySteppedDown)) {
+            (dirtyT1 && !st->dirtySteppedDown)) {
             st->tier = 1;
             st->belowT3Active = 0;
             st->belowT3SinceNs = 0;
@@ -469,7 +467,7 @@ static inline void xf_autogt_update_tier(struct xf_autogt *st,
 
 static inline int xf_autogt_on_flip_ex(struct xf_autogt *st,
                                        unsigned long long nowNs,
-                                       unsigned long long dirtyArea,
+                                       unsigned long long dirtyArea, unsigned long long pixels,
                                        int onAC, int scaleActive,
                                        int highMhz, int scaledMhz,
                                        int idleMhz, int idleMs,
@@ -483,10 +481,11 @@ static inline int xf_autogt_on_flip_ex(struct xf_autogt *st,
     st->hasPrevFlip = 1;
     st->prevFlipNs = nowNs;
 
-    if (dirtyArea < XF_AUTOGT_DIRTY_T1_PX)
+    const int large = pixels && dirtyArea >= (pixels * 2ull + 4ull) / 5ull; /* 40% of scanout */
+    if (!large)
         st->dirtySteppedDown = 0;
 
-    xf_autogt_update_tier(st, nowNs, dirtyArea, !lone, onAC);
+    xf_autogt_update_tier(st, nowNs, large && !lone, onAC);
 
     return xf_autogt_tier_mhz_ex(xf_autogt_effective_tier(st), onAC, scaleActive,
                                  highMhz, scaledMhz, idleMhz, battMaxMhz);
@@ -494,12 +493,12 @@ static inline int xf_autogt_on_flip_ex(struct xf_autogt *st,
 
 static inline int xf_autogt_on_flip(struct xf_autogt *st,
                                     unsigned long long nowNs,
-                                    unsigned long long dirtyArea,
+                                    unsigned long long dirtyArea, unsigned long long pixels,
                                     int onAC, int scaleActive,
                                     int highMhz, int scaledMhz,
                                     int idleMhz, int idleMs)
 {
-    return xf_autogt_on_flip_ex(st, nowNs, dirtyArea, onAC, scaleActive,
+    return xf_autogt_on_flip_ex(st, nowNs, dirtyArea, pixels, onAC, scaleActive,
                                 highMhz, scaledMhz, idleMhz, idleMs,
                                 XF_AUTOGT_T3_BATT_MHZ);
 }
@@ -622,7 +621,7 @@ static inline int xf_autogt_on_ready_ex(struct xf_autogt *st,
 {
     if (!st || !st->emaInit) return 0;
     const int prevEff = xf_autogt_effective_tier(st);
-    xf_autogt_update_tier(st, nowNs, 0ull, 0, onAC);
+    xf_autogt_update_tier(st, nowNs, 0, onAC);
     const int newEff = xf_autogt_effective_tier(st);
     if (newEff == prevEff)
         return 0;

@@ -54,7 +54,7 @@ public:
     virtual void _RESERVEDIOAccelResource5();
     virtual void pageoffIfNeeded(unsigned int, unsigned int);
     virtual void pageonIfNeeded();
-    virtual void gartEvent();
+    virtual IOAccelEvent *gartEvent();
 private:
     uint8_t _opaque[kIOAccelResource2Size - sizeof(OSObject)];
 };

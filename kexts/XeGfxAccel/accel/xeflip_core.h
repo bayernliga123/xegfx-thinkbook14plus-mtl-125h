@@ -19,6 +19,8 @@
 #ifndef XEFLIP_CORE_H
 #define XEFLIP_CORE_H
 
+#include "xeflip_vtotal.h"
+
 typedef unsigned long long xf_u64;
 typedef unsigned int xf_u32;
 typedef unsigned char xf_u8;
@@ -36,7 +38,7 @@ typedef unsigned char xf_u8;
 #define XF_PTE_MBZ		0xffcfc00000000ffcull
 static inline int xf_pte_real(xf_u64 v) { return (v & 1) && !(v & XF_PTE_MBZ); }
 
-#define XF_TRANS_VTOTAL(p)	(0x6000cu + (xf_u32)(p) * 0x1000u)	/* bits 28:16 = VTOTAL-1, bits 12:0 = VACTIVE-1 */
+#define XF_TRANS_VTOTAL(p)	(0x6000cu + (xf_u32)(p) * 0x1000u)	/* bits 29:16 = VTOTAL-1, bits 13:0 = VACTIVE-1 */
 #define XF_TRANSCONF(p)		(0x70008u + (xf_u32)(p) * 0x1000u)
 #define XF_FRMCOUNT(p)		(0x70040u + (xf_u32)(p) * 0x1000u)
 #define XF_PLANE_CTL(p)		(0x70180u + (xf_u32)(p) * 0x1000u)
@@ -177,14 +179,22 @@ static inline void xf_rate_latch(struct xf_rate *r, xf_u64 nowNs, xf_u32 fc)
 
 static inline xf_u32 xf_vtotal_from_reg(xf_u32 vh, xf_u32 rawVtotalReg)
 {
-	const xf_u32 fallback = vh + 72u;
-	xf_u32 vtot;
 	if (xf_mmio_dead(rawVtotalReg))
-		return fallback;
-	vtot = ((rawVtotalReg >> 16) & 0x1fffu) + 1u;
-	if (vtot < vh || vtot > vh + 2048u)
-		return fallback;
-	return vtot;
+		return vh + 72u;
+	return xf_checked_vtotal(vh, ((rawVtotalReg >> 16) & XF_VTOTAL_MASK) + 1u);
+}
+
+/* Match PanelRate::blankStart only for a fixed VRR frame. */
+static inline xf_u32 xf_blank_start(volatile xf_u8 *bar, int pipe, xf_u32 vh, xf_u32 vt)
+{
+	const xf_u32 base = 0x60420u + (xf_u32)pipe * 0x1000u;
+	const xf_u32 ctl = xf_rd(bar, base), guard = ctl & 0xffffu;
+	if (!(ctl & 0x80000000u) || !guard || vt <= vh || guard >= vt - vh)
+		return vh;
+	if (xf_rd(bar, base + 4) != vt - 1 || xf_rd(bar, base + 0x14) != vt - 1 ||
+	    xf_rd(bar, base + 0x18) != vt - 1) /* VMAX, VMIN, FLIPLINE */
+		return vh;
+	return vt - guard;
 }
 
 /*
@@ -201,7 +211,7 @@ static inline int xf_latch_pause_plan_ex(xf_u32 vh, xf_u32 ln, xf_u32 n,
 {
 	const xf_u32 T = xf_clamp_frame_us(frameUs, XF_FRAME_US_FALLBACK_EDP);
 	if (vh > 400u && ln < vh) {
-		const xf_u32 vt = (vtot >= vh && vtot <= vh + 2048u) ? vtot : (vh + 72u);
+		const xf_u32 vt = xf_checked_vtotal(vh, vtot);
 		const xf_u32 d = vh - ln;
 		const xf_u32 us = (xf_u32)(((xf_u64)d * (xf_u64)T) / (xf_u64)vt);
 		xf_u32 guard = T / 10u;

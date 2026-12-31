@@ -48,7 +48,9 @@ static void IOLockSleepDeadline(IOLock*l,event_t,uint64_t dl,int){ std::unique_l
 static bool OSCompareAndSwapPtr(void*o,void*n,void*volatile*a){return __sync_bool_compare_and_swap(a,o,n);}
 static SInt64 OSAddAtomic64(SInt64 d,volatile SInt64*a){return __sync_fetch_and_add(a,d);}
 struct OSObject{ std::atomic<int> ref{1}; void retain(){ref++;} void release(){int p=ref--;assert(p>=2);} };
-struct IOSurface:OSObject{ unsigned id; IOSurface(unsigned i):id(i){} unsigned getSurfaceID(){return id;} };
+struct IOSurface:OSObject{ unsigned id; IOSurface(unsigned i):id(i){} unsigned getSurfaceID(){return id;}
+  uint32_t getLockSeed(){return 0;} uint32_t getUnlockSeed(){return 0;} };
+static uint32_t gSurfEnableEpoch;
 struct IOService:OSObject{}; struct NVDisplayPipe:OSObject{}; struct NVAccel:OSObject{};
 struct IOMemoryMap:OSObject{ uintptr_t getVirtualAddress(){return 0;} size_t getLength(){return 0;} };
 struct thread_call{ void(*fn)(void*,void*); }; typedef thread_call*tcp; typedef void*thread_t;
@@ -81,9 +83,10 @@ static SInt64 gCntXfMissed,gCntXfNoThird; static int gXfSurfaces,gXeFlipPipe=1; 
 static void hdmiPresent(NVDisplayPipe*,IOSurface*s,NVAccel*,IOService*){ if(!nvSurfWaitReady(s->getSurfaceID(),true,xfHdmiWaitMs(16667u))) return; hdmiShown=s->getSurfaceID(); }
 static bool nvAccelSurfCopyReady(IOSurface*,unsigned){return true;}
 static struct xf gXf; static struct xf_rate gXfRate; static IOLock gXfL; static IOLock*xfLock(){return &gXfL;}
-static IOMemoryMap*gXfMap[XF_SLOTS]; static xf_u64 gXfGeo[XF_SLOTS][3]; struct Clwb{int fullFlushed,needFull;}; static Clwb gXfClwbSlot[XF_SLOTS];
-static int xfClwbSlotTakeFlush(Clwb*,uint32_t,uint32_t,int,XfClwbRect*){return 0;} static void xfClwbSlotOnClwbDisabled(Clwb*){} static void xfClwbSlotOnHome(Clwb*){}
-static void xfClwbSlotCompleteFlush(Clwb*,XfClwbRect,uint32_t,uint32_t,int){} static size_t xfFlushRegion(uintptr_t,size_t,uint32_t,uint32_t,size_t,XfClwbRect,int){return 1;}
+static IOMemoryMap*gXfMap[XF_SLOTS]; static xf_u64 gXfGeo[XF_SLOTS][3]; static XfClwbSlot gXfClwbSlot[XF_SLOTS];
+// The display model never maps a flushable surface.
+static bool xfTakeFlushLocked(int,uint32_t,uint32_t,int,IOSurface*,uint32_t,XfClwbRect*){ abort(); }
+static size_t xfFlushRegion(uintptr_t,size_t,uint32_t,uint32_t,size_t,XfClwbRect,int){return 1;}
 static SInt64 gXfWakeTotalUs,gXfReadyTotalUs,gXfReadyMaxUs,gXfReadyDslTotal,gXfCacheTotalUs,gXfCacheMaxUs,gXfLatchTotalUs,gXfLatchMaxUs,gXfPresentSamples,gXfLatchDslTotal;
 static SInt64 gCntXfClwbLines,gCntXfClwbFull,gCntXfClwbPartial,gCntXfFlips,gCntXfEarlyDone,gCntXfAsyncDrops,gCntXfKept;
 static int gXfReadyUs,gXfCacheUs,gXfFlipUs,gXeFlipClwb=0,gXeWsReadyEmaUs; static uint64_t gXfLastFlip;
@@ -142,6 +145,6 @@ int main(){ setvbuf(stdout,nullptr,_IONBF,0);
   quit=true; disp.join(); printf("%d failure(s)\n",bad); fflush(stdout); _Exit(bad?1:0); }
 '''
 d = tempfile.mkdtemp(prefix='frames.', dir=os.environ.get('TMPDIR', '/tmp')); open(d + '/t.cpp', 'w').write(src)
-r = subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-w', '-I' + acc, d + '/t.cpp', '-o', d + '/t'], capture_output=True, text=True)
+r = subprocess.run(['clang++', '-std=c++17', '-O1', '-g', '-w', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I' + acc, d + '/t.cpp', '-o', d + '/t'], capture_output=True, text=True)
 if r.returncode: print(r.stderr[:6000]); sys.exit(2)
 sys.exit(subprocess.run([d + '/t']).returncode)

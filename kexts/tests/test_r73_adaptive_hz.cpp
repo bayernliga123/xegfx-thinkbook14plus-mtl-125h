@@ -585,7 +585,7 @@ static void test_adaptive_hz_across_all_rates_and_mode_switch(void)
     xf_autogt_init(&dyn);
     xf_autogt_set_frame_us(&dyn, 16667u);
     xf_autogt_record_ready_at(&dyn, 2200, 2000000000ull, 16667u);
-    xf_autogt_on_flip(&dyn, 2000000000ull, 0ull, 1, 0, 1950, 2000, 0, 600);
+    xf_autogt_on_flip(&dyn, 2000000000ull, 0ull, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(dyn.tier == 0);
     xf_autogt_set_frame_us(&dyn, 6944u);
     xf_autogt_record_ready_at(&dyn, 2200, 2006944000ull, 6944u);
@@ -596,7 +596,7 @@ static void test_adaptive_hz_across_all_rates_and_mode_switch(void)
     xf_autogt_init(&dyn);
     xf_autogt_set_frame_us(&dyn, 16667u);
     xf_autogt_record_ready_at(&dyn, 3200, 2000000000ull, 16667u);
-    xf_autogt_on_flip(&dyn, 2000000000ull, 0ull, 1, 0, 1950, 2000, 0, 600);
+    xf_autogt_on_flip(&dyn, 2000000000ull, 0ull, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(dyn.tier == 1);
     xf_autogt_set_frame_us(&dyn, 6944u);
     xf_autogt_record_ready_at(&dyn, 3200, 2006944000ull, 6944u);
@@ -606,7 +606,7 @@ static void test_adaptive_hz_across_all_rates_and_mode_switch(void)
     /* Execbuf immediately promotes Tier 0 -> Tier 1 even 10 ms after a calm flip (no 100 ms gate). */
     xf_autogt_init(&dyn);
     xf_autogt_record_ready_at(&dyn, 400, 3000000000ull, 11111u);
-    xf_autogt_on_flip(&dyn, 3000000000ull, 0ull, 1, 0, 1950, 2000, 0, 600);
+    xf_autogt_on_flip(&dyn, 3000000000ull, 0ull, 2560ull * 1600, 1, 0, 1950, 2000, 0, 600);
     assert(dyn.tier == 0);
     int emhz = xf_autogt_on_execbuf(&dyn, 3010000000ull, 1, 0, 1950, 2000, 0, 600);
     assert(dyn.tier == 1 && emhz == XF_AUTOGT_T1_AC_MHZ);

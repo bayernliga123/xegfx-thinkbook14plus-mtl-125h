@@ -1,6 +1,7 @@
 // test_intelfb_vbl.cpp -- Host ASan+UBSan unit tests for XeGfxIntelFB 0.9.36 precision VBL planner.
 #include <assert.h>
 #include <stdint.h>
+#include <initializer_list>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,26 +70,37 @@ static void test_plan_sleep_two_stage(void)
 
 static void test_fine_step_vblank_edge_no_early_break(void)
 {
+    const uint32_t vVis = 1600u, vTot = 1672u;
+    const uint64_t period = 11111111ull;
     uint32_t edgeWaits = 0u, delayUs = 0u;
     // Right before VBlank (line 1599 -> 10 us)
-    assert(XifbVbl::planFineStep(1599u, 1600u, &edgeWaits, &delayUs) == 1);
+    assert(XifbVbl::planFineStep(vVis - 1, vVis, vTot, period, &edgeWaits, &delayUs) == 1);
     assert(delayUs == 10u && edgeWaits == 0u);
 
     // At line 1600 BEFORE FRMCOUNT ticks: MUST keep polling (not break!) up to kEdgeMaxWaits
     for (uint32_t w = 0u; w < XifbVbl::kEdgeMaxWaits; ++w) {
-        assert(XifbVbl::planFineStep(1600u, 1600u, &edgeWaits, &delayUs) == 1);
+        assert(XifbVbl::planFineStep(vVis, vVis, vTot, period, &edgeWaits, &delayUs) == 1);
         assert(delayUs == 10u && edgeWaits == w + 1u);
     }
     // Past kEdgeMaxWaits -> stop cleanly (0)
-    assert(XifbVbl::planFineStep(1600u, 1600u, &edgeWaits, &delayUs) == 0);
+    assert(XifbVbl::planFineStep(vVis, vVis, vTot, period, &edgeWaits, &delayUs) == 0);
 
-    // Too far from VBlank (>360 lines) -> exit cleanly with code 2
-    edgeWaits = 0u;
-    assert(XifbVbl::planFineStep(1200u, 1600u, &edgeWaits, &delayUs) == 2);
-    // Inside 360 lines -> adaptive 50/20/10 us
-    assert(XifbVbl::planFineStep(1300u, 1600u, &edgeWaits, &delayUs) == 1 && delayUs == 50u);
-    assert(XifbVbl::planFineStep(1540u, 1600u, &edgeWaits, &delayUs) == 1 && delayUs == 20u);
-    assert(XifbVbl::planFineStep(1580u, 1600u, &edgeWaits, &delayUs) == 1 && delayUs == 10u);
+    // Last whole line within each time budget, at both 90 and 60 Hz.
+    for (uint64_t ns : {period, uint64_t(16666667)}) {
+        auto lines = [&](uint64_t budget) { return uint32_t(budget * vTot / ns); };
+        auto step = [&](uint32_t left) {
+            return XifbVbl::planFineStep(vVis - left, vVis, vTot, ns, &edgeWaits, &delayUs);
+        };
+        const auto fine = lines(XifbVbl::kFineMaxNs);
+        const auto medium = lines(XifbVbl::kStage2ThreshNs);
+        const auto near = lines(2 * XifbVbl::kPollNs);
+        assert(step(fine + 1) == 2 && edgeWaits == 0);
+        assert(step(fine) == 1 && delayUs == 50u);
+        assert(step(medium + 1) == 1 && delayUs == 50u);
+        assert(step(medium) == 1 && delayUs == 20u);
+        assert(step(near + 1) == 1 && delayUs == 20u);
+        assert(step(near) == 1 && delayUs == 10u);
+    }
     printf("PASS: test_fine_step_vblank_edge_no_early_break\n");
 }
 
@@ -148,7 +160,7 @@ static void test_300_frames_xnu_coalescing_simulation(void)
             if (c != lastC) break;
             line = readLine(now);
             uint32_t delayUs = 0u;
-            if (XifbVbl::planFineStep(line, vVis, &edgeWaits, &delayUs) != 1)
+            if (XifbVbl::planFineStep(line, vVis, vTot, period, &edgeWaits, &delayUs) != 1)
                 break;
             now += (uint64_t)delayUs * 1000ull;
             spinNs += (uint64_t)delayUs * 1000ull;
@@ -207,14 +219,14 @@ static void test_source_contracts(void)
 {
     char *src = read_file_all("kexts/XeGfxIntelFB/intelfb.cpp");
     assert(strstr(src, "#include \"VblLogic.hpp\"") != nullptr);
-    assert(strstr(src, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.70\"") != nullptr);
+    assert(strstr(src, "KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, \"0.9.71\"") != nullptr);
     assert(strstr(src, "XifbVbl::planSleep(") != nullptr);
     assert(strstr(src, "XifbVbl::planFineStep(") != nullptr);
     assert(strstr(src, "XifbVbl::nextWakeAbs(") != nullptr);
     assert(strstr(src, "if (line >= vVis) { c = rd(0x70040); break; }") == nullptr);
     free(src);
     char *plist = read_file_all("kexts/XeGfxIntelFB/Info.plist");
-    assert(strstr(plist, "<string>0.9.70</string>") != nullptr);
+    assert(strstr(plist, "<string>0.9.71</string>") != nullptr);
     free(plist);
     printf("PASS: test_source_contracts\n");
 }

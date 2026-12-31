@@ -59,6 +59,9 @@ public:
     // before trusting the family bit, so VRAM re-allocated under the same resource counts as unwritten again (a parked
     // allocation that comes back keeps its cookie, and so its record). 0 = never written.
     unsigned long long fPluginWroteCookie = 0;
+#ifdef NMX_XEGFX
+    IOAccelEvent *gartEvent() APPLE_KEXT_OVERRIDE;
+#endif
 };
 OSDefineMetaClassAndStructors(NVResource, IOAccelResource2)
 class NVSysMemory : public IOAccelSysMemory {

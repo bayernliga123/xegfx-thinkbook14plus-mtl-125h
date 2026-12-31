@@ -20,6 +20,7 @@ cat > "$T/t.cpp" <<'E'
 #include <random>
 #include <vector>
 #include "HdmiStateMachine.hpp"
+#include "VblLogic.hpp"
 typedef int IOReturn; typedef unsigned IOSelect, UInt32; typedef void *IOThread, *event_t, *thread_call_param_t;
 enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnBusy, kIOReturnBadArgument, kIOFBVBLInterruptType = 'vbl ', kIOFBConnectInterruptType = 'dci ',
        THREAD_UNINT, kMillisecondScale, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE };

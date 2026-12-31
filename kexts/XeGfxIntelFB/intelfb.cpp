@@ -117,7 +117,7 @@ static bool xifbProbeOn()
 // kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.70", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxIntelFB, "0.9.71", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return xifbGuardEnd() ? KERN_SUCCESS : KERN_FAILURE; }
 
@@ -230,11 +230,11 @@ static uint32_t xifbMeasureHz()
 {
     const uint32_t fc = 0x70040;
     uint32_t a = xr(fc), b = a;
-    for (int i = 0; i < 100 && (b = xr(fc)) == a; i++) IODelay(500);
+    for (int i = 0; i < 240 && (b = xr(fc)) == a; i++) IODelay(500);
     if (b == a) return 0;
     uint64_t t0 = mach_absolute_time(); IOSleep(500);
     // to the next step: half a second is a whole number of frames at 60 and 90 Hz, so that can be a full frame away
-    uint32_t c = xr(fc), d = c; for (int i = 0; i < 1000 && (d = xr(fc)) == c; i++) IODelay(100);
+    uint32_t c = xr(fc), d = c; for (int i = 0; i < 1200 && (d = xr(fc)) == c; i++) IODelay(100);
     uint64_t t1 = mach_absolute_time(), ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
     const uint32_t frames = d - b;                                         // d, not another reading: that can be a frame later than t1
     return d != c && ns && frames < 0x10000u ? (uint32_t)(((uint64_t)frames << 16) * 1000000000ull / ns) : 0;   // more: the counter was reset
@@ -631,6 +631,11 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         fCurNeedRestore = true;
         IOSimpleLockUnlockEnableInterrupt(fCurLock, is);
     }
+    unsigned cursorWaitMs(unsigned minimum) const {
+        const uint64_t ns = fExactPeriodNs ? fExactPeriodNs : fHz16 ? (65536ull * 1000000000ull) / fHz16 : 0;
+        const uint64_t ms = (ns + 999999) / 1000000;
+        return ms < minimum ? minimum : ms > 120 ? 120u : (unsigned)ms;
+    }
     bool waitFrameChecked() {
         if (!fR) return false;
         const uint32_t conf0 = rd(0x70008u);
@@ -638,19 +643,19 @@ class XeGfxIntelFramebuffer : public IONDRVFramebuffer {
         if (!(conf0 & 0x80000000u)) return true; // pipe off: no frame counter advance expected
         const uint32_t a = rd(0x70040u);
         if (a == 0xffffffffu) return false;
-        for (int i = 0; i < 60; i++) {
+        for (unsigned i = 0, polls = 2 * cursorWaitMs(30); i < polls; ++i) {
+            IODelay(500);
             const uint32_t c = rd(0x70040u);
             if (c == 0xffffffffu) return false;
             if (c != a) return true;
-            IODelay(500);
         }
         return false;
     }
-    // Wait up to 40 ms (sleepable thread context, outside fCurLock) for hardware cursor DMA to unlatch
+    // Allow at least a frame (sleepable thread context, outside fCurLock) for hardware cursor DMA to unlatch
     // CUR_SURFLIVE_A after writing CUR_CTL=0 + CUR_BASE=0. Returns false on BAR0 0xffffffff or timeout.
     bool curWaitDisabledQuiesced() {
         if (!fR) return false;
-        for (unsigned i = 0; i < 40u; ++i) {
+        for (unsigned i = 0, ms = cursorWaitMs(40); i < ms; ++i) {
             const uint32_t tc   = rd(0x70008u);
             const uint32_t ctl  = rd(XIFB_CUR_CTL);
             const uint32_t live = rd(XIFB_CUR_SURFLIVE);
@@ -1902,8 +1907,8 @@ public:
         uint32_t line = 0u;
         bool fire = false;
         if (!mmioDead) {
-            if (!vVis && vtotReg != 0xffffffffu) vVis = (vtotReg & 0xfffu) + 1u;
-            if (!vTot && vtotReg != 0xffffffffu) vTot = ((vtotReg >> 16) & 0x1fffu) + 1u;
+            if (!vVis && vtotReg != 0xffffffffu) vVis = (vtotReg & XifbPanel::kVtMask) + 1u;
+            if (!vTot && vtotReg != 0xffffffffu) vTot = ((vtotReg >> 16) & XifbPanel::kVtMask) + 1u;
             line = lineRaw & 0xfffffu;
             // Stage 1: bounded two-step hardware-scanline-based sleep so XNU timer coalescing
             // never wakes past hardware VBlank (line vVis) while keeping target IODelay spin <= 0.40 ms.
@@ -1933,6 +1938,8 @@ public:
             // Stage 2: precision fine-catch right before hardware VBlank (catches FRMCOUNT within ~10-25 us,
             // and waits cleanly across the line>=vVis boundary until 0x70040 increments instead of early-breaking).
             if (pipeOn && c == fVblCount && vVis > 100u && fVblPeriodAbs) {
+                uint64_t periodNs;
+                absolutetime_to_nanoseconds(fVblPeriodAbs, &periodNs);
                 uint32_t edgeWaits = 0u;
                 for (uint32_t k = 0u; k < XifbVbl::kFineMaxIters && !fVblStop && fVblEnabled && c == fVblCount; ++k) {
                     c = rd(0x70040);
@@ -1942,7 +1949,7 @@ public:
                     if (lineRaw == 0xffffffffu) { mmioDead = true; pipeOn = false; break; }
                     line = lineRaw & 0xfffffu;
                     uint32_t delayUs = 0u;
-                    const int act = XifbVbl::planFineStep(line, vVis, &edgeWaits, &delayUs);
+                    const int act = XifbVbl::planFineStep(line, vVis, vTot, periodNs, &edgeWaits, &delayUs);
                     if (act != 1) break;
                     IODelay(delayUs);
                     c = rd(0x70040);
@@ -2061,8 +2068,8 @@ public:
             const uint32_t lineRaw = rd(0x70000);
             if (c != 0xffffffffu) fVblCount = c;
             if (vtotReg != 0xffffffffu && lineRaw != 0xffffffffu) {
-                const uint32_t vVis = fVVis ? fVVis : ((vtotReg & 0xfffu) + 1u);
-                const uint32_t vTot = fVTot ? fVTot : (((vtotReg >> 16) & 0x1fffu) + 1u);
+                const uint32_t vVis = fVVis ? fVVis : ((vtotReg & XifbPanel::kVtMask) + 1u);
+                const uint32_t vTot = fVTot ? fVTot : (((vtotReg >> 16) & XifbPanel::kVtMask) + 1u);
                 const uint32_t line = lineRaw & 0xfffffu;
                 if (vTot > vVis && vVis > 100u) {
                     const uint32_t past = (line >= vVis) ? (line - vVis) : (line + vTot - vVis);

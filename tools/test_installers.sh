@@ -40,8 +40,14 @@ fresh() {
 run() { env ROOT_UNDER_TEST="$R" PATH="$T/bin:$PATH" XEGFX_ACCEL="$R/built/XeGfxAccel.kext" XEGFX_AGDC="$R/built/XeGfxAGDC.kext" \
   XEGFX_INTELFB="$R/none" XEGFX_USERLAND="$R/ulib" "$@" bash "$R/pkg/tools/install.sh" > "$R/log" 2>&1; echo $?; }
 
+packages=1
+if [ "${XEGFX_HOST_TESTS_REPO_ONLY:-0}" = 1 ] && [ ! -d "$FROM/build" ]; then
+  echo "Not compared: build/ package installers missing"
+  packages=0
+fi
 for row in "build/xeaccel-pkg/install.sh XEACCEL_MODE XeGfxAccel" "build/xeintelfb-pkg/install.sh XEINTELFB_MODE XeGfxIntelFB" "tools/install.sh XEGFX_MODE XeGfx"; do
   set -- $row; s=$1 m=$2 k=$3
+  if [ "$packages" = 0 ] && [[ $s = build/* ]]; then continue; fi
   fresh $s; check "$s install" "$(run A=1) $(bin "$R" $k) $(cat "$R/Library/KernelCollections/AuxiliaryKernelExtensions.kc")" "0 new new"
   fresh $s; check "$s uninstall" "$(run $m=uninstall) $(bin "$R" $k)" "0 none"
   for mode in install uninstall; do
@@ -50,8 +56,10 @@ for row in "build/xeaccel-pkg/install.sh XEACCEL_MODE XeGfxAccel" "build/xeintel
   fresh $s; b=$(state "$R"); rc=$(run DROP=$k); check "$s install, kext left out of the collection: nothing changed" "$rc $(state "$R")" "1 $b"
   fresh $s; b=$(state "$R"); rc=$(run $m=instal); check "$s unknown mode is refused" "$rc $(state "$R")" "1 $b"
 done
+if [ "$packages" = 1 ]; then
 fresh build/xeaccel-pkg/install.sh; b=$(state "$R"); rc=$(run DROP=XeGfx); check "xeaccel notices that XeGfx itself was dropped" "$rc $(state "$R")" "1 $b"
 fresh build/xeintelfb-pkg/install.sh; rm "$R/pkg/tools/SHA256SUMS"; b=$(state "$R"); rc=$(run A=1); check "a package without checksums is refused" "$rc $(state "$R")" "1 $b"
+fi
 fresh tools/install.sh; chmod 000 "$R/built/XeGfxAGDC.kext/Contents/MacOS/XeGfxAGDC"; b=$(state "$R"); rc=$(run A=1); check "a copy that stops halfway leaves nothing behind" "$rc $(state "$R")" "1 $b"
 [ $bad = 0 ] && echo "ALL INSTALLER TESTS PASSED"
 exit $bad
