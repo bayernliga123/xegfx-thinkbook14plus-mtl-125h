@@ -38,6 +38,7 @@ static id<MTLTexture> view(id<MTLTexture> t, MTLPixelFormat f, MTLTextureSwizzle
         slices:NSMakeRange(0,t.textureType==MTLTextureTypeCube ? 6 : t.arrayLength) swizzle:sw];
 }
 
+static float seen[16];   // what the last readCase read; with want = NULL it only reads
 static void readCase(NSString *name, NSString *kernel, id<MTLTexture> t, int mode, const float *want, int n) {
     if (!t) { check(name,0,1); return; }
     id<MTLFunction> fn = [lib newFunctionWithName:kernel];
@@ -69,6 +70,8 @@ static void readCase(NSString *name, NSString *kernel, id<MTLTexture> t, int mod
     [e endEncoding];
     if (!submit(c)) { check(name,c.status,MTLCommandBufferStatusCompleted); return; }
     float *got = out.contents;
+    memcpy(seen,got,64);
+    if (!want) return;
     for (int i=0; i<n; i++) if (!(fabsf(got[i]-want[i]) < .0001f)) {
         printf("FAIL %s[%d]: got %g, expected %g\n",name.UTF8String,i,got[i],want[i]);
         failures++; cases++; return;
@@ -111,14 +114,17 @@ static void depth(MTLTextureType type, BOOL descriptor) {
     if (type==MTLTextureType2DArray) { base[4]=2; readCase(tag,@"arrayRead",v,0,base,5); return; }
     readCase([tag stringByAppendingString:@" read/sample/gather/size"],@"direct",v,0,base,16);
     id<MTLTexture> child = view(v,f,MTLTextureSwizzleChannelsMake(3,4,2,1));
-    float composed[] = {.25,1,0,1, .25,1,0,1, 1,1,1,1, 8,8,1,0};
-    readCase([tag stringByAppendingString:@" child"],@"direct",child,0,composed,16);
+    // The channels of the last view alone count, taken from what a read without any swizzle gives (Apple silicon: d,d,d,1; Apple's Intel driver: d,0,0,1).
+    readCase([tag stringByAppendingString:@" without a swizzle"],@"direct",view(t,f,MTLTextureSwizzleChannelsDefault),0,NULL,16);
+    const float r = seen[0], g = seen[1], b = seen[2];
+    float replaced[] = {g,b,r,1, g,b,r,1, b,b,b,b, 8,8,1,0};
+    readCase([tag stringByAppendingString:@" child"],@"direct",child,0,replaced,16);
     readCase([tag stringByAppendingString:@" compare"],@"compareDepth",v,0,(float[]){1,0,0,0, 1,1,1,1, 0,0,0,0},12);
     if (!descriptor) {
         readCase(@"stencil constants",@"stencil",view(t,MTLPixelFormatX32_Stencil8,order),0,(float[]){0,73,1,73},4);
-        readCase(@"argument encoder",@"indirect",child,1,composed,4);
+        readCase(@"argument encoder",@"indirect",child,1,replaced,4);
         if (device.argumentBuffersSupport==MTLArgumentBuffersTier2)
-            readCase(@"gpuResourceID",@"indirect",child,2,composed,4);
+            readCase(@"gpuResourceID",@"indirect",child,2,replaced,4);
     }
 }
 
