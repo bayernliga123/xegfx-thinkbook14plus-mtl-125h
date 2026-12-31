@@ -4,7 +4,7 @@
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Earlier builds ran on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
-This is the r115 source (XeGfx 0.0.74, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.36). It has passed the host tests and has run on the ThinkBook since 1 January 2027. See the [changelog](CHANGELOG.md) for the changes and test scope.
+This is the r115 source (XeGfx 0.0.74, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.36). It has passed the host tests and, as a trial build, the GPU tests on the ThinkBook. The release that runs there every day is still r114. See the [changelog](CHANGELOG.md) for the changes and test scope.
 
 > **Warning:** This is an experimental personal fork. Expect hangs or panics when testing on other hardware. Keep a working rescue EFI and a Safe Mode entry before installing any kext. This repository contains source code and patches only: no Apple files, no Intel firmware blobs, and no prebuilt binaries.
 
@@ -63,7 +63,7 @@ These are historical results. Unless a row gives another version, the measuremen
 - Scrolling in Edit Widgets (Notification Center) still stutters a little. This was last seen with r107.
 - When the laptop goes to sleep, the picture stands still for a while before the sleep. Sleep and wake work. The macOS power log shows a wait of 5.3 seconds for the wired network driver (`IntelMausi 1.0.8`, no cable connected) at the sleeps recorded since 2026-12-24. Its source waits up to 5 seconds for a "cable disconnected" signal. The network driver wait may explain the delay.
 - On battery, Safari drops some frames of a 60 fps video, most of them in the first seconds. Chrome does not.
-- Since r115 a CPU lock of a shared surface waits for the GPU. A picture that the GPU itself chooses to write, and a few rare orders between threads, can still show old pixels.
+- Since r115 a CPU lock of a shared surface waits for the GPU. A picture that the GPU itself chooses to write, and two 4:2:2 images on one surface, can still show old pixels.
 - AV1 encoding refuses a side of 64 pixels or less, because such a picture hung the GPU.
 - r110 included fixes for converting 16-bit normalized values to integers, late replies to GPU address cache flushes, and a deadlock when several threads locked graphics buffers.
 - The display kext cannot set up Display Stream Compression. It keeps what the firmware started, and nobody has tested that on a panel with compression.

@@ -4,7 +4,7 @@
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Các bản trước đã chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Đây là mã nguồn r115 (XeGfx 0.0.74, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.36). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ 01/01/2027. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
+Đây là mã nguồn r115 (XeGfx 0.0.74, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.36). Bản này đã qua các bài thử trên máy tính và, ở dạng chạy thử, các bài thử GPU trên ThinkBook. Bản chạy hằng ngày trên máy vẫn là r114. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
 > **Cảnh báo:** Đây là bản fork thử nghiệm. Trên phần cứng khác, máy có thể treo hoặc panic. Hãy chuẩn bị EFI cứu hộ chạy được và một mục khởi động Safe Mode trước khi cài kext. Repo chỉ chứa mã nguồn và bản vá: không có tệp của Apple, không có firmware Intel, không có bản dựng sẵn.
 
@@ -63,7 +63,7 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 - Cuộn trong Sửa tiện ích (Trung tâm thông báo) vẫn hơi khựng. Lần thấy gần nhất là với r107.
 - Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver mạng dây (`IntelMausi 1.0.8`, không cắm dây) ở các lần ngủ được ghi lại từ 2026-12-24. Mã nguồn của nó chờ tối đa 5 giây để nhận tín hiệu "đã rút dây". Thời gian chờ driver mạng có thể giải thích độ trễ này.
 - Khi dùng pin, Safari rớt vài khung hình của video 60 fps, phần lớn trong mấy giây đầu. Chrome thì không.
-- Từ r115, khi CPU khóa một surface dùng chung thì sẽ chờ GPU ghi xong. Hình mà GPU tự chọn để ghi, và vài thứ tự hiếm giữa nhiều luồng, vẫn có thể cho điểm ảnh cũ.
+- Từ r115, khi CPU khóa một surface dùng chung thì sẽ chờ GPU ghi xong. Hình mà GPU tự chọn để ghi, và hai ảnh 4:2:2 trên cùng một surface, vẫn có thể cho điểm ảnh cũ.
 - Bộ mã hóa AV1 từ chối hình có cạnh từ 64 điểm ảnh trở xuống, vì hình cỡ đó từng làm treo GPU.
 - r110 đã sửa lỗi đổi giá trị chuẩn hóa 16 bit sang số nguyên, lỗi xử lý phản hồi đến muộn khi xóa bộ nhớ đệm địa chỉ của GPU và lỗi kẹt khi nhiều luồng khóa bộ đệm đồ họa.
 - Kext hiển thị không tự thiết lập được Display Stream Compression. Nó giữ nguyên những gì firmware đã bật, và chưa ai thử trên tấm nền có nén.

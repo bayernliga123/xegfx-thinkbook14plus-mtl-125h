@@ -2,7 +2,7 @@
 
 ## ThinkBook r115 — XeGfx 0.0.74, XeGfxAccel 0.9.36, Metal driver, translator, Mesa and video encoder
 
-This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on top of r114. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
+This is the r115 source. As a trial build it passed the GPU tests on the ThinkBook on 1 January 2027. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
 
 ### What you notice
 
@@ -10,22 +10,27 @@ This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on 
 - When the Mac is short of memory, the GPU gives back graphics memory that it is not using.
 - The AV1 encoder takes every size from 65 to 4096 pixels. Before, both sides had to be a multiple of 8. A side of 64 or less is refused, because it hung the GPU.
 - Shaders with null pointers, and shaders that choose between two buffers beside textures, now give the right results. The second kind read zeros.
-- A texture view that changes the order of the channels, also of a depth texture, now behaves as on Apple silicon.
+- A texture view that changes the order of the channels, also of a depth texture, now behaves as on Apple silicon. A view that names no order reads the stored channels.
+- Pictures that the GPU can use only as a copy (4:2:2 formats, and row sizes that are no multiple of a pixel) show the newest pixels when a program writes them while the GPU work still waits. In 360 random sequences r114 gets 197 wrong; r115 gets none wrong when the kernel announces the GPU jobs, which needs XeGfxAccel 0.9.36.
+- Drawings with large vertex strides, which WebGPU allows, are now right. So are vertices in the shared-exponent format RGB9E5, and vertices whose 32-bit integers the shader reads as floats.
+- A shader may choose between two textures that it keeps in variables. Such shaders were refused before.
 
 ### What changed
 
 - `XeGfxAccel 0.9.36`: the kernel learns of each GPU job that writes a shared surface, and `IOSurfaceLock` waits for it. `sudo sysctl debug.nvaccel_lock_wait=0` switches the wait off.
 - `XeGfx 0.0.74`: idle graphics memory goes back to macOS in a memory shortage (`debug.xegfx_reclaim=0` switches this off). Five LinuxKPI functions gave wrong answers without a message, for example success after a GPU hang. The build stops when FreeBSD's headers are not the revision that was checked.
 - Metal driver: the smallest mip levels of BC5 3D textures no longer read as 0 (with Mesa), edges of compressed textures and 16-bit depth can be copied, a vertex function can write draw commands, and the handlers of a command buffer that is dropped without a commit run once.
-- Translator: null pointers in comparisons, after merges and after a reload, and one address table for all buffer arguments.
+- Metal driver: vertex attributes that the fixed vertex fetch cannot load (stride or offset beyond the Vulkan limits, a format without vertex support) are loaded by the vertex shader. An attribute that is declared and never read no longer needs a buffer.
+- Metal driver: images that are copies of a surface are asked again right before the GPU gets the work, in the order of the queues.
+- Translator: null pointers in comparisons, after merges and after a reload, one address table for all buffer arguments, and textures that a select or a phi chooses.
 - Mesa: at most six levels in one mip tail for 3D images of 16-byte texels with Tile64, and three repairs of AV1 encode sizes.
 - Video encoder: AV1 sizes off the 8-pixel grid.
 
 ### Known limits
 
 - For a picture that the GPU itself chooses to write (draw commands made on the GPU), a reader may not wait. A program that loses track of 3 jobs is no longer waited for, and after 9 such jobs the wait is off for the whole Mac until the next restart.
-- A few rare orders between threads can still give old pixels for surfaces that have to be copied.
-- A pointer to a constant table inside a shader is still refused. Vertex strides of 4096 bytes or more are still wrong, as with Apple's Intel driver.
+- Two 4:2:2 images on one surface can still give old pixels.
+- A pointer to a constant table inside a shader is still refused.
 
 ## ThinkBook r114 — XeGfx 0.0.73, XeGfxAccel 0.9.35, XeGfxIntelFB 0.9.71, Metal driver, translator, Mesa and video encoder
 
