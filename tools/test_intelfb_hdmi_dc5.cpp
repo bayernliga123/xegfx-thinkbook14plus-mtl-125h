@@ -486,7 +486,7 @@ int main() {
     {
         LinkEngine eng;
         SinkCaps tv{}, dvi{};
-        tv.hasHdmi = tv.hdmiForum = tv.hasHdmiVsdb = true;
+        tv.hasHdmi = tv.hdmiForum = tv.vendorFrame = true;
         SinkCaps selectable = tv;
         selectable.rgbQuantSelectable = true;
         ModeTiming vga{}, uhd{};
@@ -828,14 +828,15 @@ int main() {
             assert(bytes[7] == expVic);
         };
         // Linux vic_for_avi_infoframe: an HDMI 1.4 display is told VIC 1 to 64 and the ones it lists itself, a Forum display every one.
-        auto told = [](uint8_t v, bool forum, uint64_t listed) {
+        auto told = [](uint8_t v, bool forum, uint64_t listed, bool vendor = false) {
             ModeTiming m{}; uint32_t dw[8] = {};
             assert(ctaVicTiming(v, m));
-            buildAviInfoFrame(m, dw, false, false, forum, listed);
+            buildAviInfoFrame(m, dw, false, vendor, forum, listed);
             return dw[2] & 0x7fu;
         };
         assert(told(97, true, 0) == 97 && told(97, false, 1ull << 32) == 97 && told(97, false, 0) == 0 && told(96, false, 1ull << 32) == 0);
-        assert(told(16, false, 0) == 16 && told(95, true, 1ull << 30) == 0); // 4K 30 Hz goes into the vendor frame
+        assert(told(16, false, 0) == 16 && told(95, true, 1ull << 30, true) == 0); // 4K 30 Hz goes into the vendor frame,
+        assert(told(95, false, 1ull << 30) == 95 && told(95, false, 0) == 0);                              // or here if there is none
         ModeTiming m4k60{}, m480{};
         assert(ctaVicTiming(97, m4k60));
         assert(ctaVicTiming(1, m480));

@@ -49,16 +49,16 @@ The NMTrust 1.0.2 source plist has SHA-256 `39e08df1ea50ad737fa89c0d322989bc753b
 
 ## Source and release status
 
-The r111 source bundle versions are XeGfx 0.0.71, XeGfxIntelFB 0.9.69 and XeGfxAccel 0.9.33. Refer to the [r111 changelog](../CHANGELOG.md) for test scope.
+The r112 source bundle versions are XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34 and XeGfxAGDC 0.1.6. The libraries and plug-ins are those of r111. Refer to the [changelog](../CHANGELOG.md) for test scope.
 
 Read from the running ThinkBook on 31 December 2026. The UUIDs are those of the loaded kexts, the SHA-256 values those of the installed files:
 
 | Component | Version | Identity |
 |---|---|---|
-| XeGfxIntelFB | 0.9.69 | UUID `2B810BCB-BCF4-38AA-A2EC-7338CAFFCF01` |
-| XeGfxAGDC | 0.1.5 | UUID `1037B5A6-817B-38D6-9234-014F3568856C` |
-| XeGfx | 0.0.71 | UUID `D457DAD6-A627-3508-B8F0-E1160AB2F9AD` |
-| XeGfxAccel | 0.9.33 | UUID `55C98D2D-E103-38A6-9B9E-E6304201B4D8` |
+| XeGfxIntelFB | 0.9.70 | UUID `53C1F9EC-1741-35BA-AFD3-ABE9BDF6860E` |
+| XeGfxAGDC | 0.1.6 | UUID `74EE98B9-D45F-3E43-A219-5A096A78AEAD` |
+| XeGfx | 0.0.72 | UUID `2313CE8A-E2A3-3E2F-BDD5-67E89450BFBA` |
+| XeGfxAccel | 0.9.34 | UUID `C08B0B5F-626E-3BF1-8F89-8EF06EB17063` |
 | `libnvmtl_translate.dylib` | | SHA-256 `dface4a2ba37d2223e25525dff681394afd7f768ffc15220caff2b5a87187288` |
 | `libvulkan_intel.dylib` | | SHA-256 `f6be8cd1d0f573f5286294ecb1f9ae065ae63fc4baa8c5628697de2a41b80539` |
 | `libxevdec.dylib` | | SHA-256 `ef585c1ca5b6743e89866c05ab1f7d4da05b0a4b9a81d16f9aa4784af2b51545` |

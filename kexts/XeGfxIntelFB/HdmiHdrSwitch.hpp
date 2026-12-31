@@ -117,10 +117,14 @@ bool XeGfxHDMIFramebuffer::switchHdr(void *ctx, unsigned idx, const HdmiB::ModeT
         valid = beginModeSwitchDrain();
         if (valid) {
             // The newest picture, whose flip may still be on its way, fits the old curve only. Black fits both: it goes on first
-            // and stays until macOS sends a frame. If the format is the old one in the end, the picture comes back.
+            // and stays until macOS sends a frame. If the format is the old one in the end, the picture comes back. A surface of
+            // WindowServer is copied first; if it cannot be, nothing changes.
             auto &engine = mgr->engine;
-            const unsigned last = (xr(0x7119cu) & ~0xfffu) == HdmiB::kExternalSlot1, ms = engine.plane.curFrameMs;
-            valid = (HdmiB::gDirect.onScreen() || showSlot(last, ms)) && clearSlot(1u - last) && showSlot(1u - last, ms) && engine.setHdr(want, mgr->sinkCaps);
+            const uint32_t surf = xr(0x7119cu) & ~0xfffu;
+            const unsigned last = surf == HdmiB::kExternalSlot1, ms = engine.plane.curFrameMs;
+            const bool own = last || surf == HdmiB::kExternalSlot0;
+            const bool kept = own || HdmiB::gDirect.copyFront(mgr->surface.slots[0].map, HdmiB::modeStride(target.hActive) * target.vActive);
+            valid = kept && (!own || showSlot(last, ms)) && clearSlot(1u - last) && showSlot(1u - last, ms) && engine.setHdr(want, mgr->sinkCaps);
             IOLockLock(fStateLock);
             fResumeHdr = engine.hdrActive && !engine.hdrDirty;
             if (!showHdrLocked(fResumeHdr)) {
@@ -128,7 +132,7 @@ bool XeGfxHDMIFramebuffer::switchHdr(void *ctx, unsigned idx, const HdmiB::ModeT
                 fResumeHdr = valid = false;
             }
             IOLockUnlock(fStateLock);
-            if (!valid && !engine.hdrDirty && engine.hdrActive != want) (void)showSlot(last, ms);
+            if (kept && !valid && !engine.hdrDirty && engine.hdrActive != want) (void)showSlot(last, ms);
             mgr->keepSourceLocked();
         }
         cancelModeSwitch(mgr->engine.isAudioReady());

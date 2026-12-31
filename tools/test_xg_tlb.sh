@@ -170,7 +170,7 @@ static void cancel_delayed_work_sync(struct delayed_work *d)
 	mutex_unlock(&w->m);
 }
 /* the driver's structures, as far as the functions need them */
-enum { I915_MAX_GT = 2, I915_WEDGED = 63, ALL_ENGINES = -1, I915_MADV_WILLNEED = 0 };
+enum { I915_ERROR_CAPTURE = 1, I915_MAX_GT = 2, I915_WEDGED = 63, ALL_ENGINES = -1, I915_MADV_WILLNEED = 0 };
 enum mode { ANSWERS, SILENT, LATE };
 struct intel_gt; struct drm_i915_private;
 struct intel_guc_tlb_wait { struct wait_queue_head wq; bool busy; };
@@ -195,7 +195,8 @@ static struct drm_i915_private dev; static bool has_guc = true;
 #define to_i915(d) container_of(d, struct drm_i915_private, drm)
 #define to_intel_bo(b) container_of(b, struct drm_i915_gem_object, base)
 #define for_each_gt(g, i, n) for ((n) = 0; (n) < I915_MAX_GT; (n)++) if (!((g) = (i)->gt[n])) {} else
-#define for_each_engine(e, g, n) for ((n) = 0, (e) = &(g)->engine; (n) < 1; (n)++)
+static void (*at_engines)(void);	/* somebody else gets in between while the worker works out the time that an engine needs */
+#define for_each_engine(e, g, n) for (READ_ONCE(at_engines) ? at_engines() : (void)0, (n) = 0, (e) = &(g)->engine; (n) < 1; (n)++)
 typedef unsigned intel_engine_mask_t; enum intel_engine_id { RCS0 }; typedef int intel_wakeref_t;
 #define guc_to_gt(g) ((g)->gt)
 #define gt_to_guc(g) (&(g)->uc.guc)
@@ -260,11 +261,11 @@ static intel_wakeref_t intel_gt_pm_get_if_awake(struct intel_gt *gt) { return at
 enum intel_guc_tlb_invalidation_type { INTEL_GUC_TLB_INVAL_ENGINES = 0, INTEL_GUC_TLB_INVAL_GUC = 3 };
 static __thread int priv; static unsigned long long ram = 64ull * 16 * 4096;	/* the limit is 64 pages */
 static int xg_vm_x_privileged(void) { return priv; }
-static unsigned long long xg_vm_x_memsize(void) { return ram; }
+static unsigned long long xg_vm_x_memsize(void) { return READ_ONCE(ram); }
 static int tight; static int xg_vm_x_memory_tight(void) { return READ_ONCE(tight); }
 /* the GPU: what it has mapped, what its TLBs hold, what has been given back */
 enum { PAGES = 1 << 16 };
-static mutex_t gpu = PTHREAD_MUTEX_INITIALIZER; static bool mapped[PAGES], given_back[PAGES], tlb_has[I915_MAX_GT][PAGES]; static int next_page, wrong, freed_pages, model_resets;
+static mutex_t gpu = PTHREAD_MUTEX_INITIALIZER; static bool mapped[PAGES], given_back[PAGES], tlb_has[I915_MAX_GT][PAGES]; static int next_page, wrong, freed_pages, model_resets, no_record, resets_begun, reset_takes_ms;
 static bool gt_runs(struct intel_gt *gt) { return atomic_read(&gt->wakeref) && !gt->stopped; }
 static void tlb_clear(struct intel_gt *gt) { mutex_lock(&gpu); memset(tlb_has[gt->id], 0, PAGES); mutex_unlock(&gpu); }
 static void give_back(int p) { mutex_lock(&gpu); for (int i = 0; i < I915_MAX_GT; i++) if (dev.gt[i] && tlb_has[i][p] && gt_runs(dev.gt[i])) { wrong++; break; } CHECK(!given_back[p], "page %d is given back twice", p); given_back[p] = true; freed_pages++; mutex_unlock(&gpu); }
@@ -300,7 +301,7 @@ static int invalidate_registers(struct intel_gt *gt) { if (READ_ONCE(gt->mmio_de
 #else
 #define TLB(f) atomic_read(&xg_tlb.f)
 #endif
-static void intel_gt_handle_error(struct intel_gt *gt, int m, unsigned long f, const char *fmt, ...) { __atomic_add_fetch(&model_resets, 1, __ATOMIC_SEQ_CST); reset_prepare(gt); usleep(2000); tlb_clear(gt); if (gt->reset_repairs) guc_set(gt->id, ANSWERS); guc_ready(gt, true); reset_finish(gt, 0); }
+static void intel_gt_handle_error(struct intel_gt *gt, int m, unsigned long f, const char *fmt, ...) { if (!(f & I915_ERROR_CAPTURE)) __atomic_add_fetch(&no_record, 1, __ATOMIC_SEQ_CST); __atomic_add_fetch(&model_resets, 1, __ATOMIC_SEQ_CST); reset_prepare(gt); __atomic_add_fetch(&resets_begun, 1, __ATOMIC_SEQ_CST); usleep(2000); for (int i = 0; i < reset_takes_ms; i += 5) usleep(5000); tlb_clear(gt); if (gt->reset_repairs) guc_set(gt->id, ANSWERS); guc_ready(gt, true); reset_finish(gt, 0); }
 static void intel_gt_set_wedged(struct intel_gt *gt) { __intel_gt_set_wedged(gt); }
 static struct i915_address_space vm = { &dev };
 static void start(int gts) {
@@ -325,7 +326,13 @@ static int gts = 2; static struct intel_gt *last; static bool stop_all;
 static void *app(void *a) { unsigned r = (unsigned)(long)a; priv = r & 1; while (!READ_ONCE(stop_all)) { struct drm_i915_gem_object *o[8]; for (int i = 0; i < 8; i++) o[i] = obj_new(); usleep(rand_r(&r) % 300); for (int i = 0; i < 8; i++) { obj_unbind(o[i]); if (rand_r(&r) % 4 == 0) { int e = __i915_gem_object_put_pages(o[i]); CHECK(e == 0 || e == -EAGAIN, "put_pages %d", e); CHECK(!e == !i915_gem_object_has_pages(o[i]), "%d, but the pages are %s", e, e ? "gone" : "there"); } i915_gem_free_object(&o[i]->base); } usleep(3000); } return 0; }
 static void *trouble(void *a) { unsigned r = 7; while (!READ_ONCE(stop_all)) { struct intel_gt *g = dev.gt[rand_r(&r) % (unsigned)gts]; switch (rand_r(&r) % 6) { case 0: guc_set(g->id, SILENT); break; case 1: guc_set(g->id, LATE); break; case 2: wake_up_all_tlb_invalidate(&g->uc.guc); break; case 3: intel_gt_handle_error(g, ALL_ENGINES, 0, ""); break; case 4: xg_i915_tlb_sleep(&dev); usleep(3000); xg_i915_tlb_wake(&dev); break; default: guc_set(g->id, ANSWERS); } usleep(rand_r(&r) % 20000); } return 0; }
 static void hangs(int s) { char b[160]; int n = snprintf(b, sizeof b, "FAIL %s: does not end\n", scenario); write(1, b, (size_t)n); _exit(1); }
+/* Reads the clock all the time: without a reader the model would take a long pause of the worker for a stall. */
+static void *clock_reader(void *arg) { for (;;) { ktime_get_ns(); usleep(5000); } return arg; }
+
+static void close_one(void) { close_some(1); drained(); }
+
 int main(int argc, char **argv) {
+	pthread_t reader; pthread_create(&reader, NULL, clock_reader, NULL);
 	signal(SIGALRM, hangs); alarm(40);
 	const int n = atoi(argv[1]); gts = argc > 2 ? atoi(argv[2]) : 2; struct drm_i915_gem_object *o; long t;
 	if (n == 15) has_guc = false;
@@ -338,7 +345,7 @@ int main(int argc, char **argv) {
 	case 4: scenario = "the GT is being reset"; reset_prepare(last); close_some(20); usleep(200000); KEPT(20, "no GuC"); tlb_clear(last); guc_ready(last, true); t = (long)jiffies; reset_finish(last, 0); ALL_FREED(20); break;
 	case 5: scenario = "wedged, the engines have stopped"; guc_set(L, SILENT); close_some(20); usleep(50000); KEPT(20, "no answer"); __intel_gt_set_wedged(last); ALL_FREED(20); close_some(20); ALL_FREED(40); break;
 	case 6: scenario = "wedged, the engines run on"; guc_set(L, SILENT); last->reset_stops = false; close_some(20); usleep(50000); KEPT(20, "no answer"); __intel_gt_set_wedged(last); usleep(50000); KEPT(20, "engines run"); close_some(200); drained(); t = (long)jiffies + 5000; while (NEW && TLB(pages) > 64 && (long)jiffies < t) usleep(1000); drained(); CHECK(TLB(pages) <= 64 && TLB(pages) > 0 && FREED() == 220 - TLB(pages) && TLB(given_up) == FREED(), "%ld held, %d freed, %ld given up", (long)TLB(pages), FREED(), (long)TLB(given_up)); break;
-	case 7: scenario = "too much waits, a reset helps"; guc_set(L, SILENT); close_some(100); ALL_FREED(100); CHECK(TLB(resets) == 1 && model_resets == 1 && !intel_gt_is_wedged(last), "%d resets", model_resets); break;
+	case 7: scenario = "too much waits, a reset helps"; guc_set(L, SILENT); close_some(100); ALL_FREED(100); CHECK(!no_record, "a reset without a record of the error"); CHECK(TLB(resets) == 1 && model_resets == 1 && !intel_gt_is_wedged(last), "%d resets", model_resets); break;
 	case 8: scenario = "too much waits, no reset helps"; guc_set(L, SILENT); last->reset_repairs = false; close_some(100); ALL_FREED(100); CHECK(model_resets == 2 && intel_gt_is_wedged(last) && (gts == 1 || !intel_gt_is_wedged(dev.gt[0])), "%d resets", model_resets); break;
 	case 9: scenario = "shrinker and userptr"; guc_set(L, SILENT); o = obj_new(); obj_unbind(o); priv = 1; t = (long)jiffies; int e = __i915_gem_object_put_pages(o); RIGHT(); CHECK(e == -EAGAIN && i915_gem_object_has_pages(o) && FREED() == 0, "%d", e); CHECK((long)jiffies - t < 40, "WindowServer waited %ld ms", (long)jiffies - t); t = (long)jiffies; for (int i = 0; i < 50; i++) CHECK(__i915_gem_object_put_pages(o) == -EAGAIN, "gone"); CHECK((long)jiffies - t < 50, "50 more attempts took %ld ms", (long)jiffies - t); guc_set(L, ANSWERS); for (t = (long)jiffies + 5000; (e = __i915_gem_object_put_pages(o)) && (long)jiffies < t; usleep(500)); CHECK(e == 0 && FREED() == 1, "%d", e); RIGHT(); i915_gem_free_object(&o->base); drained(); break;
 	case 10: scenario = "a page table"; guc_set(L, SILENT); { struct i915_page_table *pt = table(1); struct i915_page_directory pd = { .lock = PTHREAD_MUTEX_INITIALIZER }; CHECK(release_pd_entry(&pd, 0, pt, 0), "still used"); obj_gone(pt->base); free_px(&vm, pt, 0); } usleep(50000); KEPT(1, "no answer"); guc_set(L, ANSWERS); ALL_FREED(1); break;
@@ -358,6 +365,24 @@ int main(int argc, char **argv) {
 	case 23: scenario = "shrinker, wedged and the engines run on"; guc_set(L, SILENT); last->reset_stops = false; o = obj_new(); obj_unbind(o); __intel_gt_set_wedged(last); for (int i = 0; i < 20; i++) CHECK(!xg_i915_shrink_helps(&dev) && xg_i915_shrink_put_pages(o) == -EAGAIN && !FREED(), "given back without need"); WRITE_ONCE(tight, 1); CHECK(xg_i915_shrink_helps(&dev) && xg_i915_shrink_put_pages(o) == 0 && FREED() == 1 && TLB(given_up) == 1, "macOS is short of memory and never gets the page back"); i915_gem_free_object(&o->base); drained(); break;
 	case 24: scenario = "an engine hangs, the GuC needs its time to find it"; last->engine.props.preempt_timeout_ms = 2500; guc_set(L, SILENT); close_some(5); usleep(5800000); KEPT(5, "no answer"); CHECK(!model_resets, "every program was reset before the GuC had found the one at fault"); guc_set(L, ANSWERS); ALL_FREED(5); CHECK(!TLB(resets), "reset"); break;
 	case 25: scenario = "silent before and after a sleep"; guc_set(L, SILENT); close_some(5); usleep(1000000); xg_i915_tlb_sleep(&dev); usleep(4500000); xg_i915_tlb_wake(&dev); usleep(1500000); KEPT(5, "no answer"); CHECK(!model_resets, "a reset right after the wake"); guc_set(L, ANSWERS); ALL_FREED(5); break;
+	case 26: scenario = "one GT is dead for good, then the other is silent"; if (gts == 1) break; dev.gt[0]->reset_stops = false; __intel_gt_set_wedged(dev.gt[0]); close_some(5); usleep(13500000); KEPT(5, "engines run"); guc_set(L, SILENT); close_some(5); usleep(7000000);
+		RIGHT(); CHECK(TLB(resets) == 1 && model_resets == 1 && !intel_gt_is_wedged(last), "%d resets, the GT that works is wedged: %d", model_resets, (int)intel_gt_is_wedged(last)); break;
+	case 27: scenario = "both GTs are silent, one much later"; if (gts == 1) break; guc_set(0, SILENT); close_some(5); usleep(3000000); guc_set(L, SILENT); close_some(5); usleep(2500000); RIGHT(); CHECK(FREED() <= 5, "%d pages came back without an answer of the second GT", FREED()); CHECK(model_resets == 1, "%d resets: each GT has its own time", model_resets); ALL_FREED(10); CHECK(model_resets == 2, "%d resets", model_resets); break;
+	case 28: scenario = "asked all the time while the GuC is silent"; guc_set(L, SILENT); close_some(5); for (t = (long)jiffies + 2000; (long)jiffies < t; usleep(200)) xg_i915_tlb_retry(&dev, false); KEPT(5, "no answer"); CHECK(TLB(silent) < 15, "%d rounds in 2 s: no pause", TLB(silent)); guc_set(L, ANSWERS); ALL_FREED(5); break;
+	case 29: scenario = "closed during a sleep, silent"; guc_set(L, SILENT); xg_i915_tlb_sleep(&dev); close_some(5); usleep(4500000); xg_i915_tlb_wake(&dev); usleep(1500000); KEPT(5, "no answer"); CHECK(!model_resets, "a reset right after the wake"); ALL_FREED(5); CHECK(model_resets == 1, "%d resets", model_resets); break;
+	case 30: scenario = "a dead GT keeps the limit, the other misses a few rounds"; if (gts == 1) break; dev.gt[0]->reset_stops = false; __intel_gt_set_wedged(dev.gt[0]); close_some(200); drained(); for (t = (long)jiffies + 5000; TLB(pages) > 64 && (long)jiffies < t; usleep(1000)); CHECK(TLB(pages) == 64, "%ld held", (long)TLB(pages));
+		guc_set(L, SILENT); WRITE_ONCE(at_engines, close_one); { const int k = TLB(silent); close_some(5); usleep(3000000); CHECK(TLB(silent) > k + 3 && !model_resets, "%d resets: what only the dead GT owes counts for the other", model_resets); } break;
+	case 31: scenario = "an engine of the other GT needs its time"; if (gts == 1) break; dev.gt[0]->engine.props.preempt_timeout_ms = 2500; guc_set(L, SILENT); close_some(5); usleep(5800000); KEPT(5, "no answer"); CHECK(!model_resets, "reset too early"); guc_set(L, ANSWERS); ALL_FREED(5); CHECK(!TLB(resets), "reset"); break;
+	case 32: scenario = "wedged by the worker, back after seconds"; guc_set(L, SILENT); last->reset_repairs = last->reset_stops = false; close_some(100); for (t = (long)jiffies + 5000; !intel_gt_is_wedged(last) && (long)jiffies < t; usleep(500)); CHECK(intel_gt_is_wedged(last) && model_resets == 2, "%d resets", model_resets); WRITE_ONCE(ram, ram * 4); usleep(4600000);
+		guc_ready(last, true); last->reset_repairs = true; clear_bit(I915_WEDGED, &last->reset.flags); usleep(2500000); RIGHT(); CHECK(model_resets == 2 && !intel_gt_is_wedged(last), "%d resets, wedged %d: the clock of the time before", model_resets, (int)intel_gt_is_wedged(last)); ALL_FREED(100); CHECK(model_resets == 3 && !intel_gt_is_wedged(last), "%d resets, wedged %d: the count of the time before", model_resets, (int)intel_gt_is_wedged(last)); break;
+	case 33: scenario = "asleep and awake again in the middle of a round"; guc_set(L, SILENT); close_some(100); for (t = (long)jiffies + 2000; (!TLB(rounds) || TLB(pages) <= 64) && (long)jiffies < t; usleep(200)); xg_i915_tlb_sleep(&dev); CHECK(!model_resets, "a reset on the way to sleep"); close_some(5); usleep(300000); { int k = TLB(rounds); while (TLB(rounds) == k) usleep(200); } usleep(5000); guc_set(L, ANSWERS); xg_i915_tlb_wake(&dev); ALL_FREED(105); CHECK(!model_resets, "a question of the time asleep counted"); break;
+	case 34: scenario = "silent, and now and then no memory for the question"; guc_set(L, SILENT); close_some(5); usleep(3400000); WRITE_ONCE(no_memory, true); usleep(3500000); KEPT(5, "no answer"); CHECK(!model_resets, "a reset does not give memory"); WRITE_ONCE(no_memory, false); CHECK(in_time(&model_resets, 1, 3200), "no reset: the lack of memory restarted the clock"); ALL_FREED(5); break;
+	case 35: scenario = "the reset of one GT takes seconds, the other one is silent only for a moment"; if (gts == 1) break; guc_set(0, SILENT); close_some(5); usleep(2000000); guc_set(L, SILENT); close_some(5); reset_takes_ms = 5000;
+		CHECK(in_time(&resets_begun, 1, 6000), "no reset"); guc_set(L, ANSWERS); ALL_FREED(10); CHECK(model_resets == 1, "%d resets: the time of the other GT's reset counts as silence", model_resets); break;
+	case 36: scenario = "two slow answers, and no memory for the questions between them"; guc_set(L, SILENT); close_some(5); usleep(400000); WRITE_ONCE(no_memory, true); guc_set(L, ANSWERS); usleep(6000000); KEPT(5, "no memory");
+		guc_set(L, SILENT); WRITE_ONCE(no_memory, false); { const int k = TLB(silent); for (t = (long)jiffies + 3000; TLB(silent) < k + 1 && (long)jiffies < t; usleep(500)); } guc_set(L, ANSWERS); ALL_FREED(5); CHECK(!model_resets, "%d resets of a GT that answers", model_resets); break;
+	case 37: scenario = "two resets, then a sleep: the count starts anew"; guc_set(L, SILENT); last->reset_repairs = false; close_some(100); CHECK(in_time(&model_resets, 2, 4000), "no resets"); xg_i915_tlb_sleep(&dev);
+		if (intel_gt_is_wedged(last)) break; last->reset_repairs = true; xg_i915_tlb_wake(&dev); ALL_FREED(100); CHECK(model_resets == 3 && !intel_gt_is_wedged(last), "%d resets, wedged %d", model_resets, (int)intel_gt_is_wedged(last)); break;
 	default: return 2;
 	}
 	fflush(stdout); _exit(0);
@@ -370,4 +395,4 @@ W="-std=gnu11 -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused
 clang $W -fsanitize=address,undefined -fno-sanitize-recover=undefined -o "$T/a" "$T/t.c"; clang $W -fsanitize=thread -o "$T/r" "$T/t.c"
 export T TSAN_OPTIONS=halt_on_error=1:exitcode=1:report_atomic_races=0
 one() { local o; if ! o=$("$T/$1" "$2" "$3" 2>&1); then echo "[$1, $3 GT] ${o:0:900}"; return 1; fi; }; export -f one
-{ for s in $(seq 0 25); do echo "a $s 2"; echo "a $s 1"; echo "r $s 2"; done; } | xargs -P 6 -L 1 bash -c 'one "$@"' _ && echo TEST_XG_TLB_PASSED
+{ for s in ${CASES:-$(seq 0 37)}; do echo "a $s 2"; echo "a $s 1"; echo "r $s 2"; done; } | xargs -P 6 -L 1 bash -c 'one "$@"' _ && echo TEST_XG_TLB_PASSED

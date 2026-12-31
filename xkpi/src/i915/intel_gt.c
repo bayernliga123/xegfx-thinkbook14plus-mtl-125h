@@ -42,6 +42,7 @@
 #include "gt/intel_tlb.h"
 #include "intel_uncore.h"
 #include "gt/shmem_utils.h"
+#include "xg_guc_crash.h"
 #include "xg_tlb.h"
 
 void intel_gt_common_init_early(struct intel_gt *gt)
@@ -582,6 +583,7 @@ static void dump_default_gt(struct intel_gt *gt, int err)
 	struct intel_guc *guc = &gt->uc.guc;
 	struct guc_ct_buffer_desc *send = guc->ct.ctbs.send.desc;
 	struct guc_ct_buffer_desc *recv = guc->ct.ctbs.recv.desc;
+	const u32 status = intel_uncore_read_fw(uncore, GUC_STATUS);
 	unsigned int i;
 
 	gt_err(gt, "defaults err=%d CS_IRQ=%u CT_events=%u PCI_IRQ=%u handled=%u outstanding_submission_g2h=%d\n",
@@ -593,10 +595,10 @@ static void dump_default_gt(struct intel_gt *gt, int err)
 		drm_clflush_virt_range(recv, sizeof(*recv));
 		mb();
 	}
-	gt_err(gt, "CT enabled=%d head/tail H2G=%u/%u G2H=%u/%u GUC_STATUS=%08x\n",
+	gt_err(gt, "CT enabled=%d head/tail H2G=%u/%u G2H=%u/%u " XG_GUC_STATUS_FMT "\n",
 	       guc->ct.enabled, send ? READ_ONCE(send->head) : ~0U,
 	       send ? READ_ONCE(send->tail) : ~0U, recv ? READ_ONCE(recv->head) : ~0U,
-	       recv ? READ_ONCE(recv->tail) : ~0U, intel_uncore_read_fw(uncore, GUC_STATUS));
+	       recv ? READ_ONCE(recv->tail) : ~0U, XG_GUC_STATUS_ARGS(status));
 	gt_err(gt, "PG_ENABLE=%08x RC_CONTROL=%08x RC_STATE=%08x TARGET_WP1=%08x VEBOX_VDBOX_DISABLE=%08x\n",
 	       intel_uncore_read_fw(uncore, GEN9_PG_ENABLE),
 	       intel_uncore_read_fw(uncore, GEN6_RC_CONTROL),

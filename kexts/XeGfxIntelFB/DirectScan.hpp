@@ -193,6 +193,15 @@ struct DirectScan {
             if (e.md && !e.dead && e.base == surf) return &e;
         return nullptr;
     }
+
+    // The surface that is shown goes into one of our own buffers. false: none is shown, or one of the two is too small.
+    bool copyFront(IOMemoryMap *to, uint32_t bytes) const {
+        const Buf *f = front();
+        if (!f || !to || to->getLength() < bytes || f->map->getLength() < bytes) return false;
+        memcpy((void *)to->getVirtualAddress(), (const void *)f->map->getVirtualAddress(), bytes);
+        XifbCache::flushRange((void *)to->getVirtualAddress(), bytes);
+        return true;
+    }
 };
 
 static DirectScan gDirect;

@@ -35,6 +35,7 @@
         }
         bool pauseFlips() {
             for (unsigned i = 0; f->fLinkGoing && i < 100; i++) IOSleep(10);   // the run before is just telling it to go on
+            if (f->fLinkGoing && f->fLink->is != XifbRestart::Is::Dark) return false;   // its "go on" would come after our "stand still"
             flips = false;
             return f->linkAccel(false);
         }
@@ -95,9 +96,11 @@
         (void)__atomic_sub_fetch(&fLinkGoing, go, __ATOMIC_SEQ_CST);
         if (ok) return;
         IOLockLock(fModeLock);                                              // a picture that stands still: the timer asks again
-        if (fLink->is != XifbRestart::Is::Dark) { fLinkMem->h.flips = true; linkTimer(3); }
+        if (fLink->is != XifbRestart::Is::Dark) { fLinkMem->h.flips = true; linkTimer(3); }   // linkTick() keeps fLinkDue
         IOLockUnlock(fModeLock);
     }
+    uint64_t fLinkDue = 0;                                                  // ns: the timer may come before, for the flips alone
+    static uint64_t linkNs() { uint64_t v; absolutetime_to_nanoseconds(mach_absolute_time(), &v); return v; }
     static void linkThunk(thread_call_param_t p, thread_call_param_t) { ((XeGfxIntelFramebuffer *)p)->linkTick(); }
     void linkTimer(unsigned s) {
         if (fConsoleStopping) return;
@@ -107,12 +110,16 @@
     bool linkLooks() const { return fLinkState == LinkFirmware || fLinkState == LinkStays; }   // the timer leaves this picture alone
     void linkNext() {
         if (!fLink->used || linkAway()) return;
-        linkTimer(linkLooks() ? XifbRestart::look(fLinkLooks) : XifbRestart::again(fLink->is, fLinkTries));
+        const unsigned s = linkLooks() ? XifbRestart::look(fLinkLooks) : XifbRestart::again(fLink->is, fLinkTries);
+        fLinkDue = linkNs() + s * 1000000000ull;
+        linkTimer(s);
     }
     void linkTick() {
         IOLockLock(fModeLock);
         if (!linkAway()) {
-            if (linkLooks() && !fLink->lost()) { ++fLinkLooks; linkNext(); }
+            const uint64_t now = linkNs();
+            if (now < fLinkDue) linkTimer((unsigned)((fLinkDue - now + 999999999ull) / 1000000000ull));
+            else if (linkLooks() && !fLink->lost()) { ++fLinkLooks; linkNext(); }
             else (void)linkHome();
         }
         IOLockUnlock(fModeLock);
@@ -139,7 +146,8 @@
         if (fEdpLanes) fEdpLanes = h.lanes;
         fWmClk = h.t.clk;
         if (is != Is::Firmware || linkAway() || fRateWant >= fRateN) return;
-        if (now == fRateWant || panelSet(fRateWant, fAllow)) rememberHome();   // macOS may have chosen another one meanwhile
+        rememberHome();
+        if (now != fRateWant && panelSet(fRateWant, fAllow)) rememberHome();   // macOS may have chosen another one meanwhile
     }
     // fModeLock held. First say that something runs, then look whether the display goes off. linkBeforeOff() does it the other way
     // round: whoever comes second sees the other one. It has not waited for a picture that was the firmware's.
@@ -170,7 +178,7 @@
         if (fLink->used) { XIFBLOG("panel link: refused: one restart per start of the Mac"); return EIO; }   // readPanel() would clear what the way back needs
         const char *why = "no VBT";
         IOMemoryMap *op = nullptr, *raw = nullptr; const uint8_t *vbt; size_t n;
-        if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, getProvider())) if (xifbVbtMap(pci, op, raw, vbt, n)) why = readPanel(io, fLink->p, fEdid, (unsigned)fEdidLen, vbt, n);
+        if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, getProvider())) if (xifbVbtMap(pci, op, raw, vbt, n)) why = readPanel(io, fLink->p, fEdid, (unsigned)fEdidLen, vbt, n, fAllow);
         OSSafeReleaseNULL(raw); OSSafeReleaseNULL(op);
         if (why) { XIFBLOG("panel link: refused: %s", why); return ENOTSUP; }
         fLinkTries = 0;

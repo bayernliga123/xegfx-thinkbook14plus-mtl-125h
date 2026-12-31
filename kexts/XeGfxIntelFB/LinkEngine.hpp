@@ -741,7 +741,7 @@ struct LinkEngine {
                 return false;
             }
             const uint32_t dipBase = savedDipCtl & ~dipEnableMask;
-            const uint8_t hdmiVic = audioCaps && audioCaps->hasHdmiVsdb ? matchHdmiVic(m) : 0u;
+            const uint8_t hdmiVic = audioCaps && audioCaps->vendorFrame ? matchHdmiVic(m) : 0u;
             const uint32_t videoDip = dipBase | dipAviEnable | (hdmiVic ? dipVsEnable : 0u);
             if (hdrExitLeft && !saveSdr(videoDip)) {
                 failedStep = 29u; tearDown(true); return false;

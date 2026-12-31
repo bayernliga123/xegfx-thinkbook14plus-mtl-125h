@@ -33,9 +33,9 @@ one() {
   esac > "$LOG/$n.txt" 2>&1 < /dev/null && echo "ok   $n" || { echo "FAIL $n, see out/host-tests/$n.txt"; tail -n 12 "$LOG/$n.txt"; }
 }
 export -f one
-TESTS=$(ls tools/test_xg_*.sh tools/test_fbmove.sh tools/test_fmt_star.sh tools/test_installers.sh tools/test_desktop_guard.sh tools/test_intelfb_*.sh \
-   tools/test_intelfb_{cdclk,cursor,dark,edplink,hdmi_dc5,light,modes,panel,panels,scale,second,vbl,wake}.cpp \
-   kexts/tests/{run_hdmi_r45_tests.sh,frames_test.py,lockwait_test.py,marks_test.py,settle_test.py,vblank_test.py,pool3_threads.py,pool3_model.cpp,idletimer_test.cpp,lift_test.cpp,lift_release_test.cpp,lift_limit_test.py,hdr_pixels.cpp}) || exit 1
+TESTS=$(ls tools/test_xg_*.sh tools/test_agdc_life.sh tools/test_fbmove.sh tools/test_fmt_star.sh tools/test_installers.sh tools/test_desktop_guard.sh tools/test_intelfb_*.sh \
+   tools/test_intelfb_{cdclk,cursor,dark,edplink,hdmi_dc5,light,modes,panel,panelkext,panels,scale,second,vbl,wake}.cpp \
+   kexts/tests/{run_hdmi_r45_tests.sh,frames_test.py,lockwait_test.py,marks_test.py,settle_test.py,vblank_test.py,pool3_threads.py,pool3_model.cpp,idletimer_test.cpp,layout_test.cpp,lift_test.cpp,lift_release_test.cpp,lift_limit_test.py,hdr_pixels.cpp}) || exit 1
 # The test with limits in milliseconds runs alone, after the others: beside three compilers it fails on a small virtual machine.
 timed=kexts/tests/frames_test.py
 { grep -vx "$timed" <<<"$TESTS" | xargs -P "${1:-4}" -I{} bash -c 'one "$1"' _ {}; one "$timed"; } | sort | tee "$LOG/summary.txt" || exit 1

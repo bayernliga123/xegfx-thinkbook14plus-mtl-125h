@@ -10,6 +10,7 @@ sed -n '/^    bool handleModeSwitch(/,/^    }/p' "$FB/Reserved.hpp" > "$T/switch
 sed -n '/^    void linkBackLocked(/,/^    }/p;/^    uint32_t waitScramblingLocked(/,/^    }/p' "$FB/Reserved.hpp" >> "$T/switch.inc"
 sed -n '/^    void noteHpdLocked(/,/^    }/p' "$FB/Reserved.hpp" > "$T/hpd.inc"
 sed -n '/^    SinkSample readSinkLocked(/,/^    }/p;/^    bool sinkLostLocked(/,/^    }/p' "$FB/Reserved.hpp" > "$T/sink.inc"
+sed -n '/^bool XeGfxHDMIFramebuffer::switchHdr(/,/^}/p' "$FB/HdmiHdrSwitch.hpp" | sed 's/HdmiB::HdmiManager/Mgr/g' > "$T/hdr.inc"
 /usr/bin/grep -q prepareAndBind "$T/surface.inc" && /usr/bin/grep -q 'bool relink' "$T/switch.inc" || { echo "FAIL no relink in this source"; exit 1; }
 cat > "$T/t.cpp" <<'E'
 #include <cassert>
@@ -70,7 +71,7 @@ struct XeGfxHDMIFramebuffer {
     uint32_t baseBytes() { return kExternalSlotBytes; }
     unsigned currentModeIdx() { return idx; }
     bool *stopDuringDrain = nullptr;
-    bool beginModeSwitchDrain(bool) { if (stopDuringDrain) *stopDuringDrain = true; return drained; }
+    bool beginModeSwitchDrain(bool = false) { if (stopDuringDrain) *stopDuringDrain = true; return drained; }
     void cancelModeSwitch(bool) { cancelled = true; }
     void drop() { for (int i = 0; i < 2; ++i) { OSSafeReleaseNULL(maps[i]); OSSafeReleaseNULL(mem[i]); } }
     bool clearSlot(unsigned i) { memset((void *)maps[i]->getVirtualAddress(), 0, maps[i]->getLength()); return true; }
@@ -79,6 +80,14 @@ struct XeGfxHDMIFramebuffer {
         drop(); mem[0] = a; maps[0] = am; mem[1] = b; maps[1] = bm;   // same order as the driver: let go first, then hold
         for (int i = 0; i < 2; ++i) { mem[i]->retain(); maps[i]->retain(); } }
     void markOnlineGate(unsigned i, bool) { idx = i; online = true; }
+    // the change between SDR and HDR
+    IOLock state = 0, *fStateLock = &state; ModeTiming fModes[2] = {}; unsigned fModeCount = 2, fCurModeIdx = 0, fHdrRequest = ~0u;
+    bool fTwins = true, fHdrShown = false, fResumeHdr = false, fHdrTold = false, refuseShow = false;
+    bool active() { return online; }
+    bool showSlot(unsigned i, unsigned) { xw(0x7119cu, i ? kExternalSlot1 : kExternalSlot0); xw(0x711acu, xr(0x7119cu)); return true; }
+    bool showHdrLocked(bool on) { if (on && refuseShow) return false; fHdrShown = on; return true; }
+    void checkHdrLocked() {}
+    bool switchHdr(void *ctx, unsigned idx, const ModeTiming &target);
 };
 #include "surface.inc"
 static uint64_t clockMs; static unsigned answersAfter = 0, asked = 0;   // the display reports scrambling at the n-th question, 0: never
@@ -91,6 +100,9 @@ struct Engine {
     bool hdrActive = false; unsigned hdrExitLeft = 0, exitPolls = 20;
     int failUps = 0, ups = 0; ModeTiming activeMode = {}; bool activeHighTmds = false;
     bool isAudioReady() { return false; }
+    bool hdrDirty = false, refuseHdr = false; struct { unsigned curFrameMs = 17; } plane;
+    bool isUp() { return true; }
+    bool setHdr(bool on, const SinkCaps &) { if (on && refuseHdr) return false; hdrActive = on; return true; }
     bool hasActiveStages() { return false; }
     bool tearDown(bool) { for (uint32_t r : {0x71008u, 0x71180u, 0x7119cu, 0x711acu}) xw(r, 0); return true; }
     bool bringUp(const ModeTiming &m, unsigned surf, bool, bool high, const SinkCaps *) {
@@ -168,6 +180,7 @@ struct Sink {
     void noteSourceLocked(bool) {}
 #include "sink.inc"
 };
+#include "hdr.inc"
 int main() {
     int bad = 0; auto say = [&](bool ok, const char *what, int v) { printf("%s %s: %d\n", ok ? "PASS" : "FAIL", what, v); bad |= !ok; };
     { Mgr m; m.frame(0, 0x11); m.frame(1, 0x22); const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);
@@ -286,6 +299,16 @@ int main() {
     }
     { Mgr m; m.frame(1, 0x22); m.fb->idx = 1; const bool ok = m.handleModeSwitch(0, ModeTiming{}, true);   // the list says 720p, the output runs 1080p
       say(ok && m.surface.frameBytes == modeFrameBytes(1280, 720) && m.shows() == 0, "buffers of another size are not kept (want 0)", m.shows()); }
+    // Failure 0: none, 1: the display's packets, 2: the property for macOS, 3: no picture may be kept, so nothing changes.
+    for (bool direct : {false, true}) for (int fail = 0; fail < (direct ? 4 : 3); ++fail) {
+        Mgr m; auto *fb = m.fb; fb->fModes[0] = m.parsedModes[0]; fb->fModes[1] = m.parsedModes[1]; ModeTiming twin = fb->fModes[0]; twin.preferred = 0;
+        m.frame(0, 0x11); m.frame(1, 0x22); xw(0x711acu, xr(0x7119cu)); auto *ws = direct ? m.direct(0x44) : nullptr;
+        m.engine.refuseHdr = fail == 1; fb->refuseShow = fail == 2; if (fail == 3) m.surface.slots[0].map->n = 4096;
+        const bool ok = fb->switchHdr(&m, kHdrOffset, twin); m.surface.slots[0].map->n = m.surface.slots[0].mem->n;
+        const int want = !fail ? 0 : direct ? 0x44 : 0x22;
+        say(ok == !fail && fb->fHdrShown == ok && m.shows() == want, direct ? "HDR over WindowServer's own surface: black, or its picture if it fails" : "HDR over a copy: black, or the last picture if it fails", m.shows());
+        if (ws) { m.handleModeSwitch(1, m.parsedModes[1]); ws->release(); }
+    }
     say(!live, "buffers left over (want 0)", live);
     // The panel (port A) has a pulse bit waiting that nobody has collected (0x2) and its enable bit (0x8).
     { Pins p; p.pin(true); p.poll(); p.sm.state = LinkState::Connected;

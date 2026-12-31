@@ -150,7 +150,7 @@ static inline void buildAviInfoFrame(const ModeTiming &m, uint32_t out[8], bool 
     uint8_t vic = vendorVic ? 0u : matchCtaVic(m);
     // An HDMI 1.4 display knows VIC 1 to 64 and the ones it lists itself (Linux vic_for_avi_infoframe).
     const bool known = hdmi2 || vic <= 64u || (vic <= 128u && ((listedVics >> (vic - 65u)) & 1u));
-    if (!known || (vic > 64u && hdmiVicFromCta(vic, m.pclkKhz))) vic = 0u;
+    if (!known) vic = 0u;
     uint8_t picAspect = 0u;
     if ((uint32_t)m.hActive * 9u == (uint32_t)m.vActive * 16u) picAspect = 2u;
     else if ((uint32_t)m.hActive * 3u == (uint32_t)m.vActive * 4u) picAspect = 1u;

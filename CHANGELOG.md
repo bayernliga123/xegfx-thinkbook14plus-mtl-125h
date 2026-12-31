@@ -1,5 +1,38 @@
 # Changelog
 
+## ThinkBook r112 — XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34, XeGfxAGDC 0.1.6
+
+This is the r112 source. It has passed the host tests and has run on the ThinkBook since 31 December 2026 (macOS 26.7.3). Seen after that restart:
+
+- The four kexts run, and both class checks report `fits`.
+- The frame test shows 90 frames per second on the panel and 60 on a 4K TV over HDMI, on battery.
+- The TV was unplugged and plugged in again. The link was up about a second later.
+
+Not tried with this version yet: sleep and wake, a change of the refresh rate, and GT0 only.
+
+The changes come from a review of every kext in this repository. The Metal plugin, the translator and the video components are the same as in r111.
+
+### XeGfx 0.0.72: graphics units and firmware crashes
+
+- Each graphics unit (GT) has its own clock and its own reset count for unanswered TLB invalidations. In 0.0.71 one dead unit could make the driver reset the healthy one and then give it up.
+- Requests that follow each other quickly no longer skip the pause between two attempts. Time asleep never counts as silence.
+- After a GuC crash, `debug.xegfx_log` shows `GUC_STATUS` in words, the state of the three GuC logs, up to 8 KiB of the crash section and the messages around the place where the GuC stopped reading. The lines start with `GuC log state`, `GuC crash` and `GuC H2G`. The dump is raw data; there is no decoder for it.
+- On Meteor Lake the driver reads system memory directly when it records an error. Until now every page went through the aperture, and a GuC that has crashed can hold up each of those pages for 2 seconds.
+
+### XeGfxIntelFB 0.9.70: sleep, brightness, refresh rate and HDMI
+
+- Apple's framebuffer class tells macOS that the Mac must not sleep while the display is on. The driver now leaves that flag out when it registers its power states. No other kext has to edit kernel data for this. A Mac that had no such helper will now sleep when idle.
+- Brightness 0 stays 0 over a sleep, without a flash at the wake. A fade to 0 while the panel turns off is not kept.
+- A refresh rate that the panel does not confirm is taken back. The driver remembers the attempt in NVRAM until a picture is confirmed, so the next start does not repeat it.
+- HDMI at 3840x2160 and 24, 25 or 30 Hz sends the format code that HDMI 1.4 displays expect.
+- Stopping the driver while HDMI starts or stops no longer ends the HDMI manager twice.
+
+### XeGfxAccel 0.9.34 and XeGfxAGDC 0.1.6: unknown macOS versions
+
+- Both kexts are built on Apple classes. Before they start, they compare the sizes of those classes with the sizes they were built for. If a macOS version has other sizes, they do not start and the display works without acceleration. The result is in the I/O Registry: `XeGfxAccelLayout` and `XeGfxLayout`.
+- XeGfxAccel also stays off when XeGfxAGDC cannot start. Without XeGfxAGDC, WindowServer finds no display for the accelerator.
+- XeGfxAGDC counts its pending work under one lock. After it has queued work once, it stays loaded until the next restart.
+
 ## ThinkBook r111 — XeGfx 0.0.71, XeGfxIntelFB 0.9.69, XeGfxAccel 0.9.33, translator and video decoder
 
 This is the r111 source. The release was installed on the ThinkBook on 31 December 2026.

@@ -182,7 +182,7 @@ struct SinkCaps {
     bool hdrOptIn = false; // Preserve legacy SDR AVI bytes unless HDR was requested.
     bool rgbQuantSelectable = false;
     uint64_t listedVics = 0; // VIC 65 (bit 0) to 128 in the video data blocks
-    bool hasHdmiVsdb = false; // HDMI Licensing OUI 00-0C-03, and the display knows vendor InfoFrames.
+    bool vendorFrame = false; // knows HDMI vendor InfoFrames (Linux has_hdmi_infoframe)
     bool scdc = false;
     uint32_t maxTmdsKhz = 300000u;
     bool hasBasicAudio = false;
@@ -541,16 +541,14 @@ static inline SinkCaps parseSinkCaps(const uint8_t *e, unsigned len) {
                 const uint8_t *pay = ext + i;
                 if (cnt >= 3u && pay[0] == 0x03u && pay[1] == 0x0cu && pay[2] == 0x00u) {
                     caps.hasHdmi = true;
-                    // Linux drm_parse_hdmi_vsdb_video: from HDMI 1.4 on, told by HDMI_Video_present or the Forum block.
                     if (cnt >= 8u && (pay[7] & 0x20u)) video = true;
-                    caps.hasHdmiVsdb = true;
                     if (cnt >= 7u && pay[6] * 5000u > legacyMaxKhz) legacyMaxKhz = pay[6] * 5000u;
                 }
             }
             i += cnt;
         }
     }
-    caps.hasHdmiVsdb = caps.hasHdmiVsdb && (caps.hdmiForum || video);
+    caps.vendorFrame = caps.hdmiForum || video; // from HDMI 1.4 on, told by HDMI_Video_present or the Forum block
     if (hfMaxKhz) caps.maxTmdsKhz = hfMaxKhz; // Forum limit supersedes legacy VSDB in either order.
     else if (legacyMaxKhz) caps.maxTmdsKhz = legacyMaxKhz;
     return caps;

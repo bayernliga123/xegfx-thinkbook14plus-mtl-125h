@@ -1,12 +1,13 @@
-# Test branch `test-0.0.70` for other laptops
+# Test branch `test-0.0.72` for other laptops
 
-XeGfx 0.0.70 and XeGfxIntelFB 0.9.68, other parts as in r110. Experimental: a stage that hangs ends in a panic on purpose. Have a rescue EFI before you start.
+This is the r112 source: XeGfx 0.0.72, XeGfxIntelFB 0.9.70, XeGfxAccel 0.9.34 and XeGfxAGDC 0.1.6. Experimental: a stage that hangs ends in a panic on purpose. Have a rescue EFI before you start.
 
 ## What ran, and where
 
 One laptop: Lenovo ThinkBook 14+ 2024 (`21LD`), Core Ultra 5 125H, GPU `8086:7D55`. This branch has **NOT run on any other laptop**.
 
 - GT0 only (media GT off), XeGfx 0.0.69 plus this switch, 31 December 2026: all stages, desktop, 115 of 115 GPU test sets, one sleep and wake. Video was decoded by the CPU.
+- Both GTs, XeGfx 0.0.72, 31 December 2026: all stages, desktop and a 4K TV. **GT0 only has not run with 0.0.72 yet.**
 - HDMI chosen by the firmware's port table, XeGfx 0.0.70 and XeGfxIntelFB 0.9.68: 3840x2160 at 60 Hz, cable unplugged and plugged in again, sleep and wake, cable in place at boot.
 
 ## Build
@@ -32,9 +33,9 @@ sudo sysctl debug.xegfx_stage=7                  # the remaining stages
 
 ## Switch GT1 (media) off
 
-Do this after the kext is loaded and **before stage 1**. A write to `debug.xegfx_env` replaces the whole string, so the driver's two defaults must be written again (true up to 0.0.70):
+Do this after the kext is loaded and **before stage 1**. A write to `debug.xegfx_env` replaces the whole string. Since 0.0.71 the driver's defaults stay in force for every name that the new text leaves out, so one name is enough:
 ```bash
-sudo sysctl debug.xegfx_env="compat.linuxkpi.i915_disable_display=1 compat.linuxkpi.i915_enable_guc=3 compat.linuxkpi.i915_xegfx_no_media=1"
+sudo sysctl debug.xegfx_env="compat.linuxkpi.i915_xegfx_no_media=1"
 ```
 
 Check after stage 4: `ioreg -l -w0 -r -c XeGfxResident | grep XeGfxGt` must show `"media-off"=1`. With GT1 off there is no hardware video.
@@ -52,6 +53,8 @@ sysctl debug.xegfx_vm > xegfx_vm.txt
 sysctl -b debug.xegfx_results | xxd > xegfx_results.txt
 ioreg -l -w0 -r -c XeGfxResident > xegfx_registry.txt
 ```
+
+If the GuC firmware stopped, `xegfx_log.txt` has lines that begin with `GuC log state`, `GuC crash` and `GuC H2G`. They are raw data, and there is no public decoder for them. Compare the values between two failed starts.
 
 ## The way back
 

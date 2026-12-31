@@ -920,14 +920,7 @@ struct HdmiManager {
         // Relink starts in SDR. Keep the PQ picture for restoreHdrLocked.
         const unsigned first = keep && engine.hdrActive ? shown ^ kExternalSlot0 ^ kExternalSlot1 : shown;
         // WindowServer's own surface may be on the screen: it goes into the buffer that is shown after the relink.
-        const DirectScan::Buf *front = keep ? gDirect.front() : nullptr;
-        const uint32_t pictureBytes = modeStride(target.hActive) * target.vActive;
-        if (front && surface.slots[0].map && surface.slots[0].map->getLength() >= pictureBytes &&
-            front->map->getLength() >= pictureBytes) {
-            void *to = (void *)surface.slots[0].map->getVirtualAddress();
-            memcpy(to, (const void *)front->map->getVirtualAddress(), pictureBytes);
-            XifbCache::flushRange(to, pictureBytes);
-        }
+        if (keep) (void)gDirect.copyFront(surface.slots[0].map, modeStride(target.hActive) * target.vActive);
         if (relink) sinkWatch.recordAttempt(nowMs(nullptr));
         const bool engDownOk = engine.tearDown(false);
         if (scdcActive && connected()) (void)setScdcLocked(false);
