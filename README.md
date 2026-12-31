@@ -49,7 +49,7 @@ These are historical results. Unless a row gives another version, the measuremen
 | Wi-Fi (24 Dec) | Connected with 802.11ax at 5 GHz, 80 MHz wide (`ForbiddenItlwm 0.7.1`) |
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
-| Host tests (r112) | The repo-only runner selects 68 tests and skips eight that need external sources. See the build section for the command. |
+| Host tests (r115) | The repo-only runner selects 72 tests and skips ten that need external sources. See the build section for the command. |
 | Shader translator tests (historical) | r110 recorded 3,121 passing unit tests (1 ignored) and 224 passing integration tests on GitHub's Linux runners. r109 recorded 134 passing wrapper tests. |
 | Window tests on battery, Quiet mode (r114) | 90, 90 and 81 fps |
 | Video encode, 4K (r114) | H.264 104 and HEVC 105 frames per second |

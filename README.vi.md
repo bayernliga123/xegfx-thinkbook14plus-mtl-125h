@@ -49,7 +49,7 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 | Wi-Fi (24/12) | Đã kết nối 802.11ax ở 5 GHz, độ rộng kênh 80 MHz (`ForbiddenItlwm 0.7.1`) |
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
-| Bài kiểm tra chạy ngoài kext (r112) | Chế độ chỉ dùng mã nguồn trong repo chọn 68 bài và bỏ qua 8 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
+| Bài kiểm tra chạy ngoài kext (r115) | Chế độ chỉ dùng mã nguồn trong repo chọn 72 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
 | Kết quả kiểm tra bộ dịch shader trước r111 | r110 ghi nhận 3.121 bài kiểm tra đơn vị đạt (bỏ qua 1 bài) và 224 bài kiểm tra tích hợp đạt trên máy Linux của GitHub. r109 ghi nhận 134 bài kiểm tra wrapper đạt. |
 | Bài thử cửa sổ khi dùng pin, chế độ Quiet (r114) | 90, 90 và 81 fps |
 | Mã hóa video 4K (r114) | H.264 104 và HEVC 105 khung/giây |
