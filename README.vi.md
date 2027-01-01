@@ -6,6 +6,8 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 
 Đây là mã nguồn r119 (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Một bước huấn luyện của MPSGraph không còn mất trọng số khi texture trong heap nhường chỗ cho chủ khác, lệnh ghi vào texture mà kernel không ghi thẳng được không còn bị mất, và khoảng 1000 sampler có viền đục hoặc LOD bias cùng lúc trong argument buffer vẫn dùng được. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
+**Hỗ trợ:** Sắp tới mình có một dự án khác không liên quan đến Hackintosh, nên trả lời và sửa lỗi sẽ lâu hơn bình thường.
+
 > **Cảnh báo:** Đây là bản fork thử nghiệm. Trên phần cứng khác, máy có thể treo hoặc panic. Hãy chuẩn bị EFI cứu hộ chạy được và một mục khởi động Safe Mode trước khi cài kext. Repo chỉ chứa mã nguồn và bản vá: không có tệp của Apple, không có firmware Intel, không có bản dựng sẵn.
 
 ## Phần cứng đã thử
@@ -63,6 +65,7 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 
 ### Lỗi đã biết
 
+- Kernel ghi vào texture có định dạng sRGB bị mất phần lớn lệnh ghi: khi ghi qua kiểu nhìn tuyến tính, và ở mọi mức mip hoặc lát không phải đầu tiên. Bài thử mới sai 64 trên 96 trường hợp. Lỗi được tìm ra sau khi phát hành r119, và đang được sửa.
 - Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27, và một lần ngày 2027-01-01 do phần chờ GPU mới của r115, r117 đã sửa. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả sáu.
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
 - Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
@@ -128,6 +131,8 @@ Các giá trị NVRAM khác đáng lưu ý:
 
 ## Cách làm
 
+Dự án này có các công cụ AI hỗ trợ: Claude, Gemini, Grok, Muse và Codex. Bản thân mình có kiến thức về hệ điều hành (Linux, Windows) nên vẫn kiểm soát được công việc và sửa được khi có lỗi.
+
 Nền là dự án gốc. Từ đó, lỗi nào cũng đi qua cùng các bước:
 
 1. **Bằng chứng trước.** Đọc thanh ghi, bộ đếm và nhật ký của máy đang lỗi, rồi tìm xem i915, Mesa hay FreeBSD đã có bản sửa chưa. Không sửa theo phỏng đoán.
@@ -137,7 +142,7 @@ Nền là dự án gốc. Từ đó, lỗi nào cũng đi qua cùng các bước
 5. **Sửa ở chỗ dùng chung.** Bản sửa phải đúng cho mọi app và mọi màn hình, kích thước và tần số lấy từ máy đang chạy.
 6. **Cố ý trả lỗi về.** Bỏ bản sửa ra thì bài thử phải hỏng lại.
 7. **Chạy cùng chương trình trên driver của Apple.** Máy Mac của GitHub làm việc này (nhánh `ci`, `tools/metal/compare`). Trong 24 lỗi nghi ngờ đầu tiên, 23 là cách driver Apple cũng làm, nên không sửa gì.
-8. **Soát độc lập** mỗi bản phát hành, kèm chương trình thử viết ra để làm nó hỏng.
+8. **Soát độc lập** mỗi bản phát hành, do một mô hình AI không viết phần sửa đó làm, kèm chương trình thử viết ra để làm nó hỏng.
 9. **Diễn tập cài đặt.** Bộ cài chạy trước trên bản sao của hệ tệp, kể cả khi đĩa đầy, chép bị ngắt giữa chừng và lúc gỡ về. Sau khi cài thật, một script kiểm từng phần.
 
 ### Tài liệu Metal của Apple đã giải đáp điều gì

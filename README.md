@@ -6,6 +6,8 @@ Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com
 
 This is the r119 source (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). It has passed the host tests and has run on the ThinkBook since 1 January 2027. A training step of an MPSGraph no longer loses weights when a heap texture gives its place to another owner, writes to textures that a kernel cannot write directly are no longer lost, and about 1000 samplers with an opaque border or LOD bias work in argument buffers at the same time. See the [changelog](CHANGELOG.md) for the changes and test scope.
 
+**Support:** I am about to start another project that has nothing to do with Hackintosh. Answers and repairs will take longer than usual.
+
 > **Warning:** This is an experimental personal fork. Expect hangs or panics when testing on other hardware. Keep a working rescue EFI and a Safe Mode entry before installing any kext. This repository contains source code and patches only: no Apple files, no Intel firmware blobs, and no prebuilt binaries.
 
 ## Tested hardware
@@ -63,6 +65,7 @@ These are historical results. Unless a row gives another version, the measuremen
 
 ### Known problems
 
+- A kernel that writes a texture with an sRGB format loses most of these writes: through a view with the linear format, and in any mip level or slice but the first. 64 of 96 cases of a new test fail. This was found after the release of r119, and a repair is in work.
 - The laptop had five kernel panics between 2026-12-24 and 2026-12-27, and one on 2027-01-01 from the new lock wait of r115, which r117 repairs. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all six.
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
 - A shader can read old values from a 4x depth target in a heap. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
@@ -128,6 +131,8 @@ Other observed NVRAM values worth noting:
 
 ## How the work is done
 
+This project is made with the help of AI tools: Claude, Gemini, Grok, Muse and Codex. I know operating systems (Linux and Windows) myself, so I stay in control of the work and can repair things when they break.
+
 The base is the upstream project. Every fault since then went through the same steps:
 
 1. **Evidence first.** Read the registers, counters and logs of the machine that fails, and look for a known repair in i915, Mesa and FreeBSD. Nothing is changed on a guess.
@@ -137,7 +142,7 @@ The base is the upstream project. Every fault since then went through the same s
 5. **A repair at the shared place.** It has to work for every app and display, with sizes and rates read from the running machine.
 6. **The fault comes back on purpose.** The test must fail again when the repair is taken out.
 7. **The same program on Apple's own driver.** GitHub's Mac machines run it (branch `ci`, `tools/metal/compare`). Of the first 24 suspected faults, 23 were Apple's behaviour too, so nothing was changed for them.
-8. **An independent review** of each release, with test programs written to break it.
+8. **An independent review** of each release by an AI model that did not write the change, with test programs written to break it.
 9. **A rehearsed installation.** The installer first runs on a copy of the file system, with a full disk, an interrupted copy and the way back. After the real installation a script checks every part.
 
 ### What Apple's Metal documents settled
