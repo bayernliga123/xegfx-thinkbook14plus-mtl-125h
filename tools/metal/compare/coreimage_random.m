@@ -7,6 +7,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
+#import <CoreVideo/CoreVideo.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,11 +17,11 @@
 typedef unsigned U;
 typedef unsigned long long Seed;
 
-enum { FmtRGBA8, FmtBGRA8, FmtRGBAh, FmtRGBAf, FmtRGB10, OutFmts };
-enum { SrcBitmap, SrcSurface, SrcTexture, SrcConst, SrcChecker, SrcKinds };
+enum { FmtRGBA8, FmtBGRA8, FmtRGBAh, FmtRGBAf, FmtRGB10, OutFmts, FmtBGR10 = OutFmts };
+enum { SrcBitmap, SrcSurface, SrcTexture, SrcConst, SrcChecker, SrcKinds, SrcYUV8 = SrcKinds, SrcYUV10 };
 enum { PatNoise, PatEdges, PatGrad, PatMix, Pats };
-enum { DestBitmap, DestSurface, DestTexture, Dests };
-enum { CsSRGB, CsLinear, CsP3, CsNone, CsCount };
+enum { DestBitmap, DestSurface, DestTexture, DestYUV, Dests };
+enum { CsSRGB, CsLinear, CsP3, CsNone, CsCount, Cs2020 = CsCount, Cs709, CsAll };
 enum { MaxW = 700, MaxH = 500, MaxBuf = 64 * 1024 * 1024 };
 enum { MaxIns = 3, MaxNodes = 8, MaxImgs = 16 };
 
@@ -39,16 +40,16 @@ static float clampf(float x, float a, float b) { return x < a ? a : x > b ? b : 
 
 static U bpp(U f) { return f == FmtRGBAh ? 8 : f == FmtRGBAf ? 16 : 4; }
 static const char *fmtName(U f) {
-    static const char *n[] = {"RGBA8", "BGRA8", "RGBAh", "RGBAf", "RGB10A2"};
-    return n[f < 5 ? f : 0];
+    static const char *n[] = {"RGBA8", "BGRA8", "RGBAh", "RGBAf", "RGB10A2", "BGR10A2"};
+    return n[f < 6 ? f : 0];
 }
 static const char *srcName(U s) {
-    static const char *n[] = {"bitmap", "iosurface", "mtltexture", "constant", "checker"};
-    return n[s < 5 ? s : 0];
+    static const char *n[] = {"bitmap", "iosurface", "mtltexture", "constant", "checker", "yuv420", "yuv420-10"};
+    return n[s < 7 ? s : 0];
 }
 static const char *csName(U c) {
-    static const char *n[] = {"sRGB", "linear", "P3", "none"};
-    return n[c < 4 ? c : 0];
+    static const char *n[] = {"sRGB", "linear", "P3", "none", "rec2020", "rec709"};
+    return n[c < 6 ? c : 0];
 }
 
 typedef struct {
@@ -70,7 +71,7 @@ typedef struct {
     Input in[MaxIns];
     Node node[MaxNodes];
     int ox, oy, w, h;
-    U cs, dest, dfmt, tiles, tw, th;
+    U cs, dest, dfmt, tiles, tw, th, ocs;   // ocs: the colour space the result is asked in
 } Case;
 
 static uint16_t halfBits(float x) {
@@ -106,6 +107,10 @@ static void putPixel(uint8_t *p, U f, float r, float g, float b, float a) {
         U A = (U)lrintf(clampf(a, 0, 1) * 3);
         U bits = R | (G << 10) | (B << 20) | (A << 30);
         memcpy(p, &bits, 4);
+    } else if (f == FmtBGR10) {
+        U bits = (U)lrintf(clampf(b, 0, 1) * 1023) | ((U)lrintf(clampf(g, 0, 1) * 1023) << 10) |
+                 ((U)lrintf(clampf(r, 0, 1) * 1023) << 20) | ((U)lrintf(clampf(a, 0, 1) * 3) << 30);
+        memcpy(p, &bits, 4);
     } else {
         float v[4] = {r, g, b, a};
         memcpy(p, v, 16);
@@ -121,6 +126,13 @@ static void getPixel(const uint8_t *p, U f, float *o) {
         uint16_t h[4];
         memcpy(h, p, 8);
         for (int i = 0; i < 4; i++) o[i] = halfVal(h[i]);
+    } else if (f == FmtBGR10) {
+        U bits;
+        memcpy(&bits, p, 4);
+        o[2] = (bits & 1023) / 1023.f;
+        o[1] = ((bits >> 10) & 1023) / 1023.f;
+        o[0] = ((bits >> 20) & 1023) / 1023.f;
+        o[3] = ((bits >> 30) & 3) / 3.f;
     } else if (f == FmtRGB10) {
         U bits;
         memcpy(&bits, p, 4);
@@ -417,6 +429,27 @@ static void genNode(Node *nd, U nAvail) {
     }
 }
 
+// A second stream of draws, so that the graph of a seed does not depend on what is added here: video and 10 bit inputs and outputs,
+// inputs wide enough for Core Image to cut them into pieces, and a result in another colour space.
+static void widen(Case *c) {
+    Seed save = rngState;
+    rngState = c->seed ^ 0x5eed5eed5eed5eedULL;
+    for (U i = 0; i < c->nIn; i++) {
+        Input *in = &c->in[i];
+        U d = pick(12);
+        if (in->src == SrcConst || in->src == SrcChecker) continue;
+        if (d == 0) { in->src = SrcYUV8; in->fmt = pick(2); }   // 420v or 420f
+        else if (d == 1) { in->src = SrcYUV10; in->fmt = 0; }
+        else if (d == 2) { in->src = pick(2) ? SrcTexture : SrcSurface; in->fmt = in->src == SrcTexture ? FmtRGB10 : FmtBGR10; }
+    }
+    if (!pick(30)) { c->in[0].w = 1200 + pick(1200); c->in[0].h = 64 + pick(256); c->w = (int)c->in[0].w; c->h = (int)c->in[0].h; c->tw = 1 + pick((U)c->w); c->th = 1 + pick((U)c->h); }
+    static const U spaces[] = {CsSRGB, CsLinear, CsP3, Cs2020, Cs709};
+    U d = pick(4), o = spaces[pick(5)];
+    c->ocs = c->cs != CsNone && !d ? o : c->cs;
+    if (!pick(8)) { c->dest = DestYUV; c->dfmt = FmtRGBA8; c->tiles = 0; }
+    rngState = save;
+}
+
 static void genCase(Case *c, Seed seed) {
     memset(c, 0, sizeof *c);
     c->seed = seed;
@@ -444,6 +477,7 @@ static void genCase(Case *c, Seed seed) {
     c->tiles = pick(2);
     c->tw = 1 + pick((U)c->w);
     c->th = 1 + pick((U)c->h);
+    widen(c);
 }
 
 static void printInput(const Input *in, U i) {
@@ -474,6 +508,8 @@ static CGColorSpaceRef makeCS(U cs) {
     if (cs == CsSRGB) return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (cs == CsLinear) return CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
     if (cs == CsP3) return CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    if (cs == Cs2020) return CGColorSpaceCreateWithName(kCGColorSpaceITUR_2020);
+    if (cs == Cs709) return CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
     return NULL;
 }
 
@@ -489,6 +525,7 @@ static OSType surfaceFourCC(U f) {
     if (f == FmtRGBAh) return 'RGhA';
     if (f == FmtRGBAf) return 'RGfA';
     if (f == FmtBGRA8) return 'BGRA';
+    if (f == FmtBGR10) return 'l10r';
     return 'RGBA';
 }
 
@@ -668,6 +705,47 @@ static void probeCaps(void) {
     CGColorSpaceRelease(cs);
 }
 
+// Two planes: Y from the red channel of the pattern, Cb and Cr from green and blue of every second pixel of every second line.
+static CVPixelBufferRef makeYUV(U w, U h, OSType four) {
+    NSDictionary *a = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    CVPixelBufferRef p = NULL;
+    if (CVPixelBufferCreate(NULL, w, h, four, (__bridge CFDictionaryRef)a, &p) != kCVReturnSuccess) return NULL;
+    CVBufferSetAttachment(p, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(p, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(p, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    return p;
+}
+
+static CIImage *imageFromYUV(const Input *in) {
+    BOOL ten = in->src == SrcYUV10;
+    CVPixelBufferRef p = makeYUV(in->w, in->h, ten ? 'x420' : in->fmt ? '420f' : '420v');
+    if (!p) return nil;
+    Input f = *in;
+    f.fmt = FmtRGBAf;
+    float *v = malloc((size_t)in->w * in->h * 16);
+    fillPattern((uint8_t *)v, in->w * 16, &f);
+    CVPixelBufferLockBaseAddress(p, 0);
+    for (int plane = 0; plane < 2; plane++) {
+        uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(p, plane);
+        size_t row = CVPixelBufferGetBytesPerRowOfPlane(p, plane);
+        size_t w = CVPixelBufferGetWidthOfPlane(p, plane), h = CVPixelBufferGetHeightOfPlane(p, plane);
+        for (size_t y = 0; y < h; y++) for (size_t x = 0; x < w; x++) {
+            size_t px = plane ? x * 2 : x, py = plane ? y * 2 : y;
+            const float *q = v + ((py < in->h ? py : in->h - 1) * in->w + (px < in->w ? px : in->w - 1)) * 4;
+            for (int k = 0; k <= plane; k++) {
+                float s = clampf(q[plane + k], 0, 1);
+                if (ten) ((uint16_t *)(base + y * row))[x * (plane + 1) + k] = (uint16_t)(lrintf(s * 1023) << 6);
+                else base[y * row + x * (plane + 1) + k] = (uint8_t)lrintf(s * 255);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(p, 0);
+    free(v);
+    CIImage *img = [CIImage imageWithCVPixelBuffer:p];
+    CVPixelBufferRelease(p);
+    return img;
+}
+
 static CIImage *imageFromInput(const Input *in, BOOL allowGPU, id<MTLDevice> dev, NSString **skip) {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CIImage *img = nil;
@@ -682,6 +760,11 @@ static CIImage *imageFromInput(const Input *in, BOOL allowGPU, id<MTLDevice> dev
         [f setValue:@(in->checkW) forKey:@"inputWidth"];
         [f setValue:@(in->sharp) forKey:@"inputSharpness"];
         img = [f.outputImage imageByCroppingToRect:CGRectMake(in->ox, in->oy, in->w, in->h)];
+    } else if (in->src == SrcYUV8 || in->src == SrcYUV10) {
+        img = imageFromYUV(in);
+        if (!img) { if (skip) *skip = @"YUV input"; CGColorSpaceRelease(cs); return nil; }
+        if (in->ox || in->oy)
+            img = [img imageByApplyingTransform:CGAffineTransformMakeTranslation(in->ox, in->oy)];
     } else {
         U row = in->w * bpp(in->fmt);
         U bytes = row * in->h;
@@ -956,6 +1039,9 @@ static CIImage *buildGraph(const Case *c, BOOL allowGPU, id<MTLDevice> dev, NSSt
 }
 
 static CIContext *makeCtx(BOOL software, id<MTLDevice> dev, U cs) {
+    static CIContext *kept[2][CsCount];   // one per renderer and working space: a new context per seed is most of the run time
+    CIContext * __strong *slot = &kept[software || !dev][cs < CsCount ? cs : 0];
+    if (*slot) return *slot;
     CGColorSpaceRef space = makeCS(cs);
     NSMutableDictionary *opt = [@{kCIContextCacheIntermediates: @NO} mutableCopy];
     if (software) opt[kCIContextUseSoftwareRenderer] = @YES;
@@ -964,7 +1050,7 @@ static CIContext *makeCtx(BOOL software, id<MTLDevice> dev, U cs) {
     CIContext *ctx = software || !dev ? [CIContext contextWithOptions:opt]
                                       : [CIContext contextWithMTLDevice:dev options:opt];
     if (space) CGColorSpaceRelease(space);
-    return ctx;
+    return *slot = ctx;
 }
 
 // CPU stand-in used only when the software renderer does not write pixels.
@@ -1373,27 +1459,45 @@ static BOOL renderCase(CIContext *ctx, CIImage *img, const Case *c, BOOL allowGP
     if (w * h * 16 > MaxBuf) { if (skip) *skip = @"output buffer over 64 MB"; return NO; }
     U fmt = c->dfmt;
     renderingSoftware = !allowGPU;
+    if (c->dest == DestYUV) {
+        // The result is read back as Y, Cb, Cr in the red, green and blue channels of the comparison buffer.
+        CVPixelBufferRef p = makeYUV((w + 1) & ~1u, (h + 1) & ~1u, '420v');
+        if (!p) { if (skip) *skip = @"YUV output"; return NO; }
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
+        [ctx render:img toCVPixelBuffer:p bounds:CGRectMake(bounds.origin.x, bounds.origin.y, CVPixelBufferGetWidth(p), CVPixelBufferGetHeight(p)) colorSpace:space];
+        CGColorSpaceRelease(space);
+        CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+        const uint8_t *yb = CVPixelBufferGetBaseAddressOfPlane(p, 0), *cb = CVPixelBufferGetBaseAddressOfPlane(p, 1);
+        size_t yr = CVPixelBufferGetBytesPerRowOfPlane(p, 0), cr = CVPixelBufferGetBytesPerRowOfPlane(p, 1);
+        for (U y = 0; y < h; y++) for (U x = 0; x < w; x++) {
+            uint8_t *o = dst + (y * w + x) * 4;
+            o[0] = yb[y * yr + x]; o[1] = cb[(y / 2) * cr + (x / 2) * 2]; o[2] = cb[(y / 2) * cr + (x / 2) * 2 + 1]; o[3] = 255;
+        }
+        CVPixelBufferUnlockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(p);
+        return YES;
+    }
     if (c->dest == DestBitmap || (!allowGPU && c->dest == DestTexture)) {
         if (!allowGPU && c->dest == DestTexture && skip) *skip = @"MTLTexture output rendered as bitmap in software";
         U use = fmt == FmtRGB10 ? FmtRGBA8 : fmt;
         if (!allowGPU && !softwareKernelsOK)
             return cpuRender(c, bounds, use, dst);
-        if (renderBitmap(ctx, img, bounds, use, c->cs, dst, c->tiles, c->tw, c->th)) return YES;
+        if (renderBitmap(ctx, img, bounds, use, c->ocs, dst, c->tiles, c->tw, c->th)) return YES;
         if (!allowGPU) return cpuRender(c, bounds, use, dst);
         return NO;
     }
     if (c->dest == DestSurface) {
-        IOSurfaceRef s = surfaceOK ? makeSurface(w, h, fmt == FmtRGB10 ? FmtRGBA8 : fmt, NULL, 0) : NULL;
+        IOSurfaceRef s = surfaceOK ? makeSurface(w, h, fmt == FmtRGB10 ? FmtBGR10 : fmt, NULL, 0) : NULL;
         if (!s) {
             noteSkip(@"IOSurface output");
             U use = fmt == FmtRGB10 ? FmtRGBA8 : fmt;
             if (!allowGPU && !softwareKernelsOK)
                 return cpuRender(c, bounds, use, dst);
-            if (renderBitmap(ctx, img, bounds, use, c->cs, dst, c->tiles, c->tw, c->th)) return YES;
+            if (renderBitmap(ctx, img, bounds, use, c->ocs, dst, c->tiles, c->tw, c->th)) return YES;
             if (!allowGPU) return cpuRender(c, bounds, use, dst);
             return NO;
         }
-        CGColorSpaceRef space = makeCS(c->cs);
+        CGColorSpaceRef space = makeCS(c->ocs);
         if (!c->tiles) {
             [ctx render:img toIOSurface:s bounds:bounds colorSpace:space];
         } else {
@@ -1405,7 +1509,7 @@ static BOOL renderCase(CIContext *ctx, CIImage *img, const Case *c, BOOL allowGP
             }
         }
         if (space) CGColorSpaceRelease(space);
-        BOOL ok = readSurface(s, w, h, fmt == FmtRGB10 ? FmtRGBA8 : fmt, dst);
+        BOOL ok = readSurface(s, w, h, fmt == FmtRGB10 ? FmtBGR10 : fmt, dst);
         CFRelease(s);
         return ok;
     }
@@ -1415,7 +1519,7 @@ static BOOL renderCase(CIContext *ctx, CIImage *img, const Case *c, BOOL allowGP
     td.storageMode = MTLStorageModeShared;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
     if (!tex) { if (skip) *skip = @"MTLTexture output"; return NO; }
-    CGColorSpaceRef space = makeCS(c->cs);
+    CGColorSpaceRef space = makeCS(c->ocs);
     CGColorSpaceRef use = space ? space : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!c->tiles) {
         [ctx render:img toMTLTexture:tex commandBuffer:nil bounds:bounds colorSpace:use];
@@ -1487,11 +1591,13 @@ static Diff compareBuf(const uint8_t *a, const uint8_t *b, U w, U h, U fmt, floa
         getPixel(b + i * bpp(fmt), fmt, pb);
         float md = 0;
         for (int k = 0; k < 4; k++) {
-            float e = fabsf(pa[k] - pb[k]);
+            // a NaN on one side only is a difference: fabsf of it would never be larger than anything
+            float e = isnan(pa[k]) || isnan(pb[k]) ? (isnan(pa[k]) && isnan(pb[k]) ? 0 : 1) : pa[k] == pb[k] ? 0 : fabsf(pa[k] - pb[k]);
             if (e > md) md = e;
         }
         if (md > d.maxd) d.maxd = md;
-        if (md > tol) d.wrong++;
+        if (md > tol && d.wrong++ < 12 && getenv("CIDBG"))
+            printf("    at %u,%u: %.4f %.4f %.4f %.4f against %.4f %.4f %.4f %.4f\n", i % w, i / w, pa[0], pa[1], pa[2], pa[3], pb[0], pb[1], pb[2], pb[3]);
     }
     d.share = d.total ? (float)d.wrong / (float)d.total : 0;
     return d;
@@ -1506,8 +1612,8 @@ static BOOL caseNeedsGPU(const Case *c) {
 static void serializeCase(const Case *c, char *out, size_t n) {
     size_t u = 0;
     u += (size_t)snprintf(out + u, n - u,
-        "seed=%llu nIn=%u nNodes=%u ox=%d oy=%d w=%d h=%d cs=%u dest=%u dfmt=%u tiles=%u tw=%u th=%u",
-        c->seed, c->nIn, c->nNodes, c->ox, c->oy, c->w, c->h, c->cs, c->dest, c->dfmt, c->tiles, c->tw, c->th);
+        "seed=%llu nIn=%u nNodes=%u ox=%d oy=%d w=%d h=%d cs=%u dest=%u dfmt=%u tiles=%u tw=%u th=%u ocs=%u",
+        c->seed, c->nIn, c->nNodes, c->ox, c->oy, c->w, c->h, c->cs, c->dest, c->dfmt, c->tiles, c->tw, c->th, c->ocs);
     for (U i = 0; i < c->nIn && u < n; i++) {
         const Input *in = &c->in[i];
         u += (size_t)snprintf(out + u, n - u,
@@ -1531,6 +1637,8 @@ static BOOL parseCase(const char *line, Case *c) {
         return NO;
     c->nIn = nIn; c->nNodes = nNodes; c->cs = cs; c->dest = dest; c->dfmt = dfmt;
     c->tiles = tiles; c->tw = tw; c->th = th;
+    const char *o = strstr(line, " ocs=");
+    c->ocs = o ? (U)atoi(o + 5) : cs;
     const char *p = line;
     for (U i = 0; i < c->nIn; i++) {
         p = strstr(p, " | I ");
@@ -1582,6 +1690,14 @@ static void dropNode(Case *c, U kill) {
 }
 
 typedef struct { BOOL ok, wrong, skipped; Diff diff; float tol; char why[80]; } Outcome;
+static int plantFault, lastBlank;
+
+static void plant(uint8_t *buf, U w, U h, U fmt) {
+    uint8_t *p = buf + ((h / 2) * w + w / 2) * bpp(fmt);
+    float v[4];
+    getPixel(p, fmt, v);
+    putPixel(p, fmt, v[0] > 0.5f ? 0 : 1, v[1] > 0.5f ? 0 : 1, v[2] > 0.5f ? 0 : 1, v[3]);
+}
 
 static Outcome evalCase(const Case *c, BOOL allowGPU, id<MTLDevice> dev, BOOL verbose) {
     Outcome o = {0};
@@ -1602,7 +1718,8 @@ static Outcome evalCase(const Case *c, BOOL allowGPU, id<MTLDevice> dev, BOOL ve
     U w = (U)b.size.width, h = (U)b.size.height;
     if (w < 1 || h < 1) { o.skipped = YES; snprintf(o.why, sizeof o.why, "empty extent"); noteSkip(@"empty extent"); return o; }
     U fmt = c->dfmt;
-    if (c->dest != DestTexture || !allowGPU) { if (fmt == FmtRGB10) fmt = FmtRGBA8; }
+    if (fmt == FmtRGB10 && c->dest == DestSurface && surfaceOK) fmt = FmtBGR10;
+    else if (c->dest != DestTexture || !allowGPU) { if (fmt == FmtRGB10) fmt = FmtRGBA8; }
     if (w * h * bpp(fmt) > MaxBuf) { o.skipped = YES; snprintf(o.why, sizeof o.why, "output buffer"); noteSkip(@"output buffer"); return o; }
     uint8_t *a = calloc(1, w * h * bpp(fmt) + 16);
     uint8_t *b1 = calloc(1, w * h * bpp(fmt) + 16);
@@ -1623,11 +1740,13 @@ static Outcome evalCase(const Case *c, BOOL allowGPU, id<MTLDevice> dev, BOOL ve
                 (void)dg; // by-design: GPU vs software is not the check; tiles are.
             }
         }
+        if (plantFault) plant(a, w, h, fmt);
         o.diff = compareBuf(a, b1, w, h, fmt, caseTol(c));
     } else {
         ok = renderCase(gpu, img, c->tiles ? &tiles : &one, YES, dev, a, &skip) &&
              renderCase(sw, img, c->tiles ? &tiles : &one, NO, nil, b1, &skip) &&
              renderCase(sw, img, &one, NO, nil, b2, &skip);
+        if (plantFault) plant(a, w, h, fmt);
         o.diff = compareBuf(a, b1, w, h, fmt, caseTol(c));
         if (ok) {
             Diff dt = compareBuf(b1, b2, w, h, fmt, caseTol(c));
@@ -1643,11 +1762,13 @@ static Outcome evalCase(const Case *c, BOOL allowGPU, id<MTLDevice> dev, BOOL ve
             free(g2);
         }
     }
+    lastBlank = 1;
+    for (U i = 0; i < w * h * bpp(fmt); i++) if (a[i] && !(c->dest == DestYUV && (i & 3) == 3)) { lastBlank = 0; break; }
     o.tol = caseTol(c);
     o.ok = ok;
     o.wrong = ok && o.diff.wrong;
     if (!ok) { o.skipped = YES; snprintf(o.why, sizeof o.why, "%s", (skip ?: @"render").UTF8String); noteSkip(skip ?: @"render"); }
-    if (verbose || o.wrong) {
+    if (verbose) {
         char names[512];
         filterNames(c, names, sizeof names);
         printf("%s seed %llu maxdiff %.6g share %.6g wrong %u/%u tol %.6g filters %s%s\n",
@@ -1656,6 +1777,12 @@ static Outcome evalCase(const Case *c, BOOL allowGPU, id<MTLDevice> dev, BOOL ve
     }
     free(a); free(b1); free(b2);
     return o;
+}
+
+static void wrongLine(const Case *c, const Outcome *o) {
+    char names[512];
+    filterNames(c, names, sizeof names);
+    printf("WRONG seed %llu %u/%u largest %.4g filters %s%s\n", c->seed, o->diff.wrong, o->diff.total, o->diff.maxd, names, caseByDesign(c) ? " (tiles)" : "");
 }
 
 static void shrinkAndPrint(Case c, BOOL allowGPU, id<MTLDevice> dev) {
@@ -1693,160 +1820,83 @@ static void markLive(const Case *c, U *liveNode, U *liveIn) {
     for (U i = 0; i < c->nIn; i++) liveIn[i] = liveImg[i];
 }
 
-static BOOL bumpParam(Node *nd) {
-    char *eq = strchr(nd->params, '=');
-    if (!eq) return NO;
-    char *end = eq + 1;
-    float v = strtof(end, &end);
-    if (end == eq + 1) {
-        // Non-numeric value such as a QR message: change the first character.
-        if (*end) { *end = (char)(*end == '9' ? '1' : *end + 1); return YES; }
-        return NO;
-    }
-    char repl[64];
-    snprintf(repl, sizeof repl, "%.9g", v + 0.37f);
-    char neu[768];
-    size_t pre = (size_t)(eq + 1 - nd->params);
-    snprintf(neu, sizeof neu, "%.*s%s%s", (int)pre, nd->params, repl, end);
-    snprintf(nd->params, sizeof nd->params, "%s", neu);
-    return YES;
-}
-
-static BOOL renderOnce(const Case *c, uint8_t **out, U *w, U *h) {
-    NSString *skip = nil;
-    CIImage *img = buildGraph(c, NO, nil, &skip);
-    CGRect b = img ? CGRectIntegral(img.extent) : CGRectMake(c->ox, c->oy, c->w, c->h);
-    if (CGRectIsEmpty(b) || b.size.width < 1 || b.size.height < 1)
-        b = CGRectMake(c->ox, c->oy, c->w, c->h);
-    *w = (U)b.size.width; *h = (U)b.size.height;
-    if (*w < 1 || *h < 1 || (*w) * (*h) * 4 > MaxBuf) return NO;
-    *out = calloc(1, (*w) * (*h) * 4 + 16);
-    if (!*out) return NO;
-    Case one = *c; one.tiles = 0; one.dfmt = FmtRGBA8; one.dest = DestBitmap;
-    if (!softwareKernelsOK) return cpuRender(&one, b, FmtRGBA8, *out);
-    if (!img) return cpuRender(&one, b, FmtRGBA8, *out);
-    CIContext *sw = makeCtx(YES, nil, c->cs);
-    if (renderCase(sw, img, &one, NO, nil, *out, &skip)) return YES;
-    return cpuRender(&one, b, FmtRGBA8, *out);
-}
-
-static BOOL faultFound(Seed seed) {
-    Case c;
-    genCase(&c, seed);
-    uint8_t *base = NULL;
-    U w = 0, h = 0;
-    if (!renderOnce(&c, &base, &w, &h)) { free(base); return NO; }
-    U liveNode[MaxNodes], liveIn[MaxIns];
-    markLive(&c, liveNode, liveIn);
-    BOOL found = NO;
-    for (int i = (int)c.nNodes - 1; i >= 0 && !found; i--) {
-        if (!liveNode[i]) continue;
-        Case f = c;
-        if (!bumpParam(&f.node[i])) {
-            // Blend nodes have no scalar. Change the first input pixel seed through a colour node parameter if present.
-            continue;
-        }
-        uint8_t *mut = NULL;
-        U w2 = 0, h2 = 0;
-        if (renderOnce(&f, &mut, &w2, &h2)) {
-            if (w2 != w || h2 != h) found = YES;
-            else {
-                Diff d = compareBuf(base, mut, w, h, FmtRGBA8, 1.f / 512.f);
-                found = d.wrong > 0;
-            }
-        }
-        free(mut);
-    }
-    if (!found) {
-        for (U i = 0; i < c.nIn && !found; i++) {
-            if (!liveIn[i]) continue;
-            Case f = c;
-            f.in[i].pixSeed ^= 0x9e3779b9u;
-            f.in[i].cr = 1.f - f.in[i].cr;
-            f.in[i].c0r = 1.f - f.in[i].c0r;
-            uint8_t *mut = NULL;
-            U w2 = 0, h2 = 0;
-            if (renderOnce(&f, &mut, &w2, &h2)) {
-                if (w2 != w || h2 != h) found = YES;
-                else found = compareBuf(base, mut, w, h, FmtRGBA8, 1.f / 512.f).wrong > 0;
-            }
-            free(mut);
-        }
-    }
-    free(base);
-    return found;
-}
-
+// Every case once as it is and once with one pixel of the first result replaced: each of those has to be reported,
+// through every kind of destination, or a "0 wrong" of this program means nothing.
 static int runSelf(void) {
-    softwareOnly = YES;
     probeCaps();
-    U found = 0;
-    for (Seed s = 0; s < 100; s++) {
-        if (faultFound(s)) found++;
-    }
-    printf("fault found %u/100\n", found);
-    if (found < 95) {
-        printf("TOTAL self, fault finder weak, wrong 1\n");
-        return 1;
-    }
-    namedSkip = 0;
-    softwareFallback = 0;
-    skipWhy = [NSMutableDictionary dictionary];
-    U ran = 0, wrong = 0, skipped = 0;
-    for (Seed s = 0; s < 20; s++) @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    softwareOnly = dev == nil;
+    U ran = 0, missed = 0, wrong = 0, blank = 0;
+    for (Seed s = 1; s <= 100; s++) @autoreleasepool {
         Case c;
         genCase(&c, s);
-        Outcome o = evalCase(&c, NO, nil, NO);
-        if (o.skipped) { skipped++; printf("SKIP seed %llu %s\n", s, o.why); }
-        else {
-            ran++;
-            if (o.wrong) {
-                wrong++;
-                shrinkAndPrint(c, NO, nil);
+        plantFault = 0;
+        Outcome o = evalCase(&c, dev != nil, dev, NO);
+        if (o.skipped) continue;
+        ran++; wrong += o.wrong; blank += lastBlank;
+        plantFault = 1;
+        if (!evalCase(&c, dev != nil, dev, NO).wrong) { missed++; printf("FAIL seed %llu planted pixel not seen, dest %u\n", s, c.dest); }
+        plantFault = 0;
+    }
+    float v[4] = {0.5f, NAN, 0, 1}, w[4] = {0.5f, 0, 0, 1};
+    if (!compareBuf((uint8_t *)v, (uint8_t *)w, 1, 1, FmtRGBAf, 0.1f).wrong) { missed++; printf("FAIL a NaN against a number not seen\n"); }
+    BOOL bad = missed || ran < 90 || blank * 3 > ran;
+    printf("TOTAL self %u ran, %u differ, %u blank, %u planted faults missed, %s\n", ran, wrong, blank, missed, bad ? "wrong" : "ok");
+    return bad;
+}
+
+// Seeds in processes of fifty, so that one fault does not take the rest with it; a group that died runs again one seed at a time.
+static int inProcess(const char *self, Seed first, Seed count) {
+    char a[24], b[24];
+    snprintf(a, sizeof a, "%llu", first); snprintf(b, sizeof b, "%llu", count);
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) { alarm(100); execl(self, self, a, b, NULL); _exit(9); }
+    int st = 0; waitpid(p, &st, 0);
+    return st;
+}
+
+static int everySeed(const char *self, Seed first, Seed count) {
+    int bad = 0;
+    for (Seed i = 0; i < count; i += 50) {
+        Seed n = count - i < 50 ? count - i : 50;
+        int st = inProcess(self, first + i, n);
+        if (WIFSIGNALED(st)) {
+            printf("seeds %llu to %llu: %s, again one at a time\n", first + i, first + i + n - 1, strsignal(WTERMSIG(st)));
+            for (Seed k = 0; k < n; k++) {
+                int one = inProcess(self, first + i + k, 1);
+                if (WIFSIGNALED(one)) printf("WRONG seed %llu ended by %s\n", first + i + k, strsignal(WTERMSIG(one)));
             }
         }
+        bad += st != 0;
     }
-    printf("not run:");
-    if (skipWhy) for (NSString *k in [[skipWhy allKeys] sortedArrayUsingSelector:@selector(compare:)])
-        printf(" %s=%d", k.UTF8String, [skipWhy[k] intValue]);
-    if (!bitmapDataOK) printf(" bitmap-data-path");
-    if (!surfaceOK) printf(" IOSurface");
-    if (!softwareKernelsOK) printf(" software-kernels");
-    if (softwareFallback) printf(" software-fallback=%u", softwareFallback);
-    printf(" MTLTexture");
-    printf("\nTOTAL self %u ran, %u wrong, %u skipped, fault %u/100\n", ran, wrong, skipped, found);
-    return wrong ? 1 : 0;
+    printf("TOTAL seeds %llu to %llu, %d groups of fifty with a difference\n", first, first + count - 1, bad);
+    return bad != 0;
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    // Without arguments and with the lines below: seeds 1 to 1000 against Core Image's own renderer.
+// run: all 251 250
+// run: all 501 250
+// run: all 751 250
+    if (argc == 1) return everySeed(argv[0], 1, 250);
+    if (argc == 4 && !strcmp(argv[1], "all")) return everySeed(argv[0], parseSeed(argv[2]), parseSeed(argv[3]));
     skipWhy = [NSMutableDictionary dictionary];
     if (argc == 2 && !strcmp(argv[1], "self")) return runSelf();
     if (argc == 3 && !strcmp(argv[1], "one")) {
         probeCaps();
         Case c;
         if (!parseCase(argv[2], &c)) { fprintf(stderr, "bad line\n"); return 2; }
-        // one runs without creating a Metal device: software tiles against one piece.
-        softwareOnly = YES;
-        BOOL allowGPU = NO;
-        id<MTLDevice> dev = nil;
-        if (caseNeedsGPU(&c)) noteSkip(@"MTLTexture");
+        // one runs without creating a Metal device (software tiles against one piece), unless CIGPU is set.
+        id<MTLDevice> dev = getenv("CIGPU") ? MTLCreateSystemDefaultDevice() : nil;
+        softwareOnly = !dev;
+        BOOL allowGPU = dev != nil;
+        if (!dev && caseNeedsGPU(&c)) noteSkip(@"MTLTexture");
         Outcome o = evalCase(&c, allowGPU, dev, YES);
         if (o.wrong) shrinkAndPrint(c, allowGPU, dev);
         printf("TOTAL one, %s\n", o.wrong ? "wrong" : (o.skipped ? "skipped" : "ok"));
         return o.wrong ? 1 : 0;
-    }
-    if (argc == 1) {   // the comparison with Apple's own driver: seeds 1 to 120, ten in a process
-        int bad = 0;
-        for (int i = 1; i <= 120; i += 10) {
-            char a[16]; snprintf(a, sizeof a, "%d", i); fflush(stdout);
-            pid_t p = fork();
-            if (!p) { alarm(100); execl(argv[0], argv[0], a, "10", NULL); _exit(9); }
-            int st = 0; waitpid(p, &st, 0);
-            if (WIFSIGNALED(st)) printf("seeds from %d: %s\n", i, strsignal(WTERMSIG(st)));
-            bad += st != 0;
-        }
-        printf("TOTAL 12 groups, %d with a difference\n", bad);
-        return bad != 0;
     }
     if (argc < 3) {
         fprintf(stderr, "usage: cigen <first seed> <count> [v] | cigen self | cigen one \"<line>\"\n");
@@ -1867,7 +1917,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (o.skipped) { skipped++; printf("SKIP seed %llu %s\n", c.seed, o.why); }
         else {
             ran++;
-            if (o.wrong) { wrong++; shrinkAndPrint(c, allowGPU, dev); }
+            if (o.wrong) { wrong++; wrongLine(&c, &o); if (verbose || getenv("CISHRINK")) shrinkAndPrint(c, allowGPU, dev); }
         }
     }
     printf("not run:");

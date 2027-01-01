@@ -3003,7 +3003,9 @@ static MPSGraphTensor *buildNode(MPSGraph *g, Graph *gr, int i, NSArray *ts) {
     if (op >= OP_IDENTITY && op <= OP_SIGN) return buildUnary(g, op, in[0]);
     if (op >= OP_ADD && op <= OP_LOR && in[1].dataType != in[0].dataType) in[1] = [g castTensor:in[1] toType:in[0].dataType name:nil];   // MPSGraph wants one type
     if (op >= OP_ADD && op <= OP_LOR) return buildBinary(g, op, in[0], in[1]);
+    if (op == OP_SELECT && in[2].dataType != in[1].dataType) in[2] = [g castTensor:in[2] toType:in[1].dataType name:nil];
     if (op == OP_SELECT) return [g selectWithPredicateTensor:in[0] truePredicateTensor:in[1] falsePredicateTensor:in[2] name:nil];
+    if (op == OP_CLAMP) for (int k = 1; k < 3; k++) if (in[k].dataType != in[0].dataType) in[k] = [g castTensor:in[k] toType:in[0].dataType name:nil];
     if (op == OP_CLAMP) return [g clampWithTensor:in[0] minValueTensor:in[1] maxValueTensor:in[2] name:nil];
     if (op == OP_CAST) return [g castTensor:in[0] toType:dtMPS[nd->a[0]] name:nil];
     if (op >= OP_SUM && op <= OP_VAR) {
@@ -3602,24 +3604,29 @@ static Seed number(const char *s) {
     return n;
 }
 
-// Without arguments: seeds 1 to 40, each in its own process, because MPSGraph aborts on a graph that it refuses.
-static int everySeed(const char *self, int count) {
+// Every seed in its own process, because MPSGraph aborts on a graph that it refuses: one line for each seed that is wrong or ends.
+static int everySeed(const char *self, Seed first, Seed count) {
     int wrong = 0, refused = 0;
-    for (int i = 1; i <= count; i++) {
-        char a[16]; snprintf(a, sizeof a, "%d", i); fflush(stdout);
+    for (Seed i = first; i < first + count; i++) {
+        char a[24]; snprintf(a, sizeof a, "%llu", i); fflush(stdout);
         pid_t p = fork();
         if (!p) { alarm(60); execl(self, self, a, "1", NULL); _exit(9); }
         int st = 0; waitpid(p, &st, 0);
-        if (WIFSIGNALED(st)) { refused++; printf("seed %d: %s\n", i, strsignal(WTERMSIG(st))); }
-        else if (WEXITSTATUS(st)) { wrong++; printf("seed %d: wrong\n", i); }
+        if (WIFSIGNALED(st)) { refused++; printf("WRONG seed %llu ended by %s\n", i, strsignal(WTERMSIG(st))); }
+        else wrong += WEXITSTATUS(st) != 0;
     }
-    printf("TOTAL %d seeds in their own process, %d wrong, %d ended by a signal\n", count, wrong, refused);
+    printf("TOTAL seeds %llu to %llu, %d wrong, %d ended by a signal\n", first, first + count - 1, wrong, refused);
     return wrong + refused != 0;
 }
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc == 1) return everySeed(argv[0], 40);
+// Without arguments and with the lines below: seeds 1 to 400.
+// run: all 101 100
+// run: all 201 100
+// run: all 301 100
+    if (argc == 1) return everySeed(argv[0], 1, 100);
+    if (argc == 4 && !strcmp(argv[1], "all")) return everySeed(argv[0], number(argv[2]), number(argv[3]));
     @autoreleasepool {
         if (argc == 2 && !strcmp(argv[1], "self")) {
             int bad = runSelfFault();
