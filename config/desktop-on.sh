@@ -31,7 +31,7 @@ esac
 
 echo "== 1. stages"
 if [ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" != 7 ]; then
-  /bin/bash /Library/XeGfx/xegfx/run-xegfx-stages.sh 7 || die "the stages did not reach 7"
+  FEW_REPORTS=1 /bin/bash /Library/XeGfx/xegfx/run-xegfx-stages.sh 7 || die "the stages did not reach 7"
 fi
 [ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" = 7 ] || die "debug.xegfx_stage is not 7"
 ioreg -r -c NMXAccel -d 1 | grep NMXAccel > /dev/null || die "no NMXAccel service"
@@ -97,7 +97,11 @@ sync
 old=$(pgrep -x WindowServer | head -1); lw=$(pgrep -x loginwindow | head -1)
 echo
 echo "All switches set. Restarting WindowServer via launchd kickstart -k..."
-launchctl kickstart -k system/com.apple.WindowServer || killall WindowServer
+# WindowServer goes on working after launchd's SIGTERM, and launchd sends SIGKILL only 5 s later (measured in six starts). So the
+# SIGKILL comes from here: the same end, 5 s sooner. launchd then starts the new one as part of the same kickstart.
+launchctl kickstart -k system/com.apple.WindowServer & k=$!
+sleep 0.2; [ -z "$old" ] || kill -9 "$old" 2>/dev/null
+wait "$k" || [ "$(pgrep -x WindowServer | head -1)" != "$old" ] || killall WindowServer
 for _w in $(seq 1 50); do
   cur=$(pgrep -x WindowServer | head -1)
   [ -n "$cur" ] && [ "$cur" != "$old" ] && break
