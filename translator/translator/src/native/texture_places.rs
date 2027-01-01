@@ -14,6 +14,9 @@ use std::collections::BTreeSet;
 
 const HANDLE: &str = "ptr addrspace(1)";
 const NEW: &str = "%nvmtl.place";
+/// Limits for the time that this may take: variables times instructions, and lines of a new body.
+const WORK: usize = 20_000_000;
+const LINES: usize = 200_000;
 
 pub(crate) fn rewrite(ll: &str) -> Option<String> {
     if !ll.contains("!\"air.texture\"") || ll.contains(NEW)
@@ -38,7 +41,7 @@ fn by_number(ll: &str) -> Option<String> {
         let Some(textures) = line.strip_prefix("define ").and_then(|s| arguments.get(names(s).find(|n| n.starts_with('@'))?)) else {
             continue;
         };
-        let body: Vec<&str> = lines.by_ref().take_while(|l| *l != "}").collect();
+        let body: Vec<&str> = lines.by_ref().take_while(|l| !l.starts_with('}')).collect();
         match function(line, &body, &types, textures)? {
             Some(text) => {
                 changed = true;
@@ -260,6 +263,19 @@ impl<'a> Function<'a> {
         name
     }
 
+    /// Whether an address is in a texture array of the caller, as far as it is not chosen. A chosen one is in the web.
+    fn in_argument(&self, mut name: &'a str) -> bool {
+        for _ in 0..=self.defs.len() {
+            name = self.base(name);
+            if let Some(&root) = self.root.get(name) { return self.roots[root].kind == Kind::Array }
+            match self.defs.get(name).map(|&at| &self.ops[at].1) {
+                Some(Op::Step(step)) => name = step.base,
+                _ => break,
+            }
+        }
+        false
+    }
+
     fn in_web(&self, name: &'a str) -> bool {
         self.web.contains(self.base(name))
     }
@@ -381,9 +397,11 @@ impl<'a> Function<'a> {
         texture.filter(|_| self.roots[local].slots == 1)
     }
 
-    fn number(&mut self, entry: usize) {
+    fn number(&mut self, entry: usize) -> Option<()> {
+        let local = |r: &Root| r.kind == Kind::Local && self.web.contains(r.name);
+        if self.roots.iter().filter(|r| local(r)).count().saturating_mul(self.ops.len()) > WORK { return None }
         let constants: Vec<Option<usize>> = (0..self.roots.len())
-            .map(|r| self.constant(r, entry).filter(|_| self.roots[r].kind == Kind::Local)).collect();
+            .map(|r| if local(&self.roots[r]) { self.constant(r, entry) } else { None }).collect();
         let mut next = 0;
         for (r, root) in self.roots.iter().enumerate() {
             if root.kind == Kind::Local && constants[r].is_none() && self.web.contains(root.name) {
@@ -399,6 +417,7 @@ impl<'a> Function<'a> {
         for (r, texture) in constants.into_iter().enumerate() {
             if let Some(texture) = texture { self.first[r] = self.first[texture]; }
         }
+        Some(())
     }
 
     fn operand(&self, name: &'a str) -> Option<String> {
@@ -406,7 +425,8 @@ impl<'a> Function<'a> {
         let name = self.base(name);
         match self.root.get(name) {
             Some(&root) => Some(self.first[root].to_string()),
-            None => self.web.contains(name).then(|| name.to_owned()),
+            // another parameter is no number
+            None => (self.web.contains(name) && self.defs.contains_key(name)).then(|| name.to_owned()),
         }
     }
 
@@ -480,7 +500,7 @@ impl<'a> Function<'a> {
         let ty = self.roots[*roots.first()?].ty;
         for (n, &r) in roots.iter().enumerate() {
             let root = &self.roots[r];
-            if root.ty != ty || root.kind == Kind::Local { return None }
+            if ty.is_empty() || root.ty != ty || root.kind == Kind::Local { return None }
             let id = format!("{id}.{n}");
             let mut handle = root.name.to_owned();
             if root.kind == Kind::Array {
@@ -553,8 +573,11 @@ impl<'a> Function<'a> {
                 let texture = self.texture(value, &id, out)?;
                 out.push(replace_name(line, value, &texture));
             }
+            // The element is read where its texture is used: the array must still be what it was.
+            Op::Store { to, .. } | Op::Copy { to, .. } if self.in_argument(to) => return None,
             _ => {
                 let own = name.unwrap_or("");
+                if matches!(op, Op::Other) && !line.contains(" @llvm.dbg.") && names(line).any(|n| self.in_argument(n)) { return None }
                 if mine && !self.root.contains_key(own) { return None }
                 if self.root.contains_key(own) && mine { return Some(()) }
                 if names(line).any(|n| n != own && self.in_web(n)) { return None }
@@ -601,14 +624,206 @@ fn function<'a>(header: &'a str, body: &[&'a str], types: &Types, textures: &Has
     if this.web.is_empty() { return Some(None) }
     this.follow()?;
     let entry = code.iter().position(|l| ["br ", "switch ", "ret ", "unreachable"].iter().any(|t| l.starts_with(t)))?;
-    this.number(entry);
+    this.number(entry)?;
     let mut out = Vec::with_capacity(body.len() * 2);
     for (at, line) in body.iter().enumerate() {
         this.write(line, at, &mut out)?;
+        if out.len() > LINES { return None }
     }
     if this.locals != 0 {
-        let after = usize::from(code.first().is_some_and(|l| l.ends_with(':')));
+        let first = code.iter().position(|l| !l.is_empty() && !l.starts_with(';'))?;
+        let after = first + usize::from(code[first].ends_with(':'));
         out.insert(after, format!("  {NEW}.locals = alloca [{} x i32], align 4", this.locals));
     }
     Some(Some(out.join("\n") + "\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::spirv_module::load_bytes;
+    use spirv::Op;
+
+    /// Two textures, an array of four, a buffer; `body` gets them as %a, %b, %bank and %out and may use %k and %n (0 to 3).
+    fn kernel(body: &str) -> String {
+        format!(r#"%T = type {{ ptr addrspace(1) }}
+%U = type {{ i32, ptr addrspace(1) }}
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr nocapture readonly byval([4 x ptr addrspace(1)]) %bank, ptr addrspace(1) %out) {{
+entry:
+  %k = load i32, ptr addrspace(1) %out, align 4
+  %n = and i32 %k, 3
+  %w = zext i32 %n to i64
+  %c = icmp ugt i32 %k, 9
+  %d = icmp ugt i32 %k, 99
+{body}
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %v = call {{ <4 x i32>, i8 }} @air.read_texture_2d.u.v4i32(ptr addrspace(1) %h, ptr addrspace(2) %s, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %color = extractvalue {{ <4 x i32>, i8 }} %v, 0
+  %red = extractelement <4 x i32> %color, i32 0
+  store i32 %red, ptr addrspace(1) %out, align 4
+  ret void
+}}
+declare ptr addrspace(2) @air.get_read_sampler()
+declare {{ <4 x i32>, i8 }} @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+!air.kernel = !{{!0}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !6}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"a"}}
+!4 = !{{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"b"}}
+!5 = !{{i32 2, !"air.texture", !"air.location_index", i32 2, i32 4, !"air.read", !"air.arg_type_name", !"array<texture2d<uint, read>, 4>", !"air.arg_name", !"bank"}}
+!6 = !{{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}}
+"#)
+    }
+
+    const LOCALS: &str = "  %x = alloca ptr addrspace(1), align 8\n  %y = alloca %T, align 8\n  %yy = bitcast ptr %y to ptr\n  store ptr addrspace(1) %a, ptr %x, align 8\n  store ptr addrspace(1) %b, ptr %yy, align 8\n  %e = getelementptr inbounds [4 x %T], ptr %bank, i64 0, i64 %w\n";
+
+    fn fetches(ll: &str) -> Result<usize, String> {
+        let (ll, _) = crate::tools::sanitize_ll_text_with_datalayout(ll);
+        let bytes = crate::texture_choice_retry(&ll, |ll| crate::translate_sanitized_native(ll, crate::passes::Stage::Kernel, std::path::Path::new("")))?;
+        Ok(load_bytes(bytes).map_err(|e| format!("{e:?}"))?.all_inst_iter().filter(|i| i.class.opcode == Op::ImageFetch).count())
+    }
+
+    /// The lines of the rewritten body that define a number or touch local memory.
+    fn numbers(body: &str) -> Vec<String> {
+        let out = super::rewrite(&kernel(body)).expect("no rewrite");
+        out.lines().map(str::trim).filter(|l| l.contains(" i32 ") && !l.contains(".at = ") && !l.contains("addrspace")).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_choice_between_a_variable_a_record_and_an_element_is_a_choice_of_numbers() {
+        // The two forms of the compiler: the bits of a handle, and the handle in a record.
+        let body = format!("{LOCALS}  %p = select i1 %c, ptr %x, ptr %yy\n  %q = select i1 %d, ptr %p, ptr %e\n  %bits = load i64, ptr %q, align 8\n  %h = inttoptr i64 %bits to ptr addrspace(1)");
+        assert_eq!(fetches(&kernel(&body)), Ok(3));
+        let lines = numbers(&body);
+        // %a is 0, %b is 1, the elements follow; no local memory is left
+        for line in ["%p = select i1 %c, i32 0, i32 1", "%q = select i1 %d, i32 %p, i32 %e", "%e = add i32 %nvmtl.place.11.index.0, 2", "%bits = add i32 %q, 0"] {
+            assert!(lines.iter().any(|l| l == line), "{line}\n{lines:#?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains("locals")), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_variable_written_through_a_chosen_address_stays_memory() {
+        let body = format!("{LOCALS}  %p = select i1 %c, ptr %x, ptr %yy\n  %new = load i64, ptr %e, align 8\n  store i64 %new, ptr %p, align 8\n  %h = load ptr addrspace(1), ptr %x, align 8");
+        // %x holds %a or the element, never %b
+        assert_eq!(fetches(&kernel(&body)), Ok(2));
+        let out = super::rewrite(&kernel(&body)).unwrap();
+        // the variables are places 0 and 1, so %a is 2, %b is 3 and the elements begin at 4
+        for line in ["%nvmtl.place.locals = alloca [2 x i32], align 4", "store i32 2, ptr %nvmtl.place.9.at, align 4", "store i32 3, ptr %nvmtl.place.10.at, align 4",
+                     "%p = select i1 %c, i32 0, i32 1", "%new = add i32 %e, 0", "store i32 %new, ptr %nvmtl.place.14.at, align 4"] {
+            assert!(out.lines().any(|l| l.trim() == line), "{line}\n{out}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_a_loop_moves_between_a_variable_and_an_array_is_followed() {
+        let ll = kernel(&format!("{LOCALS}  %z = alloca [2 x %T], align 8\n  %z0 = bitcast ptr %z to ptr\n  %z1 = getelementptr inbounds [2 x %T], ptr %z, i64 0, i64 1, i32 0\n  store ptr addrspace(1) %b, ptr %z0, align 8\n  store ptr addrspace(1) %a, ptr %z1, align 8\n  br label %loop\nloop:\n  %p = phi ptr [ %x, %entry ], [ %at, %loop ]\n  %i = phi i32 [ 0, %entry ], [ %j, %loop ]\n  %f = getelementptr inbounds %T, ptr %p, i64 0, i32 0\n  %h = load ptr addrspace(1), ptr %f, align 8\n  %bit = and i32 %i, 1\n  %at = getelementptr inbounds [2 x %T], ptr %z, i64 0, i32 %bit")
+            ).replace("  ret void", "  %j = add i32 %i, 1\n  %last = icmp eq i32 %j, 5\n  br i1 %last, label %done, label %loop\ndone:\n  ret void");
+        assert_eq!(fetches(&ll), Ok(2));
+        let out = super::rewrite(&ll).unwrap();
+        // %x is always %a: number 2 behind the two elements of %z. The place of %p is in memory or is that argument.
+        for line in ["%p = phi i32 [ 2, %entry ], [ %at, %loop ]", "%nvmtl.place.locals = alloca [2 x i32], align 4", "%at = add i32 %bit, 0"] {
+            assert!(out.lines().any(|l| l.trim() == line), "{line}\n{out}");
+        }
+        assert!(out.contains(".is = icmp ult i32 %p, 2"), "{out}");
+    }
+
+    #[test]
+    fn a_copied_array_and_a_returned_record_keep_their_textures() {
+        let copy = "  %z = alloca [4 x %T], align 8\n  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %z, ptr align 8 %bank, i64 32, i1 false)\n  %at = getelementptr inbounds [4 x %T], ptr %z, i64 0, i64 1, i32 0\n  store ptr addrspace(1) %a, ptr %at, align 8\n  %p = getelementptr inbounds [4 x %T], ptr %z, i64 0, i64 %w\n  %h = load ptr addrspace(1), ptr %p, align 8";
+        let ll = kernel(copy).replace("declare ptr", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare ptr");
+        assert_eq!(fetches(&ll), Ok(2));
+        let record = "  %e = getelementptr inbounds [4 x %T], ptr %bank, i64 0, i64 %w, i32 0\n  %l = load ptr addrspace(1), ptr %e, align 8\n  %o = select i1 %c, ptr addrspace(1) %a, ptr addrspace(1) %l\n  %r = insertvalue %T poison, ptr addrspace(1) %o, 0\n  %h = extractvalue %T %r, 0";
+        assert_eq!(fetches(&kernel(record)), Ok(2));
+    }
+
+    #[test]
+    fn what_is_not_only_a_texture_stays_refused() {
+        let chosen = format!("{LOCALS}  %p = select i1 %c, ptr %x, ptr %yy\n  %q = select i1 %d, ptr %p, ptr %e\n  %bits = load i64, ptr %q, align 8\n  %h = inttoptr i64 %bits to ptr addrspace(1)");
+        assert!(super::rewrite(&kernel(&chosen)).is_some());
+        for (from, to) in [
+            // the bits of a handle as a number
+            ("  %h = inttoptr", "  %odd = add i64 %bits, 1\n  store i64 %odd, ptr addrspace(1) %out, align 8\n  %h = inttoptr"),
+            // half of a handle
+            ("  %h = inttoptr", "  %half = load i32, ptr %q, align 4\n  store i32 %half, ptr addrspace(1) %out, align 4\n  %h = inttoptr"),
+            // a handle from elsewhere
+            ("store ptr addrspace(1) %b, ptr %yy", "store ptr addrspace(1) %out, ptr %yy"),
+            // two places compared
+            ("  %h = inttoptr", "  %same = icmp eq ptr %p, %x\n  %h = inttoptr"),
+            // the array of the caller is not written
+            ("  %h = inttoptr", "  store ptr addrspace(1) %a, ptr %q, align 8\n  %h = inttoptr"),
+        ] {
+            let ll = kernel(&chosen.replace(from, to));
+            assert_ne!(ll, kernel(&chosen));
+            assert_eq!(super::rewrite(&ll), None, "{to}");
+        }
+        // textures of two types
+        let ll = kernel(&chosen).replace("!\"texture2d<uint, read>\", !\"air.arg_name\", !\"b\"", "!\"texture2d<uint, sample>\", !\"air.arg_name\", !\"b\"");
+        assert_eq!(super::rewrite(&ll), None);
+    }
+
+    #[test]
+    fn variables_with_buffer_addresses_are_left_alone() {
+        let body = "  %x = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %out, ptr %x, align 8\n  %o = load ptr addrspace(1), ptr %x, align 8\n  store i32 1, ptr addrspace(1) %o, align 4\n  %h = bitcast ptr addrspace(1) %a to ptr addrspace(1)";
+        assert_eq!(super::rewrite(&kernel(body)), None);
+    }
+
+    /// A variable or an element of the caller's array is chosen, read into %h, and `after` comes before the use of %h.
+    fn chosen(after: &str) -> String {
+        format!("{LOCALS}  %p = select i1 %c, ptr %x, ptr %bank\n  %h = load ptr addrspace(1), ptr %p, align 8\n{after}")
+    }
+
+    #[test]
+    fn a_parameter_that_is_no_texture_has_no_number() {
+        let ll = kernel(&chosen("").replace("ptr addrspace(1) %a, ptr %x", "ptr addrspace(1) %o, ptr %x").replace("  %p =", "  %o = select i1 %d, ptr addrspace(1) %a, ptr addrspace(1) %other\n  %p ="));
+        let ll = ll.replace("%out) {", "%out, ptr addrspace(1) %other) {");
+        assert!(ll.contains("%other) {"));
+        assert_eq!(super::rewrite(&ll), None);
+    }
+
+    #[test]
+    fn an_array_of_the_caller_that_is_written_keeps_the_refusal() {
+        assert!(super::rewrite(&kernel(&chosen(""))).is_some());
+        assert!(super::rewrite(&kernel(&chosen("  call void @llvm.dbg.value(metadata ptr %bank, metadata !9, metadata !DIExpression())"))).is_some());
+        for after in ["  store ptr addrspace(1) %b, ptr %bank, align 8",
+                      "  store ptr addrspace(1) %b, ptr %e, align 8",
+                      "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %bank, ptr align 8 %e, i64 8, i1 false)",
+                      "  call void @elsewhere(ptr %e)"] {
+            assert_eq!(super::rewrite(&kernel(&chosen(after))), None, "{after}");
+        }
+    }
+
+    #[test]
+    fn textures_without_the_name_of_a_type_are_not_mixed() {
+        let ll = kernel(&chosen(""));
+        let bare = ll.replace("!\"air.arg_type_name\", !\"texture2d<uint, read>\", ", "").replace("!\"air.arg_type_name\", !\"array<texture2d<uint, read>, 4>\", ", "");
+        assert_ne!(ll, bare);
+        assert_eq!(super::rewrite(&bare), None);
+    }
+
+    #[test]
+    fn a_body_that_would_grow_without_end_keeps_the_refusal() {
+        // many uses of a texture that is one of six
+        let uses: String = (0..30_000).map(|n| format!("  %u{n} = call {{ <4 x i32>, i8 }} @air.read_texture_2d.u.v4i32(ptr addrspace(1) %h, ptr addrspace(2) undef, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)\n")).collect();
+        assert_eq!(super::rewrite(&kernel(&chosen(&uses))), None);
+        // many variables
+        let many: String = (0..5000).map(|n| format!("  %m{n} = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %a, ptr %m{n}, align 8\n  %l{n} = load ptr addrspace(1), ptr %m{n}, align 8\n")).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(super::rewrite(&kernel(&chosen(&many))), None);
+        assert!(start.elapsed().as_secs() < 30);
+    }
+
+    #[test]
+    fn comments_around_a_body_do_not_move_it() {
+        let moved = format!("{LOCALS}  %p = select i1 %c, ptr %x, ptr %yy\n  %new = load i64, ptr %e, align 8\n  store i64 %new, ptr %p, align 8\n  %h = load ptr addrspace(1), ptr %x, align 8");
+        let ll = kernel(&moved);
+        assert_eq!(fetches(&ll), Ok(2));
+        let first = ll.replace("\nentry:\n", "\n; the body\n\nentry:\n");
+        let out = super::rewrite(&first).unwrap();
+        assert!(out.contains("\nentry:\n  %nvmtl.place.locals = alloca [2 x i32], align 4\n"), "{out}");
+        let last = ll.replace("  ret void\n}\n", "  ret void\n} ; end\n");
+        assert_ne!(ll, last);
+        let out = super::rewrite(&last).unwrap();
+        assert_eq!(out.lines().filter(|l| l.starts_with('}')).count(), 1, "{out}");
+    }
 }

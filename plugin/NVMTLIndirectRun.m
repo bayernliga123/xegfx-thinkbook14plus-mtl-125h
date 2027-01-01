@@ -177,7 +177,46 @@ id nvmtl_encoder_twin(id e) {
 @end
 
 extern void nvmtl_mesh_twin(NVMTLRenderCommandEncoder *from, NVMTLRenderCommandEncoder *to);
+extern void nvmtl_mesh_forget(NVMTLRenderCommandEncoder *e);
+static NSArray<NVMTLIndirectCommand *> *nvmtl_icb_armed(NVMTLIndirectCommandBuffer *b, NSRange r, BOOL compute) {
+    NSMutableArray *l = [NSMutableArray new];
+    for (NSUInteger i = r.location; i < b->_cmds.count && i - r.location < r.length; i++)
+        if (b->_cmds[i]->_armed && !b->_cmds[i]->_isCompute == !compute) [l addObject:b->_cmds[i]];
+    return l;
+}
 @implementation NVMTLRenderCommandEncoder (Indirect)
+// What the commands of a range set is theirs alone: after it the encoder draws with its own state again. Apple's driver does the same
+// (icb_random in tools/metal/compare); with the replay alone the last command's pipeline and buffers stayed.
+- (void)nvmtlReplay:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r {
+    NSArray<NVMTLIndirectCommand *> *list = nvmtl_icb_armed(b, r, NO);
+    BOOL state = NO, buffers = NO, mesh = NO, fill = NO, clip = NO, bias = NO;
+    for (NVMTLIndirectCommand *c in list) {
+        state |= c->_ps || c->_ds || c->_hasCull || c->_hasWinding; buffers |= c->_vbufs.count || c->_fbufs.count;
+        mesh |= c->_obufs.count || c->_mbufs.count || c->_otgLens.count; fill |= c->_hasFill; clip |= c->_hasClip; bias |= c->_hasBias;
+    }
+    nvk_cmdbuf *c = &_cb->_c;
+    const BOOL lines = c->poly_set && c->poly_line, clamp = c->depth_clip_set && !c->depth_clip_val;
+    const float db[3] = { c->db_const, c->db_slope, c->db_clamp };
+    NVMTLRenderCommandEncoder *own = state || buffers || mesh ? nvmtl_encoder_twin(self) : nil;
+    if (mesh) nvmtl_mesh_twin(self, own);
+    void *bound = buffers ? nvmtl_vk_buffers_keep(c) : NULL;
+    for (NVMTLIndirectCommand *cmd in list) [self nvmtlReplay:cmd];
+    if (fill) [self setTriangleFillMode:lines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+    if (clip) [self setDepthClipMode:clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
+    if (bias) [self setDepthBias:db[0] slopeScale:db[1] clamp:db[2]];
+    if (buffers) {
+        nvmtl_vk_buffers_back(c, bound);
+        for (int i = 0; i < NVMTL_NBUFAT; i++) { _vbufAt[i] = own->_vbufAt[i]; _fbufAt[i] = own->_fbufAt[i]; }
+        memcpy(_vbufOff, own->_vbufOff, sizeof _vbufOff); memcpy(_vbufBase, own->_vbufBase, sizeof _vbufBase);
+        memcpy(_fbufOff, own->_fbufOff, sizeof _fbufOff); memcpy(_fbufBase, own->_fbufBase, sizeof _fbufBase);
+        memcpy(_vstride, own->_vstride, sizeof _vstride); _vstrideSet = own->_vstrideSet; _vstrideLarge = own->_vstrideLarge;
+    }
+    if (mesh) { nvmtl_mesh_forget(self); nvmtl_mesh_twin(own, self); }
+    if (!state) return;
+    if (own->_ps && own->_ps != _ps) [self setRenderPipelineState:own->_ps];
+    [self setDepthStencilState:own->_ds];
+    if (_cull != own->_cull) { _cull = own->_cull; if (_begun) nvmtl_vk_cmd_set_cull(c, _cull); }
+}
 - (void)nvmtlExecuteLater:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r from:(NVMTLBuffer *)buf offset:(NSUInteger)off {
     if (_refused) return;
     const BOOL counts = _visActive || _visPending;
@@ -214,6 +253,26 @@ extern void nvmtl_mesh_twin(NVMTLRenderCommandEncoder *from, NVMTLRenderCommandE
 @end
 
 @implementation NVMTLComputeCommandEncoder (Indirect)
+- (void)nvmtlReplay:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r {   // as for draws: what the commands set ends with them
+    NSArray<NVMTLIndirectCommand *> *list = nvmtl_icb_armed(b, r, YES);
+    BOOL sets = NO;
+    for (NVMTLIndirectCommand *c in list) sets |= c->_cps || c->_kbufs.count || c->_tgLens.count || c->_hasRegion;
+    NVMTLComputeCommandEncoder *own = sets ? nvmtl_encoder_twin(self) : nil;
+    nvk_cmdbuf *c = &_cb->_c;
+    void *bound = sets ? nvmtl_vk_buffers_keep(c) : NULL;
+    uint32_t region[6]; memcpy(region, c->si_region, sizeof region); const int hasRegion = c->si_set;
+    for (NVMTLIndirectCommand *cmd in list) [self nvmtlReplay:cmd];
+    if (!own) return;
+    nvmtl_vk_buffers_back(c, bound);
+    for (int i = 0; i < NVMTL_NBUFAT; i++) _cBufAt[i] = own->_cBufAt[i];
+    memcpy(_cBufOff, own->_cBufOff, sizeof _cBufOff); _cBufMask = own->_cBufMask; _cBufInlineMask = own->_cBufInlineMask;
+    memcpy(_cBufInlineLen, own->_cBufInlineLen, sizeof _cBufInlineLen); memcpy(_cBufInlineBase, own->_cBufInlineBase, sizeof _cBufInlineBase);
+    _bufAt = own->_bufAt; _cStrides = own->_cStrides; _tgLen = own->_tgLen;
+    memcpy(_cTgLen, own->_cTgLen, sizeof _cTgLen); _cTgMask = own->_cTgMask; _e78Key = nil; _e78VarSel = nil;
+    memcpy(c->si_region, region, sizeof region); c->si_set = hasRegion;
+    if (own->_psDyn) [self setComputePipelineState:own->_psDyn];
+    else if (own->_ps && own->_ps != _ps) [self setComputePipelineState:own->_ps];
+}
 - (void)nvmtlExecuteLater:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r from:(NVMTLBuffer *)buf offset:(NSUInteger)off {
     nvmtl_vk_parked_textures_keep(&_cb->_c, NVMTL_SET_VERTEX, NULL);
     nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_VERTEX, 0);

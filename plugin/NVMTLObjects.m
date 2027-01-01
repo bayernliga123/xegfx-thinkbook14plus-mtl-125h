@@ -1546,7 +1546,11 @@ static void nvmtl_surface_copy_used(NVMTLCommandBuffer *cb, NVMTLTexture *r) {
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
-    if (r->_y422Surf) { nvmtl_surface_copy_used(cb, r); if (!cb || !nvmtl_surface_jobs()) [r nvmtlY422SurfaceIn]; return; }
+    if (r->_y422Surf) {
+        nvmtl_surface_copy_used(cb, r);
+        if (cb && nvmtl_surface_jobs()) cb->_surfDeferred = YES; else [r nvmtlY422SurfaceIn];
+        return;
+    }
     if (!r->_surf) return;
     if (cb && !r->_wsScanoutPinned) {   /* scanout: nvmtl_ws_is_capture_surface counts its uses */
         if (!cb->_surfUse) cb->_surfUse = [NVMTLSurfaceUse new];
@@ -1579,8 +1583,9 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
         }
     }
     if (r->_hostImg) { r->_surfSynced = YES; return; }
+    // Also for an image that this buffer has overwritten: the CPU may write the surface between two parts of the buffer.
+    if (cb && !r->_xescaleTiled && nvmtl_surface_jobs()) { nvmtl_surface_copy_used(cb, r); cb->_surfDeferred = YES; return; }   // nvmtl_images_submitting
     if (cb && [cb->_surfOverwrites containsObject:r]) return;
-    if (cb && !r->_xescaleTiled && nvmtl_surface_jobs()) { nvmtl_surface_copy_used(cb, r); return; }   // nvmtl_images_submitting
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
@@ -2228,6 +2233,8 @@ static uint32_t nvmtl_surface_new_seed(IOSurfaceRef surf) {
 }
 // A 4:2:2 texture wrapping an IOSurface plane (video frames): the surface's packed rows are copied and decoded whenever the
 // seed changes. Publish GPU writes only after their submission part has landed.
+// After a copy out: is the image what the surface holds? Not while a later part writes it: that one may fail. The part that copies still counts itself.
+static BOOL nvmtl_surface_settled(NVMTLTexture *t) { return atomic_load(&t->_gpuWrites) <= 1; }
 static BOOL nvmtl_y422_current(NVMTLTexture *t) { return atomic_load(&t->_gpuWrites) || (t->_y422Synced && IOSurfaceGetSeed(t->_y422Surf) == t->_y422Seed); }
 - (BOOL)nvmtlY422SurfaceIn { return [self nvmtlY422SurfaceCopy:NO]; }
 - (BOOL)nvmtlY422SurfaceCopy:(BOOL)out { return [self nvmtlY422Pages:out unlocked:out && nvmtl_surface_jobs()]; }
@@ -2260,7 +2267,7 @@ static BOOL nvmtl_y422_current(NVMTLTexture *t) { return atomic_load(&t->_gpuWri
         if (!ok) return NO;
         if (!out && ![self nvmtlY422Upload:0 rows:_i.h]) return NO;
         _y422Seed = seed;
-        _y422Synced = YES;
+        _y422Synced = nvmtl_surface_settled(self);
         return YES;
     }
 }
@@ -2294,16 +2301,19 @@ static int nvmtl_surface_pages_in(NVMTLTexture *r) {
 }
 // On the thread that hands a job to the GPU, right before the kernel hears of it. That thread may also be the one that ends the jobs, and a lock
 // waits for them: the pages are read as they are, and a CPU write meanwhile shows in the seed.
-- (void)nvmtlSurfaceRefresh {
-    if (_y422Surf) { for (int i = 0; i < 4 && !nvmtl_y422_current(self); i++) if (![self nvmtlY422Pages:NO unlocked:YES]) return; return; }
+// NO: a copy failed, and the image does not hold what the surface holds.
+- (BOOL)nvmtlSurfaceRefresh {
+    if (_y422Surf) { for (int i = 0; i < 4 && !nvmtl_y422_current(self); i++) if (![self nvmtlY422Pages:NO unlocked:YES]) return NO; return YES; }
     @synchronized (nvmtl_surface_sync(self)) {
         uint32_t vgen;
         for (int i = 0; i < 4 && !nvmtl_surface_in_current(self, &vgen); i++) {
             const uint32_t seed = IOSurfaceGetSeed(_surf);
-            if (![self nvmtlSurfaceCopyable] || nvmtl_surface_pages_in(self)) return;
+            if (![self nvmtlSurfaceCopyable]) return YES;
+            if (nvmtl_surface_pages_in(self)) return NO;
             _surfSeed = seed; _surfSynced = YES; _surfGen = vgen; g_surfin_copy++;
         }
     }
+    return YES;
 }
 - (void)nvmtlSurfaceIn { [self nvmtlSurfaceInFor:nil]; }
 - (void)nvmtlSurfaceInFor:(NVMTLCommandBuffer *)cb {
@@ -2445,7 +2455,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     else if (!nvmtl_noseed()) seed = nvmtl_surface_new_seed(r->_surf);
     if (lockopt & kIOSurfaceLockReadOnly) seed = IOSurfaceGetSeed(r->_surf);
     if (rc || unlocked != kIOReturnSuccess) { nvlog("G13 surface-out: readback FAILED (%ux%u)", r->_i.w, r->_i.h); return NO; }
-    r->_surfSeed = seed; r->_surfSynced = YES;
+    r->_surfSeed = seed; r->_surfSynced = nvmtl_surface_settled(r);
     atomic_store_explicit(&r->_selfWriteTag, (1ull << 32) | (uint64_t)seed, memory_order_release);
     r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_vramOn && !(lockopt & kIOSurfaceLockReadOnly)) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
@@ -6436,10 +6446,7 @@ static inline nvk_rect nvmtl_clamp_scissor(NSUInteger x, NSUInteger y, NSUIntege
     if (!b) { nvlog("executeCommandsInBuffer: nil"); return; }
     if ([b nvmtlMustWait:r]) { [self nvmtlExecuteLater:b range:r from:nil offset:0]; return; }
     nvmtl_icb_used(_cb, b, r);
-    for (NSUInteger i = r.location; i < r.location + r.length && i < b->_cmds.count; i++) {
-        NVMTLIndirectCommand *c = b->_cmds[i];
-        if (c->_armed && !c->_isCompute) [self nvmtlReplay:c];
-    }
+    [self nvmtlReplay:b range:r];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     if (!icb || !buf) { nvlog("executeCommandsInBuffer:indirectBuffer: nil"); return; }
@@ -6519,10 +6526,15 @@ static inline nvk_rect nvmtl_clamp_scissor(NSUInteger x, NSUInteger y, NSUIntege
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
     float rgba[4] = { r, g, b, a }; nvmtl_vk_cmd_set_blend_color(&_cb->_c, rgba);
 }
+// An offset at or behind the end of a buffer leaves its slot empty. A good offset after it means that buffer, so it is bound again.
+static int nvmtl_buffer_offset(NVMTLCommandBuffer *cb, uint32_t set, NSUInteger i, NVMTLBuffer *b, NSUInteger off) {
+    if (!nvmtl_vk_bind_buffer_offset(&cb->_c, set, (uint32_t)i, off)) return 0;
+    return b && !b->_isRingChunk && off < b->_b.size ? nvmtl_vk_bind_buffer(&cb->_c, set, (uint32_t)i, &b->_b, off) : -1;
+}
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     nvtrace("VBOFF[%lu] -> %lu", (unsigned long)i, (unsigned long)off);
     if (i < NVMTL_NBUFAT && _vbufAt[i]) { if (_vbufAt[i]->_isRingChunk) off += _vbufBase[i]; _vbufOff[i] = off; }   // setBytes: counted from its own bytes
-    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
+    if (nvmtl_buffer_offset(_cb, NVMTL_SET_VERTEX, i, i < NVMTL_NBUFAT ? _vbufAt[i] : nil, off))
         nvlog("setVertexBufferOffset: nothing bound at vertex index %lu", (unsigned long)i);
 }
 - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
@@ -6548,7 +6560,7 @@ static inline nvk_rect nvmtl_clamp_scissor(NSUInteger x, NSUInteger y, NSUIntege
 - (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     nvtrace("FBOFF[%lu] -> %lu", (unsigned long)i, (unsigned long)off);
     if (i < NVMTL_NBUFAT && _fbufAt[i]) { if (_fbufAt[i]->_isRingChunk) off += _fbufBase[i]; _fbufOff[i] = off; }
-    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, off))
+    if (nvmtl_buffer_offset(_cb, NVMTL_SET_FRAGMENT, i, i < NVMTL_NBUFAT ? _fbufAt[i] : nil, off))
         nvlog("setFragmentBufferOffset: nothing bound at fragment index %lu", (unsigned long)i);
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])bufs offsets:(const NSUInteger *)offs withRange:(NSRange)r {
@@ -8194,7 +8206,7 @@ static void nvmtl_zprobe_drain(void) {
         if (b.count > 3) { off += [b[3] unsignedIntegerValue]; _bufAt[@(i)] = @[b[0], @(off), b[2], b[3]]; }
         else if (b) _bufAt[@(i)] = @[b[0], @(off)];
     }
-    if (nvmtl_vk_bind_buffer_offset(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, off))
+    if (nvmtl_buffer_offset(_cb, NVMTL_SET_VERTEX, i, i < NVMTL_NBUFAT ? _cBufAt[i] : nil, off))
         nvlog("compute setBufferOffset: nothing bound at index %lu", (unsigned long)i);
 }
 - (void)setStageInRegion:(MTLRegion)r {
@@ -8242,10 +8254,7 @@ static void nvmtl_zprobe_drain(void) {
     if ([b nvmtlMustWait:r]) { [self nvmtlExecuteLater:b range:r from:nil offset:0]; return; }
     _cb->_c.host_copy_untracked = 1;
     nvmtl_icb_used(_cb, b, r);
-    for (NSUInteger i = r.location; i < r.location + r.length && i < b->_cmds.count; i++) {
-        NVMTLIndirectCommand *c = b->_cmds[i];
-        if (c->_armed && c->_isCompute) [self nvmtlReplay:c];
-    }
+    [self nvmtlReplay:b range:r];
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     if (!icb || !buf) { nvlog("compute executeCommandsInBuffer:indirectBuffer: nil"); return; }

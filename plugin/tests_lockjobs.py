@@ -18,7 +18,7 @@ def sources(plugin):
 
 def definition(src, name):
     # File-scope definitions end at the next unindented brace (or on their first line).
-    match, = re.finditer(r'^(?:static |uint32_t |[-+] \()[^;\n{]*?\b' + name +
+    match, = re.finditer(r'^(?:static |uint32_t |[-+] \()[^;\n{=]*?\b' + name +
                           r'(?=[: (])[^;{]*\{', src, re.M)
     end = src.index('\n', match.end())
     if not src[match.end():end].rstrip().endswith('}'):
@@ -38,7 +38,9 @@ def build(work, src, legacy=False):
     emit('writers.h', event[start:event.index('// WindowServer frame completion', start)])
     emit('jobs.h', '#define LEGACY 1\n' if legacy else
          ''.join(definition(vk, f) for f in ('nvmtl_surface_job_call', 'nvmtl_vk_surface_job_start', 'nvmtl_vk_surface_job_end')) +
-         ''.join(definition(obj, f) for f in ('nvmtl_surface_jobs', 'nvmtl_surface_new_seed', *([] if legacy else ['nvmtl_y422_current', 'nvmtl_surface_in_current']))) +
+         ''.join(definition(obj, f) for f in ('nvmtl_surface_jobs', 'nvmtl_surface_new_seed', *([] if legacy else ['nvmtl_surface_settled', 'nvmtl_y422_current', 'nvmtl_surface_in_current', 'nvmtl_surface_copy_used', 'nvmtl_surface_in_for_cb']))) +
+         ('' if legacy else re.search(r'^static NSMutableArray<NVMTLTexture \*> \*nvmtl_images_live;\nstatic os_unfair_lock [^\n]*\n', event, re.M).group() +
+          ''.join(definition(event, f) for f in ('nvmtl_surface_plane', 'nvmtl_images_apart', 'nvmtl_images_busy', 'nvmtl_images_behind'))) +
          ''.join(definition(event, f) for f in ('nvmtl_lock_job_start', 'nvmtl_lock_job_end')))
     emit('publish.h', ''.join(definition(obj, f) for f in (
         'nvmtlSurfaceOut', 'nvmtlSurfaceOutDirtied:.*?bumpSeed', 'nvmtlY422SurfaceCopy', *([] if legacy else ['nvmtlY422Pages', 'nvmtlSurfaceRefresh']))))
@@ -72,12 +74,22 @@ edits = [
     ('one', 'for (NSArray *e in ready) nvmtl_lock_job_start(e[0], e[1]);', ''),
     ('own', 'held = nvmtl_part_has_unmet_wait_locked(b->_parts[i]);', '(void)i;'),
     ('enqueue', 'BOOL held = !b->_committed;', 'BOOL held = NO;'),
-    ('reverse', 'if (b == cb ? runs : behind && !b->_commitMarking)', 'if (b == cb && (runs || behind))'),
-    ('behind-error', 'if (b == cb ? runs : behind && !b->_commitMarking)', 'if (runs && (b == cb || behind))'),
-    ('late', '[t nvmtlSurfaceRefresh];', ''),
-    ('gate', '[t nvmtlSurfaceRefresh];', ''),
-    ('gate422', '[t nvmtlSurfaceRefresh];', ''),
-    ('midcopy', 'const uint32_t seed = IOSurfaceGetSeed(_surf);\n            if (![self nvmtlSurfaceCopyable] || nvmtl_surface_pages_in(self)) return;', 'if (![self nvmtlSurfaceCopyable] || nvmtl_surface_pages_in(self)) return; const uint32_t seed = IOSurfaceGetSeed(_surf);'),
+    ('reverse', 'if (b == cb ? runs : behind && !b->_cbError && !b->_recordingUnavailable)', 'if (b == cb && (runs || behind))'),
+    ('behind-error', 'if (b == cb ? runs : behind && !b->_cbError && !b->_recordingUnavailable)', 'if (runs && (b == cb || behind))'),
+    ('late', 'if (![t nvmtlSurfaceRefresh])', 'if (0)'),
+    ('gate', 'if (![t nvmtlSurfaceRefresh])', 'if (0)'),
+    ('gate422', 'if (![t nvmtlSurfaceRefresh])', 'if (0)'),
+    ('nocopy', 'if (nvmtl_surface_pages_in(self)) return NO;', 'if (nvmtl_surface_pages_in(self)) return YES;'),
+    ('nocopy', 'if (![t nvmtlSurfaceRefresh])', 'if (![t nvmtlSurfaceRefresh] && 0)'),
+    ('switched', '!(cb->_surfDeferred || nvmtl_surface_jobs())', '!nvmtl_surface_jobs()'),
+    ('parts', 'cb->_surfDeferred = YES; return; }   // nvmtl_images_submitting', 'return; }'),
+    ('later-fails', 'r->_surfSynced = nvmtl_surface_settled(r);', 'r->_surfSynced = YES;'),
+    ('marking', 'behind && !b->_cbError && !b->_recordingUnavailable)', 'behind && !b->_commitMarking)'),
+    ('apart-single', 'if (nvmtl_images_busy(cb, part)) decision = 1;', ''),
+    ('apart', 'hostBusy |= nvmtl_images_busy(cb, part);', ''),
+    ('apart-batch', 'hostBusy = nvmtl_images_behind(batchPart[k], cb, part);', ';'),
+    ('apart-front', 'if (!ahead && part->commands.cb && nvmtl_images_busy(self, part))', 'if (0)'),
+    ('midcopy', 'const uint32_t seed = IOSurfaceGetSeed(_surf);\n            if (![self nvmtlSurfaceCopyable]) return YES;\n            if (nvmtl_surface_pages_in(self)) return NO;', 'if (nvmtl_surface_pages_in(self)) return NO; const uint32_t seed = IOSurfaceGetSeed(_surf);'),
     ('cleared', 'atomic_fetch_add(&r->_gpuWrites, 1);', ''),
     ('twice', 'if (atomic_load(&r->_gpuWrites)) return YES;', ''),
     ('copy', 'atomic_fetch_sub(&t->_gpuWrites, 1);', ''),

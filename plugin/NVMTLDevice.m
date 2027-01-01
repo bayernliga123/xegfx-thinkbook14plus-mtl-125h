@@ -5977,7 +5977,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
             @"border_color":(@[@"TransparentBlack",@"OpaqueBlack",@"OpaqueWhite"])[MIN((NSUInteger)sd.borderColor,2u)],
             @"reduction":@"WeightedAverage",@"lod_bias":@0};
         s->_pixelId = nvmtl_assign_pixel_sampler_id(s->_pixelState);
-        if (sd.supportArgumentBuffers) {
+        {
             nvmtl_sampler_desc pixel = { .min_filter = (uint32_t)sd.minFilter, .mag_filter = (uint32_t)sd.magFilter,
                 .address_s = (uint32_t)sd.sAddressMode, .address_t = (uint32_t)sd.tAddressMode, .address_r = (uint32_t)sd.rAddressMode,
                 .compare_function = (uint32_t)sd.compareFunction, .max_anisotropy = 1, .border_color = (uint32_t)sd.borderColor, .pixel = 1 };
@@ -6004,6 +6004,7 @@ static uint16_t nvmtl_assign_pixel_sampler_id(NSDictionary *state) {
     } else
         failed = nvmtl_vk_sampler_create(linear, repeat, &s->_s);
     if (failed) { nvlog("newSamplerStateWithDescriptor: FAILED"); return nil; }
+    s->_s.pixel = s->_argS.s;
     nvlog("newSamplerStateWithDescriptor: -> %p (%s, %s)", (__bridge void *)s,
           linear ? "linear" : "nearest", repeat ? "repeat" : "clamp");
     return s; }

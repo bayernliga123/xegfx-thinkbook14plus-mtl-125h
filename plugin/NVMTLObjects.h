@@ -334,9 +334,8 @@ BOOL nvmtl_has_held_queues(void);
 - (void)arm;   // at commit: holding earlier deadlocks callers that wait for use count 0 before committing (GL flush)
 @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
-  NSError *_cbError;
   NSMutableDictionary *_userDictionary;
-  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;   // <wtl>
+  @public NSError *_cbError; nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;   // <wtl>
   BOOL _recordingUnavailable;
   NVMTLTexture *_present;
   NSMutableArray *_presentations;
@@ -348,6 +347,7 @@ BOOL nvmtl_has_held_queues(void);
   NVMTLSurfaceUse *_surfUse;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
   NSMutableSet<NVMTLTexture *> *_surfCopied; // what it uses of images that are copies of a surface: asked again before the GPU gets them
+  BOOL _surfDeferred; // some of them were not copied while it was recorded, so nvmtl_images_submitting has to, even if the kernel has stopped taking jobs since
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
   CFTimeInterval _gpuStart, _gpuEnd;
@@ -617,10 +617,12 @@ NVMTLSamplerState *nvmtl_sampler_with_clamp(id<MTLSamplerState> s, float lo, flo
 - (void)nvmtlEmptyPass;
 - (void)nvmtlReplay:(NVMTLIndirectCommand *)c;
 - (void)nvmtlExecuteLater:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r from:(NVMTLBuffer *)buf offset:(NSUInteger)off;
+- (void)nvmtlReplay:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r;
 @end
 @interface NVMTLComputeCommandEncoder ()
 - (void)nvmtlReplay:(NVMTLIndirectCommand *)c;
 - (void)nvmtlExecuteLater:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r from:(NVMTLBuffer *)buf offset:(NSUInteger)off;
+- (void)nvmtlReplay:(NVMTLIndirectCommandBuffer *)b range:(NSRange)r;
 @end
 // _icbUses: [icb, stamp, location, length] of every indirect command buffer that was replayed while encoding.
 // _icbRuns: some part waits for its commands (NVMTLIcbRun)
@@ -657,7 +659,7 @@ typedef struct { nvk_image img; uint32_t key[12]; NSUInteger off, len; } nvmtl_p
 @interface NVMTLTexture () { @public uint32_t _y422; nvk_buffer _y422Raw; IOSurfaceRef _y422Surf; NSUInteger _y422Plane; uint32_t _y422Seed; BOOL _y422Synced; }
 - (BOOL)nvmtlY422SurfaceIn;
 - (BOOL)nvmtlY422SurfaceCopy:(BOOL)out;
-- (void)nvmtlSurfaceRefresh;
+- (BOOL)nvmtlSurfaceRefresh;
 - (BOOL)nvmtlY422Upload:(uint32_t)y0 rows:(uint32_t)n;
 @end   // GBGR422 / BGRG422: _y422 is the Metal format, _y422Raw the packed bytes
 /* Metal keeps what lives in a heap readable while a command buffer that declared the heap runs, even after the app has

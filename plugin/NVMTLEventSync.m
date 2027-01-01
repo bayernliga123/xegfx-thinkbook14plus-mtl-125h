@@ -494,7 +494,7 @@ static void nvmtl_lock_job_start(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *pa
         nvmtl_foreign_sid_append(sids, &n, limit, (uint32_t)IOSurfaceGetID((__bridge IOSurfaceRef)s));
     if (n) part->lockJob = nvmtl_vk_surface_job_start(sids, n, written);
     // The start gave each written surface a new seed. That is our own write, no reason to copy the surface in again.
-    if (part->lockJob) for (uint32_t k = 0; k < written; k++) {
+    if (part->lockJob) for (uint32_t k = 0; k < written; k++) @synchronized (own[k]->_y422Surf ? own[k] : nvmtl_surface_sync(own[k])) {
         NVMTLTexture *r = own[k];
         if (r->_y422Surf) { if (r->_y422Seed == before[k] && IOSurfaceGetSeed(r->_y422Surf) == before[k] + 1u) r->_y422Seed = before[k] + 1u; continue; }
         if (IOSurfaceGetSeed(r->_surf) != before[k] + 1u) continue;
@@ -520,18 +520,49 @@ static void nvmtl_lock_jobs_at_commit(NVMTLCommandBuffer *cb, BOOL runs) {   // 
         BOOL held = !b->_committed;
         for (NSUInteger i = b->_nextPart; i < b->_parts.count && !held; i++) held = nvmtl_part_has_unmet_wait_locked(b->_parts[i]);   // the finished ones are gone
         if (held) break;
-        if (b == cb ? runs : behind && !b->_commitMarking) for (NVMTLSubmissionPart *part in b->_parts) if (part->commands.cb && !part->jobAsked) { part->jobAsked = YES; [ready addObject:@[b, part]]; }
+        if (b == cb ? runs : behind && !b->_cbError && !b->_recordingUnavailable) for (NVMTLSubmissionPart *part in b->_parts) if (part->commands.cb && !part->jobAsked) { part->jobAsked = YES; [ready addObject:@[b, part]]; }
         behind |= b == cb;
     }
     nvmtl_cb_unlock();
     for (NSArray *e in ready) nvmtl_lock_job_start(e[0], e[1]);
 }
+// The images that the GPU writes now and that are copies of a surface. Two textures of one plane are two such images: what the GPU writes into one of
+// them, the other can only take in after the copy out. So a part that uses the other one waits for that.
+static NSMutableArray<NVMTLTexture *> *nvmtl_images_live;
+static os_unfair_lock nvmtl_images_live_lock = OS_UNFAIR_LOCK_INIT;   // nothing else is locked under it
+static uint64_t nvmtl_surface_plane(NVMTLTexture *t) {
+    return (uint64_t)IOSurfaceGetID(t->_y422Surf ?: t->_surf) << 8 | ((t->_y422Surf ? t->_y422Plane : t->_plane) & 0xff);
+}
+static BOOL nvmtl_images_apart(NVMTLTexture *written, NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    for (int i = 0; i < 3; i++) for (NVMTLTexture *t in i == 0 ? (id)cb->_surfCopied : i == 1 ? (id)part->surfaces : (id)part->y422Outputs) {
+        NVMTLTexture *r = t->_parent ? t->_parent : t;
+        if (r != written && nvmtl_surface_copied(r) && nvmtl_surface_plane(r) == nvmtl_surface_plane(written)) return YES;
+    }
+    return NO;
+}
+static BOOL nvmtl_images_busy(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    BOOL busy = NO;
+    os_unfair_lock_lock(&nvmtl_images_live_lock);
+    for (NVMTLTexture *w in nvmtl_images_live) if ((busy = nvmtl_images_apart(w, cb, part))) break;
+    os_unfair_lock_unlock(&nvmtl_images_live_lock);
+    return busy;
+}
+// before is not submitted yet either: both in one batch would be too early for cb.
+static BOOL nvmtl_images_behind(NVMTLSubmissionPart *before, NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    if (!cb->_surfDeferred && !nvmtl_surface_jobs()) return NO;
+    for (int i = 0; i < 2; i++) for (NVMTLTexture *t in i ? (id)before->y422Outputs : (id)before->surfaces) {
+        NVMTLTexture *w = t->_parent ? t->_parent : t;
+        if (nvmtl_surface_copied(w) && nvmtl_images_apart(w, cb, part)) return YES;
+    }
+    return NO;
+}
 // Right before the GPU gets a part, in the order of the submissions. The kernel has heard of its job, so no CPU write can come in between any more: an image
 // that is a copy of a surface takes the pages in now if they are newer. While the GPU writes such an image, nothing is newer than the image, whatever the seed
 // says: other jobs move it too, and that of a surface that the kernel cannot mark moves late.
-static void nvmtl_images_submitting(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
-    if (part->imagesLive || !nvmtl_surface_jobs()) return;
-    for (NVMTLTexture *t in cb->_surfCopied) [t nvmtlSurfaceRefresh];
+// 0, or the result of a submission that failed: with old pixels in an image, its copy out would put them over those of the CPU.
+static int nvmtl_images_submitting(NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
+    if (part->imagesLive || !(cb->_surfDeferred || nvmtl_surface_jobs())) return 0;
+    for (NVMTLTexture *t in cb->_surfCopied) if (![t nvmtlSurfaceRefresh]) { nvlog("surface copy: the image was not filled, its command buffer fails"); return -1; }
     for (int i = 0; i < 2; i++) for (NVMTLTexture *t in i ? part->y422Outputs : part->surfaces) {
         NVMTLTexture *r = t->_parent ? t->_parent : t;
         if (!nvmtl_surface_copied(r)) continue;
@@ -542,11 +573,24 @@ static void nvmtl_images_submitting(NVMTLCommandBuffer *cb, NVMTLSubmissionPart 
         if (!part->imagesLive) part->imagesLive = [NSMutableArray new];
         [part->imagesLive addObject:r];
     }
+    os_unfair_lock_lock(&nvmtl_images_live_lock);
+    if (!nvmtl_images_live) nvmtl_images_live = [NSMutableArray new];
+    [nvmtl_images_live addObjectsFromArray:part->imagesLive];
+    os_unfair_lock_unlock(&nvmtl_images_live_lock);
+    return 0;
 }
 // After everything the CPU copies for this part. A part that never finishes ends its job too, with its last reference.
 static void nvmtl_lock_job_end(NVMTLSubmissionPart *part) {
-    for (NVMTLTexture *t in part->imagesLive) atomic_fetch_sub(&t->_gpuWrites, 1);   // before CPU locks go on
-    part->imagesLive = nil;
+    if (part->imagesLive) {   // before CPU locks go on
+        os_unfair_lock_lock(&nvmtl_images_live_lock);
+        for (NVMTLTexture *t in part->imagesLive) {
+            atomic_fetch_sub(&t->_gpuWrites, 1);
+            const NSUInteger i = [nvmtl_images_live indexOfObjectIdenticalTo:t];   // once per part that writes it
+            if (i != NSNotFound) [nvmtl_images_live removeObjectAtIndex:i];
+        }
+        os_unfair_lock_unlock(&nvmtl_images_live_lock);
+        part->imagesLive = nil;   // not under the lock: it may be the last reference to an image
+    }
     if (part->lockJob) (void)nvmtl_vk_surface_job_end(part->lockJob, NULL, 0, NULL);
     part->lockJob = 0;
 }
@@ -2271,6 +2315,7 @@ static BOOL nvmtl_submit_ahead_cb(NVMTLCommandBuffer *cb) {
                             if (!immutable && buffer->_aheadInflight > 0) { decision = 1; break; }
                         }
                     }
+                    if (nvmtl_images_busy(cb, part)) decision = 1;
                     if (decision == 0) {
                         f = nvmtl_vk_inflight_new();
                         if (!f) {
@@ -2324,8 +2369,7 @@ static BOOL nvmtl_submit_ahead_cb(NVMTLCommandBuffer *cb) {
         [cb nvmtlRecordKernelStart:nvmtl_now_media_time()];
         nvmtl_mips_submitting(part);
         nvmtl_lock_job_start(cb, part);
-        nvmtl_images_submitting(cb, part);
-        const int r = nvmtl_vk_submit_begin(&part->commands, f);
+        const int r = nvmtl_images_submitting(cb, part) ?: nvmtl_vk_submit_begin(&part->commands, f);
         if (!r) { nvmtl_mips_submitted(part); [cb nvmtlRecordKernelEnd:nvmtl_now_media_time()]; }
         else { nvmtl_ws_part_foreign_release(part); nvmtl_lock_job_end(part); }
 
@@ -2456,6 +2500,8 @@ static void nvmtl_submit_ahead_queue_chain(NSArray<NVMTLCommandBuffer *> *cbs) {
                     if (!immutable && buffer->_aheadInflight > 0) { hostBusy = YES; break; }
                 }
             }
+            hostBusy |= nvmtl_images_busy(cb, part);
+            for (uint32_t k = 0; k < batchN && !hostBusy; k++) hostBusy = nvmtl_images_behind(batchPart[k], cb, part);
             if (hostBusy) { stopQueue = (batchN == 0); break; }
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
             if (!f) { stopQueue = (batchN == 0); break; }
@@ -2477,16 +2523,17 @@ static void nvmtl_submit_ahead_queue_chain(NSArray<NVMTLCommandBuffer *> *cbs) {
         nvmtl_cb_unlock();
 
         if (batchN > 0) {
+            int copied = 0;
             for (uint32_t k = 0; k < batchN; k++) {
                 for (NVMTLBuffer *buffer in batchPart[k]->copyInputs) nvmtl_buffer_sync_in(buffer);
                 nvmtl_mips_submitting(batchPart[k]);
                 nvmtl_lock_job_start(batchCb[k], batchPart[k]);
-                nvmtl_images_submitting(batchCb[k], batchPart[k]);
+                copied = copied ?: nvmtl_images_submitting(batchCb[k], batchPart[k]);
                 atomic_store_explicit(&batchPart[k]->foreignInputsReady, 1, memory_order_release);
             }
             const CFTimeInterval tStart = nvmtl_now_media_time();
             for (uint32_t k = 0; k < batchN; k++) [batchCb[k] nvmtlRecordKernelStart:tStart];
-            const int r = (batchN == 1u)
+            const int r = copied ? copied : (batchN == 1u)
                 ? nvmtl_vk_submit_begin(batchCmd[0], batchInf[0])
                 : nvmtl_vk_submit_begin_batch(batchCmd, batchInf, batchN);
             const CFTimeInterval tEnd = !r ? nvmtl_now_media_time() : tStart;
@@ -2647,6 +2694,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             return NO;
         }
     }
+    if (!ahead && part->commands.cb && nvmtl_images_busy(self, part)) { nvmtl_cb_lock(); part->claimed = NO; nvmtl_cb_unlock(); return 0; }
     if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
         const CFTimeInterval kNow = nvmtl_now_media_time();
         [self nvmtlRecordKernelStart:kNow];
@@ -2680,8 +2728,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             [self nvmtlRecordKernelEnd:kSubmit];
             nvmtl_mips_submitting(part);
             nvmtl_lock_job_start(self, part);
-            nvmtl_images_submitting(self, part);
-            result = nvmtl_vk_submit_wait(&part->commands);
+            result = nvmtl_images_submitting(self, part) ?: nvmtl_vk_submit_wait(&part->commands);
             if (!result) nvmtl_mips_submitted(part);
             nvmtl_ws_part_foreign_release(part);
         }

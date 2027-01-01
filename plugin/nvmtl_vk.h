@@ -102,7 +102,9 @@ int nvmtl_fsc_runtime_export_ro_pair(const char *dir, const char *basename);
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; uint32_t prio_tier; } nvk_queue;
 #include "nvmtl_sampler_desc.h"
-typedef struct { void *s; int linear, repeat; float lod_min, lod_max; nvmtl_sampler_desc desc; int full_state; } nvk_sampler;
+typedef struct { void *s; int linear, repeat; float lod_min, lod_max; nvmtl_sampler_desc desc; int full_state;
+    void *pixel;   /* the same sampler with coordinates in texels, for a shader that picks its sampler at run time; NULL: s has them normalized */
+} nvk_sampler;
 typedef struct { void *pool, *set; } nvk_setref;
 typedef struct {
     uint64_t gpu_tick, uptime_ns, uncertainty_ns;
@@ -566,6 +568,8 @@ void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, flo
 void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w);
 int  nvmtl_vk_fill_buffer(nvk_queue *q, nvk_buffer *b, size_t offset, size_t size, uint8_t value);
 int  nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer *b, size_t offset);
+void *nvmtl_vk_buffers_keep(const nvk_cmdbuf *c);            /* the buffer bindings of both sets, as they are now */
+void nvmtl_vk_buffers_back(nvk_cmdbuf *c, void *kept);       /* binds them again, and frees */
 int  nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap);
 int  nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset);
 int  nvmtl_vk_bind_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_image *img);

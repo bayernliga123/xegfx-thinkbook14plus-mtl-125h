@@ -3716,7 +3716,7 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint32_t off2[2], off4[2]; /* buffer slots whose offset is not a multiple of 2, of 4 */
                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
-                 void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP];
+                 void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP]; size_t park_saved_off[2][NVMTL_NSAMP];
                  uint16_t bound_count[2];
                  uint64_t enc_tex[2][NVMTL_NTEX / 64]; /* textures the current encoder bound, for is_null_texture */
                  nvmtl_host_copy_bindings host_copies;
@@ -4851,7 +4851,8 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, int table_mode,
             unsigned binding = NVMTL_NBUF + NVMTL_NTEX + i;
             const nvmtl_slot *s = t ? nvmtl_slot_checked(&t->s[which][binding], which, binding) : NULL;
             if (!s || s->kind != NVMTL_SLOT_SAMP || !s->h) continue;
-            uint32_t sampler = nvmtl_vk_bindless_sampler_slot(s->h);
+            /* a fixed sampler with pixel coordinates is part of the shader; one picked at run time comes from here and has to carry them */
+            uint32_t sampler = nvmtl_vk_bindless_sampler_slot(s->off ? (void *)s->off : s->h);
             if (!sampler) { nvlog("vk: no heap slot for sampler argument %u", i); return -1; }
             addresses[2 * NVMTL_NBUF + i] |= (uint64_t)sampler << 32;
         }
@@ -5389,12 +5390,35 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
         if (!r) { nvmtl_slot *sl = &((nvmtl_bindtable *)c->table)->s[set][index]; sl->size = 0; sl->address = 0; }
         return r;
     }
-    if (!b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b->size); return -1; }
+    if (!b->buf || offset >= b->size) {   // not the buffer that was there before
+        nvlog("bind buffer: offset %zu outside length %zu", offset, b->size);
+        (void)nvmtl_vk_bind_buffer(c, set, index, NULL, 0);
+        return -1;
+    }
     int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
     if (!r && c->table) { nvmtl_bindtable *t = (nvmtl_bindtable *)c->table; nvmtl_slot *sl = &t->s[set][index]; uint64_t a = nvmtl_vk_buffer_address(b);
               if (sl->size != b->size || sl->address != a) t->dirty[set] = 1;
               sl->size = b->size; sl->address = a; }
     return r;
+}
+void *nvmtl_vk_buffers_keep(const nvk_cmdbuf *c)
+{
+    nvmtl_slot (*k)[NVMTL_NBUF] = calloc(2, sizeof *k);
+    const nvmtl_bindtable *t = c->table;
+    for (int set = 0; k && t && set < 2; set++) memcpy(k[set], t->s[set], sizeof k[set]);
+    return k;
+}
+void nvmtl_vk_buffers_back(nvk_cmdbuf *c, void *kept)
+{
+    const nvmtl_slot (*k)[NVMTL_NBUF] = kept;
+    nvmtl_bindtable *t = c->table;
+    for (uint32_t set = 0; k && t && set < 2; set++) for (uint32_t i = 0; i < NVMTL_NBUF; i++) {
+        const nvmtl_slot *was = &k[set][i]; nvmtl_slot *sl = &t->s[set][i];
+        if (sl->kind == was->kind && sl->h == was->h && sl->off == was->off && sl->size == was->size && sl->address == was->address) continue;
+        if (nvmtl_bind_slot(c, set, i, was->kind, was->h, was->off)) continue;
+        sl->size = was->size; sl->address = was->address; t->dirty[set] = 1;   /* setBytes binds a slice of its buffer: the size is the slice's */
+    }
+    free(kept);
 }
 int nvmtl_vk_trace_buffers(nvk_cmdbuf *c, char *out, size_t cap)
 {
@@ -5515,7 +5539,7 @@ int nvmtl_vk_bind_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampl
         nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
         if (t->park_mask[set] & (1u << index)) { t->park_mask[set] &= ~(1u << index); t->emb_fn[set] = NULL; }
     }
-    return nvmtl_bind_slot(c, set, NVMTL_NBUF + NVMTL_NTEX + index, s ? NVMTL_SLOT_SAMP : NVMTL_SLOT_NONE, s ? s->s : NULL, 0);
+    return nvmtl_bind_slot(c, set, NVMTL_NBUF + NVMTL_NTEX + index, s ? NVMTL_SLOT_SAMP : NVMTL_SLOT_NONE, s ? s->s : NULL, s ? (size_t)s->pixel : 0);
 }
 /* Metal keeps an app's sampler in its slot while a shader with its own constexpr or argument-buffer sampler draws. Vulkan
    has no such samplers, so the translator parks them in slots the shader leaves free. Keep what each one displaced and put
@@ -5536,12 +5560,13 @@ int nvmtl_vk_bind_parked_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nv
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
     const uint8_t kind = t ? t->s[set][b].kind : NVMTL_SLOT_NONE;
     void *h = t ? t->s[set][b].h : NULL;
+    const size_t off = t ? t->s[set][b].off : 0;
     const int parked = t && (t->park_mask[set] & bit) && kind == t->park_kind[set][index] && h == t->park_h[set][index];
-    int r = nvmtl_bind_slot(c, set, b, s ? NVMTL_SLOT_SAMP : NVMTL_SLOT_NONE, s ? s->s : NULL, 0);
+    int r = nvmtl_bind_slot(c, set, b, s ? NVMTL_SLOT_SAMP : NVMTL_SLOT_NONE, s ? s->s : NULL, s ? (size_t)s->pixel : 0);
     if (r) return r;
     t = (nvmtl_bindtable *)c->table;
     if (!t) return 0;   /* a slot cleared before anything was bound: there is nothing to park */
-    if (!parked) { t->park_saved_kind[set][index] = kind; t->park_saved[set][index] = h; }
+    if (!parked) { t->park_saved_kind[set][index] = kind; t->park_saved[set][index] = h; t->park_saved_off[set][index] = off; }
     t->park_kind[set][index] = t->s[set][b].kind; t->park_h[set][index] = t->s[set][b].h;
     t->park_mask[set] |= bit;
     return 0;
@@ -5554,7 +5579,7 @@ void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep)
         const uint32_t i = (uint32_t)__builtin_ctz(drop), b = NVMTL_NBUF + NVMTL_NTEX + i;
         const nvmtl_slot *sl = &t->s[set][b];
         if (sl->kind == t->park_kind[set][i] && sl->h == t->park_h[set][i])
-            nvmtl_bind_slot(c, set, b, t->park_saved_kind[set][i], t->park_saved[set][i], 0);
+            nvmtl_bind_slot(c, set, b, t->park_saved_kind[set][i], t->park_saved[set][i], t->park_saved_off[set][i]);
         t->park_mask[set] &= ~(1u << i);
         t->emb_fn[set] = NULL;
     }
