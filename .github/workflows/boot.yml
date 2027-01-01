@@ -1,0 +1,26 @@
+# How a Mac with Apple's own graphics drivers loads them, and what it trusts (tools/boot/facts.sh reads only).
+name: boot
+on:
+  push:
+    branches: [ci]
+    paths: ["tools/boot/**", ".github/workflows/boot.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  facts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tools/boot/facts.sh out/boot
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: boot-${{ matrix.os }}
+          path: out/boot
+          retention-days: 14
