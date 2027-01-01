@@ -4714,10 +4714,73 @@ index 5a85ef1e5b0b7843c2529a53b7c7d9db536c7c90..ceb24af6928f13745318e37caf81cecf
        ret = ioctl(fd, request, arg);
  #endif
 diff --git a/src/intel/compiler/brw/brw_compile_fs.cpp b/src/intel/compiler/brw/brw_compile_fs.cpp
-index 0fc6c1eb66ab816c557af1af27cce9760d12163e..565327ff5c6a1e8f912b184abc22e42a7c87118e 100644
+index 0fc6c1eb66ab816c557af1af27cce9760d12163e..d4b0481a1567ea843705ac90674bc250ebd49eb8 100644
 --- a/src/intel/compiler/brw/brw_compile_fs.cpp
 +++ b/src/intel/compiler/brw/brw_compile_fs.cpp
-@@ -470,6 +470,21 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "brw_eu.h"
++#include "brw_fs_widths.h"
+ #include "brw_shader.h"
+ #include "brw_analysis.h"
+ #include "brw_builder.h"
+@@ -15,8 +16,54 @@
+ #include "dev/intel_debug.h"
+ #include "dev/intel_wa.h"
+ 
++#include <atomic>
+ #include <memory>
+ 
++#ifdef __APPLE__
++#include <dispatch/dispatch.h>
++#include <fenv.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/qos.h>
++#include <utility>
++
++static dispatch_group_t fs_threads_group;
++static dispatch_once_t fs_threads_once;
++static std::atomic<int> fs_live_compilers{0};
++
++static void
++fs_threads_group_init(void *ctx)
++{
++   *(dispatch_group_t *)ctx = dispatch_group_create();
++}
++
++static dispatch_group_t
++fs_threads_get_group(void)
++{
++   dispatch_once_f(&fs_threads_once, &fs_threads_group, fs_threads_group_init);
++   return fs_threads_group;
++}
++
++extern "C" void
++brw_fs_threads_compiler_created(void)
++{
++   fs_live_compilers.fetch_add(1, std::memory_order_relaxed);
++}
++
++extern "C" void
++brw_fs_threads_compiler_destroyed(void)
++{
++   /* A queued callback still names code in this image. Drain it before the
++    * last compiler, and with it the driver, can go away.
++    */
++   if (fs_live_compilers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++      dispatch_group_t group = fs_threads_get_group();
++      if (group)
++         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
++   }
++}
++#endif
++
+ /** Emits the interpolation for the varying inputs. */
+ static void
+ brw_emit_interpolation_setup(brw_shader &s)
+@@ -470,6 +517,21 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
           }
        }
        urb_next = last_slot - first_slot + 1;
@@ -4739,7 +4802,7 @@ index 0fc6c1eb66ab816c557af1af27cce9760d12163e..565327ff5c6a1e8f912b184abc22e42a
     }
  
     prog_data->num_varying_inputs = urb_next;
-@@ -664,7 +679,6 @@ brw_nir_populate_fs_prog_data(nir_shader *shader,
+@@ -664,7 +726,6 @@ brw_nir_populate_fs_prog_data(nir_shader *shader,
  
     assert(devinfo->verx10 >= 125 || key->mesh_input == INTEL_NEVER);
  
@@ -4747,7 +4810,185 @@ index 0fc6c1eb66ab816c557af1af27cce9760d12163e..565327ff5c6a1e8f912b184abc22e42a
     prog_data->provoking_vertex_last = key->provoking_vertex_last;
  
     prog_data->uses_fully_covered =
-@@ -1311,6 +1325,14 @@ brw_compile_fs(const struct brw_compiler *compiler,
+@@ -1107,6 +1168,177 @@ run_fs(brw_shader &s, bool allow_spilling, bool do_rep_send)
+    return !s.failed;
+ }
+ 
++#ifdef __APPLE__
++static bool
++fs_threads_enabled(const nir_shader *nir)
++{
++   const char *threads = getenv("BRW_FS_THREADS");
++   if ((threads && strcmp(threads, "0") == 0) ||
++       !BITSET_IS_EMPTY(intel_debug) || getenv("INTEL_DEBUG") ||
++       intel_simd_debug_forced(MESA_SHADER_FRAGMENT) ||
++       intel_threads_per_eu_min != UINT32_MAX ||
++       intel_threads_per_eu_set != UINT32_MAX ||
++       NIR_DEBUG(PRINT_FS) || getenv("INTEL_SHADER_BIN_DUMP_PATH") ||
++       getenv("INTEL_SHADER_ASM_READ_PATH") || getenv("GALLIUM_DUMP_CPU") ||
++       getenv("GALLIUM_PRINT_OPTIONS"))
++      return false;
++
++   constexpr unsigned min_threaded_instructions = 64;
++   constexpr unsigned max_threaded_cf_depth = 32;
++   unsigned count = 0;
++   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
++      /* The NIR emitter recurses through both if arms and loop bodies. */
++      unsigned depth = 0;
++      for (auto *p = block->cf_node.parent; p && p->type != nir_cf_node_function;
++           p = p->parent) {
++         if (++depth > max_threaded_cf_depth)
++            return false;
++      }
++      if (count < min_threaded_instructions) {
++         nir_foreach_instr(instr, block) {
++            if (++count == min_threaded_instructions)
++               break;
++         }
++      }
++   }
++   return count >= min_threaded_instructions;
++}
++
++struct fs_job {
++   /* Whoever sets "taken" first owns the job: a worker, or the caller once SIMD8
++    * is done. The caller never waits for work that has not started, so a pool
++    * whose threads all sit in this function cannot block itself. The queue keeps
++    * its own reference, because its entry may run long after the caller left.
++    */
++   struct claim {
++      fs_job *job;
++      dispatch_semaphore_t done;
++      std::atomic<bool> taken{false};
++      std::atomic<int> refs{2};
++
++      void unref()
++      {
++         if (refs.fetch_sub(1) == 1) {
++            dispatch_release(done);
++            delete this;
++         }
++      }
++   };
++
++   brw_shader_params params;
++   struct brw_fs_prog_data data;
++   std::unique_ptr<brw_shader> shader;
++   fenv_t env;
++   claim *queued = nullptr;
++
++   void submit(dispatch_queue_t queue, const brw_shader_params &base,
++               unsigned width)
++   {
++      /* Constant folding and scheduling must use the caller's FP controls. */
++      if (fegetenv(&env))
++         return;
++      params = base;
++      data = *brw_fs_prog_data(base.prog_data);
++      params.prog_data = &data.base;
++      params.dispatch_width = width;
++      params.num_polygons = 1;
++      dispatch_group_t group = fs_threads_get_group();
++      if (!group)
++         return;
++      dispatch_semaphore_t done = dispatch_semaphore_create(0);
++      if (!done)
++         return;
++      try {
++         queued = new claim{this, done};
++      } catch (...) {
++         /* The caller compiles this width itself, as it does when no worker
++          * starts. A speculative setup failure is not a compile failure.
++          */
++         dispatch_release(done);
++         return;
++      }
++      dispatch_group_async_f(group, queue, queued, work);
++   }
++
++   /* A job that no worker has started is left without a shader: the caller then
++    * compiles that width itself, if it still wants it.
++    */
++   void finish()
++   {
++      if (!queued)
++         return;
++      if (queued->taken.exchange(true))
++         dispatch_semaphore_wait(queued->done, DISPATCH_TIME_FOREVER);
++      queued->unref();
++      queued = nullptr;
++   }
++
++   static void work(void *context)
++   {
++      auto *c = static_cast<claim *>(context);
++      if (!c->taken.exchange(true)) {
++         compile(*c->job);
++         dispatch_semaphore_signal(c->done);
++      }
++      c->unref();
++   }
++
++   static void discard_compile(fs_job &job)
++   {
++      job.shader.reset();
++      if (job.params.mem_ctx) {
++         ralloc_free(job.params.mem_ctx);
++         job.params.mem_ctx = NULL;
++      }
++   }
++
++   static void compile(fs_job &job)
++   {
++      fenv_t saved;
++      if (fegetenv(&saved) || fesetenv(&job.env))
++         return;
++      try {
++         job.params.mem_ctx = ralloc_context(NULL);
++         if (job.params.mem_ctx) {
++            job.shader = std::make_unique<brw_shader>(&job.params);
++            run_fs(*job.shader, false, false);
++         }
++      } catch (...) {
++         /* Leave no shader. If the caller still wants this width it compiles
++          * it itself, which is what the serial path does for a width that
++          * never started. A width the caller no longer wants is dropped.
++          */
++         discard_compile(job);
++      }
++      fesetenv(&saved);
++   }
++
++   std::unique_ptr<brw_shader> take(const brw_shader_params &base)
++   {
++      /* Even failed and inefficient attempts contribute to program data. */
++      auto *dst = brw_fs_prog_data(base.prog_data);
++      dst->has_side_effects |= data.has_side_effects;
++      dst->uses_nonperspective_interp_modes |= data.uses_nonperspective_interp_modes;
++      dst->pulls_bary |= data.pulls_bary;
++      dst->uses_fs_config |= data.uses_fs_config;
++      dst->base.has_ubo_pull |= data.base.has_ubo_pull;
++      dst->base.total_scratch = MAX2(dst->base.total_scratch, data.base.total_scratch);
++      shader->prog_data = base.prog_data;
++      ralloc_steal(base.mem_ctx, params.mem_ctx);
++      return std::move(shader);
++   }
++
++   ~fs_job()
++   {
++      finish();
++      if (shader) {
++         shader.reset();
++         ralloc_free(params.mem_ctx);
++      }
++   }
++};
++#endif
++
+ static void
+ brw_print_fs_urb_setup(FILE *fp, const struct brw_fs_prog_data *prog_data,
+                        int *per_primitive_offsets)
+@@ -1311,6 +1543,14 @@ brw_compile_fs(const struct brw_compiler *compiler,
                                   params->vue_map, params->mue_map,
                                   per_primitive_offsets);
  
@@ -4762,7 +5003,129 @@ index 0fc6c1eb66ab816c557af1af27cce9760d12163e..565327ff5c6a1e8f912b184abc22e42a
  
     if (prog_data->coarse_pixel_dispatch)
        BRW_NIR_PASS(brw_nir_lower_frag_coord_z, devinfo);
-@@ -1575,7 +1597,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
+@@ -1365,13 +1605,49 @@ brw_compile_fs(const struct brw_compiler *compiler,
+       .archiver                = params->base.archiver,
+    };
+ 
++   const brw_fs_width simd16 = {
++      INTEL_SIMD(FS, 16), max_dispatch_width == 16 || INTEL_SIMD_FORCE(16),
++      beyond_threshold[1],
++   };
++   const brw_fs_width simd32 = {
++      INTEL_SIMD(FS, 32), INTEL_SIMD_FORCE(32), beyond_threshold[2],
++   };
++
++#ifdef __APPLE__
++   fs_job job16, job32;
++#endif
++
+    if (min_dispatch_width == 8) {
+       brw_shader_params shader_params = base_shader_params;
+       shader_params.dispatch_width = 8;
+       shader_params.num_polygons   = 1;
+ 
++#ifdef __APPLE__
++      /* Keeping SIMD8 makes spilling illegal for both later attempts. */
++      if (intel_device_info_is_mtl(devinfo) && !compiler->optimistic_simd_heuristic &&
++          max_dispatch_width == 32 && !params->use_rep_send &&
++          INTEL_SIMD(FS, 8) && !debug_enabled && !params->base.archiver &&
++          params->base.mem_ctx &&
++          (simd16.should_compile() || simd32.should_compile()) &&
++          fs_threads_enabled(nir)) {
++         qos_class_t qos = qos_class_self();
++         if (qos == QOS_CLASS_UNSPECIFIED)
++            qos = QOS_CLASS_DEFAULT;
++         dispatch_queue_t queue = dispatch_get_global_queue(qos, 0);
++         if (simd16.should_compile())
++            job16.submit(queue, base_shader_params, 16);
++         if (simd32.should_compile())
++            job32.submit(queue, base_shader_params, 32);
++      }
++#endif
++
+       v8 = std::make_unique<brw_shader>(&shader_params);
+-      if (!run_fs(*v8, allow_spilling, false /* do_rep_send */)) {
++      const bool success = run_fs(*v8, allow_spilling, false /* do_rep_send */);
++#ifdef __APPLE__
++      job16.finish();
++      job32.finish();
++#endif
++      if (!success) {
+          params->base.error_str = ralloc_strdup(params->base.mem_ctx,
+                                                 v8->fail_msg);
+          return NULL;
+@@ -1501,19 +1777,26 @@ brw_compile_fs(const struct brw_compiler *compiler,
+       }
+ 
+    } else {
+-      bool simd16_failed = false;
+-
+-      if (min_dispatch_width <= 16 && max_dispatch_width >= 16 &&
+-          (max_dispatch_width == 16 || INTEL_SIMD_FORCE(16) ||
+-           (!has_spilled && !beyond_threshold[1] && INTEL_SIMD(FS, 16)))) {
+-         /* Try a SIMD16 compile */
++      auto compile_width = [&](unsigned width, bool rep_send) {
++#ifdef __APPLE__
++         fs_job &job = width == 16 ? job16 : job32;
++         if (job.shader)
++            return job.take(base_shader_params);
++#endif
+          brw_shader_params shader_params = base_shader_params;
+-         shader_params.dispatch_width = 16;
+-         shader_params.num_polygons   = 1;
++         shader_params.dispatch_width = width;
++         shader_params.num_polygons = 1;
++         auto shader = std::make_unique<brw_shader>(&shader_params);
++         run_fs(*shader, allow_spilling, rep_send);
++         return shader;
++      };
+ 
+-         v16 = std::make_unique<brw_shader>(&shader_params);
++      bool simd16_failed = false;
+ 
+-         if (!run_fs(*v16, allow_spilling, params->use_rep_send)) {
++      if (min_dispatch_width <= 16 && max_dispatch_width >= 16 &&
++          simd16.should_compile(has_spilled)) {
++         v16 = compile_width(16, params->use_rep_send);
++         if (v16->failed) {
+             brw_shader_perf_log(compiler, params->base.log_data,
+                                 "SIMD16 shader failed to compile: %s\n",
+                                 v16->fail_msg);
+@@ -1533,19 +1816,11 @@ brw_compile_fs(const struct brw_compiler *compiler,
+       }
+ 
+       if (max_dispatch_width == 32 &&
+-          (INTEL_SIMD_FORCE(32) ||
+-           (!has_spilled && !beyond_threshold[2] &&
+-            !simd16_failed && INTEL_SIMD(FS, 32)))) {
++          simd32.should_compile(has_spilled, simd16_failed)) {
+          assert(!prog_data->base.ray_queries);
+ 
+-         /* Try a SIMD32 compile */
+-         brw_shader_params shader_params = base_shader_params;
+-         shader_params.dispatch_width = 32;
+-         shader_params.num_polygons   = 1;
+-
+-         v32 = std::make_unique<brw_shader>(&shader_params);
+-
+-         if (!run_fs(*v32, allow_spilling, false)) {
++         v32 = compile_width(32, false);
++         if (v32->failed) {
+             brw_shader_perf_log(compiler, params->base.log_data,
+                                 "SIMD32 shader failed to compile: %s\n",
+                                 v32->fail_msg);
+@@ -1553,8 +1828,8 @@ brw_compile_fs(const struct brw_compiler *compiler,
+          } else {
+             const brw_performance &perf = v32->performance_analysis.require();
+ 
+-            if (!INTEL_SIMD_FORCE(32) && !key->prefer_simd32 &&
+-                throughput >= perf.throughput) {
++            if (brw_fs_reject_simd32(simd32.forced, key->prefer_simd32,
++                                     throughput, perf.throughput)) {
+                brw_shader_perf_log(compiler, params->base.log_data,
+                                    "SIMD32 shader inefficient\n");
+                v32.reset();
+@@ -1575,7 +1850,7 @@ brw_compile_fs(const struct brw_compiler *compiler,
  
           if (devinfo->ver >= 20 && max_polygons >= 4 &&
               max_dispatch_width >= 32 &&
@@ -4771,7 +5134,7 @@ index 0fc6c1eb66ab816c557af1af27cce9760d12163e..565327ff5c6a1e8f912b184abc22e42a
               4 * prog_data->num_varying_inputs <= MAX_VARYING &&
               INTEL_SIMD_FORCE(4X8)) {
              /* Try a quad-SIMD8 compile */
-@@ -1839,10 +1861,14 @@ brw_compute_sbe_per_primitive_urb_read(uint64_t inputs_read,
+@@ -1839,10 +2114,14 @@ brw_compute_sbe_per_primitive_urb_read(uint64_t inputs_read,
     /* Not loading any per-primitive data in this case, the push constants
      * should be adjusted though.
      */
@@ -4789,6 +5152,61 @@ index 0fc6c1eb66ab816c557af1af27cce9760d12163e..565327ff5c6a1e8f912b184abc22e42a
 +      *out_read_length = DIV_ROUND_UP(num_varyings + first_read_unaligned, 2);
     }
  }
+diff --git a/src/intel/compiler/brw/brw_compiler.c b/src/intel/compiler/brw/brw_compiler.c
+index ac22e20ce05a514608f883f29b829f0c2f0fe528..aaed9a469675efcd3ad7658cfdd06c0ee7a6028f 100644
+--- a/src/intel/compiler/brw/brw_compiler.c
++++ b/src/intel/compiler/brw/brw_compiler.c
+@@ -12,6 +12,10 @@
+ #include "isl/isl.h"
+ #include "util/u_debug.h"
+ 
++#ifdef __APPLE__
++static void brw_compiler_fs_threads_destroyed(void *ptr);
++#endif
++
+ const struct nir_shader_compiler_options brw_scalar_nir_options = {
+    .compact_arrays = true,
+    .discard_is_demote = true,
+@@ -248,9 +252,23 @@ brw_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo)
+            compiler->num_lowered_storage_formats == 3) ||
+           devinfo->verx10 == 90);
+ 
++#ifdef __APPLE__
++   ralloc_set_destructor(compiler, brw_compiler_fs_threads_destroyed);
++   brw_fs_threads_compiler_created();
++#endif
++
+    return compiler;
+ }
+ 
++#ifdef __APPLE__
++static void
++brw_compiler_fs_threads_destroyed(void *ptr)
++{
++   (void)ptr;
++   brw_fs_threads_compiler_destroyed();
++}
++#endif
++
+ static void
+ insert_u64_bit(uint64_t *val, bool add)
+ {
+diff --git a/src/intel/compiler/brw/brw_compiler.h b/src/intel/compiler/brw/brw_compiler.h
+index 3da82d69786d00ec14576a25ac52e804715d11da..2f9608b2bf2ef8faf3d81f1614709c7d7131c23b 100644
+--- a/src/intel/compiler/brw/brw_compiler.h
++++ b/src/intel/compiler/brw/brw_compiler.h
+@@ -1235,6 +1235,11 @@ brw_tess_info_output_topology(struct brw_tess_info info)
+ struct brw_compiler *
+ brw_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo);
+ 
++#ifdef __APPLE__
++void brw_fs_threads_compiler_created(void);
++void brw_fs_threads_compiler_destroyed(void);
++#endif
++
+ /**
+  * Returns a compiler configuration for use with disk shader cache
+  *
 diff --git a/src/intel/compiler/brw/brw_from_nir.cpp b/src/intel/compiler/brw/brw_from_nir.cpp
 index 828232b01c47ccbfb3a2272fc4ebbe829dfb1eaf..acc76ee7d63e8758d739b35f82632a28068c7e6f 100644
 --- a/src/intel/compiler/brw/brw_from_nir.cpp
@@ -4980,6 +5398,31 @@ index 828232b01c47ccbfb3a2272fc4ebbe829dfb1eaf..acc76ee7d63e8758d739b35f82632a28
     if (execution_mode == FLOAT_CONTROLS_DEFAULT_FLOAT_CONTROL_MODE)
        return;
  
+diff --git a/src/intel/compiler/brw/brw_fs_widths.h b/src/intel/compiler/brw/brw_fs_widths.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9176a9d51e0ce8c371f602fbf1e2a57fa550edd2
+--- /dev/null
++++ b/src/intel/compiler/brw/brw_fs_widths.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++struct brw_fs_width {
++   bool enabled;
++   bool forced;
++   bool beyond_threshold;
++
++   bool should_compile(bool spilled = false, bool failed = false) const
++   {
++      return forced || (enabled && !beyond_threshold && !spilled && !failed);
++   }
++};
++
++static inline bool
++brw_fs_reject_simd32(bool forced, bool preferred, float best, float simd32)
++{
++   return !forced && !preferred && best >= simd32;
++}
 diff --git a/src/intel/compiler/brw/brw_inst.cpp b/src/intel/compiler/brw/brw_inst.cpp
 index 821c0793a5e47ea5850bf7f57164dec726dcbc39..1c0245678b55332d970af41923b957957986e2a9 100644
 --- a/src/intel/compiler/brw/brw_inst.cpp
@@ -4996,6 +5439,64 @@ index 821c0793a5e47ea5850bf7f57164dec726dcbc39..1c0245678b55332d970af41923b95795
            !src[0].abs && !src[0].negate && !saturate && src[0].file != ATTR &&
            (opcode == BRW_OPCODE_MOV ||
             (opcode == SHADER_OPCODE_LOAD_PAYLOAD && sources == 1) ||
+diff --git a/src/intel/compiler/brw/brw_lower_scoreboard.cpp b/src/intel/compiler/brw/brw_lower_scoreboard.cpp
+index ef83fdec9adc931df8438b3ba19870516c205c43..345e8b5ee66ce912ecd4046300541b439e29d45e 100644
+--- a/src/intel/compiler/brw/brw_lower_scoreboard.cpp
++++ b/src/intel/compiler/brw/brw_lower_scoreboard.cpp
+@@ -346,10 +346,9 @@ namespace {
+       unsigned
+       lookup(unsigned i) const
+       {
+-         if (i < is.size() && is[i] != i)
+-            return lookup(is[i]);
+-         else
+-            return i;
++         while (i < is.size() && is[i] != i)
++            i = is[i];
++         return i;
+       }
+ 
+       /**
+@@ -370,10 +369,6 @@ namespace {
+       /**
+        * Mutate the existing equivalence relation minimally by imposing the
+        * additional requirement that i ~ j.
+-       *
+-       * The algorithm updates the internal representation recursively in
+-       * order to guarantee transitivity while preserving the previously
+-       * specified equivalence requirements.
+        */
+       unsigned
+       link(unsigned i, unsigned j)
+@@ -385,22 +380,17 @@ namespace {
+       }
+ 
+    private:
+-      /**
+-       * Assign the representative of \p from to be equivalent to \p to.
+-       *
+-       * At the same time the data structure is partially flattened as much as
+-       * it's possible without increasing the number of recursive calls.
+-       */
++      /* Flatten the path without using one stack frame per instruction. */
+       void
+       assign(unsigned from, unsigned to)
+       {
+-         if (from != to) {
++         while (from != to) {
+             assert(from < is.size());
+-
+-            if (is[from] != from)
+-               assign(is[from], to);
+-
++            const unsigned next = is[from];
+             is[from] = to;
++            if (next == from)
++               break;
++            from = next;
+          }
+       }
+ 
 diff --git a/src/intel/compiler/brw/brw_lower_simd_width.cpp b/src/intel/compiler/brw/brw_lower_simd_width.cpp
 index d0edea027ff5c1c531e67ad0a60a80f6fa5afbb3..e4db88c7e9a2d7fb003ad7d3abdbe12127a5e90a 100644
 --- a/src/intel/compiler/brw/brw_lower_simd_width.cpp
@@ -5921,10 +6422,39 @@ index b0bb8bf1d883f392110856ea872d2495ccc0360e..422b58ef71be7699834153612d82dbb8
           case BRW_TYPE_UW:
              assert(!link->negate);
 diff --git a/src/intel/compiler/brw/brw_opt_copy_propagation.cpp b/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
-index 8cab4c331b50f1d55ca0c28973334dc875ae2d53..ba0d562e2c806957d9db554bee586a680d7cac50 100644
+index 8cab4c331b50f1d55ca0c28973334dc875ae2d53..fe024a95827fb103419cbff427156b068eed5ce5 100644
 --- a/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
 +++ b/src/intel/compiler/brw/brw_opt_copy_propagation.cpp
-@@ -687,6 +687,29 @@ eot_send_has_constraint(brw_shader &s, brw_inst *inst, brw_reg val, int arg)
+@@ -138,7 +138,7 @@ struct acp {
+    acp_forward_iterator begin()
+    {
+       return acp_forward_iterator(rb_tree_first(&by_src),
+-                                  rb_tree_offsetof(struct acp_entry, by_src, 0));
++                                  offsetof(acp_entry, by_src));
+    }
+ 
+    const acp_forward_iterator end() const
+@@ -175,8 +175,7 @@ struct acp {
+                                            (void *)(uintptr_t) nr,
+                                            cmp_entry_src_nr);
+ 
+-      return acp_forward_iterator(rbn, rb_tree_offsetof(struct acp_entry,
+-                                                        by_src, rbn));
++      return acp_forward_iterator(rbn, offsetof(acp_entry, by_src));
+    }
+ 
+    acp_forward_iterator find_by_dst(unsigned nr)
+@@ -185,8 +184,7 @@ struct acp {
+                                            (void *)(uintptr_t) nr,
+                                            cmp_entry_dst_nr);
+ 
+-      return acp_forward_iterator(rbn, rb_tree_offsetof(struct acp_entry,
+-                                                        by_dst, rbn));
++      return acp_forward_iterator(rbn, offsetof(acp_entry, by_dst));
+    }
+ };
+ 
+@@ -687,6 +685,29 @@ eot_send_has_constraint(brw_shader &s, brw_inst *inst, brw_reg val, int arg)
     return false;
  }
  
@@ -5954,7 +6484,7 @@ index 8cab4c331b50f1d55ca0c28973334dc875ae2d53..ba0d562e2c806957d9db554bee586a68
  static bool
  try_copy_propagate(brw_shader &s, brw_inst *inst,
                     acp_entry *entry, int arg,
-@@ -952,6 +975,9 @@ try_copy_propagate(brw_shader &s, brw_inst *inst,
+@@ -952,6 +973,9 @@ try_copy_propagate(brw_shader &s, brw_inst *inst,
            * change the type.
            */
           return false;
@@ -5964,7 +6494,7 @@ index 8cab4c331b50f1d55ca0c28973334dc875ae2d53..ba0d562e2c806957d9db554bee586a68
        }
     }
  
-@@ -1217,22 +1243,7 @@ try_constant_propagate_value(const intel_device_info *devinfo,
+@@ -1217,22 +1241,7 @@ try_constant_propagate_value(const intel_device_info *devinfo,
     case BRW_OPCODE_CSEL:
        assert(inst->conditional_mod != BRW_CONDITIONAL_NONE);
  
@@ -5988,7 +6518,7 @@ index 8cab4c331b50f1d55ca0c28973334dc875ae2d53..ba0d562e2c806957d9db554bee586a68
  
        progress = true;
        break;
-@@ -1388,6 +1399,18 @@ commute_immediates(brw_inst *inst)
+@@ -1388,6 +1397,18 @@ commute_immediates(brw_inst *inst)
           swap_srcs(inst, 1, 2);
     }
  
@@ -6007,7 +6537,7 @@ index 8cab4c331b50f1d55ca0c28973334dc875ae2d53..ba0d562e2c806957d9db554bee586a68
     /* If only one of the sources of a 2-source, commutative instruction (e.g.,
      * AND) is immediate, it must be src1. If both are immediate, opt_algebraic
      * should fold it away.
-@@ -1640,6 +1663,9 @@ try_copy_propagate_def(brw_shader &s,
+@@ -1640,6 +1661,9 @@ try_copy_propagate_def(brw_shader &s,
            * change the type.
            */
           return false;
@@ -6079,7 +6609,7 @@ index 04c94f2fb718a08519cc3afa4fc1ea70e2ce458e..d0d075442f8575213cf4394a15f83fe8
                 inst->remove();
                 last = NULL;
 diff --git a/src/intel/compiler/brw/brw_opt_mac.cpp b/src/intel/compiler/brw/brw_opt_mac.cpp
-index 88e4441acad3c7e1cd878657baa28115ff5d4c5e..2b2b7bc1e9fffd8f2b1cf455fcd64e3b74b3f99a 100644
+index 88e4441acad3c7e1cd878657baa28115ff5d4c5e..3bd82e4983d5010100c0a8643b65b9ba785c9e03 100644
 --- a/src/intel/compiler/brw/brw_opt_mac.cpp
 +++ b/src/intel/compiler/brw/brw_opt_mac.cpp
 @@ -253,6 +253,16 @@ source_mods_can_reassociate(const brw_reg &reg, const brw_inst *inst,
@@ -6158,6 +6688,60 @@ index 88e4441acad3c7e1cd878657baa28115ff5d4c5e..2b2b7bc1e9fffd8f2b1cf455fcd64e3b
              p = p->remove();
           } else {
              break;
+@@ -1137,13 +1173,11 @@ munge_types(path *curr)
+          }
+       }
+    }
+-
+-   if (curr->next != nullptr)
+-      munge_types(curr->next);
+ }
+ 
+-static void
+-apply_replacement(brw_shader &s, const brw_def_analysis &defs, bblock_t *b,
++/* Return whether the next instruction may replace its destination. */
++static bool
++apply_replacement(brw_shader &s, const brw_def_analysis &defs,
+                   unsigned acc_to_write, path *curr, bool can_replace_destination)
+ {
+    brw_inst *inst = curr->inst;
+@@ -1244,10 +1278,7 @@ apply_replacement(brw_shader &s, const brw_def_analysis &defs, bblock_t *b,
+              * means the next instruction cannot replace its destination with
+              * the accumulator.
+              */
+-            if (curr->next != nullptr)
+-               apply_replacement(s, defs, b, acc_to_write, curr->next, false);
+-
+-            return;
++            return false;
+          }
+       }
+ 
+@@ -1285,8 +1316,7 @@ apply_replacement(brw_shader &s, const brw_def_analysis &defs, bblock_t *b,
+       }
+    }
+ 
+-   if (curr->next != nullptr)
+-      apply_replacement(s, defs, b, acc_to_write, curr->next, true);
++   return true;
+ }
+ 
+ bool
+@@ -1344,8 +1374,12 @@ brw_opt_mac(brw_shader &s)
+        */
+       path *best = find_optimal_path(s, defs, block, acc, flags, all_paths);
+       if (best != nullptr) {
+-         munge_types(best);
+-         apply_replacement(s, defs, block, acc, best, true);
++         for (path *p = best; p; p = p->next)
++            munge_types(p);
++
++         bool can_replace = true;
++         for (path *p = best; p; p = p->next)
++            can_replace = apply_replacement(s, defs, acc, p, can_replace);
+          progress = true;
+       }
+    }
 diff --git a/src/intel/compiler/brw/brw_reg.h b/src/intel/compiler/brw/brw_reg.h
 index dfcd6bbf2c375977de460b85d6843600cbfffbe8..dbe001e9f231f0716e2ea03e7a6c2baa3cd768a1 100644
 --- a/src/intel/compiler/brw/brw_reg.h

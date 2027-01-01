@@ -151,6 +151,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint64_t self_tex_slots[2]; /* fragment texture slots (0..127) directly sampling a live colour attachment */
                  struct nvmtl_parked_textures *parked_tex[2];
                  uint8_t parked_tex_active[2];
+                 uint64_t srgb_embedded[2];
                  // <wtl>
                  /* the last framebuffer fetch set made in this command buffer and what it points at: a draw whose pass
                     and mask are the same reuses it (Core Animation draws hundreds of fetch draws per pass) */
@@ -585,11 +586,14 @@ int  nvmtl_vk_bind_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_imag
 int  nvmtl_vk_sampler_create(int linear, int repeat, nvk_sampler *out);
 int  nvmtl_vk_sampler_create_desc(const nvmtl_sampler_desc *desc, nvk_sampler *out);
 void nvmtl_vk_sampler_destroy(nvk_sampler *s);
+uint64_t nvmtl_ep_now(void);       // number of the command buffers that start now
+uint64_t nvmtl_ep_drained(void);
+void nvmtl_ep_step(void);   // the GPU is done with every command buffer up to this number
 int  nvmtl_vk_bind_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
 int  nvmtl_vk_bind_parked_sampler(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_sampler *s);
 void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep);
 int nvmtl_vk_cmd_carry(nvk_cmdbuf *d, const nvk_cmdbuf *s);
-int  nvmtl_vk_bind_parked_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *sample, void *faces, void *storage, void *levels, int texel, int twin);   /* levels: nvmtl_level_token() */
+int  nvmtl_vk_bind_parked_texture(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *sample, void *faces, void *storage, void *levels, int texel, int twin, int srgb);   /* levels: nvmtl_level_token() */
 void nvmtl_vk_parked_textures_keep(nvk_cmdbuf *c, uint32_t set, const uint64_t keep[2]);
 /* Mesh and object stages run on the vertex set: take what the app bound there, clear it for a stage, put it back. */
 void *nvmtl_vk_vertex_take(nvk_cmdbuf *c);
@@ -650,6 +654,8 @@ int  nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips,
 int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, nvk_image *out);
 int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
 int  nvmtl_vk_format_is_storage(uint32_t vkfmt);
+uint32_t nvmtl_vk_storage_format(uint32_t fmt);
+int nvmtl_vk_view_storage(const nvk_image *img, uint32_t fmt);
 int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, void *levels, int twin);
 int  nvmtl_vk_twin_written(const nvk_cmdbuf *c, uint32_t set, const void *view, const uint64_t writes[2]);
 uint32_t nvmtl_vk_bindless_put(nvmtl_heap_views views);

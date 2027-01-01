@@ -197,7 +197,7 @@ static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
             if (![src isKindOfClass:[NSDictionary class]] || !slotNum) continue;
             NVMTLEmbeddedPlan *plan = [NVMTLEmbeddedPlan new];
             plan->wantSampler = [entry[@"kind"] isEqualToString:@"EmbeddedArgBufferSampler"];
-            plan->storage = [entry[@"access"] isKindOfClass:[NSString class]] && [entry[@"access"] isEqualToString:@"Storage"];
+            plan->storage = nvmtl_access_for(entry[@"access"]) != MTLBindingAccessReadOnly;
             plan->slot = (uint32_t)slotNum.unsignedLongValue;
             plan->ownerIndex = [src[@"buffer_index"] unsignedLongValue];
             plan->fieldOffset = [src[@"field_offset"] unsignedLongValue];
@@ -206,7 +206,7 @@ static NSArray<NVMTLEmbeddedPlan *> *nvmtl_embedded_plan(NVMTLFunction *fn) {
             { id ds = entry[@"descriptor"][@"set"];
               plan->dset = [ds respondsToSelector:@selector(unsignedIntValue)] ? [ds unsignedIntValue] : 0;
               plan->dbinding = [binding respondsToSelector:@selector(unsignedIntValue)] ? [binding unsignedIntValue] : UINT32_MAX; }
-            // written textures never go through the heap, and an array of them is declared at the first storage binding
+            // A writable array is declared only at its first storage binding.
             if (haveDecl && !plan->wantSampler && !plan->storage && plan->dset < 2 && plan->dbinding < 512 &&
                 !((decl[plan->dset][plan->dbinding >> 6] >> (plan->dbinding & 63)) & 1)) { heapRouted++; continue; }
             [plans addObject:plan];
@@ -241,7 +241,7 @@ BOOL nvmtl_embeds_nothing(NVMTLFunction *fn) {
 }
 static int nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint32_t slot, BOOL sampler) {
     return sampler ? nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, NULL)
-                   : nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, NULL, NULL, NULL, NULL, 0, 0);
+                   : nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, NULL, NULL, NULL, NULL, 0, 0, 0);
 }
 static BOOL nvmtl_bind_embedded_resources(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn,
     NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt, NSArray<NVMTLEmbeddedPlan *> *embedded);
@@ -354,34 +354,32 @@ static BOOL nvmtl_bind_embedded_resources(NVMTLCommandBuffer *cb, uint32_t set, 
                 nvlog("embedded sampler slot %u: bind FAILED", slot);
         } else {
             NVMTLTexture *t = resource;
-            if (plan->storage && t->_fmt == MTLPixelFormatA8Unorm) {
-                nvlog("embedded texture slot %u: writable A8Unorm argument-buffer texture is unsupported — REFUSED", slot);
-                (void)nvmtl_clear_embedded_slot(cb, set, slot, NO);
-                embKeyed = NO;
-                refused = YES;
-                continue;
-            }
             nvmtl_retain_resource(cb, t);
             nvmtl_surface_in_for_cb(cb, t);
             { NVMTLTexture *sr = t->_parent ? t->_parent : t; if (sr->_surf) embSurf = YES; }
-            if (plan->storage && (t->_usage & MTLTextureUsageShaderAtomic)) {
-                if (t->_stex && fn.functionType == MTLFunctionTypeKernel &&
-                    nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, [t nvi], 1)) {
+            BOOL kernel = plan->storage && fn.functionType == MTLFunctionTypeKernel;
+            void *tb = t->_tbView;
+            if (tb && t->_tbStorage) nvmtl_retain_write(cb, t);
+            BOOL twin = NO, curve = NO;
+            void *sv = tb ? (t->_tbStorage ? tb : NULL) : nvmtl_storage_view_for(cb, t, plan->storage, &twin, kernel ? &curve : NULL);
+            const BOOL direct = kernel && sv && !tb && !twin;
+            if (direct) {
+                (t->_parent ?: t)->_rtFresh = NO;
+                if (t->_baseLevel) nvmtl_mips_written(cb, t);
+                if (nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, [t nvi], 1)) {
                     nvlog("embedded texture slot %u: image layout preparation refused", slot);
                     refused = YES;
                     continue;
                 }
+            }
+            if (direct || (plan->storage && (t->_usage & MTLTextureUsageShaderAtomic))) {
                 nvmtl_retain_write(cb, t);
                 nvmtl_surf_dirty_full(cb, t);
-                embKeyed = NO;
+                if (t->_usage & MTLTextureUsageShaderAtomic) embKeyed = NO;
             }
-            void *tb = t->_tbView;
-            if (tb && t->_tbStorage) nvmtl_retain_write(cb, t);
-            BOOL twin = NO;
-            void *sv = tb ? (t->_tbStorage ? tb : NULL) : nvmtl_storage_view_for(cb, t, plan->storage, &twin);
             if (twin) embSurf = YES;   // a twin is copied in and out per encoder: never skip this binding
             if (nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, tb ?: [t nvsampleview], tb ? NULL : nvmtl_cube_token(t),
-                                              sv, tb ? NULL : nvmtl_level_token(t), tb != NULL, twin)) {
+                                              sv, tb ? NULL : nvmtl_level_token(t), tb != NULL, twin, curve)) {
                 nvlog("embedded texture slot %u: bind FAILED", slot);
                 embKeyed = NO;
             }

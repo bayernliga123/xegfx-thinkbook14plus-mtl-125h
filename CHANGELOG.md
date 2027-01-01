@@ -1,5 +1,38 @@
 # Changelog
 
+## ThinkBook r120 — Metal driver and Mesa
+
+This is the r120 source. It passed the tests below on the GPU of the ThinkBook. It has not run there as the installed driver yet. Only the Metal driver, Mesa, the shader store and the trust list are new. The kexts and the translator are those of r119.
+
+### What you notice
+
+- What a kernel writes into a texture with an sRGB format arrives. r119 and every earlier release lost 64 of 96 test cases: writes through a linear view of an sRGB texture, writes to any mip level or slice but the first, and writes through an sRGB view of a linear texture. Apple's driver gets all 96 right on GitHub's machines, and now this driver does too. In an app the fault looks like a missing effect layer or a picture that does not change.
+- A kernel can write an `A8Unorm` texture that it gets from an argument buffer.
+- A kernel that reads and writes the same sRGB texture (`access::read_write`) reads linear values.
+- New render shaders are ready sooner. A pipeline that took 57 ms takes 42 ms, one of 41 ms takes 29 ms (median of 5, load average 3.3). A shader that was compiled before comes from the store as it did.
+
+### What changed
+
+- Textures with an 8 bit RGBA or BGRA sRGB format and write usage have real storage usage now, in heaps, on IOSurfaces and on buffers too. The second image, which the driver copied back after each dispatch, is gone for them. A write through a linear view stores the bytes as they are.
+- A write through an sRGB view uses the linear view and a variant of the kernel that applies the sRGB curve to the writes of exactly these textures (`plugin/nvmtl_srgb.h`). The driver edits the SPIR-V and keeps one variant per set of texture slots. Kernels without such writes run as before.
+- `A8Unorm` textures are written through a real A8 view (`VK_FORMAT_A8_UNORM_KHR`, needs `VK_KHR_maintenance5`).
+- Mesa compiles a fragment shader for SIMD8, SIMD16 and SIMD32 at the same time, from 64 NIR instructions on. The result is taken in the same order as before, so the machine code is the same: 602 of 602 programs of 200 pipelines, byte for byte. ThreadSanitizer, AddressSanitizer and UndefinedBehaviorSanitizer report nothing for eight shaders that six threads compile 30 times. `BRW_FS_THREADS=0` switches it off.
+- A slot of the sampler heap is given to another sampler only after the GPU has finished every command buffer that could still use it. An image that is being moved keeps its new memory when the copy did not finish.
+
+### Tested
+
+- `srgb_writes` (96 cases), `srgb_more` (68 cases: shapes, heaps, IOSurface, buffer textures, read and write, argument buffers, arrays with a loaded index, indirect command buffers, render targets, two threads) and `texture_views` (random views of random textures): 1.2 million comparisons, 0 wrong. r119 fails 64, 58 and thousands of them. The programs are on the branch `ci` in `tools/metal/compare`.
+- Random render passes and random orders of commands across queues, 100 sequences each, 0 wrong.
+- 115 of 115 Metal test sets and 116 Metal Performance Shaders checks. `image_filters` (2) and `mpscnn` (4) fail as in r119.
+- The installer: 96 rehearsed cases with 256 runs, among them a cut after every change on the disk.
+
+### Known limits
+
+- After a GPU reset, indirect draws can read old data that a vertex or fragment shader wrote just before. A restart ends this. The cause is not proven yet.
+- Cube textures that are sampled with gradients and a maximum anisotropy above 1, or with a min or max reduction, can still differ from Apple silicon.
+- With the lock wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU).
+- A pointer to a constant table inside a shader is still refused.
+
 ## ThinkBook r119 — XeGfx 0.0.76, Metal driver and translator
 
 This is the r119 source. It was installed on the ThinkBook on 1 January 2027 on top of r118. The check script reported no fault, and three window tests at 90 Hz on battery gave 90, 90 and 89 frames per second. Sleep and an external display have not been tested with it yet. XeGfx is 0.0.76. XeGfxAccel 0.9.37, XeGfxIntelFB 0.9.71 and XeGfxAGDC 0.1.6 are as in r118. Mesa is as in r118. The Metal driver and the translator are new.

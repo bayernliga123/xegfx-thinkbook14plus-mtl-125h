@@ -78,12 +78,14 @@ void nvlog(const char *, ...);
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #import "NVMTLObjects.h"
 #pragma clang diagnostic pop
+MTLBindingAccess nvmtl_access_for(id);
 nvmtl_heap_views nvmtl_texture_heap_views(NVMTLTexture *);
 void nvmtl_retain_resource(NVMTLCommandBuffer *, id);
 void nvmtl_retain_write(NVMTLCommandBuffer *, id);
 void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *, NVMTLTexture *);
 void nvmtl_surf_dirty_full(NVMTLCommandBuffer *, NVMTLTexture *);
-void *nvmtl_storage_view_for(NVMTLCommandBuffer *, NVMTLTexture *, BOOL, BOOL *);
+void nvmtl_mips_written(NVMTLCommandBuffer *, NVMTLTexture *);
+void *nvmtl_storage_view_for(NVMTLCommandBuffer *, NVMTLTexture *, BOOL, BOOL *, BOOL *);
 """)
     subprocess.run([*flags, '-fsyntax-only', '-include', context, here / 'NVMTLEmbedded.m'],
                    env=env, check=True, timeout=20)

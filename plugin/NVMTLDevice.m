@@ -3141,7 +3141,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
-    t->_stex = t->_i.storage != 0;
+    t->_stex = t->_i.storage && nvmtl_vk_storage_format(vkf) == vkf;
     t->_usage = d.usage;
     nvmtl_tex_made(t);
     if (nvmtl_should_warn_shader_write_lost((uint64_t)d.usage, t->_stex ? 1 : 0, (uint32_t)d.textureType, nvmtl_vk_srgb_format(vkf))) {
@@ -3234,7 +3234,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // Pre-import the surface's host pages as a buffer so non-swapchain targets (ScreenCaptureKit / replayd screenshot
     // IOSurfaces, which are shared cross-process) can receive a zero-CPU-copy vkCmdCopyImageToBuffer on demand!
     if (nvmtl_ws_want_tiled_scaled(surf, plane, w, h, bpp ? bpp : 4)) {
-        int wantSt = stex || nvmtl_vk_format_is_storage(vkf);
+        int wantSt = stex || nvmtl_vk_format_is_storage(nvmtl_vk_storage_format(vkf));
         if (!nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, wantSt, 2u, 1u, &t->_i)) {
             t->_xescaleTiled = YES; nvmtl_tex_made(t);
             t->_surfSeed = IOSurfaceGetSeed(surf);
@@ -3324,7 +3324,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                         no_native_tiled = (e && *e && e[0] != '0') ? 1 : 0;
                     }
                     if (panel && !no_native_tiled) {
-                        int wantSt = stex || nvmtl_vk_format_is_storage(vkf);
+                        int wantSt = stex || nvmtl_vk_format_is_storage(nvmtl_vk_storage_format(vkf));
                         if (!nvmtl_vk_image_create_typed(w, h, vkf, 4, a8, 1, wantSt, 2u, 1u, &t->_i)) {
                             t->_xescaleTiled = YES; nvmtl_tex_made(t);
                             t->_surfSeed = IOSurfaceGetSeed(surf);
@@ -3381,7 +3381,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image
     // (nvmtlNewSurfaceTexture caches it), or what one writes the other never sees. So it is made writable whenever the
     // format can be, whatever the first wrapper asked for.
-    if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
+    if (!stex && nvmtl_vk_format_is_storage(nvmtl_vk_storage_format(vkf))) stex = 1;
     if (surf) {
         const size_t prow = IOSurfaceGetBytesPerRow(surf), pplanes = IOSurfaceGetPlaneCount(surf);
         nvlog("item 7: surface %u %ux%u plane %lu -> a private image, copied in and out (%s; row %zu bytes, %zu plane(s))",
@@ -3523,7 +3523,7 @@ static void nvmtl_surf_pin(NVMTLTexture *t, NSMutableArray *evicted) {
         while (cur) {
             NVMTLTexture *__unsafe_unretained nxt = (__bridge NVMTLTexture *)cur->_pinNext;
             const uint32_t cSid = cur->_surfSid ? cur->_surfSid : (cur->_surf ? (uint32_t)IOSurfaceGetID(cur->_surf) : 0u);
-            if (cSid == tSid && cur->_plane == t->_plane && cur->_stex == t->_stex) {
+            if (cSid == tSid && cur->_plane == t->_plane && cur->_i.storage == t->_i.storage) {
                 nvmtl_surf_pin_unlink_into(cur, evicted);
             }
             cur = nxt;
@@ -3957,7 +3957,7 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
     t->_surfSid = sid;
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
-    t->_stex = t->_i.storage != 0;
+    t->_stex = t->_i.storage && nvmtl_vk_storage_format(vkf) == vkf;
     t->_usage = d.usage;
     nvmtl_texture_desc_swizzle(t, d);
 
@@ -3971,10 +3971,10 @@ static inline id<MTLTexture> nvmtl_wrap_cached_backing(NVMTLTexture *backing, MT
             nvmtl_surf_pin(winner, evicted);
         } else {
             [cache setTexture:t forKey:&key];
-            if (t->_stex && !wantStex) {
+            if (t->_i.storage && !wantStex) {
                 const nvmtl_surf_cache_key wkey = nvmtl_surf_cache_key_make(sid, (uint32_t)plane, (uint32_t)w, (uint32_t)h, bpp, a8, 1);
                 [cache setTexture:t forKey:&wkey];
-            } else if (wantStex && (!t->_stex || t->_i.vfl > 0 || (t->_i.vkflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))) {
+            } else if (wantStex && (!t->_i.storage || t->_i.vfl > 0 || (t->_i.vkflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))) {
                 const nvmtl_surf_cache_key rkey = nvmtl_surf_cache_key_make(sid, (uint32_t)plane, (uint32_t)w, (uint32_t)h, bpp, a8, 0);
                 if (![cache lookupKey:&rkey]) [cache setTexture:t forKey:&rkey];
             }
@@ -6430,7 +6430,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
         (d.sampleCount > 1 && (d.mipmapLevelCount != 1 || d.depth != 1 || (mtl_type == 4 && d.arrayLength != 1)))) return (MTLSizeAndAlign){0, 256};
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
     if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, (uint32_t)d.sampleCount, depth,
-                                  nvmtl_image_made_for(d.usage, nvmtl_usage_wants_storage((uint64_t)d.usage) && !a8), &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
+                                  nvmtl_image_made_for(d.usage, nvmtl_usage_wants_storage((uint64_t)d.usage)), &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d

@@ -631,7 +631,7 @@ static inline int nvmtl_usage_shader_writes(uint64_t raw_usage)
 /* Decide whether newTextureWithDescriptor: should emit the "shader writes will be LOST" warning (r54):
  * - Excludes MSAA textures (MTLTextureType2DMultisample=4, 2DMultisampleArray=8), already diagnosed
  *   separately (Intel ANV has shaderStorageImageMultisample=false, matching Apple's non-storage MSAA).
- * - Excludes sRGB formats handled transparently via optimal storage twins (nvmtl_storage_view_for). */
+ * - sRGB writes use linear views or a storage twin when the tiling needs one. */
 static inline int nvmtl_should_warn_shader_write_lost(
     uint64_t raw_usage, int has_stex, uint32_t mtl_tex_type, int is_srgb_fmt)
 {

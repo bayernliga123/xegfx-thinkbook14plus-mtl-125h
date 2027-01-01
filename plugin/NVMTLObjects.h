@@ -134,7 +134,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   BOOL _aliased;
   NVMTLTexture *_parent;
   void *_sampledDepthView, *_cubeFaces;
-  void **_levelViews;   /* storage view of each level but the first, made when a shader computes its level */
+  void **_levelViews;   /* A8 also needs a distinct storage view at level zero */
   void *_ownView;
   uint32_t _mips;
   NVMTLTexture *_viewParent;
@@ -186,9 +186,12 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
 - (void *)nvLevelView:(uint32_t)level;
 - (void)nvmtlDropLevelViews;
 @end
+static inline BOOL nvmtl_srgb8(MTLPixelFormat f) {
+    return f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB;
+}
 // Goes with a storage view into the binding table: nvLevelView makes the views of the other levels from it.
 static inline void *nvmtl_level_token(NVMTLTexture *nt) {
-    return nt && nt->_stex && (nt->_parent ? nt->_mips : nt->_i.mips) > 1 ? (__bridge void *)nt : NULL;
+    return nt && (nt->_stex || nvmtl_srgb8(nt->_fmt)) && (nt->_parent ? nt->_mips : nt->_i.mips) > 1 ? (__bridge void *)nt : NULL;
 }
 static inline void *nvmtl_cube_token(NVMTLTexture *nt) {
     return (nt->_parent ? nt->_viewType : nt->_i.mtl_type) == MTLTextureTypeCube ? (__bridge void *)nt : NULL;
@@ -455,7 +458,7 @@ NVMTLSharedEvent *nvmtl_shared_event_import(id<MTLDevice> dev, id shared);
   NSMutableDictionary *_sassTextures, *_sassSamplers;   // by Metal index, for kernels run from machine code
   NVMTLTexture *_cSurfTex[NVMTL_CTEX_SLOTS];
   uint64_t _cSurfMask[2];
-  NSMutableDictionary<NSNumber *, NVMTLTexture *> *_a8Textures, *_unwritten;   // _unwritten: may be written, but the kernel set now does not
+  NSMutableDictionary<NSNumber *, NVMTLTexture *> *_unwritten;   // The current kernel does not write these slots.
   NVMTLBuffer *_cBufAt[NVMTL_NBUFAT];
   NSUInteger _cBufOff[NVMTL_NBUFAT];
   NSUInteger _cBufInlineLen[NVMTL_NBUFAT];

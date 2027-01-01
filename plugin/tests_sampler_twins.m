@@ -94,6 +94,9 @@ static void (*panv_use_images)(void *, unsigned, VkImageView *);
 
 @interface NVMTLSamplerState : NSObject { @public nvk_sampler _s, _argS; } @end
 @implementation NVMTLSamplerState @end
+uint64_t nvmtl_ep_now(void) { return 0; }
+uint64_t nvmtl_ep_drained(void) { return 0; }
+void nvmtl_ep_step(void) {}
 #include "live.h"
 
 static nvk_sampler make(unsigned color, int border, float bias, int compare) {
