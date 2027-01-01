@@ -4,7 +4,7 @@
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Các bản trước đã chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Đây là mã nguồn r118 (XeGfx 0.0.75, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Mỗi lệnh vẽ tốn ít CPU hơn, xóa nền bằng màu bất kỳ đã nhanh, và một lỗi của Mesa có thể làm treo GPU đã được sửa. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
+Đây là mã nguồn r119 (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Một bước huấn luyện của MPSGraph không còn mất trọng số khi texture trong heap nhường chỗ cho chủ khác, lệnh ghi vào texture mà kernel không ghi thẳng được không còn bị mất, và khoảng 1000 sampler có viền đục hoặc LOD bias cùng lúc trong argument buffer vẫn dùng được. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
 > **Cảnh báo:** Đây là bản fork thử nghiệm. Trên phần cứng khác, máy có thể treo hoặc panic. Hãy chuẩn bị EFI cứu hộ chạy được và một mục khởi động Safe Mode trước khi cài kext. Repo chỉ chứa mã nguồn và bản vá: không có tệp của Apple, không có firmware Intel, không có bản dựng sẵn.
 
@@ -49,7 +49,7 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 | Wi-Fi (24/12) | Đã kết nối 802.11ax ở 5 GHz, độ rộng kênh 80 MHz (`ForbiddenItlwm 0.7.1`) |
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
-| Bài kiểm tra chạy ngoài kext (r118) | Chế độ chỉ dùng mã nguồn trong repo chọn 73 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
+| Bài kiểm tra chạy ngoài kext (r119) | Chế độ chỉ dùng mã nguồn trong repo chọn 75 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
 | Kết quả kiểm tra bộ dịch shader trước r111 | r110 ghi nhận 3.121 bài kiểm tra đơn vị đạt (bỏ qua 1 bài) và 224 bài kiểm tra tích hợp đạt trên máy Linux của GitHub. r109 ghi nhận 134 bài kiểm tra wrapper đạt. |
 | Bài thử cửa sổ khi dùng pin, chế độ Quiet (r114) | 90, 90 và 81 fps |
 | Mã hóa video 4K (r114) | H.264 104 và HEVC 105 khung/giây |

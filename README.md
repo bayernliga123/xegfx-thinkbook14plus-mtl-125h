@@ -4,7 +4,7 @@
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Earlier builds ran on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
-This is the r118 source (XeGfx 0.0.75, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). It has passed the host tests and has run on the ThinkBook since 1 January 2027. Draw calls need less CPU time, clears to any colour are fast, and a fault of Mesa that could hang the GPU is repaired. See the [changelog](CHANGELOG.md) for the changes and test scope.
+This is the r119 source (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). It has passed the host tests and has run on the ThinkBook since 1 January 2027. A training step of an MPSGraph no longer loses weights when a heap texture gives its place to another owner, writes to textures that a kernel cannot write directly are no longer lost, and about 1000 samplers with an opaque border or LOD bias work in argument buffers at the same time. See the [changelog](CHANGELOG.md) for the changes and test scope.
 
 > **Warning:** This is an experimental personal fork. Expect hangs or panics when testing on other hardware. Keep a working rescue EFI and a Safe Mode entry before installing any kext. This repository contains source code and patches only: no Apple files, no Intel firmware blobs, and no prebuilt binaries.
 
@@ -49,7 +49,7 @@ These are historical results. Unless a row gives another version, the measuremen
 | Wi-Fi (24 Dec) | Connected with 802.11ax at 5 GHz, 80 MHz wide (`ForbiddenItlwm 0.7.1`) |
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
-| Host tests (r118) | The repo-only runner selects 73 tests and skips ten that need external sources. See the build section for the command. |
+| Host tests (r119) | The repo-only runner selects 75 tests and skips ten that need external sources. See the build section for the command. |
 | Shader translator tests (historical) | r110 recorded 3,121 passing unit tests (1 ignored) and 224 passing integration tests on GitHub's Linux runners. r109 recorded 134 passing wrapper tests. |
 | Window tests on battery, Quiet mode (r114) | 90, 90 and 81 fps |
 | Video encode, 4K (r114) | H.264 104 and HEVC 105 frames per second |

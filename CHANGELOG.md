@@ -1,5 +1,40 @@
 # Changelog
 
+## ThinkBook r119 — XeGfx 0.0.76, Metal driver and translator
+
+This is the r119 source. It was installed on the ThinkBook on 1 January 2027 on top of r118. The check script reported no fault, and three window tests at 90 Hz on battery gave 90, 90 and 89 frames per second. Sleep and an external display have not been tested with it yet. XeGfx is 0.0.76. XeGfxAccel 0.9.37, XeGfxIntelFB 0.9.71 and XeGfxAGDC 0.1.6 are as in r118. Mesa is as in r118. The Metal driver and the translator are new.
+
+### What you notice
+
+- A training step of an MPSGraph no longer loses weights. Mesa compressed a texture in an MTLHeap that a kernel writes. After it gave its place to a buffer or another texture (`makeAliasable`, or release in a placement heap), compressed lines in the GPU cache could be written back over the new owner. Such textures are not compressed any more. A test of 20 networks and 20 rounds has no wrong value now.
+- An old picture no longer overwrites new data in a heap. Some textures cannot be written by a kernel directly (A8Unorm, sRGB formats, some IOSurface formats), so the driver writes them through a second image. That image was copied back after every dispatch of the encoder, also after one that did not write it. Now only what the dispatch can write is copied. A test of 12 formats and 960 cases had 177 wrong in r118 and none in r119.
+- What a kernel writes into these textures arrives also when the texture was bound before the pipeline that writes it, or while another pipeline only read it. Before, the write was lost in 12 of 36 test cases.
+- About 1000 samplers with an opaque border or an LOD bias work in argument buffers at the same time. Before, about 500 used up the sampler heap.
+- A fragment function that mixes a sampler argument with a sampler from an argument buffer is no longer refused.
+- The two new parts of XeGfx 0.0.76 are off by default. Nothing changes until you switch them on.
+
+### What changed
+
+- Metal driver: a texture in an MTLHeap that a kernel writes is not compressed. For a texture that a kernel cannot write directly, only what the dispatch can write is copied back from the second image. The write to those textures no longer depends on the order of the set calls. Samplers with an opaque border or an LOD bias take four slots in a row, the others one. Both kinds shared the same slots; now runs of four grow from one end (at most three quarters) and single slots from the other.
+- Translator: it no longer refuses a fragment function that mixes a sampler argument with a sampler from an argument buffer.
+- XeGfx 0.0.76: `debug.xegfx_cpu_lat_us` (0, or 10 to 2000) and `debug.xegfx_cpu_lat_hold_ms` (5) ask the CPU, while the GPU works and a few milliseconds longer, not to enter its deepest idle states. The aim is shorter waits for short GPU jobs. This is not measured inside the kernel yet. `debug.xegfx_reset_wa` (1) compares, after a GPU reset, the registers that hold hardware workarounds with their wanted values and writes differences to the log. 2 would also repair them and is not recommended yet.
+
+### Tested
+
+- 115 of 115 Metal test sets, 355 Metal, 107 shading language and 116 Metal Performance Shaders checks.
+- 3206 unit tests of the translator.
+- Random heaps on the CPU model, 120 sequences.
+- New programs on the branch `ci` (`tools/metal/compare`): `heap_place`, `heap_writers`, `late_tables`, `heap_random`, `texture_order` and `late_commands`. On GitHub's machines with an Apple chip, `texture_order`, `heap_place`, `heap_writers` and `heap_random` pass with macOS 15 and macOS 26, and `late_tables` and `late_commands` pass with macOS 26. With macOS 15 these two stop with an abort.
+- Host tests: the repo-only runner selects 75 tests, all pass; it skips ten that need external sources.
+
+### Known limits
+
+- A kernel cannot write an A8Unorm texture that it gets from an argument buffer; the write is lost. Bound directly it works.
+- After a GPU reset, indirect draws can read old data that a vertex or fragment shader wrote just before. A restart ends this. r115 and r117 do the same. The cause is not proven yet.
+- Cube textures that are sampled with gradients and a maximum anisotropy above 1, or with a min or max reduction, can still differ from Apple silicon.
+- With the lock wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU).
+- A pointer to a constant table inside a shader is still refused.
+
 ## ThinkBook r118 — Metal driver, translator and Mesa
 
 This is the r118 source. It was installed on the ThinkBook on 1 January 2027 on top of r117. The check script reported no fault, and three window tests at 90 Hz on AC power gave 90 frames per second each. The kexts are those of r117: XeGfx 0.0.75, XeGfxAccel 0.9.37, XeGfxIntelFB 0.9.71, XeGfxAGDC 0.1.6.
