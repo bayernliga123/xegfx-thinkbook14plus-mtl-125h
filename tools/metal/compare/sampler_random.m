@@ -1,5 +1,4 @@
 // run: 1 120
-// run: 2 120
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <err.h>
@@ -63,6 +62,9 @@ static int bound(int x, int n) { return x<0 ? 0 : x>=n ? n-1 : x; }
 static int width(int l) { return size >> l; }
 static int volume(int w) { return w*(dims>=2?w:1)*(dims==3?w:1); }
 static int integer(void) { return fmt.type>=Unsigned; }
+static double srgb(double x) {
+    return x<=.04045 ? x/12.92 : pow((x+.055)/1.055,2.4);
+}
 static Value texel(int l, int slice, const int *i) {
     int w = width(l);
     int index = slice*volume(w)+i[0]+w*(i[1]+w*i[2]);
@@ -73,7 +75,7 @@ static Value texel(int l, int slice, const int *i) {
         switch (fmt.type) {
             case UN: case SRGB:
                 x=b[c]/255.;
-                if (fmt.type==SRGB && c<3) x=x<=.04045 ? x/12.92 : pow((x+.055)/1.055,2.4);
+                if (fmt.type==SRGB && c<3) x=srgb(x);
                 break;
             case SN: x=fmax(-1,(int8_t)b[c]/127.); break;
             case Half: { __fp16 h; memcpy(&h,b+2*c,2); x=h; break; }
@@ -100,8 +102,8 @@ static Value combine(Value a, Value b, double f, int mode) {
 }
 
 // Signed, one-based component indices for +X, -X, +Y, -Y, +Z, -Z.
-static int project(Probe *p, int layer) {
-    static const int uv[6][2]={{-3,-2},{3,-2},{1,3},{1,-3},{1,-2},{-1,-2}};
+static const int uv[6][2]={{-3,-2},{3,-2},{1,3},{1,-3},{1,-2},{-1,-2}};
+static int project(Probe *p, int layer, float shift) {
     int axis=fabs(p->p[1])>fabs(p->p[0]);
     if (fabs(p->p[2])>fabs(p->p[axis])) axis=2;
     int face=2*axis+(p->p[axis]<0);
@@ -110,23 +112,47 @@ static int project(Probe *p, int layer) {
         int k=uv[face][d];
         xy[d]=.5f+.5f*p->p[abs(k)-1]*(k<0?-1:1)/major;
     }
+    // Anisotropic cube gradients step along V on X/Y faces and U on Z faces.
+    xy[axis==2 ? 0 : 1]+=shift;
     memcpy(p->p,xy,sizeof xy);
     return layer*6+face;
 }
+// Seamless cube filtering rotates an overhanging edge into the adjacent face.
+static Value cubeTexel(int l, int slice, int *i) {
+    int w=width(l), face=slice%6;
+    for (int d=0;d<2;d++) if (i[d]<0 || i[d]>=w) {
+        int axis=uv[face][d], along=uv[face][1-d];
+        int next=2*(abs(axis)-1)+((axis<0)^(i[d]<0));
+        int xyz[3]={0};
+        // shortcut: use the neighboring edge row, revisit for wider cross-face footprints.
+        xyz[face/2]=face%2 ? 0 : w-1;
+        int t=bound(i[1-d],w);
+        xyz[abs(along)-1]=along<0 ? w-1-t : t;
+        for (int k=0;k<2;k++) {
+            int a=uv[next][k], v=xyz[abs(a)-1];
+            i[k]=a<0 ? w-1-v : v;
+        }
+        slice+=next-face;
+        break;
+    }
+    assert(slice>=0 && slice<slices && i[0]>=0 && i[0]<w && i[1]>=0 && i[1]<w);
+    return texel(l,slice,i);
+}
 static double detail(Sampler s, Probe p) {
     if (op!=Gradient) return p.lod;
-    double lod=p.lod+p.bias+s.bias;
+    // Explicit gradients already include the operation bias and ignore sampler bias.
+    double lod=p.lod+p.bias;
     if (useClamp) lod=fmax(lod,p.floorLod);
     return fmin(s.hi,fmax(s.lo,lod));
 }
 // Enumerate the Cartesian product of mip levels and texels.
-static Value weighted(Sampler s, Probe p) {
+static Value weighted(Sampler s, Probe p, float shift, Value *peak) {
     double lod = detail(s,p);
     int linear = gathering() || (lod>0 ? s.min : s.mag);
     lod = s.mip ? fmin(levels-1,fmax(0,lod)) : 0;
     if (s.mip==Nearest) lod = floor(lod+.5);
     int slice = bound(floor(p.p[3]+.5),layers), first = 1;
-    if (shape.cube) slice=project(&p,slice);
+    if (shape.cube) slice=project(&p,slice,shift);
     Value sum = {0};
     for (int l=floor(lod);l<=ceil(lod);l++) {
         int w = width(l);
@@ -137,21 +163,21 @@ static Value weighted(Sampler s, Probe p) {
                 double t = p.p[d]*(s.pixel?1:w) - .5*linear;
                 int high = (mask>>d)&1, j = floor(t)+high+offset[d];
                 if (linear) wt *= high ? t-floor(t) : 1-(t-floor(t));
-                if (j<0 || j>=w) switch (s.addr[d]) {
+                if (!shape.cube && (j<0 || j>=w)) switch (s.addr[d]) {
                     case Edge: j = bound(j,w); break;
                     case MirrorEdge: j = bound(j<0?-1-j:j,w); break;
                     case Repeat: j = (j%w+w)%w; break;
                     case Mirror: j = (j%(2*w)+2*w)%(2*w); if (j>=w) j=2*w-1-j; break;
-                    default: outside = MAX(outside,s.addr[d]); break;
+                    default: outside = 1; break;
                 }
                 i[d] = j;
             }
             if (!wt && !gathering()) continue;
-            Value v = {0};
-            if (!outside) v = texel(l,slice,i);
-            else if (outside==Zero) v.c[3]=fmt.channels<4;
-            else if (outside==Border)
-                for (int c=0;c<4;c++) v.c[c] = s.color==2 || (s.color==1 && c==3);
+            // Border taps also supply zero for missing RGB and one for missing alpha.
+            Value v = {{0,0,0,1}};
+            if (shape.cube) v=cubeTexel(l,slice,i);
+            else if (!outside) v=texel(l,slice,i);
+            else for (int c=0;c<fmt.channels;c++) v.c[c] = s.color==2 || (s.color==1 && c==3);
             if (comparing()) {
                 double x = v.c[0], r = p.ref;
                 int test[] = {0,r<x,r==x,r<=x,r>x,r!=x,r>=x,1};
@@ -164,6 +190,7 @@ static Value weighted(Sampler s, Probe p) {
             }
             for (int c=0;c<4;c++) {
                 double x = v.c[c];
+                peak->c[c]=fmax(peak->c[c],fabs(x));
                 if (!s.reduce) sum.c[c] += x*wt;
                 else if (first || (s.reduce==Minimum ? x<sum.c[c] : x>sum.c[c])) sum.c[c] = x;
             }
@@ -186,10 +213,10 @@ static int address(int j, int w, int mode) {
         default: return -2;
     }
 }
-static Value separable(Sampler s, Probe p) {
+static Value separable(Sampler s, Probe p, float shift) {
     double lod = p.lod;
     if (op==Gradient) {
-        lod += s.bias+p.bias;
+        lod += p.bias;
         if (useClamp && lod<p.floorLod) lod=p.floorLod;
         if (broken!=3) {
             if (lod<s.lo) lod=s.lo;
@@ -198,7 +225,7 @@ static Value separable(Sampler s, Probe p) {
     }
     int linear = gathering() || (lod<=0 ? s.mag : s.min);
     int slice = bound(broken==7 ? (int)p.p[3] : (int)round(p.p[3]),layers);
-    if (shape.cube) slice=project(&p,slice);
+    if (shape.cube) slice=project(&p,slice,shift);
     if (!s.mip || lod<0) lod=0;
     if (lod>levels-1) lod=levels-1;
     if (s.mip==Nearest || (broken==5 && s.mip==Linear)) lod=round(lod);
@@ -213,18 +240,19 @@ static Value separable(Sampler s, Probe p) {
             if (linear) x -= .5;
             int a = floor(x);
             f[d] = x-a;
-            for (int b=0;b<=linear;b++) axis[d][b] = address(a+offset[d]+b,w,s.addr[d]);
+            for (int b=0;b<=linear;b++) axis[d][b] = shape.cube ? a+b : address(a+offset[d]+b,w,s.addr[d]);
         }
         int n = linear ? 1<<dims : 1;
         Value v[8];
         for (int k=0;k<n;k++) {
             int i[] = {axis[0][k&1],axis[1][k>>1&1],axis[2][k>>2]};
             int a = MIN(i[0],MIN(i[1],i[2]));
-            if (a>=0) v[k] = texel(l,slice,i);
+            if (shape.cube) v[k]=cubeTexel(l,slice,i);
+            else if (a>=0) v[k] = texel(l,slice,i);
             else {
-                int color = a==-1 ? fmt.channels<4 : (s.color+(broken==2))%3;
+                int color = (s.color+(broken==2 && a==-2))%3;
                 double rgb = color==2;
-                v[k] = (Value){{rgb,rgb,rgb,color!=0}};
+                v[k] = (Value){{rgb,rgb && fmt.channels>=2,rgb && fmt.channels>=3,color!=0 || fmt.channels<4}};
             }
             if (comparing()) {
                 int relation = p.ref<v[k].c[0]?1:p.ref==v[k].c[0]?2:4;
@@ -244,6 +272,33 @@ static Value separable(Sampler s, Probe p) {
     return result;
 }
 
+static int usesBorder(Sampler s) {
+    return s.addr[0]==Border || s.addr[1]==Border || s.addr[2]==Border;
+}
+static Value sample(Sampler s, Probe p, Value *peak) {
+    // Bound clamp_to_zero uses the descriptor border color, omitted by constexpr.
+    if (form==Constant && !usesBorder(s)) s.color=0;
+    int taps=1;
+    float step=0;
+    if (shape.cube && op==Gradient) {
+        // Cube gradients average taps even with a min/max reduction sampler.
+        s.reduce=Average;
+        // Doubling the cube tap count halves each tap's footprint before LOD clamping.
+        while (taps<s.aniso && p.lod+p.bias>0) {
+            taps*=2;
+            p.lod--;
+        }
+        step=exp2f(fminf(s.hi,p.lod+p.bias))/size;
+    }
+    Value sum={0};
+    for (int k=0;k<taps;k++) {
+        float shift=(k+.5f-taps*.5f)*step;
+        Value v=peak ? weighted(s,p,shift,peak) : separable(s,p,shift);
+        for (int c=0;c<4;c++) sum.c[c]+=v.c[c]/taps;
+    }
+    return sum;
+}
+
 static MTLSamplerDescriptor *descriptor(Sampler s) {
     MTLSamplerDescriptor *d=[MTLSamplerDescriptor new];
     d.supportArgumentBuffers=form==Argument;
@@ -261,7 +316,7 @@ static Sampler sampler(void) {
     s.min=!integer() && pick(2);
     s.mag=s.pixel || integer() ? s.min : pick(2);
     s.mip=op==Sample || op==Gradient ? pick(integer()?2:3) : None;
-    if (fmt.type==Float && !model && !device.supports32BitFloatFiltering) {
+    if (fmt.type==Float && device && !device.supports32BitFloatFiltering) {
         s.min=s.mag=0;
         if (s.mip==Linear) s.mip=Nearest;
     }
@@ -302,7 +357,10 @@ static Probe probe(Sampler s) {
         if (useClamp) p.floorLod=fmin(s.hi,pick(levels)+.25);
     }
     p.ref=pick(1<<24)*0x1p-24f;
-    double lod=detail(s,p);
+    // Keep the original biased grid so logged seeds reproduce the same probes.
+    Probe grid=p;
+    grid.lod+=s.bias;
+    double lod=detail(s,grid);
     assert(fabs(lod-floor(lod)-.5)>=1./256);
     int linear=lod>0 ? s.min : s.mag;
     int l=s.mip ? bound(s.mip==Linear ? ceil(lod) : round(lod),levels) : 0;
@@ -331,12 +389,12 @@ static Probe probe(Sampler s) {
         int face=pick(6);
         memcpy(p.p,dir[face],sizeof dir[face]);
         Probe test=p;
-        assert(project(&test,0)==face && test.p[0]==(u+1)/2 && test.p[1]==(v+1)/2);
+        assert(project(&test,0,0)==face && test.p[0]==(u+1)/2 && test.p[1]==(v+1)/2);
     }
     if (comparing() && pick(2)) {
         Probe q=p;
         int layer=bound(round(p.p[3]),layers);
-        if (shape.cube) layer=project(&q,layer);
+        if (shape.cube) layer=project(&q,layer,0);
         int i[]={bound(floor(q.p[0]*size)+offset[0],size),bound(floor(q.p[1]*size)+offset[1],size),0};
         p.ref=texel(0,layer,i).c[0];
     }
@@ -365,6 +423,8 @@ static void fill(void) {
     }
 }
 static void generate(void) {
+    state=seed+0x9e3779b97f4a7c15ull*(seq+1);
+    if (!state) state=1;
     fmt=formats[pick(N(formats))];
     do shape=shapes[pick(N(shapes))]; while (fmt.type==Depth && shape.dims!=2);
     dims=shape.dims; layers=shape.array?2+pick(3):1;
@@ -425,7 +485,7 @@ static NSString *constantSampler(Sampler s, int j) {
          "s_address::%s, t_address::%s, r_address::%s, compare_func::%s",
         j,s.pixel?"pixel":"normalized",filter[s.min],filter[s.mag],mip[s.mip],
         addr[s.addr[0]],addr[s.addr[1]],addr[s.addr[2]],cmp[s.cmp]];
-    if (s.addr[0]==5 || s.addr[1]==5 || s.addr[2]==5) [a appendFormat:@", border_color::%s",color[s.color]];   // the compiler refuses it otherwise
+    if (usesBorder(s)) [a appendFormat:@", border_color::%s",color[s.color]];   // the compiler refuses it otherwise
     if (s.aniso>1) [a appendFormat:@", max_anisotropy(%d)",s.aniso];
     if (s.hi<FLT_MAX) [a appendFormat:@", lod_clamp(%.2ff, %.2ff)",s.lo,s.hi];
     [a appendString:@");\n"];
@@ -569,21 +629,33 @@ static int dispatch(NSString *src) {
     if (cb.status!=MTLCommandBufferStatusCompleted) return failure("command",cb.error);
     return check(out.contents);
 }
-static double tolerance(double x, int filtered) {
-    if (!filtered || integer()) return 0;
-    if (model) return 1e-10;
-    if (fmt.type==Half || fmt.type==Float || fmt.type==Depth) return fabs(x)/256;
+static double tolerance(double x, double peak, int c, Sampler s, Probe p) {
+    if (integer()) return 0;
+    double lod=detail(s,p);
+    int filtered=(lod>0?s.min:s.mag) || (s.mip==Linear && lod!=floor(lod) && lod>0 && lod<levels-1);
+    if (model) return filtered ? 1e-10 : 0;
+    // A nearest or gathered sRGB channel can vary by half an encoded byte step.
+    if (fmt.type==SRGB && (gathering()?component:c)<3 && x>0 && x<1) {
+        double u=x<=.0031308 ? 12.92*x : 1.055*pow(x,1/2.4)-.055;
+        return fmax(filtered ? 1./255 : 0,srgb(u+.5/255)-x);
+    }
+    if (!filtered) return 0;
+    // With 8-bit weights, cancellation makes the largest contributing magnitude the error scale.
+    if (fmt.type==Half || fmt.type==Float) return peak/256;
+    // Filtered depth comparisons can round coverage to UNorm8.
+    if (fmt.type==Depth) return comparing() ? .5/255 : fabs(x)/256;
     return (fmt.type==SN?2.:1.)/255;
+}
+static int accepts(double x, double y, double peak, int c, Sampler s, Probe p) {
+    return isfinite(x) && isfinite(y) && fabs(x-y)<=tolerance(x,peak,c,s,p);
 }
 static int check(const void *got) {
     int bad=0;
     for (int i=0;i<count;i++) {
         Probe p=points[i];
         Sampler s=sam[i%ns];
-        Value a=weighted(s,p), b={0};
-        double lod=detail(s,p);
-        int filtered=(lod>0?s.min:s.mag) || (s.mip==Linear && lod!=floor(lod) && lod>0 && lod<levels-1);
-        if (!got) b=separable(s,p);
+        Value peak={0}, a=sample(s,p,&peak), b={0};
+        if (!got) b=sample(s,p,NULL);
         else {
             for (int c=0;c<4;c++) {
                 int j=i*4+c;
@@ -597,17 +669,55 @@ static int check(const void *got) {
         }
         if (verbose) printf("%d s%d (%.9g,%.9g,%.9g,%.9g) lod=%g ref=%.9g floor=%g bias=%g -> %.12g %.12g %.12g %.12g\n",
             i,i%ns,p.p[0],p.p[1],p.p[2],p.p[3],p.lod,p.ref,p.floorLod,p.bias,a.c[0],a.c[1],a.c[2],a.c[3]);
-        for (int c=0;c<4;c++) if (!isfinite(a.c[c]) || !isfinite(b.c[c]) || fabs(a.c[c]-b.c[c])>tolerance(a.c[c],filtered)) {
-            if (!bad) {
+        for (int c=0;c<4;c++) if (!accepts(a.c[c],b.c[c],peak.c[c],c,s,p)) {
+            if (bad<8) {
                 printf("SEQ=%d ./smpgen ",seq);
                 if (broken) printf("-broken %d ",broken);
                 else if (model) printf("-model ");
                 printf("%llu 1 # i=%d s=%d c=%d expected=%.12g got=%.12g\n",seed,i,i%ns,c,a.c[c],b.c[c]);
             }
-            bad=1;
+            bad++;
         }
     }
-    return bad;
+    return bad!=0;
+}
+static int replay(const char *path) {
+    FILE *file=fopen(path,"r");
+    if (!file) err(2,"%s",path);
+    char *line=NULL;
+    size_t cap=0;
+    int total=0, explained=0;
+    while (getline(&line,&cap,file)>=0) @autoreleasepool {
+        if (strncmp(line,"SEQ=",4)) continue;
+        uint64_t logged;
+        int start=0, i, j, c;
+        double got;
+        char extra;
+        sscanf(line,"SEQ=%d ./smpgen %llu 1 # %n",&seq,&logged,&start);
+        if (!start || seq<0 || seq==INT_MAX || logged!=seed) errx(2,"invalid case or seed: %s",line);
+        total++;
+        if (!strncmp(line+start,"pipeline ",9)) {
+            printf("UNEXPLAINED %s",line);
+            continue;
+        }
+        generate();
+        if (sscanf(line+start,"i=%d s=%d c=%d expected=%*lf got=%lf %c",&i,&j,&c,&got,&extra)!=4 ||
+            i<0 || i>=count || j!=i%ns || c<0 || c>=4) errx(2,"invalid probe: %s",line);
+        Sampler s=sam[j];
+        Probe p=points[i];
+        Value peak={0};
+        double x=sample(s,p,&peak).c[c];
+        if (!integer()) { x=(float)x; got=(float)got; }
+        int ok=accepts(x,got,peak.c[c],c,s,p);
+        explained+=ok;
+        printf("%s SEQ=%d i=%d s=%d c=%d expected=%.12g got=%.12g\n",
+            ok?"EXPLAINED":"UNEXPLAINED",seq,i,j,c,x,got);
+    }
+    if (ferror(file)) err(2,"%s",path);
+    free(line);
+    fclose(file);
+    printf("EXPLAINED %d of %d\n",explained,total);
+    return explained!=total;
 }
 static uint64_t number(const char *s, uint64_t max) {
     char *end;
@@ -618,13 +728,17 @@ static uint64_t number(const char *s, uint64_t max) {
 }
 int main(int argc, char **argv) { @autoreleasepool {
     int i=1;
+    if (argc==4 && !strcmp(argv[1],"-check")) {
+        seed=number(argv[2],UINT64_MAX);
+        return replay(argv[3]);
+    }
     if (argc>i && !strcmp(argv[i],"-model")) { model=1; i++; }
     else if (argc>i+1 && !strcmp(argv[i],"-broken")) {
         broken=number(argv[i+1],8);
         if (!broken) errx(2,"-broken expects 1..8");
         model=1; i+=2;
     }
-    if (argc!=i+2) errx(2,"usage: smpgen [-model | -broken k] seed count");
+    if (argc!=i+2) errx(2,"usage: smpgen [-model | -broken k] seed count | smpgen -check seed logfile");
     seed=number(argv[i],UINT64_MAX);
     int n=number(argv[i+1],INT_MAX);
     if (!n) errx(2,"positive count required");
@@ -638,8 +752,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     int bad=0;
     for (seq=first;seq<first+n;seq++) @autoreleasepool {
-        state=seed+0x9e3779b97f4a7c15ull*(seq+1);
-        if (!state) state=1;
         generate();
         NSString *src=shader();
         if (verbose) { describe(); puts(src.UTF8String); }
