@@ -23,6 +23,7 @@ This is the r117 source. It was installed on the ThinkBook on 1 January 2027 on 
 - Lock wait: 17 of 17 cases, 60 random sequences without a fault, and three programs at once. 807 locks waited, the longest for 30 ms, none reached the limit.
 - Idle memory: 240 MB went back, 6,870 comparisons of pictures were right, and the GPU was not reset.
 - A run of five minutes with both parts on: locks, many threads, OpenGL (80 of 80 in each of three versions, for the first time), 24 parts of the video tests and 1,294 WebGPU cases in Safari's WebKit. 2,764 more locks waited. No kernel panic, no GPU reset, and no fault that the release before did not have. macOS was not short of memory in that run.
+- One sleep and wake with both parts on, without a fault.
 
 ### Known limits
 
