@@ -1,101 +1,30 @@
-// late_commands.m: executeCommandsInBuffer comes before the commands of the indirect command buffer are written, and another dispatch of the same encoder follows. Both writes into an sRGB texture must arrive.
+// late_commands.m: executeCommandsInBuffer is encoded before the commands of the indirect command buffer are written (the GPU reads them when it runs, so this is allowed until commit).
+// The kernel writes a texture of an argument buffer. Its writes must arrive, also those of a plain dispatch of the same encoder before or after the indirect one.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-
-static const NSUInteger kW = 8, kH = 8;
-
-static NSString *kSrc = @"#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "kernel void paint(texture2d<float, access::write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]]) {\n"
-    "  if (gid.x < t.get_width() && gid.y < t.get_height()) t.write(float4(1, 0, 0, 1), gid);\n"
-    "}\n";
-
-static int gCases, gWrong;
-
-static void report(const char *name, int ok, unsigned got, unsigned want) {
-    gCases++;
-    if (ok) printf("PASS %s\n", name);
-    else { gWrong++; printf("FAIL %s got %u want %u\n", name, got, want); }
-}
-
-static id<MTLTexture> make_tex(id<MTLDevice> dev) {
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:kW height:kH mipmapped:NO];
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    d.storageMode = MTLStorageModeShared;
-    return [dev newTextureWithDescriptor:d];
-}
-
-static void fill_blue(id<MTLTexture> t) {
-    uint8_t px[8 * 8 * 4];
-    for (NSUInteger i = 0; i < kW * kH; i++) { px[i*4] = 0; px[i*4+1] = 0; px[i*4+2] = 255; px[i*4+3] = 255; }
-    [t replaceRegion:MTLRegionMake2D(0, 0, kW, kH) mipmapLevel:0 withBytes:px bytesPerRow:kW * 4];
-}
-
-static unsigned red_at0(id<MTLTexture> t) {
-    uint8_t px[4] = {0};
-    [t getBytes:px bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
-    return px[0];
-}
-
-int main(void) {
-    @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) { printf("FAIL nodevice got 0 want 1\nTOTAL 1 cases, 1 wrong\n"); return 1; }
-        NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:kSrc options:nil error:&err];
-        id<MTLFunction> fn = [lib newFunctionWithName:@"paint"];
-        id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        if (!pso || !q) { printf("FAIL pipeline got 0 want 1\nTOTAL 1 cases, 1 wrong\n"); return 1; }
-
-        MTLIndirectCommandBufferDescriptor *idsc = [MTLIndirectCommandBufferDescriptor new];
-        idsc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
-        idsc.inheritPipelineState = NO;
-        idsc.inheritBuffers = NO;
-        idsc.maxKernelBufferBindCount = 0;
-
-        // Case icb_late: executeCommandsInBuffer while the command is still empty, then arm it.
-        {
-            id<MTLTexture> tex = make_tex(dev);
-            fill_blue(tex);
-            id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:idsc maxCommandCount:1 options:0];
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso];
-            [enc setTexture:tex atIndex:0];
-            [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
-            [enc endEncoding];
-            id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:0];
-            [cmd setComputePipelineState:pso];
-            [cmd concurrentDispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kW, kH, 1)];
-            [cb commit];
-            [cb waitUntilCompleted];
-            unsigned got = red_at0(tex);
-            report("icb_late", got == 255, got, 255);
-        }
-
-        // Case icb_then_dispatch: late ICB, then another write dispatch on the same encoder without rebinding.
-        {
-            id<MTLTexture> tex = make_tex(dev);
-            fill_blue(tex);
-            id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:idsc maxCommandCount:1 options:0];
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso];
-            [enc setTexture:tex atIndex:0];
-            [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kW, kH, 1)];
-            [enc endEncoding];
-            id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:0];
-            [cmd setComputePipelineState:pso];
-            [cmd concurrentDispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kW, kH, 1)];
-            [cb commit];
-            [cb waitUntilCompleted];
-            unsigned got = red_at0(tex);
-            report("icb_then_dispatch", got == 255, got, 255);
-        }
-
-        printf("TOTAL %d cases, %d wrong\n", gCases, gWrong);
-        return gWrong ? 1 : 0;
-    }
-}
+static const NSUInteger W = 8;
+static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLFunction> fn; static id<MTLComputePipelineState> pso; static int cases, wrong;
+static NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct A { texture2d<float, access::write> t [[id(0)]]; };\n"
+    "kernel void paint(constant A &a [[buffer(0)]], constant uint &row [[buffer(1)]], uint2 p [[thread_position_in_grid]]) { a.t.write(float4(1), uint2(p.x, row)); }\n";
+static void run(MTLPixelFormat f, const char *name, NSUInteger bytes, BOOL late, BOOL inherit) { @autoreleasepool {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:W height:3 mipmapped:NO]; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td]; id<MTLBuffer> out = [dev newBufferWithLength:256 * 3 options:MTLResourceStorageModeShared], arg, rows[3];
+    id<MTLArgumentEncoder> ae = [fn newArgumentEncoderWithBufferIndex:0]; arg = [dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared]; [ae setArgumentBuffer:arg offset:0]; [ae setTexture:t atIndex:0];
+    for (uint32_t r = 0; r < 3; r++) rows[r] = [dev newBufferWithBytes:&r length:4 options:MTLResourceStorageModeShared];
+    MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new]; d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads; d.inheritPipelineState = NO; d.inheritBuffers = inherit; if (!inherit) d.maxKernelBufferBindCount = 2;
+    id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:1 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> row1 = rows[1]; void (^arm)(void) = ^{ id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:0]; [c setComputePipelineState:pso]; if (!inherit) { [c setKernelBuffer:arg offset:0 atIndex:0]; [c setKernelBuffer:row1 offset:0 atIndex:1]; } [c concurrentDispatchThreads:MTLSizeMake(W, 1, 1) threadsPerThreadgroup:MTLSizeMake(W, 1, 1)]; };
+    if (!late) arm();
+    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder]; [e setComputePipelineState:pso]; [e setBuffer:arg offset:0 atIndex:0]; [e useResource:t usage:MTLResourceUsageWrite];
+    for (int r = 0; r < 3; r++) { [e setBuffer:rows[r] offset:0 atIndex:1]; [e useResource:rows[r] usage:MTLResourceUsageRead]; if (r == 1) [e executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)]; else [e dispatchThreads:MTLSizeMake(W, 1, 1) threadsPerThreadgroup:MTLSizeMake(W, 1, 1)]; }
+    [e endEncoding]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder]; [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, 3, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:0]; [b endEncoding];
+    if (late) arm(); [cb commit]; [cb waitUntilCompleted]; cases++; int bad[3] = {0};
+    for (int r = 0; r < 3; r++) for (NSUInteger i = 0; i < W * bytes; i++) bad[r] += ((uint8_t *)out.contents)[r * 256 + i] != 255;
+    const BOOL ok = !cb.error && !bad[0] && !bad[1] && !bad[2]; wrong += !ok;
+    printf("%s %s, commands written %s, buffers %s: wrong bytes before %d, indirect %d, after %d%s%s\n", ok ? "PASS" : "FAIL", name, late ? "after encoding" : "first", inherit ? "of the encoder" : "of the command", bad[0], bad[1], bad[2], cb.error ? ", error " : "", cb.error.localizedDescription.UTF8String ?: "");
+} }
+int main(void) { @autoreleasepool { dev = MTLCreateSystemDefaultDevice(); q = [dev newCommandQueue]; NSError *e = nil; id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e]; fn = [l newFunctionWithName:@"paint"];
+    MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new]; pd.computeFunction = fn; pd.supportIndirectCommandBuffers = YES; pso = [dev newComputePipelineStateWithDescriptor:pd options:0 reflection:nil error:&e]; if (!pso) { printf("no pipeline: %s\n", e.localizedDescription.UTF8String); return 2; }
+    for (int m = 0; m < 4; m++) { run(MTLPixelFormatRGBA8Unorm, "rgba8", 4, m & 1, m >> 1); run(MTLPixelFormatRGBA8Unorm_sRGB, "rgba8 srgb", 4, m & 1, m >> 1); run(MTLPixelFormatBGRA8Unorm_sRGB, "bgra8 srgb", 4, m & 1, m >> 1); run(MTLPixelFormatA8Unorm, "a8", 1, m & 1, m >> 1); }
+    printf("TOTAL %d cases, %d wrong\n", cases, wrong); return wrong != 0;
+} }
