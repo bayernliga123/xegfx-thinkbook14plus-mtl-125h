@@ -4,7 +4,7 @@
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Các bản trước đã chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Đây là mã nguồn r117 (XeGfx 0.0.75, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Bản này sửa việc chờ GPU từng gây kernel panic ở r115. Phần đó và phần trả bộ nhớ đang để không đã đạt lượt thử đầu trên máy, nhưng vẫn tắt sẵn. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
+Đây là mã nguồn r118 (XeGfx 0.0.75, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Mỗi lệnh vẽ tốn ít CPU hơn, xóa nền bằng màu bất kỳ đã nhanh, và một lỗi của Mesa có thể làm treo GPU đã được sửa. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
 > **Cảnh báo:** Đây là bản fork thử nghiệm. Trên phần cứng khác, máy có thể treo hoặc panic. Hãy chuẩn bị EFI cứu hộ chạy được và một mục khởi động Safe Mode trước khi cài kext. Repo chỉ chứa mã nguồn và bản vá: không có tệp của Apple, không có firmware Intel, không có bản dựng sẵn.
 
@@ -49,7 +49,7 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 | Wi-Fi (24/12) | Đã kết nối 802.11ax ở 5 GHz, độ rộng kênh 80 MHz (`ForbiddenItlwm 0.7.1`) |
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
-| Bài kiểm tra chạy ngoài kext (r117) | Chế độ chỉ dùng mã nguồn trong repo chọn 73 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
+| Bài kiểm tra chạy ngoài kext (r118) | Chế độ chỉ dùng mã nguồn trong repo chọn 73 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
 | Kết quả kiểm tra bộ dịch shader trước r111 | r110 ghi nhận 3.121 bài kiểm tra đơn vị đạt (bỏ qua 1 bài) và 224 bài kiểm tra tích hợp đạt trên máy Linux của GitHub. r109 ghi nhận 134 bài kiểm tra wrapper đạt. |
 | Bài thử cửa sổ khi dùng pin, chế độ Quiet (r114) | 90, 90 và 81 fps |
 | Mã hóa video 4K (r114) | H.264 104 và HEVC 105 khung/giây |
@@ -57,13 +57,13 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 
 ### Lỗi đã biết
 
-- Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27, và một lần ngày 2027-01-01 do phần chờ GPU mới của r115, r117 đã sửa và vẫn để tắt sẵn. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả sáu.
+- Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27, và một lần ngày 2027-01-01 do phần chờ GPU mới của r115, r117 đã sửa. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả sáu.
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
 - Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
 - Cuộn trong Sửa tiện ích (Trung tâm thông báo) vẫn hơi khựng. Lần thấy gần nhất là với r107.
 - Khi máy vào chế độ ngủ, hình đứng yên một lúc rồi máy mới ngủ. Ngủ và thức dậy vẫn hoạt động. Nhật ký nguồn của macOS ghi 5,3 giây chờ driver mạng dây (`IntelMausi 1.0.8`, không cắm dây) ở các lần ngủ được ghi lại từ 2026-12-24. Mã nguồn của nó chờ tối đa 5 giây để nhận tín hiệu "đã rút dây". Thời gian chờ driver mạng có thể giải thích độ trễ này.
 - Khi dùng pin, Safari rớt vài khung hình của video 60 fps, phần lớn trong mấy giây đầu. Chrome thì không.
-- Chương trình khóa một surface dùng chung ngay sau khi GPU vẽ vào đó có thể đọc phải điểm ảnh cũ. Nhân có thể chờ GPU trong trường hợp này (`sudo sysctl debug.nvaccel_lock_wait=1`, tới lần khởi động sau), nhưng phần này còn mới nên tắt sẵn. Hai ảnh 4:2:2 trên cùng một surface cũng có thể cho điểm ảnh cũ.
+- Chương trình khóa một surface dùng chung ngay sau khi GPU vẽ vào đó có thể đọc phải điểm ảnh cũ. Nhân có thể chờ GPU trong trường hợp này (`sudo sysctl debug.nvaccel_lock_wait=1`, tới lần khởi động sau). Kext để phần này tắt khi khởi động. Trên ThinkBook, một script bật nó sau khung hình đầu tiên của màn hình làm việc. Hai ảnh 4:2:2 trên cùng một surface cũng có thể cho điểm ảnh cũ.
 - Bộ mã hóa AV1 từ chối hình có cạnh từ 64 điểm ảnh trở xuống, vì hình cỡ đó từng làm treo GPU.
 - r110 đã sửa lỗi đổi giá trị chuẩn hóa 16 bit sang số nguyên, lỗi xử lý phản hồi đến muộn khi xóa bộ nhớ đệm địa chỉ của GPU và lỗi kẹt khi nhiều luồng khóa bộ đệm đồ họa.
 - Kext hiển thị không tự thiết lập được Display Stream Compression. Nó giữ nguyên những gì firmware đã bật, và chưa ai thử trên tấm nền có nén.
@@ -104,7 +104,7 @@ Các giá trị NVRAM khác đáng lưu ý:
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.37` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.6` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (r117) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (r118) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Dylib giải mã, XeVEnc `1.0.0`, XeVADriver bản dựng `1` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -114,8 +114,8 @@ Các giá trị NVRAM khác đáng lưu ý:
 ## Khác biệt chính so với `WTLIntelGfx` `v0.0.47` gốc
 
 - **eDP trong máy và HDMI ngoài (XeGfxIntelFB 0.9.71, XeGfxAGDC 0.1.6).** Đọc kích thước tấm nền từ các trường 12 bit trong EDID. Hỗ trợ HiDPI và nội suy song tuyến tính khi đổi kích thước con trỏ. Hỗ trợ ngủ và thức, cắm rút HDMI khi máy đang chạy và các chế độ EDID có xung điểm ảnh tới 594 MHz nếu màn hình và cổng cho phép. Trên 340 MHz, driver kiểm tra trạng thái kết nối và có thể gửi lại thiết lập hoặc thử khởi động lại kết nối.
-- **Xuất hình không sao chép và điều chỉnh xung GPU (XeGfxAccel 0.9.37).** Dùng xeflip của samwu07 để xuất hình không sao chép. Hỗ trợ đổi khung HDMI bất đồng bộ, đồng bộ IOSurface dùng chung giữa các tiến trình (khi CPU khóa surface còn có thể chờ việc GPU đã giao trước đó; phần này tắt sẵn) và đặt xung GPU theo nguồn pin hoặc nguồn sạc. Khi màn hình hiển thị chuyển động, kext tăng tốc có thể nhờ kext MeteorLakeTopo đặt xung tối thiểu cho lõi P. Mức yêu cầu mặc định là 3 GHz.
-- **Lớp tương thích kernel (XeGfx 0.0.75).** Có các bản sửa FreeBSD và LinuxKPI cho chế độ ngủ, thức dậy và bộ đệm đồ họa trong không gian người dùng. Bộ nhớ đồ họa đang để không có thể trả lại cho macOS khi thiếu RAM (`debug.xegfx_reclaim`, tắt sẵn). Khi dựng, firmware GuC, HuC và GSC có sẵn được nhúng từ `$XEGFX_FW` hoặc thư mục firmware mặc định.
+- **Xuất hình không sao chép và điều chỉnh xung GPU (XeGfxAccel 0.9.37).** Dùng xeflip của samwu07 để xuất hình không sao chép. Hỗ trợ đổi khung HDMI bất đồng bộ, đồng bộ IOSurface dùng chung giữa các tiến trình (khi CPU khóa surface còn có thể chờ việc GPU đã giao trước đó; kext để tắt, script khởi động bật) và đặt xung GPU theo nguồn pin hoặc nguồn sạc. Khi màn hình hiển thị chuyển động, kext tăng tốc có thể nhờ kext MeteorLakeTopo đặt xung tối thiểu cho lõi P. Mức yêu cầu mặc định là 3 GHz.
+- **Lớp tương thích kernel (XeGfx 0.0.75).** Có các bản sửa FreeBSD và LinuxKPI cho chế độ ngủ, thức dậy và bộ đệm đồ họa trong không gian người dùng. Bộ nhớ đồ họa đang để không có thể trả lại cho macOS khi thiếu RAM (`debug.xegfx_reclaim`, kext để tắt, script khởi động bật). Khi dựng, firmware GuC, HuC và GSC có sẵn được nhúng từ `$XEGFX_FW` hoặc thư mục firmware mặc định.
 - **Plugin Metal và bộ dịch (`plugin/`, `translator/`).** Sửa lỗi cho Liquid Glass / WindowServer trên Tahoe, thêm cache shader trên đĩa (`nvmtl_fscache.c`), tessellation, mesh shader, geometry shader và transform feedback của OpenGL chạy trên GPU, công cụ debug và chụp khung của Metal, argument buffer, texture độ sâu và stencil tách riêng, cùng nhiều bản sửa cho phần dịch AIR sang SPIR-V ([danh sách](translator/FORK.md), tiếng Anh).
 - **Chính sách tin cậy khi AMFI bật (`kexts/NMTrust/`).** Cho phép dylib driver đã ký/ad-hoc và `XeVEnc.bundle` nạp từ `/Library/GPUBundles/` và `/Library/Video/Plug-Ins/XeVEnc.bundle/` mà không phải tắt AMFI.
 - **VideoToolbox phần cứng (`video/xevdec/`, `video/xevenc/`).** Giải mã Vulkan Video (H.264, HEVC, VP9, AV1) và mã hóa (H.264, HEVC, AV1) qua Mesa ANV, không cần FFmpeg. MPEG-2 và JPEG dùng MFX, sau đó mới tới bộ giải mã phần mềm của Apple. Xem kết quả thử và giới hạn ở [ghi chú bộ giải mã](video/xevdec/native/README.md) (tiếng Anh). macOS không nạp plugin mã hóa ký ad-hoc, nên driver tự đăng ký `XeVEnc` trong từng chương trình cần dùng. `XeVADriver.bundle` làm việc đó cho chương trình không dùng Metal, chẳng hạn AirPlay.

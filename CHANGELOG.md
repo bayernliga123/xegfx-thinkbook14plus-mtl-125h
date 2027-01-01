@@ -1,5 +1,38 @@
 # Changelog
 
+## ThinkBook r118 — Metal driver, translator and Mesa
+
+This is the r118 source. It was installed on the ThinkBook on 1 January 2027 on top of r117. The check script reported no fault, and three window tests at 90 Hz on AC power gave 90 frames per second each. The kexts are those of r117: XeGfx 0.0.75, XeGfxAccel 0.9.37, XeGfxIntelFB 0.9.71, XeGfxAGDC 0.1.6.
+
+### What you notice
+
+- A draw call costs less CPU time: about a third less in the pattern that Chrome uses for WebGL (0.95 to 0.63 µs), between 19 and 40 percent less in six other patterns.
+- Clearing a colour target to any colour is fast again when the program did not ask for a texture view in another format. A render pass that only clears a 1920x1080 target took 228 µs of GPU time and now takes 7 µs; with a depth buffer it went from 216 to 44 µs.
+- Samplers that depend on how the shader uses them give the values of Apple silicon in more cases: an opaque white or black border with integer textures, and the LOD bias with explicit gradients. An opaque border with a gradient sample of an integer texture is no longer refused.
+- The desktop comes up with graphics a few seconds sooner. The start script needed 12 s until it saw the first pictures; the five starts before took 14 to 25 s. WindowServer ignores the polite signal to end, so the script no longer waits for it.
+
+### What changed
+
+- Metal driver: an unchanged binding takes no lock, retain or message send. A sampler can have up to three twins, and the shader says which slots need one. Colour targets name the formats of their views, so Mesa can keep the fast clear. The pool of render targets and placement heaps follow the same rule.
+- Translator: it writes into the shader which sampler slots need a twin.
+- Mesa: a fast clear no longer runs past the last layer of an array or cube image. It could overwrite the image behind it, and once it hung the GPU in a test. An isolated change of the index buffer is packed without two scans of the state.
+- Start scripts: the two kernel parts of r117 (`debug.nvaccel_lock_wait`, `debug.xegfx_reclaim`) are switched on after the first picture of the desktop. They stay off in the kexts themselves and in the start right after a kernel panic.
+
+### Tested
+
+- The full set of the release before gave the same results: 115 of 115 Metal test sets, 355 Metal, 107 shading language and 116 Metal Performance Shaders checks, 80 of 80 OpenGL checks in two versions, 24 parts of the video tests, and all shader generators without a wrong result except the one for samplers (cube textures, see below).
+- Random sequences of clears next to other images, of sampler uses and of changing bindings, each compared with a model on the CPU. A build with known faults was caught by them.
+- Four threads that share one pipeline and release their buffers right after binding: 32,928 pictures, none wrong.
+
+### Known limits
+
+- After a GPU reset, indirect draws can read old data that a vertex or fragment shader wrote just before. A restart ends this. r115 and r117 do the same. The cause is not proven yet.
+- Cube textures that are sampled with gradients and a maximum anisotropy above 1, or with a min or max reduction, can still differ from Apple silicon.
+- More than about 500 different samplers with an opaque border or LOD bias in argument buffers at the same time use up the sampler heap.
+- A fragment function that mixes a sampler argument with a sampler from an argument buffer can be refused.
+- With the lock wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU).
+- A pointer to a constant table inside a shader is still refused.
+
 ## ThinkBook r117 — XeGfx 0.0.75, XeGfxAccel 0.9.37, Metal driver and translator
 
 This is the r117 source. It was installed on the ThinkBook on 1 January 2027 on top of r115. r116 held only the two kexts and was never installed. The check script reported no fault. Three window tests at 90 Hz on AC power gave 90, 90 and 89 frames per second. XeGfxIntelFB (0.9.71), XeGfxAGDC (0.1.6), Mesa and the video encoder did not change.
