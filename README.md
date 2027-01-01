@@ -4,7 +4,7 @@
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Earlier builds ran on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
-This is the r119 source (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). It has passed the host tests and has run on the ThinkBook since 1 January 2027. A training step of an MPSGraph no longer loses weights when a heap texture gives its place to another owner, writes to textures that a kernel cannot write directly are no longer lost, and about 1000 samplers with an opaque border or LOD bias work in argument buffers at the same time. See the [changelog](CHANGELOG.md) for the changes and test scope.
+This is the r120 source (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). It has passed the host tests and has run on the ThinkBook since 1 January 2027. What a kernel writes into a texture with an sRGB format now arrives: r119 and every release before it lost the write in 64 of 96 test cases. A kernel can also write an `A8Unorm` texture that it gets from an argument buffer. See the [changelog](CHANGELOG.md) for the changes and test scope.
 
 **Support:** I am about to start another project that has nothing to do with Hackintosh. Answers and repairs will take longer than usual.
 
@@ -51,7 +51,7 @@ These are historical results. Unless a row gives another version, the measuremen
 | Wi-Fi (24 Dec) | Connected with 802.11ax at 5 GHz, 80 MHz wide (`ForbiddenItlwm 0.7.1`) |
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
-| Host tests (r119) | The repo-only runner selects 75 tests and skips ten that need external sources. See the build section for the command. |
+| Host tests (r120) | The repo-only runner selects 83 tests and skips ten that need external sources. See the build section for the command. |
 | Shader translator tests (historical) | r110 recorded 3,121 passing unit tests (1 ignored) and 224 passing integration tests on GitHub's Linux runners. r109 recorded 134 passing wrapper tests. |
 | Window tests on battery, Quiet mode (r114) | 90, 90 and 81 fps |
 | Video encode, 4K (r114) | H.264 104 and HEVC 105 frames per second |
@@ -61,11 +61,11 @@ These are historical results. Unless a row gives another version, the measuremen
 
 | Laptop | What was tested | Result |
 |---|---|---|
-| HONOR HUNTER (Core Ultra 5 125H, `8086:7D55`, NVIDIA RTX 4060 hidden from macOS), macOS 26.7.3 | XeGfx 0.0.72 (branch `test-0.0.72`) with FreeBSD `f461e7b`, stages 1 to 6, ten cold starts on 1 January 2027 | 10 of 10 passed: five with GT0 only and five with GT0 and GT1 (all six engines), no driver error. Its earlier failures came from a fault in a FreeBSD header, see [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). Stage 7, the desktop and Metal have not been tested there. |
+| HONOR HUNTER (Core Ultra 5 125H, `8086:7D55`, NVIDIA RTX 4060 hidden from macOS), macOS 26.7.3 | XeGfx 0.0.72 and 0.0.76 (the r119 source) with FreeBSD `f461e7b`, stages 1 to 6, GuC 70.83.0 | 1 January 2027. 0.0.72: ten of ten cold starts passed, five of them with GT0 only. 0.0.76: two of two cold starts passed with GT0 and GT1 (all six engines), and `xgprobe` passed with its media and PXP tests. Its earlier failures came from a fault in a FreeBSD header, see [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). With this source, stage 7, the desktop and Metal have not been tested there. |
 
 ### Known problems
 
-- A kernel that writes a texture with an sRGB format loses most of these writes: through a view with the linear format, and in any mip level or slice but the first. 64 of 96 cases of a new test fail. This was found after the release of r119, and a repair is in work.
+- XeGfx 0.0.76: do not read `debug.xegfx_vm` before stage 4. The reader hangs until the next restart, because the lock that it takes is not initialized yet. `sysctl -a` and `sysctl debug` read it too. The desktop keeps working, and after stage 4 all three are fine. The tester of the HONOR laptop above found this. A repair is in work for XeGfx 0.0.77.
 - The laptop had five kernel panics between 2026-12-24 and 2026-12-27, and one on 2027-01-01 from the new lock wait of r115, which r117 repairs. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all six.
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
 - A shader can read old values from a 4x depth target in a heap. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
@@ -113,7 +113,7 @@ Other observed NVRAM values worth noting:
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.37` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.6` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | build commit (r119) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | build commit (r120) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Decoder dylib, XeVEnc `1.0.0`, XeVADriver build `1` | local Vulkan Video decode/encode; bitstream parser from Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Mesa ANV + libdrm patches | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -153,7 +153,8 @@ The [Metal Shading Language Specification](https://developer.apple.com/metal/Met
 |---|---|
 | A shift uses only as many low bits of the count as the type needs. | A 64-bit shift by -32 is a shift by 32. The translator had removed it as if it did nothing. |
 | `quad_shuffle_up` and `quad_shuffle_down` leave the lanes at the edge as they are. | Our result was wrong. It is repaired and has a test. |
-| Kernels can write `A8Unorm` textures. | Writes through an argument buffer are still lost in r119. Apple's driver passes the same test, and the repair is ready for the next release. |
+| Kernels can write `A8Unorm` textures. | Writes through an argument buffer were lost until r119. Apple's driver passes the same test, and since r120 this driver does too. |
+| The feature set tables list kernel writes for the sRGB formats. | Intel hardware cannot write these formats from a kernel. r119 lost 64 of 96 cases, and Apple's driver gets all of them right. Since r120 the driver writes through a linear view, and a variant of the kernel applies the sRGB curve. |
 | A command in an indirect command buffer gets its textures from an argument buffer. | Our first test ignored this and failed on Apple's driver too. The test was wrong and was rewritten. |
 | After `makeAliasable`, the memory of a heap texture can belong to another resource. | Nothing of the old texture may be written back later. Compressed lines in the GPU cache did that, and a training step lost its weights. Repaired in r119. |
 | `replaceRegion` copies at once, not in the order of the encoded commands. | Tests use it only while the GPU has no work with that texture. |

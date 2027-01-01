@@ -4,7 +4,7 @@
 
 Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Các bản trước đã chạy trên Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) với macOS Tahoe 26.7.3 (`25G342`), OpenCore 1.0.9, AMFI bật (`NMTrust 1.0.2`) và SIP tùy chỉnh (`csr-active-config=0x0a43`).
 
-Đây là mã nguồn r119 (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Một bước huấn luyện của MPSGraph không còn mất trọng số khi texture trong heap nhường chỗ cho chủ khác, lệnh ghi vào texture mà kernel không ghi thẳng được không còn bị mất, và khoảng 1000 sampler có viền đục hoặc LOD bias cùng lúc trong argument buffer vẫn dùng được. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
+Đây là mã nguồn r120 (XeGfx 0.0.76, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). Bản này đã qua các bài thử trên máy tính và chạy trên ThinkBook từ ngày 1 tháng 1 năm 2027. Kernel ghi vào texture có định dạng sRGB thì dữ liệu không còn bị mất: r119 và mọi bản trước đó mất 64 trên 96 trường hợp thử. Kernel cũng ghi được texture `A8Unorm` lấy từ argument buffer. Xem [ghi chú phát hành](CHANGELOG.md) để biết các thay đổi và phạm vi kiểm tra.
 
 **Hỗ trợ:** Sắp tới mình có một dự án khác không liên quan đến Hackintosh, nên trả lời và sửa lỗi sẽ lâu hơn bình thường.
 
@@ -51,7 +51,7 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 | Wi-Fi (24/12) | Đã kết nối 802.11ax ở 5 GHz, độ rộng kênh 80 MHz (`ForbiddenItlwm 0.7.1`) |
 | Âm thanh và touchpad (24/12) | Loa, DMIC và touchpad `SYNA2BA6` hoạt động (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet và đầu đọc thẻ SD (24/12) | Driver nạp được (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Chưa thử truyền dữ liệu. |
-| Bài kiểm tra chạy ngoài kext (r119) | Chế độ chỉ dùng mã nguồn trong repo chọn 75 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
+| Bài kiểm tra chạy ngoài kext (r120) | Chế độ chỉ dùng mã nguồn trong repo chọn 83 bài và bỏ qua 10 bài cần mã nguồn bên ngoài. Xem lệnh chạy ở mục dựng từ mã nguồn. |
 | Kết quả kiểm tra bộ dịch shader trước r111 | r110 ghi nhận 3.121 bài kiểm tra đơn vị đạt (bỏ qua 1 bài) và 224 bài kiểm tra tích hợp đạt trên máy Linux của GitHub. r109 ghi nhận 134 bài kiểm tra wrapper đạt. |
 | Bài thử cửa sổ khi dùng pin, chế độ Quiet (r114) | 90, 90 và 81 fps |
 | Mã hóa video 4K (r114) | H.264 104 và HEVC 105 khung/giây |
@@ -61,11 +61,11 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 
 | Máy | Đã thử gì | Kết quả |
 |---|---|---|
-| HONOR HUNTER (Core Ultra 5 125H, `8086:7D55`, NVIDIA RTX 4060 được ẩn khỏi macOS), macOS 26.7.3 | XeGfx 0.0.72 (nhánh `test-0.0.72`) với FreeBSD `f461e7b`, các bước 1 đến 6, mười lần khởi động lạnh ngày 1 tháng 1 năm 2027 | Đạt 10 trên 10: năm lần chỉ có GT0 và năm lần có GT0 cùng GT1 (đủ sáu engine), không có lỗi driver. Các lỗi trước đó đến từ một lỗi trong header FreeBSD, xem [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). Bước 7, màn hình chính và Metal chưa thử trên máy này. |
+| HONOR HUNTER (Core Ultra 5 125H, `8086:7D55`, NVIDIA RTX 4060 được ẩn khỏi macOS), macOS 26.7.3 | XeGfx 0.0.72 và 0.0.76 (mã nguồn r119) với FreeBSD `f461e7b`, các bước 1 đến 6, GuC 70.83.0 | Ngày 1 tháng 1 năm 2027. 0.0.72: đạt cả mười lần khởi động lạnh, trong đó năm lần chỉ có GT0. 0.0.76: đạt cả hai lần khởi động lạnh với GT0 cùng GT1 (đủ sáu engine), và `xgprobe` đạt, gồm cả phần media và PXP. Các lỗi trước đó đến từ một lỗi trong header FreeBSD, xem [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). Với mã nguồn này, bước 7, màn hình chính và Metal chưa thử trên máy đó. |
 
 ### Lỗi đã biết
 
-- Kernel ghi vào texture có định dạng sRGB bị mất phần lớn lệnh ghi: khi ghi qua kiểu nhìn tuyến tính, và ở mọi mức mip hoặc lát không phải đầu tiên. Bài thử mới sai 64 trên 96 trường hợp. Lỗi được tìm ra sau khi phát hành r119, và đang được sửa.
+- XeGfx 0.0.76: đừng đọc `debug.xegfx_vm` trước bước 4. Lệnh đọc sẽ treo tới lần khởi động lại, vì khoá mà nó dùng chưa được khởi tạo. `sysctl -a` và `sysctl debug` cũng đọc mục này. Màn hình vẫn dùng bình thường, và sau bước 4 thì cả ba lệnh đều chạy tốt. Người thử máy HONOR ở trên tìm ra lỗi này. Bản sửa đang được làm cho XeGfx 0.0.77.
 - Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27, và một lần ngày 2027-01-01 do phần chờ GPU mới của r115, r117 đã sửa. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả sáu.
 - HDCP không hoạt động. Cả 22 lần thử với TV Samsung đều dừng ở bước đầu tiên, lúc đọc dữ liệu từ TV (`XIFBHDCPFail`).
 - Shader có thể đọc giá trị cũ từ target độ sâu 4x nằm trong heap. Lỗi xảy ra khi command buffer đọc được ghi lệnh trước command buffer vẽ, nhưng lại chạy sau.
@@ -113,7 +113,7 @@ Các giá trị NVRAM khác đáng lưu ý:
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.37` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.6` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (r119) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (r120) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Dylib giải mã, XeVEnc `1.0.0`, XeVADriver bản dựng `1` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -153,7 +153,8 @@ Nền là dự án gốc. Từ đó, lỗi nào cũng đi qua cùng các bước
 |---|---|
 | Phép dịch bit chỉ dùng số bit thấp của số đếm mà kiểu đó cần. | Dịch số 64 bit đi -32 là dịch 32. Trước đây bộ dịch bỏ phép này như thể nó không làm gì. |
 | `quad_shuffle_up` và `quad_shuffle_down` giữ nguyên các ô ở mép. | Kết quả của mình từng sai. Đã sửa và có bài thử. |
-| Kernel ghi được texture `A8Unorm`. | Ở r119, lệnh ghi qua argument buffer vẫn bị mất. Driver Apple đạt cùng bài thử, và bản sửa đã sẵn sàng cho lần phát hành sau. |
+| Kernel ghi được texture `A8Unorm`. | Tới r119, lệnh ghi qua argument buffer vẫn bị mất. Driver Apple đạt cùng bài thử, và từ r120 driver này cũng đạt. |
+| Bảng tính năng ghi rằng kernel ghi được các định dạng sRGB. | Phần cứng Intel không ghi thẳng được các định dạng này từ kernel. r119 mất 64 trên 96 trường hợp, còn driver Apple đúng tất cả. Từ r120, driver ghi qua kiểu nhìn tuyến tính, và một biến thể của kernel áp đường cong sRGB. |
 | Lệnh trong indirect command buffer lấy texture từ argument buffer. | Bài thử đầu tiên của mình bỏ qua điều này và cũng trượt trên driver Apple. Bài thử sai nên đã viết lại. |
 | Sau `makeAliasable`, bộ nhớ của texture trong heap có thể thuộc về tài nguyên khác. | Không được ghi gì của texture cũ về sau đó. Các dòng nén trong bộ đệm GPU đã làm đúng việc này, khiến một bước huấn luyện mất trọng số. Đã sửa ở r119. |
 | `replaceRegion` chép ngay, không theo thứ tự các lệnh đã ghi. | Bài thử chỉ dùng nó khi GPU không có việc với texture đó. |

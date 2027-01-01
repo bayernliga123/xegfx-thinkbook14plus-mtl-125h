@@ -2,7 +2,7 @@
 
 ## ThinkBook r120 — Metal driver and Mesa
 
-This is the r120 source. It passed the tests below on the GPU of the ThinkBook. It has not run there as the installed driver yet. Only the Metal driver, Mesa, the shader store and the trust list are new. The kexts and the translator are those of r119.
+This is the r120 source. It passed the tests below on the GPU of the ThinkBook. It has run there as the installed driver since 1 January 2027. Only the Metal driver, Mesa, the shader store and the trust list are new. The kexts and the translator are those of r119.
 
 ### What you notice
 
@@ -25,9 +25,11 @@ This is the r120 source. It passed the tests below on the GPU of the ThinkBook. 
 - Random render passes and random orders of commands across queues, 100 sequences each, 0 wrong.
 - 115 of 115 Metal test sets and 116 Metal Performance Shaders checks. `image_filters` (2) and `mpscnn` (4) fail as in r119.
 - The installer: 96 rehearsed cases with 256 runs, among them a cut after every change on the disk.
+- The repo-only host tests: 83 of 83, ten more need external sources. Eight tests of the Metal plugin are new in `tools/run-host-tests.sh`; they need macOS.
 
 ### Known limits
 
+- XeGfx 0.0.76: reading `debug.xegfx_vm` before stage 4 hangs the reader until the next restart. `sysctl -a` and `sysctl debug` read it too. Found by the tester of the HONOR laptop on 1 January 2027. A repair is in work for XeGfx 0.0.77.
 - After a GPU reset, indirect draws can read old data that a vertex or fragment shader wrote just before. A restart ends this. The cause is not proven yet.
 - Cube textures that are sampled with gradients and a maximum anisotropy above 1, or with a min or max reduction, can still differ from Apple silicon.
 - With the lock wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU).

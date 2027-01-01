@@ -49,10 +49,12 @@ HDMI is switched on only for GPU `8086:7D55` when the firmware's port table desc
 Save these files before the next restart, and the panic report if there is one:
 ```bash
 sysctl -b debug.xegfx_log > xegfx_log.txt
-sysctl debug.xegfx_vm > xegfx_vm.txt
+[ "$(sysctl -n debug.xegfx_stage)" -ge 4 ] && sysctl debug.xegfx_vm > xegfx_vm.txt
 sysctl -b debug.xegfx_results | xxd > xegfx_results.txt
 ioreg -l -w0 -r -c XeGfxResident > xegfx_registry.txt
 ```
+
+With XeGfx 0.0.76, never read `debug.xegfx_vm` before stage 4 is done, and do not run `sysctl -a` or `sysctl debug` before it. The command would hang until the next restart.
 
 If the GuC firmware stopped, `xegfx_log.txt` has lines that begin with `GuC log state`, `GuC crash` and `GuC H2G`. They are raw data, and there is no public decoder for them. Compare the values between two failed starts.
 

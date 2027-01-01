@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the tests that need neither the GPU nor root: core kext, display kext, accelerator. No kext is loaded.
+# Runs the tests that need neither the GPU nor root: core kext, display kext, accelerator, Metal plugin. No kext is loaded.
 #   tools/run-host-tests.sh [jobs]        Needs ~/src/xe-src (the core tests read it), Python 3 and llvm-objcopy (OBJCOPY=<path>).
 #   XEGFX_HOST_TESTS_REPO_ONLY=1          Report tests that need external source trees as skipped.
 set -o pipefail
@@ -31,6 +31,9 @@ one() {
     esac
   fi
   case $1 in
+  plugin/tests_*) [ "$(uname)" = Darwin ] || { echo "skip $n (needs macOS)"; return; } ;;
+  esac
+  case $1 in
   kexts/tests/run_hdmi_r45_tests.sh) (cd kexts/tests && bash "$n") ;;
   tools/test_intelfb_start.sh|tools/test_xg_thread.sh|tools/test_xg_tlb.sh) retry_clock bash "$1" ;;
   *.sh) bash "$1" ;;
@@ -46,7 +49,8 @@ one() {
 export -f one retry_clock
 TESTS=$(ls tools/test_xg_*.sh tools/test_agdc_life.sh tools/test_fbmove.sh tools/test_fmt_star.sh tools/test_installers.sh tools/test_desktop_guard.sh tools/test_intelfb_*.sh \
    tools/test_intelfb_{cdclk,cursor,dark,edplink,hdmi_dc5,light,modes,panel,panelkext,panels,scale,second,vbl,wake}.cpp \
-   kexts/tests/{run_hdmi_r45_tests.sh,timing/run.sh,run_flush.py,frames_test.py,lockjobs_test.py,marks_test.py,settle_test.py,vblank_test.py,pool3_threads.py,pool3_model.cpp,idletimer_test.cpp,layout_test.cpp,lift_test.cpp,lift_release_test.cpp,lift_limit_test.py,hdr_pixels.cpp}) || exit 1
+   kexts/tests/{run_hdmi_r45_tests.sh,timing/run.sh,run_flush.py,frames_test.py,lockjobs_test.py,marks_test.py,settle_test.py,vblank_test.py,pool3_threads.py,pool3_model.cpp,idletimer_test.cpp,layout_test.cpp,lift_test.cpp,lift_release_test.cpp,lift_limit_test.py,hdr_pixels.cpp} \
+   plugin/tests_{a8,lockjobs,migrate_fail,resset,sampler_slots,sampler_twins,srgb,srgb_image}.py) || exit 1
 # Start the longest jobs first. The tests with limits in milliseconds run alone, after the others: beside compilers they
 # fail on a small virtual machine.
 timed=$'kexts/tests/frames_test.py\ntools/test_xg_tlb.sh'
