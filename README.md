@@ -1,4 +1,4 @@
-# XeGfx 0.0.75 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+# XeGfx 0.0.76 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
 
 [![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
@@ -55,6 +55,12 @@ These are historical results. Unless a row gives another version, the measuremen
 | Video encode, 4K (r114) | H.264 104 and HEVC 105 frames per second |
 | Checks still open | Headphones, USB-C DisplayPort, battery life and protected playback. The NPU has no macOS driver. |
 
+### Other laptops
+
+| Laptop | What was tested | Result |
+|---|---|---|
+| HONOR HUNTER (Core Ultra 5 125H, `8086:7D55`, NVIDIA RTX 4060 hidden from macOS), macOS 26.7.3 | XeGfx 0.0.72 (branch `test-0.0.72`) with FreeBSD `f461e7b`, stages 1 to 6, ten cold starts on 1 January 2027 | 10 of 10 passed: five with GT0 only and five with GT0 and GT1 (all six engines), no driver error. Its earlier failures came from a fault in a FreeBSD header, see [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). Stage 7, the desktop and Metal have not been tested there. |
+
 ### Known problems
 
 - The laptop had five kernel panics between 2026-12-24 and 2026-12-27, and one on 2027-01-01 from the new lock wait of r115, which r117 repairs. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all six.
@@ -99,12 +105,12 @@ Other observed NVRAM values worth noting:
 
 | Folder | Component | Version | Upstream base |
 |---|---|---|---|
-| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.75` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
+| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.76` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
 | `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.71` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.37` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.6` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | build commit (r118) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | build commit (r119) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Decoder dylib, XeVEnc `1.0.0`, XeVADriver build `1` | local Vulkan Video decode/encode; bitstream parser from Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Mesa ANV + libdrm patches | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -115,10 +121,46 @@ Other observed NVRAM values worth noting:
 
 - **Internal eDP and external HDMI (XeGfxIntelFB 0.9.71, XeGfxAGDC 0.1.6).** Reads the panel's 12-bit size fields from EDID and supports HiDPI scaling and bilinear cursor scaling. Supports sleep and wake, HDMI hotplug and EDID modes up to a 594 MHz pixel clock when the display and port allow it. Above 340 MHz the driver checks link status and can resend settings or try to restart the link.
 - **Zero-copy scanout and GPU clock control (XeGfxAccel 0.9.37).** Uses samwu07's xeflip for zero-copy scanout. Supports asynchronous HDMI flips, synchronization of shared IOSurfaces across processes (a CPU lock of a surface can also wait for the GPU work handed over before it; off in the kext, switched on by a start script), and different GPU clock targets for battery and AC power. While the panel is animating, the accelerator can request a P-core clock floor through the separate MeteorLakeTopo kext. The default request is 3 GHz.
-- **Kernel compatibility layer (XeGfx 0.0.75).** Includes FreeBSD and LinuxKPI fixes for sleep, wake and user-space graphics buffers. Idle graphics memory can go back to macOS when memory is short (`debug.xegfx_reclaim`, off in the kext, switched on by a start script). The build embeds available GuC, HuC and GSC firmware from `$XEGFX_FW` or the default firmware directory.
+- **Kernel compatibility layer (XeGfx 0.0.76).** Includes FreeBSD and LinuxKPI fixes for sleep, wake and user-space graphics buffers. Idle graphics memory can go back to macOS when memory is short (`debug.xegfx_reclaim`, off in the kext, switched on by a start script). The build embeds available GuC, HuC and GSC firmware from `$XEGFX_FW` or the default firmware directory.
 - **Metal plugin and translator (`plugin/`, `translator/`).** Adds Tahoe Liquid Glass / WindowServer fixes, a shader disk cache (`nvmtl_fscache.c`), tessellation, mesh shaders, OpenGL geometry shaders and transform feedback on the GPU, Metal's debug and capture tools, argument buffers, separate depth and stencil textures, and many AIR-to-SPIR-V translation fixes ([list](translator/FORK.md)).
 - **AMFI-ON trust policy (`kexts/NMTrust/`).** Allows signed/ad-hoc driver dylibs and `XeVEnc.bundle` to load under `/Library/GPUBundles/` and `/Library/Video/Plug-Ins/XeVEnc.bundle/` without disabling AMFI.
 - **Hardware VideoToolbox (`video/xevdec/`, `video/xevenc/`).** Vulkan Video decode (H.264, HEVC, VP9, AV1) and encode (H.264, HEVC, AV1) over Mesa ANV, without FFmpeg. MPEG-2 and JPEG use the MFX engine, then Apple's software decoder. See the [decoder notes](video/xevdec/native/README.md) for test results and limits. macOS does not load an ad-hoc signed encoder plug-in, so our driver registers `XeVEnc` in each program that uses it. `XeVADriver.bundle` does the same for programs without Metal, such as AirPlay.
+
+## How the work is done
+
+The base is the upstream project. Every fault since then went through the same steps:
+
+1. **Evidence first.** Read the registers, counters and logs of the machine that fails, and look for a known repair in i915, Mesa and FreeBSD. Nothing is changed on a guess.
+2. **A small program that fails.** It does one thing and prints the wrong values. Many of these programs are in `tools/` and `plugin/tests_*`.
+3. **The right answer from the CPU.** Random generators write test programs, and a model on the CPU computes every expected pixel or byte. They cover render passes, copies, heaps, argument buffers, samplers, atomics and control flow. Not all of them are in this repository yet.
+4. **A dry run.** New kinds of work first go to a Mesa build that writes the GPU commands to a file and submits nothing. A script looks for values that could hang the GPU.
+5. **A repair at the shared place.** It has to work for every app and display, with sizes and rates read from the running machine.
+6. **The fault comes back on purpose.** The test must fail again when the repair is taken out.
+7. **The same program on Apple's own driver.** GitHub's Mac machines run it (branch `ci`, `tools/metal/compare`). Of the first 24 suspected faults, 23 were Apple's behaviour too, so nothing was changed for them.
+8. **An independent review** of each release, with test programs written to break it.
+9. **A rehearsed installation.** The installer first runs on a copy of the file system, with a full disk, an interrupted copy and the way back. After the real installation a script checks every part.
+
+### What Apple's Metal documents settled
+
+The [Metal Shading Language Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf) and the [Metal Feature Set Tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) decide what counts as a fault. Some rules, in our own words:
+
+| Rule | What it changed here |
+|---|---|
+| A shift uses only as many low bits of the count as the type needs. | A 64-bit shift by -32 is a shift by 32. The translator had removed it as if it did nothing. |
+| `quad_shuffle_up` and `quad_shuffle_down` leave the lanes at the edge as they are. | Our result was wrong. It is repaired and has a test. |
+| Kernels can write `A8Unorm` textures. | Writes through an argument buffer are still lost in r119. Apple's driver passes the same test, and the repair is ready for the next release. |
+| A command in an indirect command buffer gets its textures from an argument buffer. | Our first test ignored this and failed on Apple's driver too. The test was wrong and was rewritten. |
+| After `makeAliasable`, the memory of a heap texture can belong to another resource. | Nothing of the old texture may be written back later. Compressed lines in the GPU cache did that, and a training step lost its weights. Repaired in r119. |
+| `replaceRegion` copies at once, not in the order of the encoded commands. | Tests use it only while the GPU has no work with that texture. |
+| Fast math leaves NaN, infinity and the sign of zero open. Division of integers by zero and `%` with a negative operand are open as well. | The generators avoid them, because two correct drivers can give different results. |
+
+### What we found elsewhere
+
+- **FreeBSD:** a fault in a LinuxKPI header made the driver skip the messages that tell the GPU firmware about changed memory mappings. It caused the failures in [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). With the repaired header that laptop passed ten of ten cold starts.
+- **Mesa:** a fast clear could run past the last layer of an array image. It overwrote the image behind it, and once it hung the GPU in a test. Repaired in our Mesa patch since r118.
+- **Meteor Lake:** the GPU cache keeps the compressed lines of an image beside the lines of a buffer at the same address, and writes both back. This was the cause of the lost training weights.
+- **macOS:** the accelerator framework counts its resources without atomic operations. A kext may touch those counters only while it holds the accelerator lock. Ignoring this caused the kernel panic of 1 January 2027.
+- **CPU clock:** after a pause of 100 ms on battery, the performance cores needed about 13 ms to reach 3.8 GHz. Work that takes 1 ms at that clock took 7.8 ms. A floor of 1.6 GHz brought it down to 2.4 ms. The kext for this is not in this repository.
 
 ## Runtime layout on the tested ThinkBook
 
@@ -149,7 +191,7 @@ Each component builds against external upstream repositories that are fetched se
 2. **Build commands:**
 
 ```bash
-# Core kext (XeGfx 0.0.75)
+# Core kext (XeGfx 0.0.76)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
 # Display, AGDC, and Accelerator kexts

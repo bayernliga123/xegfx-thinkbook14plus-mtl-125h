@@ -1,4 +1,4 @@
-# XeGfx 0.0.75: bản fork cho ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+# XeGfx 0.0.76: bản fork cho ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
 
 [![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
@@ -55,6 +55,12 @@ Bản fork cá nhân, chỉ gồm mã nguồn, của [watchthelight-labs/WTLInte
 | Mã hóa video 4K (r114) | H.264 104 và HEVC 105 khung/giây |
 | Còn cần kiểm tra | Tai nghe, DisplayPort qua USB-C, thời lượng pin và phát nội dung được bảo vệ. NPU chưa có driver macOS. |
 
+### Máy khác
+
+| Máy | Đã thử gì | Kết quả |
+|---|---|---|
+| HONOR HUNTER (Core Ultra 5 125H, `8086:7D55`, NVIDIA RTX 4060 được ẩn khỏi macOS), macOS 26.7.3 | XeGfx 0.0.72 (nhánh `test-0.0.72`) với FreeBSD `f461e7b`, các bước 1 đến 6, mười lần khởi động lạnh ngày 1 tháng 1 năm 2027 | Đạt 10 trên 10: năm lần chỉ có GT0 và năm lần có GT0 cùng GT1 (đủ sáu engine), không có lỗi driver. Các lỗi trước đó đến từ một lỗi trong header FreeBSD, xem [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). Bước 7, màn hình chính và Metal chưa thử trên máy này. |
+
 ### Lỗi đã biết
 
 - Máy bị kernel panic năm lần từ 2026-12-24 đến 2026-12-27, và một lần ngày 2027-01-01 do phần chờ GPU mới của r115, r117 đã sửa. Hai lần ngày 2026-12-25 vẫn chưa rõ nguyên nhân. [Changelog](CHANGELOG.md) (tiếng Anh) liệt kê cả sáu.
@@ -99,12 +105,12 @@ Các giá trị NVRAM khác đáng lưu ý:
 
 | Thư mục | Thành phần | Phiên bản | Nguồn gốc |
 |---|---|---|---|
-| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.75` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
+| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.76` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
 | `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.71` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.37` | `WTLIntelGfx` + `xeflip` của `samwu07` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.6` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (r118) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | theo commit dùng để dựng (r119) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Dylib giải mã, XeVEnc `1.0.0`, XeVADriver bản dựng `1` | Giải mã/mã hóa Vulkan Video viết riêng; bộ phân tích luồng bit từ Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Bản vá Mesa ANV + libdrm | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -115,10 +121,46 @@ Các giá trị NVRAM khác đáng lưu ý:
 
 - **eDP trong máy và HDMI ngoài (XeGfxIntelFB 0.9.71, XeGfxAGDC 0.1.6).** Đọc kích thước tấm nền từ các trường 12 bit trong EDID. Hỗ trợ HiDPI và nội suy song tuyến tính khi đổi kích thước con trỏ. Hỗ trợ ngủ và thức, cắm rút HDMI khi máy đang chạy và các chế độ EDID có xung điểm ảnh tới 594 MHz nếu màn hình và cổng cho phép. Trên 340 MHz, driver kiểm tra trạng thái kết nối và có thể gửi lại thiết lập hoặc thử khởi động lại kết nối.
 - **Xuất hình không sao chép và điều chỉnh xung GPU (XeGfxAccel 0.9.37).** Dùng xeflip của samwu07 để xuất hình không sao chép. Hỗ trợ đổi khung HDMI bất đồng bộ, đồng bộ IOSurface dùng chung giữa các tiến trình (khi CPU khóa surface còn có thể chờ việc GPU đã giao trước đó; kext để tắt, script khởi động bật) và đặt xung GPU theo nguồn pin hoặc nguồn sạc. Khi màn hình hiển thị chuyển động, kext tăng tốc có thể nhờ kext MeteorLakeTopo đặt xung tối thiểu cho lõi P. Mức yêu cầu mặc định là 3 GHz.
-- **Lớp tương thích kernel (XeGfx 0.0.75).** Có các bản sửa FreeBSD và LinuxKPI cho chế độ ngủ, thức dậy và bộ đệm đồ họa trong không gian người dùng. Bộ nhớ đồ họa đang để không có thể trả lại cho macOS khi thiếu RAM (`debug.xegfx_reclaim`, kext để tắt, script khởi động bật). Khi dựng, firmware GuC, HuC và GSC có sẵn được nhúng từ `$XEGFX_FW` hoặc thư mục firmware mặc định.
+- **Lớp tương thích kernel (XeGfx 0.0.76).** Có các bản sửa FreeBSD và LinuxKPI cho chế độ ngủ, thức dậy và bộ đệm đồ họa trong không gian người dùng. Bộ nhớ đồ họa đang để không có thể trả lại cho macOS khi thiếu RAM (`debug.xegfx_reclaim`, kext để tắt, script khởi động bật). Khi dựng, firmware GuC, HuC và GSC có sẵn được nhúng từ `$XEGFX_FW` hoặc thư mục firmware mặc định.
 - **Plugin Metal và bộ dịch (`plugin/`, `translator/`).** Sửa lỗi cho Liquid Glass / WindowServer trên Tahoe, thêm cache shader trên đĩa (`nvmtl_fscache.c`), tessellation, mesh shader, geometry shader và transform feedback của OpenGL chạy trên GPU, công cụ debug và chụp khung của Metal, argument buffer, texture độ sâu và stencil tách riêng, cùng nhiều bản sửa cho phần dịch AIR sang SPIR-V ([danh sách](translator/FORK.md), tiếng Anh).
 - **Chính sách tin cậy khi AMFI bật (`kexts/NMTrust/`).** Cho phép dylib driver đã ký/ad-hoc và `XeVEnc.bundle` nạp từ `/Library/GPUBundles/` và `/Library/Video/Plug-Ins/XeVEnc.bundle/` mà không phải tắt AMFI.
 - **VideoToolbox phần cứng (`video/xevdec/`, `video/xevenc/`).** Giải mã Vulkan Video (H.264, HEVC, VP9, AV1) và mã hóa (H.264, HEVC, AV1) qua Mesa ANV, không cần FFmpeg. MPEG-2 và JPEG dùng MFX, sau đó mới tới bộ giải mã phần mềm của Apple. Xem kết quả thử và giới hạn ở [ghi chú bộ giải mã](video/xevdec/native/README.md) (tiếng Anh). macOS không nạp plugin mã hóa ký ad-hoc, nên driver tự đăng ký `XeVEnc` trong từng chương trình cần dùng. `XeVADriver.bundle` làm việc đó cho chương trình không dùng Metal, chẳng hạn AirPlay.
+
+## Cách làm
+
+Nền là dự án gốc. Từ đó, lỗi nào cũng đi qua cùng các bước:
+
+1. **Bằng chứng trước.** Đọc thanh ghi, bộ đếm và nhật ký của máy đang lỗi, rồi tìm xem i915, Mesa hay FreeBSD đã có bản sửa chưa. Không sửa theo phỏng đoán.
+2. **Một chương trình nhỏ bị lỗi.** Nó chỉ làm một việc và in ra giá trị sai. Nhiều chương trình như vậy nằm trong `tools/` và `plugin/tests_*`.
+3. **Đáp án đúng lấy từ CPU.** Bộ sinh ngẫu nhiên viết chương trình thử, còn một mô hình trên CPU tính trước từng điểm ảnh hoặc từng byte. Chúng bao gồm lượt vẽ, sao chép, heap, argument buffer, sampler, atomic và rẽ nhánh. Một số bộ sinh chưa có trong repo này.
+4. **Chạy khô.** Kiểu việc mới chạy trước với một bản Mesa chỉ ghi lệnh GPU ra tệp và không gửi gì đi. Một script tìm các giá trị có thể làm treo GPU.
+5. **Sửa ở chỗ dùng chung.** Bản sửa phải đúng cho mọi app và mọi màn hình, kích thước và tần số lấy từ máy đang chạy.
+6. **Cố ý trả lỗi về.** Bỏ bản sửa ra thì bài thử phải hỏng lại.
+7. **Chạy cùng chương trình trên driver của Apple.** Máy Mac của GitHub làm việc này (nhánh `ci`, `tools/metal/compare`). Trong 24 lỗi nghi ngờ đầu tiên, 23 là cách driver Apple cũng làm, nên không sửa gì.
+8. **Soát độc lập** mỗi bản phát hành, kèm chương trình thử viết ra để làm nó hỏng.
+9. **Diễn tập cài đặt.** Bộ cài chạy trước trên bản sao của hệ tệp, kể cả khi đĩa đầy, chép bị ngắt giữa chừng và lúc gỡ về. Sau khi cài thật, một script kiểm từng phần.
+
+### Tài liệu Metal của Apple đã giải đáp điều gì
+
+[Đặc tả Metal Shading Language](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf) và [bảng tính năng Metal](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) quyết định cái gì được coi là lỗi. Một số quy tắc, diễn đạt lại:
+
+| Quy tắc | Điều đã thay đổi ở đây |
+|---|---|
+| Phép dịch bit chỉ dùng số bit thấp của số đếm mà kiểu đó cần. | Dịch số 64 bit đi -32 là dịch 32. Trước đây bộ dịch bỏ phép này như thể nó không làm gì. |
+| `quad_shuffle_up` và `quad_shuffle_down` giữ nguyên các ô ở mép. | Kết quả của mình từng sai. Đã sửa và có bài thử. |
+| Kernel ghi được texture `A8Unorm`. | Ở r119, lệnh ghi qua argument buffer vẫn bị mất. Driver Apple đạt cùng bài thử, và bản sửa đã sẵn sàng cho lần phát hành sau. |
+| Lệnh trong indirect command buffer lấy texture từ argument buffer. | Bài thử đầu tiên của mình bỏ qua điều này và cũng trượt trên driver Apple. Bài thử sai nên đã viết lại. |
+| Sau `makeAliasable`, bộ nhớ của texture trong heap có thể thuộc về tài nguyên khác. | Không được ghi gì của texture cũ về sau đó. Các dòng nén trong bộ đệm GPU đã làm đúng việc này, khiến một bước huấn luyện mất trọng số. Đã sửa ở r119. |
+| `replaceRegion` chép ngay, không theo thứ tự các lệnh đã ghi. | Bài thử chỉ dùng nó khi GPU không có việc với texture đó. |
+| Chế độ toán nhanh bỏ ngỏ NaN, vô cực và dấu của số 0. Chia số nguyên cho 0 và `%` với số âm cũng bỏ ngỏ. | Bộ sinh tránh chúng, vì hai driver đúng vẫn có thể ra kết quả khác nhau. |
+
+### Phát hiện ở nơi khác
+
+- **FreeBSD:** một lỗi trong tệp header LinuxKPI làm driver bỏ qua các thông báo cho firmware GPU biết ánh xạ bộ nhớ đã đổi. Đây là gốc của các lỗi ở [issue 42](https://github.com/watchthelight-labs/WTLIntelGfx/issues/42). Với header đã sửa, máy đó khởi động lạnh đạt 10 trên 10 lần.
+- **Mesa:** lệnh xóa nhanh có thể chạy quá lớp cuối của ảnh mảng. Nó ghi đè ảnh nằm sau, và có lần làm treo GPU trong một bài thử. Đã sửa trong bản vá Mesa của mình từ r118.
+- **Meteor Lake:** bộ đệm GPU giữ các dòng nén của ảnh bên cạnh các dòng của buffer ở cùng địa chỉ, rồi ghi cả hai về. Đây là nguyên nhân làm mất trọng số huấn luyện.
+- **macOS:** khung tăng tốc đồ họa đếm tài nguyên mà không dùng phép nguyên tử. Kext chỉ được đụng vào bộ đếm đó khi đang giữ khóa của bộ tăng tốc. Bỏ qua điều này đã gây kernel panic ngày 1 tháng 1 năm 2027.
+- **Xung CPU:** sau 100 ms nghỉ khi chạy pin, các nhân hiệu năng cần khoảng 13 ms mới lên tới 3,8 GHz. Việc cần 1 ms ở xung đó mất tới 7,8 ms. Mức sàn 1,6 GHz đưa nó về 2,4 ms. Kext làm việc này không nằm trong repo.
 
 ## Bố trí khi chạy trên ThinkBook đã thử
 
@@ -149,7 +191,7 @@ Mỗi thành phần dựng cùng các repo bên ngoài, phải tải riêng:
 2. **Lệnh dựng:**
 
 ```bash
-# Kext lõi (XeGfx 0.0.75)
+# Kext lõi (XeGfx 0.0.76)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
 # Kext hiển thị, AGDC và tăng tốc
