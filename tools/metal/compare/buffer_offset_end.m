@@ -4,14 +4,14 @@ static NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
 "kernel void k(device const uint *in [[buffer(3)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = in[i]; }\n"
 "struct V { float4 p [[position]]; };\nvertex V v(uint i [[vertex_id]]) { return { float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1) }; }\n"
 "fragment float4 f(V v [[stage_in]], device const uint *in [[buffer(3)]], device uint *out [[buffer(1)]]) { uint i = uint(v.p.x); out[i] = in[i]; return 0; }\n"
-"vertex V w(uint i [[vertex_id]], device const uint *in [[buffer(3)]], device uint *out [[buffer(1)]]) { out[i] = in[i]; return { float4(0, 0, 0, 1) }; }\n";
+"vertex void w(uint i [[vertex_id]], device const uint *in [[buffer(3)]], device uint *out [[buffer(1)]]) { out[i] = in[i]; }\n";
 int main(void) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil; id<MTLLibrary> l = [d newLibraryWithSource:src options:nil error:&e]; if (!l) { puts(e.description.UTF8String); return 2; }
     id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLComputePipelineState> cp = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] error:&e];
     MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; rd.vertexFunction = [l newFunctionWithName:@"v"]; rd.fragmentFunction = [l newFunctionWithName:@"f"];
     id<MTLRenderPipelineState> fp = [d newRenderPipelineStateWithDescriptor:rd error:&e]; rd.vertexFunction = [l newFunctionWithName:@"w"]; rd.fragmentFunction = nil; rd.rasterizationEnabled = NO; id<MTLRenderPipelineState> vp = [d newRenderPipelineStateWithDescriptor:rd error:&e];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:1 mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate; id<MTLTexture> t = [d newTextureWithDescriptor:td];
-    if (!cp || !fp || !vp) { puts("no pipeline"); return 2; }
+    if (!cp || !fp || !vp) { printf("no pipeline (%d %d %d): %s\n", cp != nil, fp != nil, vp != nil, e.localizedDescription.UTF8String); return 2; }
     int bad = 0, n = 0;
     for (int stage = 0; stage < 3; stage++) for (int first = 0; first < 3; first++) for (int past = 0; past < 2; past++) for (int draw = 0; draw < 2; draw++) for (int good = 0; good < 2; good++) @autoreleasepool {
         uint32_t a[64], b[64]; for (int i = 0; i < 64; i++) { a[i] = 1000 + i; b[i] = 5000 + i; }
