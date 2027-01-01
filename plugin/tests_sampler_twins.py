@@ -57,6 +57,7 @@ faults = [
     ('outlives', '                    ++entry->refs;\n', ''),
     ('sweep', 'if (pass == 1) nvmtl_sampler_heap_sweep();', ''),
     ('heap', 'g_sampler_slots[entry->heap + k] = live;', 'g_sampler_slots[entry->heap + k] = live || k == 3;'),
+    ('share', 'NVMTL_BINDLESS_SAMPLER_SLOTS / 4 * 3', 'NVMTL_BINDLESS_SAMPLER_SLOTS / 2'),
 ]
 
 with tempfile.TemporaryDirectory(dir=here) as tmp:

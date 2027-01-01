@@ -56,6 +56,9 @@ static void xg_i915_userptr_watch(int on) { (void)on; }
 static void intel_pxp_resume_complete(void *p) { (void)p; }
 static void pci_dev_put(struct pci_dev *p) { (void)p; }
 #define printf(...) ((void)0)
+/* the check of the workaround registers starts again at the end of a wake; test_xg_wa.sh has its own test */
+#define to_gt(i915) ((void *)(i915))
+static void xg_i915_wa_start(void *gt) { (void)gt; }
 #include "gsc_wake.inc"
 #undef printf
 

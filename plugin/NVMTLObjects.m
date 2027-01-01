@@ -1305,7 +1305,7 @@ static void nvmtl_surf_dirty_region(NVMTLCommandBuffer *cb, NVMTLTexture *t,
 // pitch-linear layout (ImageIO's RGBA16Unorm HDR / gain-map output), or a format NVK refuses linear storage for. The
 // binding fell back to the dummy image and every write vanished: HDR photos decoded black. The kernel now writes a
 // storage twin of the same VkFormat in optimal tiling, filled from the texture when this encoder first binds it and
-// copied back after every dispatch (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
+// copied back after every dispatch that can have written it (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
 static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource);
 static void nvmtl_retain_write(NVMTLCommandBuffer *cb, id resource);
 // `writes`: the shader declares a storage binding there. A texture made with MTLTextureUsageUnknown (0) may be used
@@ -1420,8 +1420,12 @@ static BOOL nvmtl_function_writes_texture(NVMTLFunction *fn, NSUInteger index) {
     }
     return NO;
 }
-static void nvmtl_storage_twins_out(NVMTLCommandBuffer *cb) {
+// `fn`: the kernel just dispatched. A texture it does not write stays as it is: its memory can belong to another resource of the heap by now.
+static void nvmtl_storage_twins_out(NVMTLCommandBuffer *cb, NVMTLFunction *fn) {
+    uint64_t writes[2];
+    if (nvmtl_function_write_tex_mask(fn, writes) <= 0) writes[0] = writes[1] = ~0ull;   // not known: any copy that is bound now
     for (NVMTLTexture *t in cb->_stTwins) {
+        if (!nvmtl_vk_twin_written(&cb->_c, NVMTL_SET_VERTEX, t->_stTwin.view, writes)) continue;
         nvk_image *im = [t nvi];
         if (t->_stTwin.fmt != im->fmt ? nvmtl_vk_cmd_blit_image_2d(&cb->_c, &t->_stTwin, im, im->w, im->h)
                                       : nvmtl_vk_cmd_copy_image_sub(&cb->_c, &t->_stTwin, 0, 0, 0, 0, im, 0, 0, 0, 0, im->w, im->h)) {
@@ -7940,6 +7944,8 @@ static int nvmtl_zprobe_on(void);
     if (_a8Textures && _ps != (NVMTLComputePipelineState *)ps) { _e78Key = nil; _e78VarSel = nil; }
     _ps = (NVMTLComputePipelineState *)ps; nvmtl_retain_resource(_cb, ps);
     _psDyn = _ps && _ps->_dynDesc ? _ps : nil;
+    for (NSNumber *slot in _unwritten.allKeys)
+        if (nvmtl_function_writes_texture(_ps ? _ps->_function : nil, slot.unsignedIntegerValue)) [self setTexture:_unwritten[slot] atIndex:slot.unsignedIntegerValue];
     if (ps && nvmtl_zprobe_on())
         nvlog("ZENC setPipeline %s  tew=%lu maxT=%lu staticTG=%lu",
               _ps && _ps->_function ? _ps->_function->_fname.UTF8String : "?",
@@ -8144,6 +8150,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture *nt = (NVMTLTexture *)t;
+    if (_unwritten) [_unwritten removeObjectForKey:@(i)];
     if (i < NVMTL_CTEX_SLOTS) {
         if (nt && nt->_fmt == MTLPixelFormatA8Unorm && nvmtl_usage_wants_storage(nt->_usage)) {
             if (!_a8Textures) _a8Textures = [NSMutableDictionary new];
@@ -8206,6 +8213,11 @@ static void nvmtl_zprobe_drain(void) {
     BOOL twin;
     void *view = nvmtl_storage_view_for(_cb, nt, stWrite, &twin);
     nvmtl_vk_bind_storage_view(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, view, nvmtl_level_token(nt), twin);
+    // The kernel that writes it may be set later: setComputePipelineState then binds it again with its storage copy.
+    if (!stWrite && i < NVMTL_CTEX_SLOTS && nvmtl_storage_wrapper_allows_write((uint64_t)nt->_usage, nt->_ownView != NULL, 0)) {
+        if (!_unwritten) _unwritten = [NSMutableDictionary new];
+        _unwritten[@(i)] = nt;
+    }
     }
 }
 - (void)nvmtlE78Barrier:(BOOL)indirect {
@@ -8246,7 +8258,7 @@ static void nvmtl_zprobe_drain(void) {
         if (a8Failed) { nvlog("dispatch with no valid A8 storage reflection"); return; }
         if (!a8Slots.count) {
             int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
-            if (ran) { if (ran > 0) { [self nvmtlComputeNoteWrites:&_ps->_p]; [self nvmtlComputeMarkDirtySurfaces]; if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb); } return; }
+            if (ran) { if (ran > 0) { [self nvmtlComputeNoteWrites:&_ps->_p]; [self nvmtlComputeMarkDirtySurfaces]; if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, _ps->_function); } return; }
         }
     }
     if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) {
@@ -8269,7 +8281,7 @@ static void nvmtl_zprobe_drain(void) {
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, l);
     [self nvmtlComputeNoteWrites:&selected->_p];
     [self nvmtlComputeMarkDirtySurfaces];
-    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, _ps->_function);
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
     if (_ps && _ps->_sassKernel) {
@@ -8278,7 +8290,7 @@ static void nvmtl_zprobe_drain(void) {
         if (a8Failed) { nvlog("dispatch with no valid A8 storage reflection"); return; }
         if (!a8Slots.count) {
             int ran = nvmtl_sass_dispatch(self, threads, tg, 1, !_ps->_sassOnly);
-            if (ran) { if (ran > 0) { [self nvmtlComputeNoteWrites:&_ps->_p]; [self nvmtlComputeMarkDirtySurfaces]; if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb); } return; }
+            if (ran) { if (ran > 0) { [self nvmtlComputeNoteWrites:&_ps->_p]; [self nvmtlComputeMarkDirtySurfaces]; if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, _ps->_function); } return; }
         }
     }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
@@ -8295,7 +8307,7 @@ static void nvmtl_zprobe_drain(void) {
     if (nvmtl_vendor_dispatch_sass(selected, &_cb->_c, t, l) != 0) nvmtl_vk_cmd_dispatch_threads(&_cb->_c, &selected->_p, t, l);
     [self nvmtlComputeNoteWrites:&selected->_p];
     [self nvmtlComputeMarkDirtySurfaces];
-    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, _ps->_function);
 }
 - (void)setBufferOffset:(NSUInteger)off atIndex:(NSUInteger)i {
     if (i < NVMTL_NBUFAT) {
@@ -8413,7 +8425,7 @@ static void nvmtl_zprobe_drain(void) {
     nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &selected->_p, &nb->_b, off, l);
     [self nvmtlComputeNoteWrites:&selected->_p];
     [self nvmtlComputeMarkDirtySurfaces];
-    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb);
+    if (_cb->_stTwins.count) nvmtl_storage_twins_out(_cb, _ps->_function);
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
     if (u & MTLResourceUsageWrite) {
@@ -8472,7 +8484,7 @@ static void nvmtl_zprobe_drain(void) {
     uint16_t sm = _cSampMask; _cSampMask = 0;
     while (sm) { uint32_t i = (uint32_t)__builtin_ctz(sm); sm &= (uint16_t)(sm - 1u); _cSampDict[i] = nil; }
     _cTgMask = 0;
-    _a8Textures = nil; _bufAt = nil; _samplers = nil; _tgLen = nil; _e78Key = nil;
+    _a8Textures = nil; _unwritten = nil; _bufAt = nil; _samplers = nil; _tgLen = nil; _e78Key = nil;
 }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }

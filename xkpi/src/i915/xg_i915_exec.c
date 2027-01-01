@@ -29,6 +29,7 @@
 #include "i915_gem_gtt.h"
 
 #include "xg_i915.h"
+#include "xg_i915_wa.h"
 #include "xg_pm_policy.h"
 #include "xg_vm_xnu.h"
 #include "xg_tlb.h"
@@ -571,6 +572,7 @@ xg_i915_pm_suspend(struct xg_i915_pm_suspend_info *info)
 
 	xg_i915_userptr_watch(false);
 	xg_i915_tlb_sleep(i915);	/* it may be asking a GT, or resetting one */
+	xg_i915_wa_stop(to_gt(i915));	/* it reads registers */
 	intel_pxp_suspend(i915->pxp);
 	{
 		unsigned long shrunk = i915_gem_shrink(NULL, i915, 65536, NULL, I915_SHRINK_UNBOUND);
@@ -677,6 +679,7 @@ xg_i915_pm_resume(struct xg_i915_pm_resume_info *info)
 	}
 
 	xg_i915_tlb_wake(i915);
+	xg_i915_wa_start(to_gt(i915));
 	xg_i915_userptr_watch(true);
 	intel_pxp_resume_complete(i915->pxp);
 	pci_dev_put(pdev);

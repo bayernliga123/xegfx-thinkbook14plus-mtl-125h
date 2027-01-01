@@ -26,6 +26,7 @@
 #include <sys/sysctl.h>
 #include <string.h>
 #include "xg_i915.h"
+#include "xg_cpulat.h"
 #include "xg_mei.h"
 #include "xg_hdcp.h"
 #include "xg_fd.h"
@@ -53,7 +54,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.75", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.76", _start, _stop)
 char xg_env[512];
 const char *xg_env_default = "";	/* what xg_env starts with */
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
@@ -206,8 +207,8 @@ xg_call_arm_ok(void)
  * XeGfxResident::stop() can run while another thread publishes a property, so hold a reference across setProperty().
  * Thread context only. Lock order: gStageLock -> gResidentLock; nothing is taken under gResidentLock.
  */
-static void
-xg_resident_set(const char *key, OSObject *val)
+static XeGfxResident *
+xg_resident_get(void)
 {
 	XeGfxResident *r;
 
@@ -216,6 +217,30 @@ xg_resident_set(const char *key, OSObject *val)
 	if (r)
 		r->retain();
 	IOLockUnlock(gResidentLock);
+	return r;
+}
+
+static int gCpuLatN;
+static bool gCpuLatUsed;	/* under gStageLock, includes a pending disable */
+
+extern "C" void
+xg_cpu_delay(uint32_t ns)
+{
+	XeGfxResident *r = xg_resident_get();
+
+	if (r) {
+		r->requireMaxInterruptDelay(ns);
+		if (ns)
+			__atomic_fetch_add(&gCpuLatN, 1, __ATOMIC_RELAXED);
+		r->release();
+	}
+}
+
+static void
+xg_resident_set(const char *key, OSObject *val)
+{
+	XeGfxResident *r = xg_resident_get();
+
 	if (r) {
 		r->setProperty(key, val);
 		r->release();
@@ -386,6 +411,13 @@ void
 XeGfxResident::stop(IOService *provider)
 {
 	__atomic_store_n(&gResidentStopping, 1, __ATOMIC_SEQ_CST);
+	/* stop() runs with the gate held: do not wait for gStageLock without need */
+	if (__atomic_load_n(&gCpuLatUsed, __ATOMIC_SEQ_CST)) {
+		IOLockLock(gStageLock);
+		xg_cpulat_stop();
+		__atomic_store_n(&gCpuLatUsed, false, __ATOMIC_SEQ_CST);
+		IOLockUnlock(gStageLock);
+	}
 	for (int i = 0; i < 1500 && __atomic_load_n(&gHdcpInFlight, __ATOMIC_ACQUIRE); i++)
 		IOSleep(1);
 	if (fSleepNotifier) {
@@ -1473,6 +1505,63 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_userptr_holds, CTLTYPE_STRING | CTLFLAG_RD |
     xegfx_userptr_holds_sysctl, "A", "live userptr hold chunks, wired pages, overlap hits, and auto-reclaimed pages");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_reclaim, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_i915_reclaim, 0,
     "surfaces that the GPU does not use are no longer kept wired: 0 never, 1 when macOS is short of memory, 2 or 4 as if it were (test)");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_reset_wa, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_i915_reset_wa, 0,
+    "workaround registers after a reset by the GuC: 0 not looked at, 1 lost ones go to the log, 2 they are also written back");
+static int
+xegfx_cpu_lat_sysctl(struct sysctl_oid *, void *, int hold, struct sysctl_req *req)
+{
+	int *setting = hold ? &xg_cpulat_hold_ms : &xg_cpulat_us;
+	int v = __atomic_load_n(setting, __ATOMIC_SEQ_CST);
+	int err = sysctl_handle_int(nullptr, &v, 0, req);
+
+	if (err || !req->newptr)
+		return err;
+	if (hold) {
+		if (v < 0 || v > 100)
+			return EINVAL;
+		__atomic_store_n(setting, v, __ATOMIC_RELAXED);
+		return 0;
+	}
+	if (v && (v < 10 || v > 2000))
+		return EINVAL;
+	IOLockLock(gStageLock);
+	/* stage 4 sets up the work queue, the mutex and the delayed work that the switch uses */
+	if (gStage < 4 || __atomic_load_n(&gResidentStopping, __ATOMIC_ACQUIRE))
+		err = ENXIO;
+	else if (v || gCpuLatUsed) {
+		__atomic_store_n(&gCpuLatUsed, true, __ATOMIC_SEQ_CST);
+		/* again after the store: stop() sets this flag, then reads gCpuLatUsed */
+		if (__atomic_load_n(&gResidentStopping, __ATOMIC_SEQ_CST))
+			err = ENXIO;
+		else
+			xg_cpulat_set(v);
+	}
+	IOLockUnlock(gStageLock);
+	return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_cpu_lat_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_cpu_lat_sysctl, "I", "maximum interrupt delay during GPU work in us (0 off, 10..2000)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_cpu_lat_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 1,
+    xegfx_cpu_lat_sysctl, "I", "hold after last engine parks in ms (0..100)");
+SYSCTL_INT(_debug, OID_AUTO, xegfx_cpu_lat_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gCpuLatN, 0,
+    "nonzero interrupt delay requests");
+
+static char gWaReport[2048];
+/* a write of any text (root only) compares now and writes no register; a read gives the last report */
+static int
+xegfx_wa_check_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	if (req->newptr) {
+		if (gStage < 4 || gRunning || __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE))
+			return ENXIO;
+		const int err = xg_i915_wa_check(gWaReport, sizeof(gWaReport));
+		if (err)
+			return err < 0 ? -err : err;
+	}
+	return SYSCTL_OUT(req, gWaReport, strnlen(gWaReport, sizeof(gWaReport) - 1) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_wa_check, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_wa_check_sysctl, "A", "write 1: compare the workaround registers with the lists, read only; read: the last report");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_wake_epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_wake_epoch_sysctl, "IU", "XeGfx sleep/wake resume epoch counter");
 
@@ -1492,6 +1581,9 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_userptr_refused,
 	&sysctl__debug_xegfx_userptr_holds,
 	&sysctl__debug_xegfx_reclaim,
+	&sysctl__debug_xegfx_reset_wa,
+	&sysctl__debug_xegfx_cpu_lat_us, &sysctl__debug_xegfx_cpu_lat_hold_ms, &sysctl__debug_xegfx_cpu_lat_n,
+	&sysctl__debug_xegfx_wa_check,
 	&sysctl__debug_xegfx_wake_epoch,
 };
 

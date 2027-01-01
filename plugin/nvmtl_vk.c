@@ -4332,8 +4332,11 @@ uint32_t nvmtl_vk_bindless_sampler_slot(void *vksampler)
         for (int pass = 0; !entry->heap && pass < 3; ++pass) {   // 1: after a sweep; 2: a full heap takes the state without its twins
             if (pass == 1) nvmtl_sampler_heap_sweep();
             const unsigned count = entry->mask && pass < 2 ? 4 : 1;
+            // runs of four fill the heap from below, single slots from above; the last quarter is for single slots only
+            const unsigned end = count == 4 ? NVMTL_BINDLESS_SAMPLER_SLOTS / 4 * 3 : NVMTL_BINDLESS_SAMPLER_SLOTS;
             unsigned free_run = 0;
-            for (unsigned i = 1; i < NVMTL_BINDLESS_SAMPLER_SLOTS; ++i) {
+            for (unsigned n = 1; n < end; ++n) {
+                const unsigned i = count == 4 ? n : NVMTL_BINDLESS_SAMPLER_SLOTS - n;
                 free_run = g_sampler_slots[i] ? 0 : free_run + 1;
                 if (free_run == count) {
                     entry->heap = i + 1 - count; entry->run = count;
@@ -11862,6 +11865,7 @@ int nvmtl_vk_image_reback(nvk_image *i, int to_sysmem, int a8)
         t == 7 ? VK_IMAGE_TYPE_3D : t < 2 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, (VkFormat)i->fmt,
         { i->w, i->h, t == 7 ? i->layers : 1 }, i->mips ? i->mips : 1, t == 7 ? 1 : i->layers, VK_SAMPLE_COUNT_1_BIT,
         VK_IMAGE_TILING_OPTIMAL, (VkImageUsageFlags)i->usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    nvmtl_own_views own; if (i->own_views) nvmtl_vk_own_views(&ici, &own);
     VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE;
     if (nvmtl_typed_CreateImage(g_dev, &ici, NULL, &img) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, img, &mr);
@@ -11944,6 +11948,7 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
         t == 7 ? VK_IMAGE_TYPE_3D : t < 2 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D, (VkFormat)i->fmt,
         { i->w, i->h, t == 7 ? i->layers : 1 }, mips, nl, VK_SAMPLE_COUNT_1_BIT,
         VK_IMAGE_TILING_OPTIMAL, (VkImageUsageFlags)i->usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    nvmtl_own_views own; if (i->own_views) nvmtl_vk_own_views(&ici, &own);
     VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE;
     if (nvmtl_typed_CreateImage(g_dev, &ici, NULL, &img) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, img, &mr);
@@ -13220,6 +13225,19 @@ int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
     if (index >= NVMTL_NSTEX) return -1;
     if (set < 2 && c->parked_tex_active[set]) nvmtl_unpark_texture(c, set, index, 0);
     return nvmtl_bind_slot(c, set, NVMTL_STEX_BASE + index, view ? (twin ? NVMTL_SLOT_TWIN : NVMTL_SLOT_TEX) : NVMTL_SLOT_NONE, view, view ? (size_t)levels : 0);
+}
+
+/* Can a dispatch have written the storage copy `view`? It is bound at a slot that the kernel writes, or came from an argument buffer. */
+int nvmtl_vk_twin_written(const nvk_cmdbuf *c, uint32_t set, const void *view, const uint64_t writes[2])
+{
+    const nvmtl_bindtable *t = c->table;
+    if (!t || set > 1) return 0;
+    const struct nvmtl_parked_textures *p = c->parked_tex_active[set] ? c->parked_tex[set] : NULL;
+    for (uint32_t i = 0; i < NVMTL_NSTEX; i++) {
+        const nvmtl_slot *s = &t->s[set][NVMTL_STEX_BASE + i];
+        if (s->kind == NVMTL_SLOT_TWIN && s->h == view && ((writes[i >> 6] | (p ? p->mask[i >> 6] : 0)) >> (i & 63) & 1)) return 1;
+    }
+    return 0;
 }
 
 int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
@@ -14580,6 +14598,14 @@ int nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len)
           img->w, img->h, img->fmt, (unsigned long long)mr.size, len);
     return 0;
 }
+/* The memory of a heap can go from one resource to the next between two dispatches, and the barrier there only empties the shader caches.
+ * On Meteor Lake the lines of a compressed image stay in the L3 cache apart from those of a buffer at the same address, and written back later
+ * they replace its contents. Mesa leaves an image with this flag uncompressed there. Render passes and copies are followed by a full barrier.
+ * The use that was asked for decides: kernels write an A8 image through a copy inside the encoder, so it has no storage usage of its own. */
+static VkImageCreateFlags nvmtl_heap_image_flags(int made_for, uint32_t samples)
+{
+    return (made_for & NVMTL_IMAGE_STORAGE) && samples == 1 ? VK_IMAGE_CREATE_ALIAS_BIT : 0;
+}
 static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out);
 int nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out)
 {
@@ -14599,6 +14625,7 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
     if (!mips) mips = 1;
     VkFormat fmt = (VkFormat)vkfmt;
     const uint32_t own_views = (storage & NVMTL_IMAGE_OWN_VIEWS) != 0;
+    const VkImageCreateFlags heap_flags = nvmtl_heap_image_flags(storage, samples);
     storage = (storage & NVMTL_IMAGE_STORAGE) && samples == 1 && !a8 && nvmtl_vk_format_is_storage(vkfmt);
     memset(out, 0, sizeof *out); out->own_views = own_views; out->w = w; out->h = h; out->mips = mips; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4;
     out->samples = samples; out->storage = storage ? 1 : 0; out->mtl_type = mtl_type; out->layers = layers; out->a8 = a8 ? 1u : 0u;
@@ -14609,6 +14636,7 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     nvmtl_own_views own;
+    ici.flags |= heap_flags;
     nvmtl_vk_image_mutable(&ici, out, &own);
     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(placed)");
     VkMemoryRequirements mr; pvkGetImageMemoryRequirements(g_dev, out->img, &mr);
@@ -14655,6 +14683,7 @@ static int nvmtl_vk_image_size_align_uncached(uint32_t w, uint32_t h, uint32_t v
         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
     VkImage im = VK_NULL_HANDLE;
     if (!depth_attachment) {
+        ici.flags |= nvmtl_heap_image_flags(made_for, samples);
         nvk_image shape = { .mtl_type = mtl_type, .own_views = (made_for & NVMTL_IMAGE_OWN_VIEWS) != 0 };
         nvmtl_vk_image_mutable(&ici, &shape, &own);
     } else if (samples == 1 && nvmtl_vk_cube_compat(mtl_type, w, h, layers)) ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;

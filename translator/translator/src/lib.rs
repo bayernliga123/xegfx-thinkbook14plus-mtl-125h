@@ -1381,6 +1381,25 @@ fn texture_choice_retry<T>(ll: &str, translate: impl Fn(&str) -> Result<T, Strin
                 return Ok(done);
             }
         }
+        // Keep every successful construction, including those that already resolved a sampler another way.
+        // Only in the pass with samplers from the heap: an argument buffer can be filled after encoding, and a fixed binding
+        // holds what its CPU copy said at that moment.
+        if argument_buffer_samplers_on() && !OPAQUE_SAMPLERS.get() && first.as_ref().is_err_and(|error| {
+            error.contains("sampler operand is not a sampler")
+                || error.contains("(TypeSampler), which is not a pointer type")
+        }) {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    OPAQUE_SAMPLERS.set(false);
+                }
+            }
+            OPAQUE_SAMPLERS.set(true);
+            let _guard = Guard;
+            if let Ok(done) = translate(ll) {
+                return Ok(done);
+            }
+        }
     }
     first
 }
@@ -1498,7 +1517,7 @@ pub fn translate_native_no_retry_constructed_with_options(
 struct Attempt {
     stage: passes::Stage,
     options: passes::TransformOptions,
-    modes: [bool; 8],
+    modes: [bool; 9],
     dead_branches: Option<bool>,
 }
 
@@ -1530,6 +1549,7 @@ fn translate_native_no_retry_constructed_once(
         modes: [
             argument_buffer_samplers_on(), raw_buffers_first_on(), local_table_bda_on(), wider_memory_on(),
             record_words_on(), all_bda_on(), loose_walks_on(), trees == LargeTrees::Plan,
+            OPAQUE_SAMPLERS.get(),
         ],
         dead_branches: dead_branch_removal(),
     };
@@ -2691,11 +2711,13 @@ pub fn inline_and_forward_object_fields(ll: &str) -> Option<String> {
 
 thread_local! {
     static ARGBUF_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPAQUE_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Clears per-thread retry flags (used on panic cleanup in the C FFI wrapper).
 pub fn reset_retry_thread_state() {
     let _ = ARGBUF_SAMPLERS.try_with(|c| c.set(false));
+    let _ = OPAQUE_SAMPLERS.try_with(|c| c.set(false));
     let _ = RAW_BUFFERS_FIRST.try_with(|c| c.set(false));
     let _ = LOCAL_TABLE_BDA.try_with(|c| c.set(false));
     let _ = WIDER_MEMORY.try_with(|c| c.set(false));

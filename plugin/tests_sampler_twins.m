@@ -53,13 +53,13 @@ uint16_t nvmtl_vk_vendor(void) { return 0; }
 #define nvmtl_enc78_on(x) 1
 #define nvmtl_enc78_count(x, y) ((void)0)
 typedef struct { void *buffer; size_t offset, range; } VkDescriptorBufferInfo;
-static struct { unsigned maxSamplerAllocationCount; float maxSamplerAnisotropy; } g_lim = {64, 16};
+static struct { unsigned maxSamplerAllocationCount; float maxSamplerAnisotropy; } g_lim = {4096, 16};
 static int g_dev, g_sampler_anisotropy, g_sampler_mirror_clamp, g_sampler_minmax, g_heap_sampler_binding = 1;
-static VkSamplerCreateInfo pool[64], dummy;
+static VkSamplerCreateInfo pool[8192], dummy;
 static VkSampler heap[2048], g_dummySampler = &dummy;
 static int created, destroyed;
 static VkResult pvkCreateSampler(int dev, const VkSamplerCreateInfo *s, void *alloc, VkSampler *out) {
-    CHECK(capacity, created < 64);
+    CHECK(capacity, created < 8192);
     *out = &pool[created++]; **out = *s;
     return VK_SUCCESS;
 }
@@ -112,23 +112,24 @@ static void variants(void) {
         nvk_sampler s = make(color, border, biased ? -2 : 0, compare);
         CHECK(minimal, created - before == (1 + integer) * (1 + zero));
         uint32_t id = nvmtl_vk_bindless_sampler_slot(s.s);
-        CHECK(flag, id == (integer || zero ? 2049 : 1));
+        const int lone = !integer && !zero, first = lone ? 2047 : 1;
+        CHECK(flag, id == (lone ? 2047u : 2049u));
         for (int k = 0; k < 4; ++k) {
-            CHECK(allocated, g_sampler_slots[1+k] == (k == 0 || integer || zero));
-            VkSampler h = heap[1 + (id == 1 ? 0 : k)], base = s.s;
+            CHECK(allocated, g_sampler_slots[1+k] == !lone && g_sampler_slots[2047-k] == (lone && k == 0));
+            VkSampler h = heap[first + (lone ? 0 : k)], base = s.s;
             unsigned expected = integer && (k & 1) ?
                 (color == 1 ? VK_BORDER_COLOR_INT_OPAQUE_BLACK : VK_BORDER_COLOR_INT_OPAQUE_WHITE) : base->borderColor;
             CHECK(integer, h && h->borderColor == expected);
             CHECK(gradient, h->mipLodBias == (zero && (k & 2) ? 0 : base->mipLodBias));
             CHECK(alias, (h == base) == (!(integer && (k & 1)) && !(zero && (k & 2))));
         }
-        VkSampler was[5];
+        static VkSampler was[2048];
         memcpy(was, heap, sizeof was);
         nvmtl_vk_sampler_destroy(&s);
-        CHECK(outlives, destroyed < created && !memcmp(was, heap, sizeof was) && was[1]->sType);   // an argument buffer may still name the slot
+        CHECK(outlives, destroyed < created && !memcmp(was, heap, sizeof was) && was[first]->sType);   // an argument buffer may still name the slot
         nvmtl_sampler_heap_sweep();
         CHECK(release, created == destroyed && !g_sampler_intern_live);
-        for (int i = 1; i <= 4; ++i)
+        for (int i = 1; i < 2048; ++i)
             CHECK(heap, !g_sampler_slots[i] && (!heap[i] || heap[i] == g_dummySampler));
     }
 }
@@ -197,7 +198,7 @@ static void bindings(void) {
     t->address_tex[0][54] = 73;
     CHECK(array, !nvmtl_address_snapshot(c, 0, NVMTL_TABLE_SAMPLERS | NVMTL_TABLE_TEXTURES | NVMTL_TABLE_PRESENCE, &info));
     CHECK(array, table[66] >> 32 == 1 && table[86] >> 32 == 2 && table[102] >> 32 == 3 &&
-          table[118] == ((4ull << 32) | 73) && table[73] >> 32 == 5 && !table[80]);
+          table[118] == ((4ull << 32) | 73) && table[73] >> 32 == 2047 && !table[80]);
     CHECK(bind, !nvmtl_vk_bind_sampler(c, 0, 2, &b));
     VkDescriptorSet second = nvmtl_snapshot_set_c(c, 0, &p);
     CHECK(rebind, second != first && second->slots[9]->borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
@@ -229,22 +230,39 @@ static void exhaustion(void) {
     memset(g_sampler_slots + 1, 1, 2047);
     uint64_t token = nvmtl_resid_for_sampler(state);
     CHECK(full, (token & NVMTL_RESID_SAMPLER) && !(uint32_t)token && nvmtl_resid_lookup(token) == state);
-    memset(g_sampler_slots + 2045, 0, 3);   // three free descriptors at the end: a state takes one and goes without its twins
+    memset(g_sampler_slots + 2044, 0, 4);   // a run fits here, but the last quarter is for single slots: a state goes without its twins
     nvk_sampler lone = make(2, 1, -4, 0);
-    CHECK(lone, nvmtl_vk_bindless_sampler_slot(lone.s) == 2045 && heap[2045] == lone.s && !g_sampler_slots[2046]);
+    CHECK(lone, nvmtl_vk_bindless_sampler_slot(lone.s) == 2047 && heap[2047] == lone.s && !g_sampler_slots[2046]);
     nvmtl_vk_sampler_destroy(&lone); nvmtl_sampler_heap_sweep();
-    CHECK(lone, !g_sampler_slots[2045] && heap[2045] == g_dummySampler);
-    g_sampler_slots[2044] = 0;
+    CHECK(lone, !g_sampler_slots[2047] && heap[2047] == g_dummySampler);
+    memset(g_sampler_slots + 2044, 1, 4); memset(g_sampler_slots + 1532, 0, 4);   // the last run before the last quarter
     token = nvmtl_resid_for_sampler(state);
-    CHECK(last, (uint32_t)token == (2048 | 2044) && heap[2047] && !heap[2047]->mipLodBias);
+    CHECK(last, (uint32_t)token == (2048 | 1532) && heap[1535] && !heap[1535]->mipLodBias);
     nvmtl_vk_sampler_destroy(&state->_s);
-    CHECK(last, g_sampler_slots[2047] && heap[2047] != g_dummySampler);
+    CHECK(last, g_sampler_slots[1535] && heap[1535] != g_dummySampler);
     nvk_sampler next = make(2, 1, -3, 0);   // the heap is full: the run nobody owns goes to the next state
-    CHECK(sweep, nvmtl_vk_bindless_sampler_slot(next.s) == (2048 | 2044) && heap[2044] == next.s);
+    CHECK(sweep, nvmtl_vk_bindless_sampler_slot(next.s) == (2048 | 1532) && heap[1532] == next.s);
     nvmtl_vk_sampler_destroy(&next);
     nvmtl_sampler_heap_sweep();
-    CHECK(last, !g_sampler_slots[2047] && heap[2047] == g_dummySampler);
+    CHECK(last, !g_sampler_slots[1535] && heap[1535] == g_dummySampler);
     memset(g_sampler_slots, 0, sizeof g_sampler_slots);
+}
+
+// Many states of one kind leave room for the other kind: 380 runs of four, then 500 single slots; 1100 single slots, then 20 runs.
+static void shares(void) {
+    for (int order = 0; order < 2; ++order) {
+        const int runs = order ? 20 : 380, singles = order ? 1100 : 500, n = runs + singles;
+        static nvk_sampler s[1200];
+        for (int i = 0; i < n; ++i) {
+            const int four = order ? i >= singles : i < runs;
+            s[i] = make(four ? 2 : 0, four, four ? -1 - i / 64.0f : 1 + i / 64.0f, four ? 0 : 1);
+            const uint32_t id = nvmtl_vk_bindless_sampler_slot(s[i].s);
+            CHECK(share, id && !(id & 2048) == !four && heap[id & 2047] == s[i].s);
+        }
+        for (int i = 0; i < n; ++i) nvmtl_vk_sampler_destroy(&s[i]);
+        nvmtl_sampler_heap_sweep();
+        CHECK(release, created == destroyed && !g_sampler_intern_live);
+    }
 }
 
 static void ownership(void) {
@@ -265,7 +283,7 @@ static void ownership(void) {
 }
 
 int main(void) {
-    @autoreleasepool { marks(); variants(); bindings(); exhaustion(); ownership(); }
+    @autoreleasepool { marks(); variants(); bindings(); shares(); exhaustion(); ownership(); }
     puts("baseline");
     return 0;
 }

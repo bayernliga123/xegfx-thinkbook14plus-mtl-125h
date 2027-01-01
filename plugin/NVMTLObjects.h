@@ -455,7 +455,7 @@ NVMTLSharedEvent *nvmtl_shared_event_import(id<MTLDevice> dev, id shared);
   NSMutableDictionary *_sassTextures, *_sassSamplers;   // by Metal index, for kernels run from machine code
   NVMTLTexture *_cSurfTex[NVMTL_CTEX_SLOTS];
   uint64_t _cSurfMask[2];
-  NSMutableDictionary<NSNumber *, NVMTLTexture *> *_a8Textures;
+  NSMutableDictionary<NSNumber *, NVMTLTexture *> *_a8Textures, *_unwritten;   // _unwritten: may be written, but the kernel set now does not
   NVMTLBuffer *_cBufAt[NVMTL_NBUFAT];
   NSUInteger _cBufOff[NVMTL_NBUFAT];
   NSUInteger _cBufInlineLen[NVMTL_NBUFAT];

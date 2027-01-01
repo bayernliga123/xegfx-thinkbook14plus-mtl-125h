@@ -99,6 +99,8 @@ unsigned long long xg_i915_userptr_reclaimed_pages(void);
 void xg_i915_tlb_diag(char *buf, unsigned long len);	/* xg_tlb.h: pages that wait for a TLB invalidation */
 void xg_i915_userptr_diag(char *buf, unsigned long len);	/* i915_gem_userptr.c: wired memory of programs, idle, given back */
 extern int xg_i915_reclaim;
+extern int xg_i915_reset_wa;	/* xg_i915_wa.c: 0 off, 1 log workarounds lost in a reset by the GuC, 2 write them back too */
+int xg_i915_wa_check(char *buf, unsigned long len);	/* the same comparison now, nothing is written; 0 or -errno */
 
 #ifdef __cplusplus
 }

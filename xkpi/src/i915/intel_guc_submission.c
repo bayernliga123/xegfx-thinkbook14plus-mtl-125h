@@ -37,6 +37,7 @@
 #include "i915_irq.h"
 #include "i915_trace.h"
 #include "xg_tlb.h"
+#include "xg_i915_wa.h"
 /* xegfx: share the defaults probe with interrupt and reset handling. */
 #include "xg_i915.h"
 
@@ -1768,6 +1769,7 @@ static void guc_flush_submissions(struct intel_guc *guc)
 
 void intel_guc_submission_flush_work(struct intel_guc *guc)
 {
+	xg_i915_wa_stop(guc_to_gt(guc));
 	flush_work(&guc->submission_state.destroyed_worker);
 }
 
@@ -4889,6 +4891,7 @@ int intel_guc_submission_enable(struct intel_guc *guc)
 	if (ret)
 		goto fail_stats;
 
+	xg_i915_wa_start(guc_to_gt(guc));
 	return 0;
 
 fail_stats:
@@ -4956,6 +4959,7 @@ void intel_guc_submission_init_early(struct intel_guc *guc)
 		  destroyed_worker_func);
 	INIT_WORK(&guc->submission_state.reset_fail_worker,
 		  reset_fail_worker_func);
+	xg_i915_wa_init(guc_to_gt(guc));
 
 	spin_lock_init(&guc->timestamp.lock);
 	INIT_DELAYED_WORK(&guc->timestamp.work, guc_timestamp_ping);
@@ -5399,6 +5403,7 @@ static void guc_handle_context_reset(struct intel_guc *guc,
 		capture_error_state(guc, ce);
 		guc_context_replay(ce);
 	}
+	xg_i915_wa_after_reset(ce->engine);
 }
 
 int intel_guc_context_reset_process_msg(struct intel_guc *guc,

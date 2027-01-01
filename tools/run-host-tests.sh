@@ -26,7 +26,7 @@ one() {
         echo "skip $n (needs ~/src/xe-src)"
         return ;;
       test_xg_file_pid.sh|test_xg_gsc_wake.sh|test_xg_guc_crash.sh|test_xg_media_gt.sh|\
-      test_xg_tlb.sh|test_xg_userptr_worker.sh|test_xg_wake_all.sh|test_xg_xa_cyclic.sh)
+      test_xg_tlb.sh|test_xg_userptr_worker.sh|test_xg_wa.sh|test_xg_wake_all.sh|test_xg_xa_cyclic.sh)
         if [ ! -d xkpi ]; then echo "skip $n (needs missing xkpi/)"; return; fi ;;
     esac
   fi

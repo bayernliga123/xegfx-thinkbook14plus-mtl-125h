@@ -278,7 +278,7 @@ static NSArray<NVMTLIndirectCommand *> *nvmtl_icb_armed(NVMTLIndirectCommandBuff
     nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_VERTEX, 0);
     NVMTLIcbRun *run = [_cb nvmtlCutFor:b range:r from:buf offset:off];
     if (!run) return;
-    [_cb->_stTwins removeAllObjects];
+    run->_cb->_stTwins = [_cb->_stTwins mutableCopy];   // the slots still hold the storage copies: these commands and the later dispatches write them
     _e78NDisp = 0; _e78Loose = NO; _g79Bar = NO; _e78Key = nil;
     NVMTLComputeCommandEncoder *twin = nvmtl_encoder_twin(self);
     twin->_cb = run->_cb;

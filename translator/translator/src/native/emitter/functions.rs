@@ -2232,6 +2232,18 @@ impl Emitter {
                         });
                     }
                 }
+                if entry && crate::OPAQUE_SAMPLERS.get() {
+                    // A sampler-only use needs the parameter itself or the field fact, never a device address.
+                    for name in self.opaque_sampler_pointers.difference(&data_uses) {
+                        if !self.direct_param_indices.contains_key(name) {
+                            self.opaque_resource_pointers.insert(name.clone());
+                        } else if !self.ir.nested_sampler_roots.contains(name)
+                            && !self.data_buffer_params.contains(name)
+                        {
+                            self.raw_offsets.remove(name);
+                        }
+                    }
+                }
                 let mut direct_buffers = self
                     .raw_offsets
                     .iter()

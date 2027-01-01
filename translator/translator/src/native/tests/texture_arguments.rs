@@ -497,6 +497,138 @@ fn check_record_pointer(m: &Module, pointer: &Operand, set: u32, binding: u32) {
     decorated(m, var, Decoration::Binding, binding);
 }
 
+// Dereferencing A.b forces device addressing even though the other two fields are opaque.
+const MIXED_SAMPLERS: &str = r#"
+%A = type { ptr addrspace(1), %T, %S }
+%T = type { ptr addrspace(1) }
+%S = type { ptr addrspace(2) }
+define <4 x float> @f(ptr addrspace(1) %tex, ptr addrspace(2) %sm, ptr addrspace(2) %arg) {
+entry:
+  %bp = getelementptr inbounds %A, ptr addrspace(2) %arg, i64 0, i32 0
+  %b = load ptr addrspace(1), ptr addrspace(2) %bp, align 8
+  %n = load i32, ptr addrspace(1) %b, align 4
+  %lod = uitofp i32 %n to float
+  %tp = getelementptr inbounds %A, ptr addrspace(2) %arg, i64 0, i32 1, i32 0
+  %t = load ptr addrspace(1), ptr addrspace(2) %tp, align 8
+  %read = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %read, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %d = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %sm, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float %lod, float 0.0, i32 0)
+  %sp = getelementptr inbounds %A, ptr addrspace(2) %arg, i64 0, i32 2, i32 0
+  %s = load ptr addrspace(2), ptr addrspace(2) %sp, align 8
+  %a = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %field = extractvalue { <4 x float>, i8 } %a, 0
+  %direct = extractvalue { <4 x float>, i8 } %d, 0
+  %fetch = extractvalue { <4 x float>, i8 } %r, 0
+  %sum = fadd <4 x float> %direct, %field
+  %color = fadd <4 x float> %sum, %fetch
+  ret <4 x float> %color
+}
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.fragment = !{!0}
+!0 = !{ptr @f, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5, !6}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!5 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler"}
+!6 = !{i32 2, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 27, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !7, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"A"}
+!7 = !{i32 0, i32 8, i32 0, !"uint", !"b", !"air.indirect_argument", !8, i32 8, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !9, i32 16, i32 8, i32 0, !"sampler", !"sm", !"air.indirect_argument", !10}
+!8 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint"}
+!9 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!10 = !{i32 2, !"air.sampler", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"sampler"}
+"#;
+
+fn with_heap(air: &str, stage: Stage) -> Module {
+    crate::with_argument_buffer_samplers(|| translate(air, stage))
+}
+
+// The table can be filled after encoding, so the pass with fixed bindings has to refuse this shader and leave it to the heap.
+#[test]
+fn mixed_samplers_wait_for_the_heap() {
+    assert!(std::panic::catch_unwind(|| translate(MIXED_SAMPLERS, Stage::Fragment)).is_err());
+}
+
+#[test]
+fn direct_read_and_heap_argument_samplers() {
+    let m = with_heap(MIXED_SAMPLERS, Stage::Fragment);
+    find(&m, Op::ImageFetch);
+    let mut samples = m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageSampleExplicitLod);
+    for (set, binding) in [(0, 160), (2, 1)] {
+        let sample = samples.next().unwrap();
+        let pair = def(&m, &sample.operands[0], Op::SampledImage);
+        check_record_pointer(&m, &def(&m, &pair[1], Op::Load)[0], set, binding);
+    }
+    assert!(samples.next().is_none());
+}
+
+#[test]
+fn vertex_argument_sampler_level() {
+    let air = MIXED_SAMPLERS.replace("!air.fragment", "!air.vertex")
+        .replace(r#"!"air.render_target", i32 0, i32 0"#, r#"!"air.position""#);
+    let m = with_heap(&air, Stage::Vertex);
+    assert_eq!(m.all_inst_iter().filter(|i| i.class.opcode == Op::ImageSampleExplicitLod).count(), 2);
+}
+
+#[test]
+fn fragment_argument_sampler_bias() {
+    let air = MIXED_SAMPLERS.replace("i1 true, float 0.0,", "i1 false, float 0.5,");
+    let m = with_heap(&air, Stage::Fragment);
+    assert_eq!(find(&m, Op::ImageSampleImplicitLod).operands[2], Operand::ImageOperands(ImageOperands::BIAS));
+}
+
+fn replace_field_sample(body: &str, declaration: &str) -> String {
+    let (before, rest) = MIXED_SAMPLERS.split_once("  %a = call").unwrap();
+    let (_, after) = rest.split_once("  %direct =").unwrap();
+    format!("{before}{body}\n  %direct ={after}{declaration}\n")
+}
+
+#[test]
+fn fragment_argument_sampler_gradient() {
+    let air = replace_field_sample(
+        r#"  %a = call { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> zeroinitializer, <2 x float> <float 1.0, float 0.0>, <2 x float> <float 0.0, float 1.0>, float 0.0, i1 true, <2 x i32> zeroinitializer, i32 0)
+  %field = extractvalue { <4 x float>, i8 } %a, 0"#,
+        "declare { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, <2 x float>, <2 x float>, float, i1, <2 x i32>, i32)",
+    );
+    let m = with_heap(&air, Stage::Fragment);
+    assert!(m.all_inst_iter().any(|i| i.class.opcode == Op::ImageSampleExplicitLod
+        && i.operands[2] == Operand::ImageOperands(ImageOperands::GRAD)));
+}
+
+#[test]
+fn fragment_argument_sampler_depth_compare() {
+    let air = replace_field_sample(
+        r#"  %a = call { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1) %tex, ptr addrspace(2) %s, i32 1, <2 x float> zeroinitializer, float 0.5, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %shadow = extractvalue { float, i8 } %a, 0
+  %field = insertelement <4 x float> zeroinitializer, float %shadow, i32 0"#,
+        "declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i1, float, float, i32)",
+    )
+    .replacen("texture2d<float", "depth2d<float", 1)
+    .replace("%tex, ptr addrspace(2) %sm, <2 x float>", "%t, ptr addrspace(2) %sm, <2 x float>");
+    let m = with_heap(&air, Stage::Fragment);
+    find(&m, Op::ImageSampleDrefExplicitLod);
+}
+
+#[test]
+fn kernel_argument_sampler_gather() {
+    let air = replace_field_sample(
+        r#"  %a = call { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i32 0, i32 0)
+  %field = extractvalue { <4 x float>, i8 } %a, 0"#,
+        "declare { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i32, i32)",
+    )
+    .replace("!air.fragment", "!air.kernel")
+    .replace("!1 = !{!3}", "!1 = !{}")
+    .replace("define <4 x float>", "define void")
+    .replace("%arg) {", "%arg, ptr addrspace(1) %out) {")
+    .replace("ret <4 x float> %color", "store <4 x float> %color, ptr addrspace(1) %out, align 16\n  ret void")
+    .replace("!2 = !{!4, !5, !6}", "!2 = !{!4, !5, !6, !11}");
+    let air = air + r#"!11 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4"}
+"#;
+    let m = with_heap(&air, Stage::Kernel);
+    find(&m, Op::ImageGather);
+}
+
 #[test]
 fn texture_records_nested_helpers() {
     use crate::reflect::ResourceKind::EmbeddedArgBufferTexture;
