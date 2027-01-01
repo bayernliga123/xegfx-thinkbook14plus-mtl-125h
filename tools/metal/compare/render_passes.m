@@ -1410,19 +1410,20 @@ typedef struct {
     float x0, y0, x1, y1, w, h; U sampleSlice, sampleLevel;
 } DrawGPU;
 
+static NSString *why = @"";
 static NSString *passShader(const Seq *s, const Pass *p) {
     NSMutableString *src = [NSMutableString stringWithString:
         @"#include <metal_stdlib>\nusing namespace metal;\n"
          "struct DrawGPU { float4 color; uint4 icolor; float z; uint stencilRef; uint layer; uint kind;"
          " float x0,y0,x1,y1,w,h; uint sampleSlice,sampleLevel; };\n"
-         "struct VOut { float4 pos [[position]]; uint layer [[render_target_array_index]]; };\n"
+         "struct VOut { float4 pos [[position]]; LAYER };\n"
          "vertex VOut vs(uint vid [[vertex_id]], constant DrawGPU &d [[buffer(0)]]) {\n"
          "  float2 ndc;\n"
          "  if (d.kind==0) { float2 t[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; ndc=t[vid]; }\n"
          "  else { float2 q[6]={float2(d.x0,d.y0),float2(d.x1,d.y0),float2(d.x0,d.y1),"
          "float2(d.x1,d.y0),float2(d.x1,d.y1),float2(d.x0,d.y1)}; float2 pix=q[vid];"
          " ndc=float2(pix.x/float(d.w)*2-1, 1-pix.y/float(d.h)*2); }\n"
-         "  VOut o; o.pos=float4(ndc,d.z,1); o.layer=d.layer; return o;\n}\n"];
+         "  VOut o; o.pos=float4(ndc,d.z,1); SETLAYER return o;\n}\n"];
     [src appendString:@"struct FOut {\n"];
     for (U i = 0; i < p->ncolor; i++) {
         U f = s->tex[p->color[i].tex].format;
@@ -1447,10 +1448,10 @@ static NSString *passShader(const Seq *s, const Pass *p) {
         U ch = fmtChannels(sf);
         const char *rt = fmtUint(sf) ? (ch == 1 ? "uint" : ch == 2 ? "uint2" : "uint4")
                                      : (ch == 1 ? "float" : ch == 2 ? "float2" : ch == 3 ? "float3" : "float4");
-        const char *vt = fmtUint(sf) ? "uint4" : "float4";
-        if (ty == Type2DArray) [src appendFormat:@"  %s r=src.read(sp, d.sampleSlice, d.sampleLevel);\n", rt];
-        else if (ty == Type3D) [src appendFormat:@"  %s r=src.read(uint3(sp, d.sampleSlice), d.sampleLevel);\n", rt];
-        else [src appendFormat:@"  %s r=src.read(sp, d.sampleLevel);\n", rt];
+        const char *vt = fmtUint(sf) ? "uint4" : "float4", *sw = ch == 1 ? ".x" : ch == 2 ? ".xy" : ch == 3 ? ".xyz" : "";
+        if (ty == Type2DArray) [src appendFormat:@"  %s r=src.read(sp, d.sampleSlice, d.sampleLevel)%s;\n", rt, sw];
+        else if (ty == Type3D) [src appendFormat:@"  %s r=src.read(uint3(sp, d.sampleSlice), d.sampleLevel)%s;\n", rt, sw];
+        else [src appendFormat:@"  %s r=src.read(sp, d.sampleLevel)%s;\n", rt, sw];
         [src appendFormat:@"  %s v=%s(0);\n", vt, vt];
         if (ch == 1) [src appendString:@"  v.x=r;\n"];
         else if (ch == 2) [src appendString:@"  v.xy=r;\n"];
@@ -1471,12 +1472,15 @@ static NSString *passShader(const Seq *s, const Pass *p) {
     }
     if (p->hasDepth) [src appendString:@"  o.z=d.z;\n"];
     [src appendString:@"  return o;\n}\n"];
+    const BOOL layered = p->arrayLength > 1;
+    [src replaceOccurrencesOfString:@"SETLAYER" withString:layered ? @"o.layer=d.layer;" : @"" options:0 range:NSMakeRange(0, src.length)];
+    [src replaceOccurrencesOfString:@"LAYER" withString:layered ? @"uint layer [[render_target_array_index]];" : @"" options:0 range:NSMakeRange(0, src.length)];
     return src;
 }
 
 static id<MTLRenderPipelineState> passPipeline(const Seq *s, const Pass *p) {
     NSMutableString *key = [NSMutableString stringWithFormat:@"p%u-%u-%u-%u-%u-%d-%d",
-                            p->ncolor, p->blend, p->writeMask[0], p->hasDepth, p->arrayLength > 1, p->sample, p->hasDepth];
+                            p->ncolor, p->blend, p->writeMask[0], p->hasDepth, p->arrayLength > 1, p->sample, p->hasStencil];
     for (U i = 0; i < p->ncolor; i++)
         [key appendFormat:@"-%u-%u", s->tex[p->color[i].tex].format, s->tex[p->color[i].tex].samples];
     if (p->hasDepth) [key appendFormat:@"-d%u", s->tex[p->depth.tex].format];
@@ -1484,11 +1488,12 @@ static id<MTLRenderPipelineState> passPipeline(const Seq *s, const Pass *p) {
     if (pipeCache[key]) return pipeCache[key];
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:passShader(s, p) options:nil error:&err];
-    if (!lib) return nil;
+    if (!lib) { why = err.localizedDescription; return nil; }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"vs"];
     d.fragmentFunction = [lib newFunctionWithName:@"fs"];
     d.rasterSampleCount = s->tex[p->color[0].tex].samples;
+    if (p->arrayLength > 1) d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
     for (U i = 0; i < p->ncolor; i++) {
         U f = s->tex[p->color[i].tex].format;
         d.colorAttachments[i].pixelFormat = mtlFormat(f);
@@ -1508,7 +1513,7 @@ static id<MTLRenderPipelineState> passPipeline(const Seq *s, const Pass *p) {
         if (p->hasStencil) d.stencilAttachmentPixelFormat = mtlFormat(s->tex[p->stencil.tex].format);
     }
     id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&err];
-    if (ps) pipeCache[key] = ps;
+    if (ps) pipeCache[key] = ps; else why = err.localizedDescription;
     return ps;
 }
 
@@ -1645,16 +1650,13 @@ static BOOL readSlice(id<MTLTexture> tex, const TexInfo *info, U level, U slice,
     MTLSize size = MTLSizeMake(w, h, 1);
     U srcSlice = volume ? 0 : slice;
     if (info->format == FmtD32S8) {
-        id<MTLTexture> dv = [tex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float];
-        id<MTLTexture> sv = [tex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
-        if (!dv || !sv) return NO;
         id<MTLBuffer> db = [dev newBufferWithLength:alignedRow(FmtD32, w) * h options:MTLResourceStorageModeShared];
         id<MTLBuffer> sb = [dev newBufferWithLength:alignedRow(FmtR8, w) * h options:MTLResourceStorageModeShared];
         U dr = alignedRow(FmtD32, w), sr = alignedRow(FmtR8, w);
-        [blit copyFromTexture:dv sourceSlice:srcSlice sourceLevel:level sourceOrigin:origin sourceSize:size
-                     toBuffer:db destinationOffset:0 destinationBytesPerRow:dr destinationBytesPerImage:dr * h];
-        [blit copyFromTexture:sv sourceSlice:srcSlice sourceLevel:level sourceOrigin:origin sourceSize:size
-                     toBuffer:sb destinationOffset:0 destinationBytesPerRow:sr destinationBytesPerImage:sr * h];
+        [blit copyFromTexture:tex sourceSlice:srcSlice sourceLevel:level sourceOrigin:origin sourceSize:size
+                     toBuffer:db destinationOffset:0 destinationBytesPerRow:dr destinationBytesPerImage:dr * h options:MTLBlitOptionDepthFromDepthStencil];
+        [blit copyFromTexture:tex sourceSlice:srcSlice sourceLevel:level sourceOrigin:origin sourceSize:size
+                     toBuffer:sb destinationOffset:0 destinationBytesPerRow:sr destinationBytesPerImage:sr * h options:MTLBlitOptionStencilFromDepthStencil];
         [blit endEncoding];
         if (!finishCB(cb)) return NO;
         for (U y = 0; y < h; y++) for (U x = 0; x < w; x++) {
@@ -1705,6 +1707,9 @@ static id<MTLTexture> resolveMSAA(id<MTLTexture> src, const TexInfo *info) {
     return dst;
 }
 
+static U skipped;
+// a sequence that this device cannot run is counted and named, never dropped in silence
+#define SKIP do { static BOOL said; if (!said) { said = YES; printf("not run: line %d %s\n", __LINE__, why.UTF8String); } skipped++; modelFree(seq, mt, mb); return 0; } while (0)
 static int runMetalSeq(Seed seed, Seq *seq, U *checks, U *wrong) {
     Tex mt[8]; Buf mb[4];
     memset(mt, 0, sizeof mt); memset(mb, 0, sizeof mb);
@@ -1712,25 +1717,24 @@ static int runMetalSeq(Seed seed, Seq *seq, U *checks, U *wrong) {
     for (U i = 0; i < seq->nbuf; i++) bufAlloc(&mb[i], seq->bufLen[i]);
 
     if (seq->tex[0].samples == 4 && ![dev supportsTextureSampleCount:4]) {
-        modelFree(seq, mt, mb);
-        return 0;
+        SKIP;
     }
     id<MTLTexture> tex[8] = {nil};
     id<MTLTexture> view[8] = {nil};
     id<MTLBuffer> buf[4] = {nil};
     for (U i = 0; i < seq->ntex; i++) {
         tex[i] = makeTex(&seq->tex[i]);
-        if (!tex[i]) { modelFree(seq, mt, mb); return 0; }
+        if (!tex[i]) SKIP;
         if (seq->tex[i].usage & 8)
             view[i] = [tex[i] newTextureViewWithPixelFormat:mtlFormat(seq->tex[i].format)];
     }
     for (U i = 0; i < seq->nbuf; i++) {
         buf[i] = [dev newBufferWithLength:seq->bufLen[i] options:MTLResourceStorageModeShared];
-        if (!buf[i]) { modelFree(seq, mt, mb); return 0; }
+        if (!buf[i]) SKIP;
     }
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
-    if (!cb) { modelFree(seq, mt, mb); return 0; }
+    if (!cb) SKIP;
 
     for (U i = 0; i < seq->nops; i++) {
         Op *o = &seq->ops[i];
@@ -1778,7 +1782,7 @@ static int runMetalSeq(Seed seed, Seq *seq, U *checks, U *wrong) {
                     [e endEncoding];
                 }
             }
-            if (!ok) { modelFree(seq, mt, mb); return 0; }
+            if (!ok) SKIP;
             continue;
         }
         if (o->kind == OpBlitTT) {
@@ -1827,9 +1831,9 @@ static int runMetalSeq(Seed seed, Seq *seq, U *checks, U *wrong) {
                                                             textureType:mtlType(seq->tex[o->a].type)
                                                                  levels:NSMakeRange(o->b, 1)
                                                                  slices:NSMakeRange(seq->tex[o->a].type == Type2DArray ? o->c : 0, seq->tex[o->a].type == Type2DArray ? 1 : seq->tex[o->a].slices)];
-            if (!tw) { modelFree(seq, mt, mb); return 0; }
+            if (!tw) SKIP;
             id<MTLComputePipelineState> ps = computePipe(seq->tex[o->a].format, seq->tex[o->a].type == Type2DArray ? Type2DArray : Type2D);
-            if (!ps) { modelFree(seq, mt, mb); return 0; }
+            if (!ps) SKIP;
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setComputePipelineState:ps];
             [e setTexture:tw atIndex:0];
@@ -1869,7 +1873,7 @@ static int runMetalSeq(Seed seed, Seq *seq, U *checks, U *wrong) {
         TexInfo readInfo = info;
         if (info.samples == 4) {
             src = resolveMSAA(tex[ti], &info);
-            if (!src) { modelFree(seq, mt, mb); return 0; }
+            if (!src) SKIP;
             readInfo.samples = 1; readInfo.type = Type2D; readInfo.mips = 1; readInfo.slices = 1;
         }
         for (U lv = 0; lv < info.mips; lv++) {
@@ -1880,7 +1884,7 @@ static int runMetalSeq(Seed seed, Seq *seq, U *checks, U *wrong) {
                 U row = w * bpp;
                 uint8_t *got = malloc(row * h);
                 if (!got || !readSlice(src, &readInfo, info.samples == 4 ? 0 : lv, info.samples == 4 ? 0 : sl, got, row)) {
-                    free(got); modelFree(seq, mt, mb); return 0;
+                    free(got); SKIP;
                 }
                 for (U y = 0; y < h; y++) for (U x = 0; x < w; x++) {
                     Pix *want = texPix(&mt[ti], lv, sl, x, y);
@@ -1939,6 +1943,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         int r = runMetalSeq(first + i, &seq, &checks, &wrong);
         if (r < 0) { fprintf(stderr, "command buffer failed\n"); return 1; }
     }
-    printf("TOTAL %llu seeds, %u checks, %u wrong\n", count, checks, wrong);
-    return wrong ? 1 : 0;
+    printf("TOTAL %llu seeds, %u checks, %u wrong%s\n", count, checks, wrong, skipped ? [NSString stringWithFormat:@", %u seeds not run", skipped].UTF8String : "");
+    return wrong || !checks;
 } }
