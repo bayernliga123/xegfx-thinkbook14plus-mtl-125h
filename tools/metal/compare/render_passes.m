@@ -1925,11 +1925,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!dev || !queue) { fprintf(stderr, "no Metal device\n"); return 2; }
     pipeCache = [NSMutableDictionary dictionary];
     for (U f = 0; f < FmtCount; f++) {
-        U a = (U)[dev minimumLinearTextureAlignmentForPixelFormat:mtlFormat(f)];
+        const MTLPixelFormat m = mtlFormat(f);
+        if (m >= MTLPixelFormatDepth16Unorm && m <= MTLPixelFormatX24_Stencil8) continue;   // Metal stops the program for these
+        U a = (U)[dev minimumLinearTextureAlignmentForPixelFormat:m];
         if (a > rowAlign) rowAlign = a;
     }
-    U a8 = (U)[dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatStencil8];
-    if (a8 > rowAlign) rowAlign = a8;
+    if (rowAlign < 256) rowAlign = 256;
     U checks = 0, wrong = 0;
     for (Seed i = 0; i < count; i++) {
         Seq seq;
