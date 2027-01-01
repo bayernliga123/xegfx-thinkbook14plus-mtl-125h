@@ -53,7 +53,7 @@ void xg_vm_get_stats(uint64_t *out_used_bytes, uint64_t *out_cap_bytes, uint64_t
 void xg_vm_get_userptr_diag(unsigned long long *out_holds, unsigned long long *out_overlaps);
 kern_return_t _start(kmod_info_t *ki, void *d);
 kern_return_t _stop(kmod_info_t *ki, void *d);
-KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.74", _start, _stop)
+KMOD_EXPLICIT_DECL(org.watchthelight.XeGfx, "0.0.75", _start, _stop)
 char xg_env[512];
 const char *xg_env_default = "";	/* what xg_env starts with */
 int xg_progress;	/* last breadcrumb a running stage reached; the guard journals it */
@@ -1472,7 +1472,7 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_userptr_refused, CTLTYPE_QUAD | CTLFLAG_RD |
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_userptr_holds, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_userptr_holds_sysctl, "A", "live userptr hold chunks, wired pages, overlap hits, and auto-reclaimed pages");
 SYSCTL_INT(_debug, OID_AUTO, xegfx_reclaim, CTLFLAG_RW | CTLFLAG_LOCKED, &xg_i915_reclaim, 0,
-    "1: when macOS is short of memory, surfaces that the GPU does not use are no longer kept wired");
+    "surfaces that the GPU does not use are no longer kept wired: 0 never, 1 when macOS is short of memory, 2 or 4 as if it were (test)");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_wake_epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
     xegfx_wake_epoch_sysctl, "IU", "XeGfx sleep/wake resume epoch counter");
 

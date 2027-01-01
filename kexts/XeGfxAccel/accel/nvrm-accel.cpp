@@ -190,7 +190,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #if defined(NMX_ACCEL) && defined(NMX_XEGFX)
 // the same accelerator over XeGfx (Intel Xe, branch xe): its own bundle id, matched only after XeGfx claims the GPU
-extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.36", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.watchthelight.XeGfxAccel, "0.9.37", _start, _stop) }
 #elif defined(NMX_ACCEL)
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAccel, "0.1", _start, _stop) }
 #else
@@ -3936,6 +3936,9 @@ void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *ac
 void *_ZN9IOSurface25deviceCacheForAcceleratorEPvjj(void *surface, void *accel, unsigned int accelID, unsigned int plane);
 void  _ZN16IOAccelVidMemory4wireEv(void *vidmem);
 void  _ZN20IOSurfaceDeviceCache10setCurrentEv(void *cache);
+void  _ZN9IOSurface12clientRetainEv(void *surface);
+bool  _ZN9IOSurface13clientReleaseEv(void *surface);   // true: that was the last one
+void  _ZN9IOSurface28prune_orphaned_device_cachesEv(void *surface);
 void *_ZNK9IOSurface19getMemoryDescriptorEv(void *surface);
 unsigned int _ZNK9IOSurface12getSurfaceIDEv(void *surface);
 void  _ZN22IOGraphicsAccelerator29lock_busyEv(void *accel);
@@ -4046,14 +4049,17 @@ static bool nvXeLockCache(uint32_t sid, bool complete, struct XfLockSurf *s)
     void *root = a ? nvSurfaceRoot(2ULL * 1000 * 1000 * 1000) : nullptr;
     void *surf = root ? _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, sid, current_task()) : nullptr;
     if (!surf) return false;
+    // Resources are counted without atomics, so only with the accelerator lock, and whoever drops the last reference of a
+    // cache destroys its resource. While a program has the surface open, the surface keeps its caches instead: count as one.
+    _ZN9IOSurface12clientRetainEv(surf);
     // +0x178 is the ID the family gives its caches. The accelerator lock is only needed once per surface, to complete a new
     // cache: a flip can hold that lock for as long as the GPU draws.
     void *cache = _ZN9IOSurface25deviceCacheForAcceleratorEPvjj(surf, a, *(volatile unsigned int *)((unsigned char *)a + 0x178), 0);
     OSObject *volatile *ctx = cache ? (OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
     if (complete && ctx && !*ctx && nvFamLock(a, false)) {
         void *same = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(a, surf, 0);
-        nvFamUnlock(a);
         if (same) ((OSObject *)same)->release();
+        nvFamUnlock(a);
     }
     NVResource *res = OSDynamicCast(NVResource, ctx ? *ctx : nullptr);
     volatile unsigned char *r = (volatile unsigned char *)res;
@@ -4061,13 +4067,19 @@ static bool nvXeLockCache(uint32_t sid, bool complete, struct XfLockSurf *s)
                     *(unsigned short *volatile *)(r + 0x30);
     s->surf = surf;
     s->cache = cache;
-    if (!ok) nvXeLockCacheDone(s, false);
+    if (!ok) nvXeLockCacheDone(s);
     return ok;
 }
-static void nvXeLockCacheDone(const struct XfLockSurf *s, bool changed)
+// The GPU changes the picture, or has changed it: a new seed, and the next CPU lock asks.
+static void nvXeLockCacheNew(const struct XfLockSurf *s)
 {
-    if (changed) _ZN20IOSurfaceDeviceCache10setCurrentEv(s->cache);
+    _ZN20IOSurfaceDeviceCache10setCurrentEv(s->cache);
+}
+static void nvXeLockCacheDone(const struct XfLockSurf *s)
+{
     if (s->cache) ((OSObject *)s->cache)->release();
+    // The program has closed the surface meanwhile: what the last one does, with the accelerator lock.
+    if (_ZN9IOSurface13clientReleaseEv(s->surf)) _ZN9IOSurface28prune_orphaned_device_cachesEv(s->surf);
     ((OSObject *)s->surf)->release();
 }
 #endif
@@ -4435,7 +4447,9 @@ static IOBufferMemoryDescriptor *nvSVStage(unsigned long long len)
 #ifdef NMX_XEGFX
 // The family asks for the event of this resource and then waits for it. IOSurfaceLock() does so holding no lock, after it has
 // counted itself in the surface: +0x228 locks for reading, +0x22c locks for writing. Without either the surface is being
-// destroyed, and nobody has to wait.
+// destroyed, and nobody has to wait. IOSurface::synchronize_device_caches() keeps the cache until the wait is over, and the
+// cache keeps this resource. No retain() here: resources are counted without atomics, only with the accelerator lock. And after
+// a wait that ran out the cache is not made current again: the surface may have let go of it meanwhile. The end of the job does.
 IOAccelEvent *NVResource::gartEvent()
 {
     if (__atomic_load_n(&gLockJobsUsed, __ATOMIC_ACQUIRE) && __atomic_load_n(&gAccelLockOwner, __ATOMIC_RELAXED) != current_thread()) {
@@ -4444,17 +4458,7 @@ IOAccelEvent *NVResource::gartEvent()
         unsigned char *surf = cache ? *(unsigned char *volatile *)((unsigned char *)cache + 0x10) : nullptr;
         const uint32_t reading = surf ? *(volatile uint32_t *)(surf + 0x228) : 0u;
         const uint32_t writing = surf ? *(volatile uint32_t *)(surf + 0x22c) : 0u;
-        if (reading | writing) {
-            // The wait may be long, and nobody has to keep these two for this call.
-            ((OSObject *)surf)->retain();
-            this->retain();
-            if (nvXeLockWait(_ZNK9IOSurface12getSurfaceIDEv(surf), writing != 0u))
-                _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);   // the next lock has to ask again
-            IOAccelEvent *e = IOAccelResource2::gartEvent();
-            ((OSObject *)surf)->release();
-            this->release();
-            return e;
-        }
+        if (reading | writing) nvXeLockWait(_ZNK9IOSurface12getSurfaceIDEv(surf), writing != 0u);
     }
     return IOAccelResource2::gartEvent();
 }

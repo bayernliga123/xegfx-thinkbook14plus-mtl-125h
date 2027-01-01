@@ -69,7 +69,8 @@ static struct {
 	u64 cut;			/* ns; what has been idle for longer goes back now. 0: no shortage */
 	atomic64_t released;		/* pages, since the start */
 } xg_idle;
-int xg_i915_reclaim = 1;		/* sysctl debug.xegfx_reclaim */
+/* sysctl debug.xegfx_reclaim. 0: off; 1: as macOS reports; 2, 4: as if it reported that level. Off until it has run on a Mac. */
+int xg_i915_reclaim;
 
 unsigned long long xg_i915_userptr_reclaimed_pages(void)
 {
@@ -166,7 +167,7 @@ static unsigned long xg_userptr_look(u64 idle_ns, u64 *longest)
  * One step for one object that has been idle for long enough: out of the address space of the GPU, or its pages back to
  * macOS if it is out already. So one round over the list unbinds, the next one gives back, and one invalidation of the
  * TLBs does for all of them. Nothing here waits for work of the GPU or for a lock of an object or an address space: who
- * holds one of those is using it.
+ * holds one of those is using it. Pages that a GT has not confirmed stay, also with a dead GT: the program still has them.
  */
 static bool xg_userptr_step(struct drm_i915_gem_object *obj, u64 cut)
 {
@@ -180,7 +181,7 @@ static bool xg_userptr_step(struct drm_i915_gem_object *obj, u64 cut)
 	if (i915_gem_object_has_pinned_pages(obj)) {
 		done = i915_gem_object_unbind(obj, I915_GEM_OBJECT_UNBIND_VM_TRYLOCK) == 0 &&
 		       !i915_gem_object_has_pinned_pages(obj);
-	} else if (i915_gem_object_has_pages(obj) && xg_i915_shrink_put_pages(obj) == 0) {
+	} else if (i915_gem_object_has_pages(obj) && __i915_gem_object_put_pages(obj) == 0) {
 		done = true;	/* another object may still hold the pages: count what is really gone */
 		atomic64_add(max_t(long long, 0, wired - xg_vm_x_userptr_pages()), &xg_idle.released);
 	}
@@ -258,14 +259,14 @@ void xg_i915_userptr_init(struct drm_i915_private *i915)
 	xg_i915_userptr_watch(true);
 }
 
-/* for sysctl debug.xegfx_vm, in MB: wired memory of programs, the part that a shortage would give back, what was given back */
+/* for sysctl debug.xegfx_vm, in MB: wired memory of programs, the part that a shortage would give back, what was given back; the level */
 void xg_i915_userptr_diag(char *buf, unsigned long len)
 {
 	u64 longest;
 	const unsigned long idle = xg_userptr_look(xg_userptr_idle_ms(2) * 1000000ull, &longest);
 
-	snprintf(buf, len, " userptr_mb %lld idle_mb %lu released_mb %lld", xg_vm_x_userptr_pages() >> 8, idle >> 8,
-		 (long long)atomic64_read(&xg_idle.released) >> 8);
+	snprintf(buf, len, " userptr_mb %lld idle_mb %lu released_mb %lld level %d", xg_vm_x_userptr_pages() >> 8, idle >> 8,
+		 (long long)atomic64_read(&xg_idle.released) >> 8, xg_vm_x_memory_level());
 }
 
 #ifdef CONFIG_MMU_NOTIFIER
@@ -603,6 +604,8 @@ i915_gem_userptr_release(struct drm_i915_gem_object *obj)
 {
 	GEM_WARN_ON(obj->userptr.page_ref);
 
+	if (obj->userptr.pvec)
+		xg_userptr_list(obj, false);	/* before the pages and the object go: the worker walks that list */
 	if (!obj->userptr.page_ref && obj->userptr.pvec) {
 		struct page **pvec = obj->userptr.pvec;
 		const unsigned long num_pages = obj->base.size >> PAGE_SHIFT;

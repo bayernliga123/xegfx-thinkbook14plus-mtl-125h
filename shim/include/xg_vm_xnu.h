@@ -46,7 +46,7 @@ unsigned long long xg_vm_x_kextract(const void *va);
 unsigned long long xg_vm_x_memsize(void);
 long long xg_vm_x_userptr_pages(void);
 int xg_vm_x_memory_level(void);	/* memory pressure as macOS reports it: 1 normal, 2 warning, 4 critical; 0: cannot be read */
-int xg_vm_x_memory_tight(void);	/* does macOS report memory pressure? Also yes when the level cannot be read */
+int xg_vm_x_memory_tight(void);	/* does macOS report memory pressure? No when the level cannot be read */
 int xg_vm_x_is_surface(unsigned long long uaddr, unsigned long long size);	/* in the calling process: writable IOSurface memory? */
 int xg_vm_x_privileged(void);	/* is the caller WindowServer or root? */
 void xg_i915_gem_wait_backlog(long long pages, unsigned int ms);

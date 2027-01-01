@@ -11,8 +11,10 @@
 #include <condition_variable>
 #include <map>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #define NMX_XEGFX 1
 #define APPLE_KEXT_OVERRIDE override
@@ -77,9 +79,11 @@ static void nvXeLockJobsDrop(uint64_t client);
 
 // ---- IOKit objects, with the fields at the offsets that the kext reads ----
 #define OSDynamicCast(T, p) dynamic_cast<T *>(p)
+static std::atomic<int> objects{0}, unlockedCounts{0};
 struct OSObject {
     std::atomic<int> refs{1};
-    virtual ~OSObject() = default;
+    OSObject() { objects++; }
+    virtual ~OSObject() { objects--; }
     virtual void retain() { refs++; }
     virtual void release() { if (--refs == 0) delete this; }
 };
@@ -106,7 +110,11 @@ struct NVAccel : IOGraphicsAccelerator2 {
 static NVAccel accel;
 struct NVAccelRef { NVAccel *p = &accel; };
 struct IOAccelEvent {} event_;
+// The family counts resources without atomics and takes the last one out of a list of the accelerator: only with its lock.
 struct IOAccelResource2 : OSObject {
+    void counted() { if (__atomic_load_n(&gAccelLockOwner, __ATOMIC_RELAXED) != current_thread()) unlockedCounts++; }
+    void retain() override { counted(); OSObject::retain(); }
+    void release() override { counted(); OSObject::release(); }
     uint32_t flags = 0, unused = 0;
     unsigned char type = 0xc0, pad[27]{};
     unsigned short *valid = bits, bits[8]{};
@@ -120,6 +128,7 @@ struct Cache : OSObject {
     Surface *surface;
     void *accel;
     OSObject *resource = nullptr;
+    bool orphan = false, mayBeOrphan = false;
     void release() override;
 };
 // IOSurface 393.5.11 as far as a lock is concerned
@@ -134,23 +143,69 @@ struct Surface : OSObject {
     std::vector<Cache *> caches;
     std::atomic<uint32_t> seed{0};
     uint32_t unlockSeed = 0;
+    int clients = 1;                    // programs that have it open
     int misused = 0;                    // made current while the CPU had it locked for writing: the kernel logs an error
     std::atomic<int> picture{0};        // what the GPU has drawn
     std::mutex *lock() { return &m; }
+    void forget(Cache *c)
+    {
+        if (current == c) current = nullptr;
+        for (size_t i = 0; i < caches.size(); i++) if (caches[i] == c) { caches.erase(caches.begin() + (long)i); break; }
+    }
 };
 void Cache::release()
 {
-    std::unique_lock<std::mutex> u(surface->m);
-    if (refs == 1 && resource) return;  // the surface keeps a complete cache until its last user is gone
-    if (--refs) return;
-    for (size_t i = 0; i < surface->caches.size(); i++) if (surface->caches[i] == this) { surface->caches.erase(surface->caches.begin() + (long)i); break; }
+    Surface *s = surface;
+    s->retain();
+    std::unique_lock<std::mutex> u(s->m);
+    if (mayBeOrphan && !orphan && s->clients && refs == 1) {    // the surface keeps a complete cache while a program has it open
+        orphan = true;
+        s->release();
+    } else if (--refs == 0) {                                   // free()
+        if (resource) { ((IOAccelResource2 *)resource)->cache = nullptr; resource->release(); }
+        if (!orphan) { s->forget(this); s->release(); }
+        delete this;
+    }
     u.unlock();
-    delete this;
+    s->release();
 }
+static std::mutex surfacesLock;
 static std::map<uint32_t, Surface *> surfaces;
-static Surface *surface(uint32_t sid) { Surface *&s = surfaces[sid]; if (!s) { s = new Surface; s->sid = sid; } return s; }
+static Surface *surface(uint32_t sid)
+{
+    std::lock_guard<std::mutex> g(surfacesLock);
+    Surface *&s = surfaces[sid];
+    if (!s) { s = new Surface; s->sid = sid; }
+    return s;
+}
+static void _ZN9IOSurface12clientRetainEv(void *p) { std::lock_guard<std::mutex> g(((Surface *)p)->m); ((Surface *)p)->clients++; }
+static bool _ZN9IOSurface13clientReleaseEv(void *p) { std::lock_guard<std::mutex> g(((Surface *)p)->m); return !--((Surface *)p)->clients; }
+static void accelRelease(Cache *c);
+static void _ZN9IOSurface28prune_orphaned_device_cachesEv(void *p)
+{
+    Surface *s = (Surface *)p;
+    std::vector<Cache *> gone;
+    {
+        std::lock_guard<std::mutex> g(s->m);
+        for (Cache *c : s->caches) if (c->orphan) gone.push_back(c);
+        for (Cache *c : gone) s->forget(c);
+    }
+    for (Cache *c : gone) accelRelease(c);
+}
+static void closeSurface(uint32_t sid)         // IOSurfaceClient::free() of the only program
+{
+    Surface *s;
+    {
+        std::lock_guard<std::mutex> g(surfacesLock);
+        s = surfaces[sid];
+        surfaces.erase(sid);
+    }
+    if (_ZN9IOSurface13clientReleaseEv(s)) _ZN9IOSurface28prune_orphaned_device_cachesEv(s);
+    s->release();
+}
 static void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *, uint32_t sid, task_t)
 {
+    std::lock_guard<std::mutex> g(surfacesLock);
     const auto i = surfaces.find(sid);
     if (i == surfaces.end()) return nullptr;
     i->second->retain();
@@ -162,8 +217,13 @@ static void *_ZN9IOSurface25deviceCacheForAcceleratorEPvjj(void *p, void *a, uns
     Surface *s = (Surface *)p;
     std::lock_guard<std::mutex> g(s->m);
     assert(id == accel.id && plane == 0);
-    for (Cache *c : s->caches) if (c->accel == a) { if (!(c->refs == 1 && c->resource)) c->retain(); return c; }
+    for (Cache *c : s->caches) if (c->accel == a) {
+        if (c->orphan) s->retain(); else c->retain();
+        c->orphan = false;
+        return c;
+    }
     Cache *c = new Cache;
+    s->retain();
     c->surface = s;
     c->accel = a;
     s->caches.push_back(c);
@@ -173,6 +233,7 @@ static void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(v
 {
     assert(gAccelLockOwner == current_thread());
     Cache *c = (Cache *)_ZN9IOSurface25deviceCacheForAcceleratorEPvjj(p, a, accel.id, plane);
+    c->mayBeOrphan = true;
     if (!c->resource) {
         NVResource *r = new NVResource;
         r->cache = c;
@@ -180,8 +241,10 @@ static void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(v
     }
     return c;
 }
+static std::function<void()> onNew;     // what another thread does meanwhile, once
 static void _ZN20IOSurfaceDeviceCache10setCurrentEv(void *p)
 {
+    if (onNew) std::exchange(onNew, nullptr)();
     Cache *c = (Cache *)p;
     Surface *s = c->surface;
     std::lock_guard<std::mutex> g(s->m);
@@ -203,7 +266,13 @@ static void _ZN20IOSurfaceDeviceCache10setCurrentEv(void *p)
 
 enum { ReadOnly = 1, AvoidSync = 2, CannotLock = (int)0xe00002cc };
 static void ask(Cache *c) { if (c->resource) ((IOAccelResource2 *)c->resource)->gartEvent(); }
-static void familyLock() { nvFamLock(&accel, false); nvFamUnlock(&accel); }   // page-off before and release after the wait take it
+static void accelRelease(Cache *c) { nvFamLock(&accel, false); c->release(); nvFamUnlock(&accel); }
+static void pageOff(Cache *c)
+{
+    nvFamLock(&accel, false);
+    if (c->resource) { c->resource->retain(); c->resource->release(); }
+    nvFamUnlock(&accel);
+}
 static int lockSurface(Surface *s, int options, uint32_t *seed)
 {
     std::unique_lock<std::mutex> u(s->m);
@@ -212,19 +281,21 @@ static int lockSurface(Surface *s, int options, uint32_t *seed)
     (write ? s->writers : s->readers)++;
     s->c.wait(u, [&] { return !s->syncing; });
     if (Cache *c = s->current) {
+        c->retain();
         s->current = nullptr;
         s->syncing++;
         u.unlock();
-        familyLock();
+        pageOff(c);
         ask(c);
-        familyLock();
+        accelRelease(c);
         u.lock();
         s->syncing--;
         s->c.notify_all();
     } else if (write && !s->caches.empty()) {
         const std::vector<Cache *> all = s->caches;
+        for (Cache *c : all) c->retain();
         u.unlock();
-        for (Cache *c : all) { ask(c); familyLock(); }
+        for (Cache *c : all) { ask(c); accelRelease(c); }
         u.lock();
     }
     if (write) s->seed++;
@@ -252,7 +323,7 @@ template <class F> static bool soon(F f)
     do { if (f()) return true; std::this_thread::sleep_for(std::chrono::microseconds(500)); } while (std::chrono::steady_clock::now() < end);
     return f();
 }
-static uint32_t locked(const uint32_t *p) { IOLockLock(xfLockJobsLock()); const uint32_t v = *p; IOLockUnlock(gLockJobsLock); return v; }
+static uint32_t locked(const uint32_t *p) { IOLock *l = xfLockJobsLock(); IOLockLock(l); const uint32_t v = *p; IOLockUnlock(l); return v; }
 static uint64_t call(uint64_t client, uint32_t op, const std::vector<uint32_t> &sids, uint32_t writes = 0, uint32_t job = 0)
 {
     uint64_t in[15] = { op | (uint64_t)sids.size() << 8 | (uint64_t)writes << 16 | (uint64_t)job << 32 }, out = 99;
@@ -427,10 +498,9 @@ static void testWindow()
     check(w.returns() && w.picture == 0 && !gCntLockLost && gCntLockWaits == 1, "WindowServer does not miss a refresh");
     Locker again(surface(10), ReadOnly, "WindowServer");
     check(again.returns() && gCntLockWaits == 1, "and waits once for a job, not in every frame");
-    Locker l(surface(10));
-    check(waiting() && !l.back, "the next lock still waits for the job");
     j.end();
-    check(l.returns() && l.picture == 1, "and sees it");
+    Locker l(surface(10));
+    check(l.returns() && l.picture == 1, "the end of the job makes every lock ask again");
     Job two(7, {10, 11});
     const auto waits = gCntLockWaits;
     Locker first(surface(10), ReadOnly, "WindowServer");
@@ -637,11 +707,72 @@ static void testHeld()
     Surface *s = surface(10);
     Job j(7, {10});
     OSObject *r = s->caches[0]->resource;
-    const int surfaceRefs = s->refs, resourceRefs = r->refs;
+    const int resourceRefs = r->refs;
     Locker l(s);
-    check(waiting() && s->refs == surfaceRefs + 1 && r->refs == resourceRefs + 1, "a wait keeps the surface and its resource");
+    check(waiting() && r->refs == resourceRefs, "a wait leaves the count of the resource alone");
     j.end();
-    check(l.returns() && s->refs == surfaceRefs && r->refs == resourceRefs, "and lets go of them");
+    check(l.returns() && r->refs == resourceRefs, "so does its end");
+}
+// The program closes the surface while its jobs start and end: the last one cleans up, with the accelerator lock.
+static void testClosed()
+{
+    { Job warm(7, {10}); warm.end(); }      // what exists once for all
+    const int before = objects;
+    for (uint32_t k = 0; k < 300; k++) {
+        const uint32_t sid = 100 + k;
+        surface(sid);
+        std::atomic<int> ready{0};
+        uint32_t h = 0;
+        if (k % 3) h = (uint32_t)call(7, XF_FOREIGN_OP_JOB_START, {sid}, 1);
+        const auto go = [&] { ready++; while (ready < 2) ; };
+        std::thread t([&] { go(); if (k % 2) std::this_thread::yield(); closeSurface(sid); });
+        go();
+        if (!h) h = (uint32_t)call(7, XF_FOREIGN_OP_JOB_START, {sid}, 1);
+        if (h) call(7, XF_FOREIGN_OP_JOB_END, {sid}, 0, h);
+        t.join();
+    }
+    check(objects == before, "surfaces, caches and resources are all gone");
+    check(!gLockJobs.used, "and no job is left");
+    // the same, step by step: closed between the start of the work on the cache and its end
+    surface(50);
+    { Job j(7, {50}); j.end(); }
+    struct XfLockSurf s;
+    check(nvXeLockCache(50, true, &s), "a surface that is open");
+    closeSurface(50);
+    nvXeLockCacheNew(&s);
+    nvXeLockCacheDone(&s);
+    check(objects == before, "closed in between: gone as well");
+}
+// IOSurfaceLock() keeps the client of the program while it waits, IOSurfaceBindAccel() only the surface: closed during the wait.
+static void testGone()
+{
+    Surface *s = surface(10);
+    s->retain();
+    Job j(7, {10});
+    Cache *c = s->caches[0];
+    c->retain();                // IOSurface::synchronize_device_caches()
+    s->current = nullptr;
+    s->readers++;
+    closeSurface(10);
+    self = "WindowServer";      // gives up after a frame, and the job still runs
+    ask(c);
+    self = "app";
+    check(gCntLockWaits == 1, "waits although the surface is closed meanwhile");
+    check(!s->current, "and the surface does not get back a cache that it has let go of");
+    accelRelease(c);
+    s->readers--;
+    s->release();
+    j.end();
+}
+static void testFirst()
+{
+    Job j(7, {10, 11});
+    nvFamLock(&accel, false);           // a flip waits for the GPU
+    onNew = [] { closeSurface(10); };   // the program closes a surface while its job ends: the end has to clean up
+    std::thread t([&] { j.end(); });
+    check(soon([&] { return !locked(&gLockJobs.used); }), "a job leaves the list before its end waits for the accelerator");
+    nvFamUnlock(&accel);
+    t.join();
 }
 static void testClient()
 {
@@ -717,6 +848,7 @@ static void testOff()
     check(l2.returns(), "works");
 }
 
+static void counted() { check(!unlockedCounts, "resources are counted with the accelerator lock only"); }
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(); } cases[] = {
@@ -725,7 +857,7 @@ int main(int argc, char **argv)
         {"destroyed", testDestroyed}, {"accelerator", testAccelerator}, {"exiting", testExiting}, {"limit", testLimit}, {"slow", testSlow},
         {"third", testThird}, {"forgotten", testForgotten}, {"client", testClient}, {"sleep", testSleep}, {"stranger", testStranger},
         {"full", testFull}, {"off", testOff}, {"giveup", testGiveUp}, {"behind", testBehind}, {"once", testOnce},
-        {"prepare", testPrepare}, {"meanwhile", testMeanwhile}, {"foreign", testForeign}, {"held", testHeld},
+        {"prepare", testPrepare}, {"meanwhile", testMeanwhile}, {"foreign", testForeign}, {"held", testHeld}, {"closed", testClosed}, {"gone", testGone}, {"first", testFirst},
     };
     setvbuf(stdout, nullptr, _IOLBF, 0);
     if (gLockWait) { puts("FAIL default: the wait is off until somebody switches it on"); return 1; }
@@ -736,12 +868,12 @@ int main(int argc, char **argv)
     static_assert(offsetof(Cache, surface) == 0x10 && offsetof(Cache, accel) == 0x18 && offsetof(Cache, resource) == 0x20, "cache");
     static_assert(offsetof(Surface, readers) == 0x228 && offsetof(Surface, writers) == 0x22c, "surface");
     if (argc > 1) {
-        for (auto &c : cases) if (!strcmp(c.name, argv[1])) { caseName = c.name; c.run(); return 0; }
+        for (auto &c : cases) if (!strcmp(c.name, argv[1])) { caseName = c.name; c.run(); counted(); return 0; }
         return 2;
     }
     for (auto &c : cases) {         // every case starts with an empty kernel
         const pid_t p = fork();
-        if (!p) { caseName = c.name; c.run(); fflush(stdout); _exit(0); }
+        if (!p) { caseName = c.name; c.run(); counted(); fflush(stdout); _exit(0); }
         int st = 1;
         waitpid(p, &st, 0);
         if (st) { printf("FAIL %s: exit status %#x\n", c.name, st); return 1; }

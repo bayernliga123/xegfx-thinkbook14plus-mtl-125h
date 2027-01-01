@@ -389,7 +389,7 @@ static SInt64 gXfGapSamples, gXfGapTotalUs, gXfGapMaxUs, gXfSubmitDslTotal, gXfR
 static void xfTimingAdd(volatile SInt64 *total, volatile SInt64 *max, uint64_t us)
 {
     OSAddAtomic64((SInt64)us, total);
-    if ((SInt64)us > *max) *max = (SInt64)us;
+    if ((SInt64)us > __atomic_load_n(max, __ATOMIC_RELAXED)) __atomic_store_n(max, (SInt64)us, __ATOMIC_RELAXED);
 }
 static uint64_t nvXeFlipBusyNs(void)
 {
@@ -651,8 +651,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_lift_mhz, CTLFLAG_RD | CTLFLAG_LOCK
            "GT floor MHz on battery while a display misses refreshes because of the GPU (0 = none)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_auto_gt_ac, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gXeOnAC, 0,
            "cached AC power state (1=AC, 0=Battery) refreshed every 5s from IOPMPowerSource");
-// A CPU lock of a surface waits for the GPU jobs that use it (xeflip_lock_jobs.h). OFF: while it is on, NVResource::gartEvent()
-// and nvXeLockCacheDone() count references without the accelerator lock, and the kernel panicked (2027-01-01, CHANGELOG.md, r115).
+// A CPU lock of a surface waits for the GPU jobs that use it (xeflip_lock_jobs.h). Off by default: 0.9.36 counted references of
+// resources without the accelerator lock, and the kernel panicked (2027-01-01, CHANGELOG.md, r115). 0.9.37 does not.
 static int gLockWait = 0;
 static struct XfJobs gLockJobs;
 static IOLock *gLockJobsLock;
@@ -3068,14 +3068,15 @@ static bool nvXeSelfIsWindowServer(void)
 // one: only then does a lock for reading ask, and everybody who compares seeds sees a new picture.
 struct XfLockSurf { void *surf, *cache; };
 static bool nvXeLockCache(uint32_t sid, bool complete, struct XfLockSurf *s);   // nvrm-accel.cpp, needs NVResource
-static void nvXeLockCacheDone(const struct XfLockSurf *s, bool changed);
+static void nvXeLockCacheNew(const struct XfLockSurf *s);
+static void nvXeLockCacheDone(const struct XfLockSurf *s);
 static IOLock *xfLockJobsLock(void)
 {
-    if (!gLockJobsLock) {
+    if (!__atomic_load_n(&gLockJobsLock, __ATOMIC_ACQUIRE)) {
         IOLock *l = IOLockAlloc();
         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gLockJobsLock)) IOLockFree(l);
     }
-    return gLockJobsLock;
+    return __atomic_load_n(&gLockJobsLock, __ATOMIC_ACQUIRE);
 }
 static bool nvXeLockWaitOn(void)
 {
@@ -3115,12 +3116,11 @@ static void nvXeLockJobLost(IOLock *l, uint32_t i, uint64_t nowNs)
              : lost >= XF_JOBS_MAX_OVERDUE ? ", no CPU lock waits for this program any more" : "");
     nvXeLockJobsNews(l);
 }
-// The CPU locks surface sid, for writing or only for reading: wait for the jobs that were here before. True when the lock
-// goes on although some of them still run.
-static bool nvXeLockWait(uint32_t sid, bool writing)
+// The CPU locks surface sid, for writing or only for reading: wait for the jobs that were here before.
+static void nvXeLockWait(uint32_t sid, bool writing)
 {
     IOLock *l = __atomic_load_n(&gLockJobsLock, __ATOMIC_ACQUIRE);
-    if (!l || !sid || !nvXeLockWaitOn() || proc_exiting(current_proc())) return false;
+    if (!l || !sid || !nvXeLockWaitOn() || proc_exiting(current_proc())) return;
     // WindowServer shows the last picture again rather than miss a refresh because of another program.
     const bool ws = nvXeSelfIsWindowServer();
     uint32_t capUs = (uint32_t)(XF_JOBS_LIMIT_NS / 1000ull);
@@ -3158,13 +3158,11 @@ static bool nvXeLockWait(uint32_t sid, bool writing)
         IOLockSleepDeadline(l, (event_t)&gLockJobs, limit, THREAD_UNINT);
         gLockJobs.waiters--;
     }
-    const bool running = xfJobsBlocking(&gLockJobs, sid, last, writing, false) != 0u;
     IOLockUnlock(l);
     if (waited) {
         OSAddAtomic64(1, &gCntLockWaits);
         xfTimingAdd(&gCntLockWaitUs, &gCntLockWaitMaxUs, nvXeUs(t0));
     }
-    return running;
 }
 // JOB_START and JOB_END. The upper half of the first word names the job to add to or to end, bits 16 to 23 say how many of
 // the surfaces are written (they come first). A start answers with the job, or 0 when it is not in the list. An end first
@@ -3194,15 +3192,19 @@ static uint32_t nvXeLockJobCtl(uint64_t client, uint32_t op, uint32_t job, const
         IOLockUnlock(l);
         if (!job) OSAddAtomic64(1, &gCntLockRefused);
         // After the entry: a lock in between comes before the job, which the GPU does not have yet.
-        for (uint32_t k = 0u; k < n; k++) nvXeLockCacheDone(&surf[k], job && k < w);
+        for (uint32_t k = 0u; k < n; k++) {
+            if (job && k < w) nvXeLockCacheNew(&surf[k]);
+            nvXeLockCacheDone(&surf[k]);
+        }
         return job;
     }
     // Before the entry goes: whoever waits for this job gets the seed of the finished picture. Without the accelerator lock,
     // which a flip may hold for long; the start has completed the caches.
-    uint32_t marked = on ? 1u << 31 : 0u;
+    struct XfLockSurf surf[XF_FOREIGN_MAX_SIDS];
+    uint32_t marked = on ? 1u << 31 : 0u, n = 0u;
     for (uint32_t k = 0u; on && k < count; k++)
-        if (struct XfLockSurf s; nvXeLockCache(sids[k], false, &s)) {
-            nvXeLockCacheDone(&s, true);
+        if (nvXeLockCache(sids[k], false, &surf[n])) {
+            nvXeLockCacheNew(&surf[n++]);
             marked |= 1u << k;
         }
     if (!l) return 0u;
@@ -3213,6 +3215,8 @@ static uint32_t nvXeLockJobCtl(uint64_t client, uint32_t op, uint32_t job, const
         nvXeLockJobsNews(l);
     }
     IOLockUnlock(l);
+    // After the entry: if the program has closed a surface meanwhile, this waits for the accelerator lock.
+    for (uint32_t k = 0u; k < n; k++) nvXeLockCacheDone(&surf[k]);
     return marked;
 }
 static IOReturn nvXeForeignSurfCtl(IOExternalMethodArguments *a, uint64_t clientToken, uint64_t ownerTaskKey)

@@ -10,6 +10,7 @@
 #include <mach/vm_region.h>
 #include <mach/vm_statistics.h>
 #include "xg_vm_xnu.h"
+#include "xg_i915.h"
 IOMemoryDescriptor *xg_seg_descriptor(IOAddressRange *r, unsigned int n);	/* xg_seg.cpp */
 #include "xg_caller_policy.h"
 #include <libkern/OSAtomic.h>
@@ -296,19 +297,31 @@ xg_vm_x_release(xg_vm_xmem_t xm)
 	IOFree(xm, sizeof(*xm));
 }
 
+/* In com.apple.kpi.mach; no kext header declares it. IOAcceleratorFamily2 asks this way too. */
+extern "C" kern_return_t mach_vm_pressure_level_monitor(boolean_t wait_for_pressure, unsigned int *pressure_level);
+
+/*
+ * Not with sysctlbyname("kern.memorystatus_vm_pressure_level"): that one has no CTLFLAG_KERN, and XNU answers EPERM to
+ * every caller in the kernel (tools/test_xg_kernel_sysctl.sh). Here the levels are 0 normal, 1 warning, 2 urgent, 3 critical.
+ * With debug.xegfx_reclaim at 2 or 4 that is the level, for everybody who asks.
+ */
 extern "C" int
 xg_vm_x_memory_level(void)
 {
-	int level = 0;
-	size_t len = sizeof(level);
+	const int asked = __atomic_load_n(&xg_i915_reclaim, __ATOMIC_RELAXED);
+	unsigned int level = 0;
 
-	return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) != 0 ? 0 : level;
+	if (asked > 1)
+		return asked;
+	if (mach_vm_pressure_level_monitor(FALSE, &level) != KERN_SUCCESS)
+		return 0;
+	return level == 0 ? 1 : level < 3 ? 2 : 4;
 }
 
 extern "C" int
 xg_vm_x_memory_tight(void)
 {
-	return xg_vm_x_memory_level() != 1;
+	return xg_vm_x_memory_level() > 1;
 }
 
 /* Both are in com.apple.kpi.unsupported; no kext header declares them */

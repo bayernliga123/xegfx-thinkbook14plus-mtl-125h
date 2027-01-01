@@ -24,7 +24,11 @@ o = f'#define NEW {int(new)}\n'
 o += fn(vma, '__vma_put_pages', 'i915_vma_get_pages', 'i915_vma_put_pages', 'vma_unbind_pages') + fn(pages, '____i915_gem_object_get_pages', '__i915_gem_object_get_pages')
 o = o.replace('static void __vma_put_pages', 'static int i915_gem_object_pin_pages(struct drm_i915_gem_object *obj);\nstatic void __vma_put_pages', 1)
 shrink = fn(shr, 'swap_available', 'can_release_pages', 'drop_pages', 'try_to_writeback', 'i915_gem_shrink')
-rest = fn(u, 'i915_gem_object_userptr_drop_ref', 'i915_gem_userptr_get_pages', 'i915_gem_userptr_put_pages', 'i915_gem_object_userptr_unbind', 'i915_gem_object_userptr_submit_init')
+rest = fn(u, 'i915_gem_object_userptr_drop_ref', 'i915_gem_userptr_get_pages', 'i915_gem_userptr_put_pages', 'i915_gem_object_userptr_unbind', 'i915_gem_object_userptr_submit_init', 'i915_gem_userptr_release')
+x = open(f'{sys.argv[1]}/../../../shim/src/xnu/xg_vm.cpp', encoding='utf-8').read().replace('extern "C" ', '')
+level = 'extern int xg_i915_reclaim;\n' + fn(x, 'xg_vm_x_memory_level', 'xg_vm_x_memory_tight') if 'mach_vm_pressure_level_monitor(FALSE' in x else \
+    'static int xg_vm_x_memory_level(void) { unsigned l; return mach_vm_pressure_level_monitor(0, &l) ? 0 : l ? l + 1 & 6 : 1; }\nstatic int xg_vm_x_memory_tight(void) { return level != 1; }\n'
+open(sys.argv[2] + '/level.inc', 'w').write(level)
 open(sys.argv[2] + '/a.inc', 'w').write(o)
 open(sys.argv[2] + '/b.inc', 'w').write(shrink + block + rest)
 P
@@ -135,8 +139,15 @@ static __attribute__((unused)) bool mod_delayed_work(int *wq, struct delayed_wor
 static void queue_work(int *wq, struct work_struct *w) { (void)wq; (void)w; }
 static bool cancel_delayed_work_sync(struct delayed_work *w) { WRITE_ONCE(w->due, 0); pthread_mutex_lock(&w->running); pthread_mutex_unlock(&w->running); return true; }
 static void (*at_look)(void);	/* what another thread does right after the worker has started */
-static int xg_vm_x_memory_level(void) { void (*f)(void) = at_look; at_look = NULL; if (f) f(); __atomic_add_fetch(&level_reads, 1, SC); return READ_ONCE(level); }
-static __attribute__((unused)) int xg_vm_x_memory_tight(void) { return READ_ONCE(level) != 1; }
+typedef int kern_return_t; enum { KERN_SUCCESS, KERN_FAILURE = 5, FALSE = 0 };
+static kern_return_t mach_vm_pressure_level_monitor(int wait, unsigned *out)	/* level: 1 normal, 2 warning, 4 critical, 0 cannot be read */
+{
+	void (*f)(void) = __atomic_exchange_n(&at_look, NULL, SC);
+	if (f) f();
+	const int l = READ_ONCE(level);
+	CHECK(!wait, "waits for a shortage"); __atomic_add_fetch(&level_reads, 1, SC); *out = l < 2 ? 0 : l == 2 ? 1 : 3; return l ? KERN_SUCCESS : KERN_FAILURE;
+}
+#include "level.inc"
 static unsigned long long xg_vm_x_memsize(void) { return 16ull << 30; }
 static long long xg_vm_x_userptr_pages(void) { return READ_ONCE(wired); }
 static long long xg_vm_x_userptr_refused(void) { return 0; }
@@ -270,13 +281,15 @@ static struct sg_table *__i915_gem_object_unset_pages(struct drm_i915_gem_object
 	return fetch_and_zero(&o->mm.pages);
 }
 static void i915_gem_userptr_put_pages(struct drm_i915_gem_object *o, struct sg_table *p);
-static int xg_i915_shrink_put_pages(struct drm_i915_gem_object *o)
+static int __i915_gem_object_put_pages(struct drm_i915_gem_object *o)
 {
 	if (i915_gem_object_has_pinned_pages(o)) return -EBUSY;
 	struct sg_table *p = __i915_gem_object_unset_pages(o);
 	if (IS_ERR(p)) return (int)PTR_ERR(p);
 	i915_gem_userptr_put_pages(o, p); return 0;
 }
+/* as if every GT were dead: what it owes goes back unconfirmed in a shortage */
+static int xg_i915_shrink_put_pages(struct drm_i915_gem_object *o) { int err = __i915_gem_object_put_pages(o); if (err != -EAGAIN || !xg_vm_x_memory_tight()) return err; o->tlb = 0; return __i915_gem_object_put_pages(o); }
 static struct drm_i915_gem_object *closed; static pthread_mutex_t closed_lock = PTHREAD_MUTEX_INITIALIZER;
 static void i915_gem_object_put(struct drm_i915_gem_object *o)
 {
@@ -388,6 +401,7 @@ int main(void)
 #if NEW
 	xg_i915_userptr_init(&dev);
 #endif
+	CHECK(xg_i915_reclaim == 0, "it is on by default, but it has not run on a Mac yet"); xg_i915_reclaim = 1;
 
 	scenario = "idle for an hour, then a shortage";	/* 1.4 GB idle, so the limits of older versions are passed as well */
 	for (i = 0; i < 90; i++) CHECK(submit(o[i] = object(0, mem + i * 16 * MB, 16 * MB, true, "old"), 0, 1000) == 0, "submit");
@@ -478,6 +492,29 @@ int main(void)
 	xg_i915_userptr_watch(true); run(5 * SEC); CHECK(!is_wired(o[0]) && !is_wired(o[1]), "does not go on after the sleep"); rounds = 0; run(60 * SEC); CHECK(rounds <= 1, "%d looks with nothing wired", rounds);
 	submit(o[0], 0, 1000); run(20 * SEC); CHECK(!is_wired(o[0]), "does not start again");
 	submit(o[0], 0, 1000); xg_i915_userptr_watch(false); rounds = 0; run(60 * SEC); CHECK(rounds == 0, "works after the driver has gone"); xg_i915_userptr_watch(true);
+	drop(o, 4096);
+
+	scenario = "a level given by hand";	/* 2 and 4: as if macOS reported them, whatever it says */
+	for (level = 1, n = 2; n <= 4; n += 2) {
+		submit(o[0] = object(0, mem, MB, true, "a"), 0, 1000); xg_i915_reclaim = n; level_reads = 0;
+		run(n == 2 ? 29 * SEC : 4900 * SEC / 1000); CHECK(is_wired(o[0]), "%d: went too early", n);
+		run(4 * SEC); CHECK(!is_wired(o[0]), "%d: stays", n); CHECK(level_reads == 0, "%d: asks macOS", n);
+		xg_i915_reclaim = 1; drop(o, 4096);
+	}
+
+	scenario = "what counts as a shortage";	/* also for what closed objects may keep, and for what a dead GT owes */
+	for (n = 0; n <= 4; n += n < 2 ? 1 : 2) for (i = 0; i <= 4; i += i < 2 ? 1 : 2) {
+		char b[128], is[16]; const int l = n > 1 ? n : i;
+		xg_i915_reclaim = n; level = i; CHECK(xg_vm_x_memory_tight() == (l >= 2), "switch %d, macOS %d: %d", n, i, xg_vm_x_memory_tight());
+		xg_i915_userptr_diag(b, sizeof(b)); snprintf(is, sizeof(is), " level %d", l); CHECK(strstr(b, is), "switch %d, macOS %d: shows '%s'", n, i, b);
+	}
+	xg_i915_reclaim = level = 1;
+
+	scenario = "an object that goes while it is wired";	/* nothing leads there today; the worker must not find it afterwards */
+	for (i = 0; i < 2; i++) submit(o[i] = object(0, mem + i * MB, MB, true, "a"), 0, 1000);
+	free(o[0]->mm.pages); pthread_mutex_lock(&dev.mm.obj_lock); list_del(&o[0]->mm.link); pthread_mutex_unlock(&dev.mm.obj_lock);
+	o[0]->userptr.page_ref = 0; i915_gem_userptr_release(o[0]); CHECK(xg_idle.count == 1 && wired == MB, "%u in the list, %lld pages wired", xg_idle.count, wired);
+	free(o[0]); o[0] = NULL; run(100 * SEC); level = 4; run(5 * SEC); CHECK(wired == 0 && !is_wired(o[1]), "the other one stays");
 	drop(o, 4096);
 
 	scenario = "the driver goes while a submission starts the worker";
