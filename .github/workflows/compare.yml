@@ -3,7 +3,7 @@ name: compare
 on:
   push:
     branches: [ci]
-    paths: ["tools/metal/compare/**", ".github/workflows/compare.yml"]
+    paths: ["tools/metal/compare/**", "tools/cpu/**", ".github/workflows/compare.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash tools/metal/compare/run.sh 3
+      - run: bash tools/cpu/run.sh | tee out/compare/log/cpu.txt
+        if: always()
       - run: cat out/compare/summary.md >> "$GITHUB_STEP_SUMMARY"
         if: always()
       - uses: actions/upload-artifact@v7
