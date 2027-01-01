@@ -57,7 +57,7 @@ typedef struct { U w,h,z,mip,base,row; } Plane;
     U length, offset, span, count, size;
     Plane planes[600];
     NSMutableData *model;
-    BOOL defined;
+    BOOL defined, placed;
     NSString *writer;
 }
 @end
@@ -70,7 +70,8 @@ typedef struct { U w,h,z,mip,base,row; } Plane;
 }
 @end
 static BOOL overlaps(Resource *a, Resource *b) {
-    return a->offset < b->offset+b->span && b->offset < a->offset+a->span;
+    // In an automatic heap two resources in use never share a place, and heapOffset need not tell it.
+    return a->placed && b->placed && a->offset < b->offset+b->span && b->offset < a->offset+a->span;
 }
 static void wrote(NSArray<Resource *> *live, Resource *r, BOOL whole, NSString *name) {
     for (Resource *other in live)
@@ -145,7 +146,7 @@ static Resource *allocate(Resource *like, Resource *reuse) {
         [dev heapBufferSizeAndAlignWithLength:r->length options:opts];
     require(sa.size && sa.align && sa.size<=heap.size,@"invalid heap requirements");
     r->span = sa.size;
-    BOOL placed = heap.type==MTLHeapTypePlacement;
+    BOOL placed = r->placed = heap.type==MTLHeapTypePlacement;
     U off = pick((heap.size-sa.size)/sa.align+1)*sa.align;
     if (reuse && pick(4)) off = MIN(reuse->offset,heap.size-sa.size)/sa.align*sa.align;
     if (like && placed) off = like->offset>=sa.size ? 0 : (heap.size-sa.size)/sa.align*sa.align;
