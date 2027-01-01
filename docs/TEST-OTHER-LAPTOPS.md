@@ -23,7 +23,7 @@ bash tools/run-host-tests.sh                     # no GPU, no sudo
 
 ## Load and start
 
-Install and trust the kexts as in [README.md](../README.md#runtime-layout-on-the-tested-thinkbook). The install tools here are incomplete: the stage script that `config/desktop-on.sh` calls is not included.
+Install and trust the kexts as in [README.md](../README.md#runtime-layout-on-the-tested-thinkbook). The install tools here are incomplete: the stage script that `config/desktop-on.sh` calls is not included. When a start goes wrong, run `sudo touch /Library/XeGfx/desktop/debug` (or start the script with `DEBUG=1`): the next start then writes down every command, all reports and the messages of the kernel, and ends WindowServer without SIGKILL. Remove the file afterwards; such a start is slower.
 If OpenCore does not load XeGfx, run `sudo kmutil load -b org.watchthelight.XeGfx`. Nothing touches the GPU until you set a stage (see [HOW-IT-WORKS.md](HOW-IT-WORKS.md#load-and-start)).
 ```bash
 sudo sysctl debug.xegfx_wdog=60                  # GT0 only: first run the command under "Switch GT1 off"

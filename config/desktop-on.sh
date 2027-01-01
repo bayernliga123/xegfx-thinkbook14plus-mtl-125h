@@ -15,6 +15,10 @@ R="$HERE/reports/on-$(date +%Y%m%d-%H%M%S)"; mkdir -p "$R"
 ls -dt "$HERE/reports"/on-* 2>/dev/null | tail -n +21 | while IFS= read -r oldr; do [ -n "$oldr" ] && rm -rf "$oldr"; done
 trap '' HUP   # started from Terminal: the restart of WindowServer ends Terminal, the rest of this script and tee must live on
 exec > >(tee "$R/desktop-on.log") 2>&1
+# Debug door: DEBUG=1, or the file /Library/XeGfx/desktop/debug for the start at boot. Every command goes into the log, the stages write
+# all their reports, the kernel's messages are saved after each step, and WindowServer ends at launchd's pace (no SIGKILL from here).
+[ ! -e /Library/XeGfx/desktop/debug ] || DEBUG=${DEBUG:-1}
+if [ "${DEBUG:-0}" = 1 ]; then FULL_KLOG=${FULL_KLOG:-1}; FEW_REPORTS=${FEW_REPORTS:-0}; PS4='+ ${SECONDS}s '; set -x; fi
 die() { echo "desktop-on: $*"; echo "Nothing was restarted; the desktop is as it was. Reports: $R"; sync; exit 1; }
 klog() { log show --last "${1:-2m}" --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS[c] "nvaccel" OR eventMessage CONTAINS[c] "agdc" OR eventMessage CONTAINS[c] "nmx" OR eventMessage CONTAINS[c] "framebuffer")' 2>/dev/null; }
 [ -f /Library/XeGfx/desktop/backup.txt ] && [ -d /Library/GPUBundles/NVMTLDriver.bundle ] || die "phase 2 is not installed (install-desktop.sh)"
@@ -31,7 +35,7 @@ esac
 
 echo "== 1. stages"
 if [ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" != 7 ]; then
-  FEW_REPORTS=1 /bin/bash /Library/XeGfx/xegfx/run-xegfx-stages.sh 7 || die "the stages did not reach 7"
+  FEW_REPORTS=${FEW_REPORTS:-1} /bin/bash /Library/XeGfx/xegfx/run-xegfx-stages.sh 7 || die "the stages did not reach 7"
 fi
 [ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" = 7 ] || die "debug.xegfx_stage is not 7"
 ioreg -r -c NMXAccel -d 1 | grep NMXAccel > /dev/null || die "no NMXAccel service"
@@ -100,7 +104,7 @@ echo "All switches set. Restarting WindowServer via launchd kickstart -k..."
 # WindowServer goes on working after launchd's SIGTERM, and launchd sends SIGKILL only 5 s later (measured in six starts). So the
 # SIGKILL comes from here: the same end, 5 s sooner. launchd then starts the new one as part of the same kickstart.
 launchctl kickstart -k system/com.apple.WindowServer & k=$!
-sleep 0.2; [ -z "$old" ] || kill -9 "$old" 2>/dev/null
+[ "${DEBUG:-0}" = 1 ] || { sleep 0.2; [ -z "$old" ] || kill -9 "$old" 2>/dev/null; }
 wait "$k" || [ "$(pgrep -x WindowServer | head -1)" != "$old" ] || killall WindowServer
 for _w in $(seq 1 50); do
   cur=$(pgrep -x WindowServer | head -1)

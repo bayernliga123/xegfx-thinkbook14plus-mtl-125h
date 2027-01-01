@@ -10,6 +10,7 @@ This is the r118 source. It was installed on the ThinkBook on 1 January 2027 on 
 - Clearing a colour target to any colour is fast again when the program did not ask for a texture view in another format. A render pass that only clears a 1920x1080 target took 228 µs of GPU time and now takes 7 µs; with a depth buffer it went from 216 to 44 µs.
 - Samplers that depend on how the shader uses them give the values of Apple silicon in more cases: an opaque white or black border with integer textures, and the LOD bias with explicit gradients. An opaque border with a gradient sample of an integer texture is no longer refused.
 - The desktop comes up with graphics a few seconds sooner. The start script needed 12 s until it saw the first pictures; the five starts before took 14 to 25 s. WindowServer ignores the polite signal to end, so the script no longer waits for it.
+- The start script has a debug door for testers: `DEBUG=1`, or the file `/Library/XeGfx/desktop/debug` for the start at boot, writes down every command, all reports and the messages of the kernel, and ends WindowServer without SIGKILL. The laptop runs the script without this door; it is tested with stand-in commands only.
 
 ### What changed
 

@@ -21,4 +21,17 @@ printf '0 2 100\n30 3 101\n60 4 102\n' > "$W/plan"; t "two starts far apart are 
 printf '0 2 100\n30 3 101\n60 4 102\n80 5 103\n' > "$W/plan"; t "three starts are not" 1 82 3
 echo 60 > "$W/failuntil"; printf '0 2 100\n30 3 101\n44 4 102\n' > "$W/plan"; t "switches that cannot be turned off at first are tried again" 1 61 2; rm "$W/failuntil"
 touch "$W/nolaunchctl"; printf '0 2 100\n12 3 101\n24 4 102\n60 5 103\n' > "$W/plan"; t "without launchctl it still counts pids" 1 26 2
+# the debug door: the script's own lines with stand-ins for the stages, launchd and kill
+{ sed -n '/^# Debug door/,/^if .*DEBUG/p' "$F"; echo 'set +x'; grep 'run-xegfx-stages.sh 7' "$F"; sed -n '/^launchctl kickstart -k .* & k=/,/^wait /p' "$F"; } \
+  | sed "s#/Library/XeGfx/desktop/debug#$W/debug#; s#/bin/bash /Library/XeGfx/xegfx/run-xegfx-stages.sh#stages#" > "$W/door.sh"
+stages() { echo "reports=$([ "${FEW_REPORTS:-}" = 1 ] && echo few || echo all)" >> "$W/did"; }
+launchctl() { echo kickstart >> "$W/did"; }; kill() { echo "kill$1" >> "$W/did"; }; sleep() { :; }; export -f stages launchctl kill sleep
+door() { # door <name> <what it does, sorted> [VAR=value]...
+  n=$1 want=$2; shift 2; : > "$W/did"; env old=100 "$@" bash -c 'die() { echo "die $*" >> "$W/did"; }; . "$W/door.sh"; echo "klog=${FULL_KLOG:-0}" >> "$W/did"' > /dev/null 2>&1
+  got=$(sort "$W/did" | tr '\n' ' '); if [ "$got" = "$want " ]; then echo "PASS $n"; else echo "FAIL $n: $got"; bad=1; fi; }
+door "a normal start: few reports, WindowServer ends at once" "kickstart kill-9 klog=0 reports=few" A=1
+door "DEBUG=1: everything is written down, no SIGKILL" "kickstart klog=1 reports=all" DEBUG=1
+door "one switch alone" "kickstart kill-9 klog=0 reports=all" FEW_REPORTS=0
+touch "$W/debug"; door "the debug file does the same at boot" "kickstart klog=1 reports=all" A=1
+door "DEBUG=0 wins over the file" "kickstart kill-9 klog=0 reports=few" DEBUG=0
 exit $bad
