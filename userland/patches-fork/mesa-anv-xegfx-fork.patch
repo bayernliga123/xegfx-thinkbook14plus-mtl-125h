@@ -4583,6 +4583,39 @@ index c2b72b335638560f623d144e62bf8011e750ef4a..b27244563d0edd196325c008dc6a9128
           .lower_shader_record_index_to_non_uniform = true,
        };
        NIR_PASS(_, nir, vk_nir_lower_descriptor_heaps, mapping, &heaps_options, &embedded_samplers);
+diff --git a/src/intel/blorp/blorp_clear.c b/src/intel/blorp/blorp_clear.c
+index ccd6d4f80ffe4555cbe83fff26891ff1fc50b1b9..6fb21b466c478bebb0cf295117624c9ce169332e 100644
+--- a/src/intel/blorp/blorp_clear.c
++++ b/src/intel/blorp/blorp_clear.c
+@@ -633,12 +633,22 @@ blorp_fast_clear(struct blorp_batch *batch,
+           */
+          if (surf->surf->dim == ISL_SURF_DIM_3D)
+             assert(surf->surf->array_pitch_el_rows % 32 == 0);
+-         uint32_t max_valign = surf->surf->levels > 1 ?
+-            surf->surf->image_alignment_el.h :
+-            start_layer < surf->surf->logical_level0_px.a - 1 ?
+-            surf->surf->array_pitch_el_rows : 32;
+-         uint32_t y1_ex_offset_el = y0_offset_el +
+-            ALIGN_NPOT(surf->surf->logical_level0_px.h, max_valign);
++         uint32_t y1_ex_offset_el =
++            y0_offset_el + surf->surf->logical_level0_px.h;
++         if (surf->surf->levels > 1 ||
++             start_layer < surf->surf->logical_level0_px.a - 1) {
++            y1_ex_offset_el = y0_offset_el +
++               ALIGN_NPOT(surf->surf->logical_level0_px.h,
++                          surf->surf->levels > 1 ?
++                          surf->surf->image_alignment_el.h :
++                          surf->surf->array_pitch_el_rows);
++         } else {
++            /* Only the rest of its last row of tiles belongs to the last
++             * layer. Aligning the height alone would add y0_offset_el rows
++             * behind the surface, where another image or no memory may be.
++             */
++            y1_ex_offset_el = align(y1_ex_offset_el, 32);
++         }
+ 
+          /* Now that we have y0 and y1, determine the unaligned row
+           * information, the size and offset.
 diff --git a/src/intel/ci/anv-adl-vkd3d-fails.txt b/src/intel/ci/anv-adl-vkd3d-fails.txt
 index ece823631d8ad0dfdf7c97faad2f899dd740b105..f1ff49cfdd7f0c3ace023247bc1b7b999c421d58 100644
 --- a/src/intel/ci/anv-adl-vkd3d-fails.txt
@@ -17929,7 +17962,7 @@ index f86e5489f853bf22b99ddb76242d1935f5fc1c30..89b882f740a691df8165ddb11ce3454c
        handle_inline_query_end(cmd_buffer, inline_query);
  }
 diff --git a/src/intel/vulkan/genX_gfx_state.c b/src/intel/vulkan/genX_gfx_state.c
-index 043f2dfa19944e6e8b6246c9b136cdfc812158c6..11fd875fe51566673ac1f8a9a67be6274ebf3d91 100644
+index 043f2dfa19944e6e8b6246c9b136cdfc812158c6..80cff8abebf8e466a2fe4cff5a991bffb8121079 100644
 --- a/src/intel/vulkan/genX_gfx_state.c
 +++ b/src/intel/vulkan/genX_gfx_state.c
 @@ -708,7 +708,7 @@ calculate_tile_dimensions(const struct anv_device *device,
@@ -18014,6 +18047,95 @@ index 043f2dfa19944e6e8b6246c9b136cdfc812158c6..11fd875fe51566673ac1f8a9a67be627
 +         BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)))) {
        update_vfg_distribution_mode(hw_state, dyn, device, gfx);
     }
+ 
+@@ -2747,6 +2749,24 @@ genX(setup_autostrip_state)(struct anv_cmd_buffer *cmd_buffer, bool enable)
+ }
+ #endif /* INTEL_WA_14024997852_GFX_VER */
+ 
++static inline void
++pack_index_buffer(struct anv_gfx_dynamic_state *hw_state,
++                  const struct anv_device *device,
++                  const struct anv_cmd_graphics_state *gfx)
++{
++   anv_gfx_pack(ib, GENX(3DSTATE_INDEX_BUFFER), ib) {
++      ib.IndexFormat           = vk_to_intel_index_type(gfx->index_type);
++      ib.MOCS                  = gfx->index_addr == 0 ?
++         anv_mocs(device, NULL, ISL_SURF_USAGE_INDEX_BUFFER_BIT) :
++         gfx->index_mocs;
++#if GFX_VER >= 12
++      ib.L3BypassDisable       = true;
++#endif
++      ib.BufferStartingAddress = anv_address_from_u64(gfx->index_addr);
++      ib.BufferSize            = gfx->index_size;
++   }
++}
++
+ static void
+ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
+                             struct anv_cmd_buffer *cmd_buffer,
+@@ -2940,19 +2960,8 @@ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
+                    MESA_SHADER_VERTEX, vs.vf_component_packing);
+    }
+ 
+-   if (IS_DIRTY(INDEX_BUFFER)) {
+-      anv_gfx_pack(ib, GENX(3DSTATE_INDEX_BUFFER), ib) {
+-         ib.IndexFormat           = vk_to_intel_index_type(gfx->index_type);
+-         ib.MOCS                  = gfx->index_addr == 0 ?
+-            anv_mocs(device, NULL, ISL_SURF_USAGE_INDEX_BUFFER_BIT) :
+-            gfx->index_mocs;
+-#if GFX_VER >= 12
+-         ib.L3BypassDisable       = true;
+-#endif
+-         ib.BufferStartingAddress = anv_address_from_u64(gfx->index_addr);
+-         ib.BufferSize            = gfx->index_size;
+-      }
+-   }
++   if (IS_DIRTY(INDEX_BUFFER))
++      pack_index_buffer(hw_state, device, gfx);
+ 
+    if (IS_DIRTY(STREAMOUT)) {
+       anv_gfx_pack_merge(so, GENX(3DSTATE_STREAMOUT),
+@@ -3607,6 +3616,22 @@ cmd_buffer_repack_gfx_state(struct anv_gfx_dynamic_state *hw_state,
+ void
+ genX(cmd_buffer_flush_gfx_runtime_state)(struct anv_cmd_buffer *cmd_buffer)
+ {
++#if !INTEL_WA_14024997852_GFX_VER
++   /* Only the index packet depends on a new address or size. Autostrip
++    * platforms need the unconditional runtime update even on this path.
++    */
++   struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
++   if (gfx->dirty == ANV_CMD_DIRTY_INDEX_BUFFER &&
++       !vk_dynamic_graphics_state_any_dirty(&cmd_buffer->vk.dynamic_graphics_state) &&
++       BITSET_IS_EMPTY(gfx->dyn_state.pack_dirty)) {
++      assert(gfx->shaders[gfx->streamout_stage] != NULL);
++      assert(gfx->instance_multiplier != 0);
++      pack_index_buffer(&gfx->dyn_state, cmd_buffer->device, gfx);
++      BITSET_SET(gfx->dyn_state.emit_dirty, ANV_GFX_STATE_INDEX_BUFFER);
++      return;
++   }
++#endif
++
+    cmd_buffer_flush_gfx_runtime_state(
+       &cmd_buffer->state.gfx.dyn_state,
+       cmd_buffer->device,
+@@ -3813,6 +3838,10 @@ cmd_buffer_gfx_state_emission(struct anv_cmd_buffer *cmd_buffer)
+ 
+ #define IS_DIRTY(name) BITSET_TEST(hw_state->emit_dirty, ANV_GFX_STATE_##name)
+ 
++   /* Skip the preceding packet tests only after workaround and replay updates. */
++   if (IS_DIRTY(INDEX_BUFFER) && BITSET_COUNT(hw_state->emit_dirty) == 1)
++      goto emit_index_buffer;
++
+ #if INTEL_WA_14024997852_GFX_VER
+    if (IS_DIRTY(WA_14024997852) &&
+        intel_needs_workaround(device->info, 14024997852)) {
+@@ -4152,6 +4181,7 @@ cmd_buffer_gfx_state_emission(struct anv_cmd_buffer *cmd_buffer)
+       anv_batch_emit_gfx(batch, GENX(3DSTATE_PRIMITIVE_REPLICATION), pr);
+ #endif
+ 
++emit_index_buffer:
+    if (IS_DIRTY(INDEX_BUFFER))
+       anv_batch_emit_gfx(batch, GENX(3DSTATE_INDEX_BUFFER), ib);
  
 diff --git a/src/intel/vulkan/genX_h265_s2l_cpu.h b/src/intel/vulkan/genX_h265_s2l_cpu.h
 new file mode 100644
