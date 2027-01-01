@@ -241,20 +241,10 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // _mru: objects added lately, each in the set until it is removed (the set retains it, so its address cannot be reused
 // while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
 // vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
-static inline unsigned nvmtl_mru_slot(const void *p) { return (unsigned)((((uintptr_t)p >> 4) ^ ((uintptr_t)p >> 12)) & 63u); }
-- (void)addObject:(id)o { if (!o) return; const void *p = (__bridge const void *)o; const unsigned sl = nvmtl_mru_slot(p); os_unfair_lock_lock(&_lk);
-    if (_mru[sl] == p) { os_unfair_lock_unlock(&_lk); return; }
-    // nvmtlTakeAll leaves no set behind: only a restart or a late add needs a new one
-    if (!_s) _s = nvmtl_identity_set(0);
-    id member = [_s member:o]; BOOL had = member != nil;
-    if (!had) { [_s addObject:o]; member = o; }
-    // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
-    const void *mp = (__bridge const void *)member;
-    _mru[nvmtl_mru_slot(mp)] = mp;
-    const BOOL tw = _tracksWrites;
-    os_unfair_lock_unlock(&_lk); if (!had) nvmtl_setref(o, 1, tw); }
+- (void)addObject:(id)o NVMTL_BORROWED { nvmtl_resset_add(self, o); }
 - (void)removeObject:(id)o { if (!o) return; os_unfair_lock_lock(&_lk); id member = [_s member:o];
-    if (member) { [_s removeObject:member]; const void *mp = (__bridge const void *)member; if (_mru[nvmtl_mru_slot(mp)] == mp) _mru[nvmtl_mru_slot(mp)] = NULL; }
+    if (member) { [_s removeObject:member]; const void *mp = (__bridge const void *)member; const unsigned sl = nvmtl_mru_slot(mp);
+        if (_mru[sl] == mp) __atomic_store_n(&_mru[sl], NULL, __ATOMIC_RELAXED); }
     const BOOL tw = _tracksWrites;
     os_unfair_lock_unlock(&_lk); if (member) nvmtl_setref(member, -1, tw); }
 // Clearing, copying and sealing never go through -allObjects. That array is autoreleased into the CALLER's pool, and
@@ -264,7 +254,9 @@ static inline unsigned nvmtl_mru_slot(const void *p) { return (unsigned)((((uint
 - (void)removeAllObjects {
     if (!self.count) return; // Final seal normally moved every member under the same lock.
     NSMutableSet *fresh = nvmtl_identity_set(0), *old;
-    os_unfair_lock_lock(&_lk); memset(_mru, 0, sizeof _mru); old = _s; _s = fresh; const BOOL tw = _tracksWrites; os_unfair_lock_unlock(&_lk);
+    os_unfair_lock_lock(&_lk);
+    for (unsigned i = 0; i < 64; i++) __atomic_store_n(&_mru[i], NULL, __ATOMIC_RELAXED);
+    old = _s; _s = fresh; const BOOL tw = _tracksWrites; os_unfair_lock_unlock(&_lk);
     for (id o in old) nvmtl_setref(o, -1, tw); }
 - (id)copyWithZone:(NSZone *)z {
     const BOOL tw = _tracksWrites;
@@ -284,10 +276,27 @@ static inline unsigned nvmtl_mru_slot(const void *p) { return (unsigned)((((uint
     const BOOL tw = _tracksWrites;
     if (!tw) atomic_fetch_add(&gRes2Tick, 1);
     NVMTLResSet *taken = [[NVMTLResSet alloc] initForTransfer]; taken->_tracksWrites = tw;
-    os_unfair_lock_lock(&_lk); memset(_mru, 0, sizeof _mru); taken->_s = _s; _s = nil; os_unfair_lock_unlock(&_lk);
+    os_unfair_lock_lock(&_lk);
+    for (unsigned i = 0; i < 64; i++) __atomic_store_n(&_mru[i], NULL, __ATOMIC_RELAXED);
+    taken->_s = _s; _s = nil; os_unfair_lock_unlock(&_lk);
     return taken; }
 - (void)dealloc { const BOOL tw = _tracksWrites; for (id o in _s) nvmtl_setref(o, -1, tw); }
 @end
+__attribute__((noinline, visibility("hidden")))
+void nvmtl_resset_add_slow(__unsafe_unretained NVMTLResSet *set, __unsafe_unretained id o) {
+    os_unfair_lock_lock(&set->_lk);
+    // nvmtlTakeAll leaves no set behind: only a restart or a late add needs a new one
+    if (!set->_s) set->_s = nvmtl_identity_set(0);
+    id member = [set->_s member:o];
+    const BOOL had = member != nil;
+    if (!had) { [set->_s addObject:o]; member = o; }
+    // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
+    const void *mp = (__bridge const void *)member;
+    __atomic_store_n(&set->_mru[nvmtl_mru_slot(mp)], mp, __ATOMIC_RELAXED);
+    const BOOL tw = set->_tracksWrites;
+    os_unfair_lock_unlock(&set->_lk);
+    if (!had) nvmtl_setref(o, 1, tw);
+}
 
 static BOOL nvmtl_purge_eligible(NVMTLTexture *t) {
     return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
@@ -4558,10 +4567,10 @@ static uint64_t nvmtl_pipe_unique_id(uint64_t *slot) {
 @end
 
 #pragma mark - encoder
-static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource) {
+NVMTL_BORROWED static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource) {
     if (!resource) return;
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
-    [cb->_resources addObject:resource];
+    nvmtl_resset_add((NVMTLResSet *)cb->_resources, resource);
 }
 static void nvmtl_retain_heaps(NVMTLCommandBuffer *cb, const id<MTLHeap> __unsafe_unretained *hs, NSUInteger n) {
     if (cb && hs) for (NSUInteger i = 0; i < n; i++) {
@@ -4606,17 +4615,24 @@ void nvmtl_retain_queue_sets(NVMTLCommandBuffer *cb) {
     @synchronized (q) { if (q->_sets.count) sets = [q->_sets copy]; }
     for (NVMTLResidencySet *r in sets) nvmtl_retain_set_heaps(cb, r);
 }
-static void nvmtl_retain_write(NVMTLCommandBuffer *cb, id resource) {
+// For a resource that is known not to be a texture view: no class check.
+static inline void nvmtl_retain_write_object(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained id resource) {
     if (!cb || !resource) return;
-    if ([resource isKindOfClass:[NVMTLTexture class]]) {
-        NVMTLTexture *t = (NVMTLTexture *)resource;
-        if (t->_parent) resource = t->_parent;
-    }
     if (!cb->_writeResources) {
         cb->_writeResources = [NVMTLResSet new];
         cb->_writeResources->_tracksWrites = YES;
     }
-    [cb->_writeResources addObject:resource];
+    __unsafe_unretained NVMTLResSet *writes = cb->_writeResources;
+    nvmtl_resset_add(writes, resource);
+}
+NVMTL_BORROWED static void nvmtl_retain_write(NVMTLCommandBuffer *cb, id resource) {
+    if (!cb || !resource) return;
+    __unsafe_unretained id kept = resource;
+    if ([resource isKindOfClass:[NVMTLTexture class]]) {
+        __unsafe_unretained NVMTLTexture *t = (NVMTLTexture *)resource;
+        if (t->_parent) kept = t->_parent;
+    }
+    nvmtl_retain_write_object(cb, kept);
 }
 
 @implementation NVMTLCounter
@@ -4937,27 +4953,64 @@ static NSString *const kNVMTLSampIdxStr[16] = {
     _svSel=selected;
     return selected;
 }
-static uint32_t nvmtl_render_readonly(NVMTLRenderPipelineState *ps, unsigned stage) {
+// Two threads may fill the same field at once, as before: both store the same object.
+static __attribute__((noinline)) void *nvmtl_pipeline_fn_fill(__unsafe_unretained NVMTLRenderPipelineState *ps, unsigned stage) {
     NVMTLFunction *fn = (NVMTLFunction *)(stage ? ps->_descriptor.fragmentFunction : ps->_descriptor.vertexFunction);
+    if (!fn) return NULL;
+    if (stage) ps->_fragFnCached = fn; else ps->_vertFnCached = fn;
+    return (__bridge void *)fn;
+}
+// void *: an object result would be retained and autoreleased on return. The pipeline owns the function.
+static inline void *nvmtl_pipeline_fn(__unsafe_unretained NVMTLRenderPipelineState *ps, unsigned stage) {
+    __unsafe_unretained NVMTLFunction *fn;
+    if (stage) fn = ps->_fragFnCached; else fn = ps->_vertFnCached;
+    return fn ? (__bridge void *)fn : nvmtl_pipeline_fn_fill(ps, stage);
+}
+NVMTL_BORROWED static uint32_t nvmtl_render_readonly(NVMTLRenderPipelineState *ps, unsigned stage) {
+    __unsafe_unretained NVMTLFunction *fn = (__bridge NVMTLFunction *)nvmtl_pipeline_fn(ps, stage);
     // Apple GL 4.1 Core exposes only vertex and uniform buffers.
     return [fn isKindOfClass:[NVMTLFunction class]] && fn->_appleGL ? UINT32_MAX : ps->_p.render_readonly[stage];
 }
-- (BOOL)nvmtlBindSamplerPipeline {
-    if (!_ps) return NO;
-    NVMTLRenderPipelineState *selected=_ps;
-    if (_vpCount > 1) {
-        @synchronized (_ps) {
-            if (!_ps->_multiViewportPSO) {
-                NSError *error = nil;
-                _ps->_multiViewportPSO = (id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:_ps->_descriptor
-                    multiViewport:YES anyOffset:0 options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:&error];
-                if (!_ps->_multiViewportPSO) return [self nvmtlSamplePositionError:error.localizedDescription ?: @"cannot build viewport array pipeline"];
-            }
-            selected = _ps->_multiViewportPSO;
-        }
+static BOOL nvmtl_bind_selected(__unsafe_unretained NVMTLRenderCommandEncoder *e, __unsafe_unretained NVMTLRenderPipelineState *ps,
+                                __unsafe_unretained NVMTLRenderPipelineState *selected) {
+    __unsafe_unretained NVMTLCommandBuffer *cb = e->_cb;
+    if (selected != ps && (!nvmtl_vk_pipeline_compatible(&e->_passSig, &selected->_p) ||
+        selected->_p.tess != e->_passTess || !!selected->_p.fetch_mask != cb->_c.pass_input_att))
+        return [e nvmtlSamplePositionError:@"incompatible render pipeline variant"];
+    if (!cb->_resources) cb->_resources = [NVMTLResSet new];
+    __unsafe_unretained NVMTLResSet *resources = (NVMTLResSet *)cb->_resources;
+    nvmtl_resset_add(resources, selected);
+    const BOOL emitArray = e->_vpCount > 1 && (e->_multiViewportDirty || cb->_c.graphics_pipeline != selected->_p.pipe);
+    nvmtl_vk_cmd_bind_pipeline(&cb->_c, &selected->_p);
+    if (emitArray) {
+        nvmtl_vk_cmd_set_viewports_and_scissors(&cb->_c, e->_vps, e->_vpCount, e->_scs, e->_scCount);
+        e->_multiViewportDirty = NO;
     }
-    const uint32_t unit = nvmtl_vk_any_offset_unit(&_cb->_c, &selected->_p);
-    const uint32_t large = _vstrideLarge & selected->_p.vin_dyn & ~selected->_p.vin_pull;
+    __unsafe_unretained NVMTLFunction *vf = (__bridge NVMTLFunction *)nvmtl_pipeline_fn(ps, 0);
+    __unsafe_unretained NVMTLFunction *ff = (__bridge NVMTLFunction *)nvmtl_pipeline_fn(ps, 1);
+    if (!nvmtl_bind_embedded(cb, NVMTL_SET_VERTEX,   vf, e->_vbufAt, e->_vbufOff)) return NO;
+    if (!nvmtl_bind_embedded(cb, NVMTL_SET_FRAGMENT, ff, e->_fbufAt, e->_fbufOff)) return NO;
+    nvmtl_vk_cmd_bind_set(&cb->_c, &selected->_p);
+    return YES;
+}
+// Viewport arrays, odd buffer offsets, large strides and patched samplers need another pipeline than the one that was set.
+// unit is used as given with one viewport; with several it is asked again for the multi-viewport pipeline.
+static __attribute__((noinline)) BOOL nvmtl_bind_variant(__unsafe_unretained NVMTLRenderCommandEncoder *e, uint32_t unit) {
+    NVMTLRenderPipelineState *ps = e->_ps;
+    NVMTLRenderPipelineState *selected = ps;
+    if (e->_vpCount > 1) {
+        @synchronized (ps) {
+            if (!ps->_multiViewportPSO) {
+                NSError *error = nil;
+                ps->_multiViewportPSO = (id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:ps->_descriptor
+                    multiViewport:YES anyOffset:0 options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:&error];
+                if (!ps->_multiViewportPSO) return [e nvmtlSamplePositionError:error.localizedDescription ?: @"cannot build viewport array pipeline"];
+            }
+            selected = ps->_multiViewportPSO;
+        }
+        unit = nvmtl_vk_any_offset_unit(&e->_cb->_c, &selected->_p);
+    }
+    const uint32_t large = e->_vstrideLarge & selected->_p.vin_dyn & ~selected->_p.vin_pull;
     if (unit | large) {
         NVMTLRenderPipelineState *base = selected;
         const unsigned slot = large ? 2 + unit : unit - 1;
@@ -4973,32 +5026,30 @@ static uint32_t nvmtl_render_readonly(NVMTLRenderPipelineState *ps, unsigned sta
                 }
                 NSError *error = nil;
                 selected = base->_inputPSO[slot] = (id)[(NVMTLDevice *)gNVMTLMainDevice nvmtlBuildRenderPSO:d
-                    multiViewport:_vpCount > 1 anyOffset:unit options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:&error];
-                if (!selected) return [self nvmtlSamplePositionError:error.localizedDescription ?: @"cannot build a pipeline for these buffer offsets and strides"];
+                    multiViewport:e->_vpCount > 1 anyOffset:unit options:MTLPipelineOptionNone captureBlob:NULL outKey:NULL error:&error];
+                if (!selected) return [e nvmtlSamplePositionError:error.localizedDescription ?: @"cannot build a pipeline for these buffer offsets and strides"];
             }
         }
     }
-    if (_pixClampCustom ? (_vertexSamplers.count || _fragmentSamplers.count) : ((_vPixMask | _fPixMask) != 0)) {
-        selected=[self nvmtlSamplerPipelineFor:selected];
+    if (e->_pixClampCustom ? (e->_vertexSamplers.count || e->_fragmentSamplers.count) : ((e->_vPixMask | e->_fPixMask) != 0)) {
+        selected = [e nvmtlSamplerPipelineFor:selected];
         if (!selected) return NO;
     }
-    if (selected != _ps && (!nvmtl_vk_pipeline_compatible(&_passSig, &selected->_p) ||
-        selected->_p.tess != _passTess || !!selected->_p.fetch_mask != _cb->_c.pass_input_att))
-        return [self nvmtlSamplePositionError:@"incompatible render pipeline variant"];
-    if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
-    const BOOL emitArray = _vpCount > 1 && (_multiViewportDirty || _cb->_c.graphics_pipeline != selected->_p.pipe);
-    nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    if (emitArray) {
-        nvmtl_vk_cmd_set_viewports_and_scissors(&_cb->_c, _vps, _vpCount, _scs, _scCount);
-        _multiViewportDirty = NO;
-    }
-    NVMTLFunction *vf = _ps->_vertFnCached ?: (_ps->_vertFnCached = (NVMTLFunction *)_ps->_descriptor.vertexFunction);
-    NVMTLFunction *ff = _ps->_fragFnCached ?: (_ps->_fragFnCached = (NVMTLFunction *)_ps->_descriptor.fragmentFunction);
-    if (!nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   vf, _vbufAt, _vbufOff)) return NO;
-    if (!nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, ff, _fbufAt, _fbufOff)) return NO;
-    nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
-    return YES;
+    return nvmtl_bind_selected(e, ps, selected);
 }
+static BOOL nvmtl_bind_sampler_pipeline(__unsafe_unretained NVMTLRenderCommandEncoder *e) {
+    __unsafe_unretained NVMTLRenderPipelineState *ps = e->_ps;
+    if (!ps) return NO;
+    if (e->_vpCount > 1) return nvmtl_bind_variant(e, 0);
+    __unsafe_unretained NVMTLCommandBuffer *cb = e->_cb;
+    const uint32_t unit = nvmtl_vk_any_offset_unit(&cb->_c, &ps->_p);
+    const uint32_t large = e->_vstrideLarge & ps->_p.vin_dyn & ~ps->_p.vin_pull;
+    if ((unit | large) ||
+        (e->_pixClampCustom ? (e->_vertexSamplers.count || e->_fragmentSamplers.count) : ((e->_vPixMask | e->_fPixMask) != 0)))
+        return nvmtl_bind_variant(e, unit);
+    return nvmtl_bind_selected(e, ps, ps);
+}
+- (BOOL)nvmtlBindSamplerPipeline { return nvmtl_bind_sampler_pipeline(self); }
 - (BOOL)nvmtlSamplePositionError:(NSString *)message {
     _refused = YES;
     nvlog("%s", message.UTF8String);
@@ -5422,19 +5473,25 @@ static uint32_t nvmtl_pass_layers(MTLRenderPassDescriptor *d) {
         nvmtl_vk_pt_note(&_cb->_c, (uint32_t)(hn.unsignedLongLongValue & 0xffffffffu));
     }
 }
-- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
-    NVMTLBuffer *nb = (NVMTLBuffer *)b;
+- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i NVMTL_BORROWED {
+    __unsafe_unretained NVMTLBuffer *nb = (NVMTLBuffer *)b;
+    __unsafe_unretained NVMTLCommandBuffer *cb = _cb;
     if (!nb) {
         if (i < NVMTL_NBUFAT) { _vbufAt[i] = nil; _vbufOff[i] = 0; _vbufBase[i] = 0; }
-        if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL, 0)) nvlog("setVertexBuffer: nil unbind FAILED at index %lu", (unsigned long)i);
+        if (nvmtl_vk_bind_buffer(&cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, NULL, 0)) nvlog("setVertexBuffer: nil unbind FAILED at index %lu", (unsigned long)i);
         return;
     }
-    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:nb];
-    if (_ps && i < NVMTL_NBUFAT && !(nvmtl_render_readonly(_ps, 0) & (1u << i))) nvmtl_retain_write(_cb, nb);
-    if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; _vbufBase[i] = 0; }
+    if (!cb->_resources) cb->_resources = [NVMTLResSet new];
+    __unsafe_unretained NVMTLResSet *resources = (NVMTLResSet *)cb->_resources;
+    nvmtl_resset_add(resources, nb);
+    if (i < NVMTL_NBUFAT) {
+        __unsafe_unretained NVMTLRenderPipelineState *ps = _ps;
+        if (ps && !(nvmtl_render_readonly(ps, 0) & (1u << i))) nvmtl_retain_write_object(cb, nb);
+        if (_vbufAt[i] != nb) _vbufAt[i] = nb;
+        _vbufOff[i] = off; _vbufBase[i] = 0;
+    }
     nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
-    if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
+    if (nvmtl_vk_bind_buffer(&cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i { [self setVertexBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
@@ -5442,44 +5499,68 @@ static uint32_t nvmtl_pass_layers(MTLRenderPassDescriptor *d) {
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i { [self setFragmentBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
     if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
-- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
-    NVMTLBuffer *nb = (NVMTLBuffer *)b;
+- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i NVMTL_BORROWED {
+    __unsafe_unretained NVMTLBuffer *nb = (NVMTLBuffer *)b;
+    __unsafe_unretained NVMTLCommandBuffer *cb = _cb;
     if (!nb) {
         if (i < NVMTL_NBUFAT) { _fbufAt[i] = nil; _fbufOff[i] = 0; _fbufBase[i] = 0; }
-        if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL, 0)) nvlog("setFragmentBuffer: nil unbind FAILED at index %lu", (unsigned long)i);
+        if (nvmtl_vk_bind_buffer(&cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, NULL, 0)) nvlog("setFragmentBuffer: nil unbind FAILED at index %lu", (unsigned long)i);
         return;
     }
-    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:nb];
-    if (_ps && i < NVMTL_NBUFAT && !(nvmtl_render_readonly(_ps, 1) & (1u << i))) nvmtl_retain_write(_cb, nb);
-    if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; _fbufBase[i] = 0; }
-    nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
-    if (nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
-}
-static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
-- (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
-    size_t roff = 0;
-    NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
-    const BOOL ring = nb != nil;
-    if (!ring) {
-        nb = [NVMTLBuffer new];
-        if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
+    if (!cb->_resources) cb->_resources = [NVMTLResSet new];
+    __unsafe_unretained NVMTLResSet *resources = (NVMTLResSet *)cb->_resources;
+    nvmtl_resset_add(resources, nb);
+    if (i < NVMTL_NBUFAT) {
+        __unsafe_unretained NVMTLRenderPipelineState *ps = _ps;
+        if (ps && !(nvmtl_render_readonly(ps, 1) & (1u << i))) nvmtl_retain_write_object(cb, nb);
+        if (_fbufAt[i] != nb) _fbufAt[i] = nb;
+        _fbufOff[i] = off; _fbufBase[i] = 0;
     }
+    nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
+    if (nvmtl_vk_bind_buffer(&cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
+}
+static void *nvmtl_bytes_ring_raw(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);   // defined beside nvmtl_bytes_ring
+
+static inline void nvmtl_bind_bytes_slice(__unsafe_unretained NVMTLRenderCommandEncoder *e, __unsafe_unretained NVMTLCommandBuffer *cb,
+                                          __unsafe_unretained NVMTLBuffer *nb, size_t roff, BOOL ring,
+                                          const void *bytes, NSUInteger len, NSUInteger i, uint32_t set) {
     if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
     // A vertex pull must stop at this slice, even if more setBytes data follows on the ring.
     nvk_buffer slice = nb->_b;
     if (set == NVMTL_SET_VERTEX) slice.size = roff + len;
-    if (nvmtl_vk_bind_buffer(&_cb->_c, set, (uint32_t)i, &slice, roff)) nvlog("setBytes: bind FAILED");
+    if (nvmtl_vk_bind_buffer(&cb->_c, set, (uint32_t)i, &slice, roff)) nvlog("setBytes: bind FAILED");
     nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
     if (!ring) {
-        if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
-        [_cb->_scratch addObject:nb];
+        if (!cb->_scratch) cb->_scratch = [NSMutableArray new];
+        [cb->_scratch addObject:nb];
     }
-    if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { _vbufAt[i] = nb; _vbufOff[i] = _vbufBase[i] = roff; }
-    else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { _fbufAt[i] = nb; _fbufOff[i] = _fbufBase[i] = roff; }
+    if (i >= NVMTL_NBUFAT) return;
+    if (set == NVMTL_SET_VERTEX) {
+        if (e->_vbufAt[i] != nb) e->_vbufAt[i] = nb;
+        e->_vbufOff[i] = e->_vbufBase[i] = roff;
+    } else if (set == NVMTL_SET_FRAGMENT) {
+        if (e->_fbufAt[i] != nb) e->_fbufAt[i] = nb;
+        e->_fbufOff[i] = e->_fbufBase[i] = roff;
+    }
 }
-- (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
-- (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
+// No ring, or the data is too long for it: a buffer of its own.
+static __attribute__((noinline)) void nvmtl_bind_bytes_alone(__unsafe_unretained NVMTLRenderCommandEncoder *e, const void *bytes,
+                                                             NSUInteger len, NSUInteger i, uint32_t set) {
+    NVMTLBuffer *nb = [NVMTLBuffer new];
+    if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
+    __unsafe_unretained NVMTLCommandBuffer *cb = e->_cb;
+    nvmtl_bind_bytes_slice(e, cb, nb, 0, NO, bytes, len, i, set);
+}
+static void nvmtl_bind_bytes(__unsafe_unretained NVMTLRenderCommandEncoder *e, const void *bytes, NSUInteger len, NSUInteger i, uint32_t set) {
+    __unsafe_unretained NVMTLCommandBuffer *cb = e->_cb;
+    size_t roff = 0;
+    __unsafe_unretained NVMTLBuffer *nb = (__bridge NVMTLBuffer *)nvmtl_bytes_ring_raw(cb, len, &roff);
+    if (!nb) { nvmtl_bind_bytes_alone(e, bytes, len, i, set); return; }
+    nvmtl_bind_bytes_slice(e, cb, nb, roff, YES, bytes, len, i, set);
+}
+- (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set { nvmtl_bind_bytes(self, bytes, len, i, set); }
+- (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { nvmtl_bind_bytes(self, b, l, i, NVMTL_SET_VERTEX); }
+- (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { nvmtl_bind_bytes(self, b, l, i, NVMTL_SET_FRAGMENT); }
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture *nt = (NVMTLTexture *)t;
     if (!nt) {
@@ -6488,36 +6569,43 @@ static inline nvk_rect nvmtl_clamp_scissor(NSUInteger x, NSUInteger y, NSUIntege
     }
     nvmtl_ws_trace("D s%u %s %s n%lu sc %u %u %u %u%s%s", nvmtl_ws_trace_stack(), _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", (unsigned long)count, _sc[0], _sc[1], _sc[2], _sc[3], t, v);
 }
+static __attribute__((noinline)) void nvmtl_trace_bufs(__unsafe_unretained NVMTLRenderCommandEncoder *e) {
+    char bufs_[600]; nvmtl_vk_trace_buffers(&e->_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
+}
+static void nvmtl_draw_indexed(__unsafe_unretained NVMTLRenderCommandEncoder *e, MTLPrimitiveType type, NSUInteger count, MTLIndexType it,
+                               __unsafe_unretained NVMTLBuffer *b, NSUInteger off, NSUInteger instances,
+                               NSInteger baseVertex, NSUInteger baseInstance) {
+    if (!e->_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
+    [e nvmtlEnsureSelfSnapForDraw];
+    if (!e->_begun) return;
+    [e nvmtlXePassDraw:count];
+    if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
+    __unsafe_unretained NVMTLCommandBuffer *cb = e->_cb;
+    nvmtl_retain_resource(cb, b);
+    if (!nvmtl_bind_sampler_pipeline(e)) return;
+    __unsafe_unretained NVMTLRenderPipelineState *ps = e->_ps;
+    nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, ps ? ps->_vname.UTF8String : "-", ps ? ps->_fname.UTF8String : "-", ps ? ps->_blend.UTF8String : "-");
+    if (nvmtl_trace_on()) nvmtl_trace_bufs(e);
+    if (nvmtl_vk_cmd_set_topology(&cb->_c, (unsigned)type)) return;
+    if ([e nvmtlVertexInputs]) return;
+    if (g_ws_trace >= 0) [e nvmtlTraceDraw:count index:b offset:off wide:it == MTLIndexTypeUInt32 base:baseVertex];
+    nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
+    nvmtl_vk_cmd_draw_indexed(&cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
+                              (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
+    e->_segDraws++;
+}
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off
-                instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
-    if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
-    [self nvmtlEnsureSelfSnapForDraw];
-    if (!_begun) return;
-    [self nvmtlXePassDraw:count];
-    NVMTLBuffer *b = (NVMTLBuffer *)ib;
-    if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
-    nvmtl_retain_resource(_cb, b);
-    if (![self nvmtlBindSamplerPipeline]) return;
-    nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
-    if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
-    if ([self nvmtlVertexInputs]) return;
-    if (g_ws_trace >= 0) [self nvmtlTraceDraw:count index:b offset:off wide:it == MTLIndexTypeUInt32 base:baseVertex];
-    nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
-    nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
-                              (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
-    _segDraws++;
+                instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance NVMTL_BORROWED {
+    nvmtl_draw_indexed(self, type, count, it, (NVMTLBuffer *)ib, off, instances, baseVertex, baseInstance);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
-                  indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
-    [self drawIndexedPrimitives:t indexCount:n indexType:it indexBuffer:ib indexBufferOffset:off
-                  instanceCount:i baseVertex:0 baseInstance:0];
+                  indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i NVMTL_BORROWED {
+    nvmtl_draw_indexed(self, t, n, it, (NVMTLBuffer *)ib, off, i, 0, 0);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
-                  indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off {
-    [self drawIndexedPrimitives:t indexCount:n indexType:it indexBuffer:ib indexBufferOffset:off
-                  instanceCount:1 baseVertex:0 baseInstance:0];
+                  indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off NVMTL_BORROWED {
+    nvmtl_draw_indexed(self, t, n, it, (NVMTLBuffer *)ib, off, 1, 0, 0);
 }
 
 - (void)setStencilReferenceValue:(uint32_t)ref { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref); _hasRef = YES; }
@@ -7144,7 +7232,8 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     int wantStex = nvmtl_usage_wants_storage((uint64_t)d.usage);
-    if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
+    // Without own views a 3D texture shares its contents with the 2D one that MoltenVK lays over it: only the texture itself knows a fast clear colour.
+    if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, nvmtl_image_made_for(type == 7 ? 0 : d.usage, wantStex),
                                             type, layers, samples, &_hm, off, &t->_i)) {
         nvlog("heap newTextureWithDescriptor: %lux%lu offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off); return nil; }
     t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage != 0; t->_heap = self; t->_heapOffset = off; [self nvmtlPlacedTexture:t descriptor:d];
@@ -7242,8 +7331,8 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0 || nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const uint32_t w = (uint32_t)d.width, hh = (uint32_t)d.height, mips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
     const uint32_t type = (uint32_t)d.textureType, layers = nvmtl_vk_layers_for_desc(type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
-    const int wantStex = nvmtl_usage_wants_storage((uint64_t)d.usage);
-    const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)wantStex, type, layers, 0, 0 };
+    const int madeFor = nvmtl_image_made_for(d.usage, nvmtl_usage_wants_storage((uint64_t)d.usage));
+    const uint32_t key[12] = { 1, w, hh, vkf, bpp, (uint32_t)a8, mips, (uint32_t)madeFor, type, layers, 0, 0 };
     NVMTLTexture *t = [NVMTLTexture new];
     NSUInteger off = 0, len = charge; BOOL rec = NO;
     if (!noRecycle && _npk && nvmtl_heap_unpark(self, key, &t->_i, &off, &len) == 0) {
@@ -7254,7 +7343,7 @@ static NVMTLHeapLate *nvmtl_heap_late(NVMTLHeap *h) {
             static int said; if (said++ < 4) nvlog("heap texture: no free range of %lu (align %lu) in a %lu-byte heap with %lu charged - legacy path",
                                                    (unsigned long)charge, (unsigned long)al, (unsigned long)_size, (unsigned long)_used);
             return nil; }
-        if (nvmtl_vk_image_create_typed_placed(w, hh, vkf, bpp, a8, mips, wantStex, type, layers, 1, &_hm, off, &t->_i)
+        if (nvmtl_vk_image_create_typed_placed(w, hh, vkf, bpp, a8, mips, madeFor, type, layers, 1, &_hm, off, &t->_i)
             || !nvmtl_vk_image_placed_fits(&t->_i, charge)) {
             if (t->_i.img) { nvmtl_vk_image_destroy(&t->_i); atomic_fetch_add(&gHTMisfit, 1); }
             const char *why = nvmtl_heap_give(self, off, charge);
@@ -7470,28 +7559,38 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
 }
 @end
 enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_MAX = 16 * 1024 };
-static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
+static __attribute__((noinline)) BOOL nvmtl_bytes_ring_refill(__unsafe_unretained NVMTLCommandBuffer *cb) {
+    NVMTLBuffer *r = [NVMTLBuffer new];
+    if (nvmtl_vk_ring_chunk_pop(NVMTL_E78_RING, &r->_b) != 0) {
+        if (nvmtl_vk_buffer_create(NVMTL_E78_RING, 1, &r->_b) || !r->_b.map) {
+            static int said; if (!said++) nvlog("denc: setBytes ring chunk create failed - per-call buffers instead");
+            return NO;
+        }
+    }
+    r->_isRingChunk = YES;
+    if (!cb->_scratch) cb->_scratch = [NSMutableArray new];
+    [cb->_scratch addObject:r];
+    cb->_e78Ring = r;
+    nvmtl_enc78_count(E78C_RINGCHUNK, 1);
+    return YES;
+}
+// void *: an object result would be retained and autoreleased on return. cb->_scratch owns the chunk.
+static void *nvmtl_bytes_ring_raw(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
     size_t need = len < 16 ? 16 : len;
-    if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return nil;
+    if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return NULL;
     size_t align = nvmtl_vk_ssbo_align();
     if (align < 16) align = 16;
     size_t at = (cb->_e78RingOff + align - 1) & ~(size_t)(align - 1);
-    if (!cb->_e78Ring || at + need > cb->_e78Ring->_b.size) {
-        NVMTLBuffer *r = [NVMTLBuffer new];
-        if (nvmtl_vk_ring_chunk_pop(NVMTL_E78_RING, &r->_b) != 0) {
-            if (nvmtl_vk_buffer_create(NVMTL_E78_RING, 1, &r->_b) || !r->_b.map) {
-                static int said; if (!said++) nvlog("denc: setBytes ring chunk create failed - per-call buffers instead");
-                return nil;
-            }
-        }
-        r->_isRingChunk = YES;
-        if (!cb->_scratch) cb->_scratch = [NSMutableArray new];
-        [cb->_scratch addObject:r];
-        cb->_e78Ring = r; at = 0;
-        nvmtl_enc78_count(E78C_RINGCHUNK, 1);
+    __unsafe_unretained NVMTLBuffer *r = cb->_e78Ring;
+    if (!r || at + need > r->_b.size) {
+        if (!nvmtl_bytes_ring_refill(cb)) return NULL;
+        r = cb->_e78Ring; at = 0;
     }
     cb->_e78RingOff = at + need; *off = at;
-    return cb->_e78Ring;
+    return (__bridge void *)r;
+}
+NVMTL_BORROWED static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
+    return (__bridge NVMTLBuffer *)nvmtl_bytes_ring_raw(cb, len, off);
 }
 
 #include "nvconv_lib.h"
@@ -9172,7 +9271,7 @@ static NVMTLTexture *nvmtl_self_snap(NVMTLTexture *root, BOOL make) {
     os_unfair_lock_unlock(&lk);
     if (snap || !make) return snap;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:root.pixelFormat width:[root nvi]->w height:[root nvi]->h mipmapped:NO];
-    td.usage = MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; td.storageMode = MTLStorageModePrivate;
     snap = (NVMTLTexture *)[root.device newTextureWithDescriptor:td];
     if (!snap) return nil;
     nvlog("self-sampled target %ux%u fmt %lu: later passes read a copy taken before the pass", [root nvi]->w, [root nvi]->h, (unsigned long)root.pixelFormat);

@@ -44,6 +44,11 @@ pub(in crate::passes) fn lower_sample_depth(
     } else {
         sample_args.extend_from_slice(&args[4..]);
     }
+    let kind = u32::from(is_gradient_family(name)) << 1;
+    if ctx.specialized_runtime_sampler_values.contains(&samp) {
+        // Pixel specialization can bypass the hardware path. Keep subsequent slots stable.
+        let _ = sampler_twin_var(ctx, samp, kind);
+    }
     let pixel_state = ctx
         .sampler_states
         .get(&samp)
@@ -93,7 +98,7 @@ pub(in crate::passes) fn lower_sample_depth(
         let si = ctx.module.fresh_id();
         let color = ctx.module.fresh_id();
         let static_sampler = ctx.sampler_states.get(&samp).copied();
-        let samp = valid_sampler_value(ctx, samp, &mut out)?;
+        let samp = sample_sampler_value(ctx, samp, kind, &mut out)?;
         out.push(Instruction::new(
             Op::SampledImage,
             Some(si_ty),

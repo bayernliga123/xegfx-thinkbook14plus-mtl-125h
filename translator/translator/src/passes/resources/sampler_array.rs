@@ -83,6 +83,7 @@ pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) -
                 Operand::IdRef(ctx.const_uint(super::TEXTURE_INDEX_BASE + base)),
                 Operand::IdRef(clamped),
             ]));
+            ctx.sampler_array_cells.insert(id, cell);
             let slot = super::load_table_high(ctx, cell, "nvmtl.sampler-array", &mut out)?;
             let ptr = ctx.module.fresh_id();
             out.push(Instruction::new(Op::AccessChain, Some(ptr_ty), Some(ptr),

@@ -1999,8 +1999,16 @@ impl ShaderReflection {
                     .flatten()
             })
             .collect::<std::collections::BTreeSet<_>>();
+        // A twin can be the only surviving use of its constexpr source.
+        let sources = module.debug_module_processed.iter().filter_map(|inst| {
+            let [crate::spirv_module::Operand::LiteralString(mark)] = inst.operands.as_slice() else {
+                return None;
+            };
+            mark.strip_prefix("nvmtl.twin ")?.split_whitespace().nth(1)?.parse::<u32>().ok()
+        }).collect::<std::collections::BTreeSet<_>>();
         self.bindings.retain(|resource| {
             resource.kind != ResourceKind::StaticSampler
+                || sources.contains(&resource.metal_index)
                 || resource
                     .descriptor
                     .is_none_or(|location| bound.contains(&location.binding))

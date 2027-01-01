@@ -53,7 +53,7 @@ uint64_t nvmtl_resid_for_sampler(id s)
     NVMTLSamplerState *state = (NVMTLSamplerState *)s;
     // a shader that reads the sampler from an argument buffer does not see _pixelState: the sampler itself must take pixels
     const uint32_t slot = nvmtl_vk_bindless_sampler_slot(state->_argS.s ? state->_argS.s : state->_s.s);
-    if (!slot) return nvmtl_resid_assign(s, NVMTL_RESID_SAMPLER, 0);
+    // Exhaustion still needs a unique CPU token, with slot and twin flag both zero.
     os_unfair_lock_lock(&nvmtl_resid_lock);
     if (!nvmtl_resid_map) nvmtl_resid_map = [[NSMapTable alloc]
         initWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsIntegerPersonality
@@ -110,7 +110,7 @@ static id<MTLSamplerState> nvmtl_static_sampler_from(NSDictionary *st)
     if (bad) return nil;
     return [(id<MTLDevice>)gNVMTLMainDevice newSamplerStateWithDescriptor:d];   // not Metal's default device: a tool layer wraps that one and its objects
 }
-static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
+static NSArray<NSArray *> *nvmtl_sampler_plan(NVMTLFunction *fn)
 {
     NSArray *cached = fn->_staticSamplersCached;
     if (cached) return cached;
@@ -118,7 +118,6 @@ static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
     @synchronized (fn) {
         cached = fn->_staticSamplersCached;
         if (cached) return cached;
-        /* Fast zero-dlopen exit: if raw bitcode has no constexpr sampler markers and no reflection yet, skip refl/dlopen. */
         if (!fn->_air && !fn->_refl && fn->_airBitcode.length &&
             memmem(fn->_airBitcode.bytes, fn->_airBitcode.length, "air.create_sampler_state", 24) == NULL &&
             memmem(fn->_airBitcode.bytes, fn->_airBitcode.length, "sampler_state", 13) == NULL) {
@@ -126,10 +125,8 @@ static NSArray<NSArray *> *nvmtl_static_samplers(NVMTLFunction *fn)
             fn->_staticSamplersCached = cached;
             return cached;
         }
-        char e[512] = { 0 };
-        NSData *d = fn->_stage.length ? nvmtl_reflect_cached_by_fn(fn, e, sizeof e) : nil;
-        NSDictionary *refl = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
-        NSArray *all = [refl isKindOfClass:[NSDictionary class]] ? refl[@"bindings"] : nil;
+        NSDictionary *refl = fn->_stage.length ? nvmtl_function_reflection(fn) : nil;
+        NSArray *all = refl[@"bindings"];
         for (NSDictionary *b in [all isKindOfClass:[NSArray class]] ? all : @[]) {
             if (![b isKindOfClass:[NSDictionary class]] || ![b[@"kind"] isEqual:@"StaticSampler"]) continue;
             NSNumber *slot = b[@"metal_index"]; NSDictionary *st = b[@"static_sampler"];
@@ -239,21 +236,19 @@ static _Atomic uint64_t nvmtl_embedded_empty_count, nvmtl_embedded_bound_count;
 /* Whether the function brings no textures, samplers or static samplers of its own along. NO also when that is not known. */
 BOOL nvmtl_embeds_nothing(NVMTLFunction *fn) {
     NSArray *plan = nvmtl_embedded_plan(fn);
-    return plan && !plan.count && !nvmtl_static_samplers(fn).count;
+    NSArray<NSArray *> *samplers = nvmtl_sampler_plan(fn);
+    return plan && !plan.count && samplers && !samplers.count;
 }
 static int nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint32_t slot, BOOL sampler) {
     return sampler ? nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, NULL)
                    : nvmtl_vk_bind_parked_texture(&cb->_c, set, slot, NULL, NULL, NULL, NULL, 0, 0);
 }
-BOOL nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+static BOOL nvmtl_bind_embedded_resources(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn,
+    NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt, NSArray<NVMTLEmbeddedPlan *> *embedded);
+NVMTL_BORROWED static __attribute__((noinline))
+BOOL nvmtl_bind_embedded_full(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
-    if (!cb || set > 1) return YES;
-    if (!fn || __atomic_load_n(&fn->_emptyBindings, __ATOMIC_RELAXED)) {
-        if (cb->_c.parked_tex_active[set]) nvmtl_vk_parked_textures_keep(&cb->_c, set, NULL);
-        nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
-        return YES;
-    }
-    NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
+    NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_sampler_plan(fn) : nil;
     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
     if (cb->_c.parked_tex_active[set]) {
         uint64_t textures[2] = { 0, 0 };
@@ -279,13 +274,18 @@ BOOL nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, [pair[0] unsignedIntValue], &s->_s))
             nvlog("static sampler slot %@: bind FAILED", pair[0]);
     }
-    if (!embedded.count) return YES;
+    return !embedded.count || nvmtl_bind_embedded_resources(cb, set, fn, bufAt, offAt, embedded);
+}
+static BOOL nvmtl_bind_embedded_resources(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn,
+    NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt, NSArray<NVMTLEmbeddedPlan *> *embedded)
+{
     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     extern void nvmtl_vk_emb_note(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count * 3 <= 480, embSurf = NO, refused = NO;
     if (embKeyed) {
         for (NVMTLEmbeddedPlan *plan in embedded) {
-            NVMTLBuffer *owner = plan->ownerIndex < NVMTL_NBUFAT ? bufAt[plan->ownerIndex] : nil;
+            __unsafe_unretained NVMTLBuffer *owner = nil;
+            if (plan->ownerIndex < NVMTL_NBUFAT) owner = bufAt[plan->ownerIndex];
             if (!owner) { embKeyed = NO; break; }
             NSUInteger base = offAt[plan->ownerIndex]; size_t msize = owner->_b.size;
             if (!owner->_b.map || base > msize || plan->fieldOffset > msize - base || sizeof(uint64_t) > msize - base - plan->fieldOffset) { embKeyed = NO; break; }
@@ -389,6 +389,17 @@ BOOL nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
     }
     nvmtl_vk_emb_note(&cb->_c, set, (embKeyed && !embSurf && !refused) ? (__bridge void *)fn : NULL, embKey, embN);
     return !refused;
+}
+NVMTL_BORROWED
+BOOL nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+{
+    if (!cb || set > 1) return YES;
+    if (!fn || __atomic_load_n(&fn->_emptyBindings, __ATOMIC_RELAXED)) {
+        if (cb->_c.parked_tex_active[set]) nvmtl_vk_parked_textures_keep(&cb->_c, set, NULL);
+        nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
+        return YES;
+    }
+    return nvmtl_bind_embedded_full(cb, set, fn, bufAt, offAt);
 }
 // the compute encoder keeps its bindings as index -> (buffer, offset, ...) arrays; the tables are built only for a
 // kernel that has embedded arguments

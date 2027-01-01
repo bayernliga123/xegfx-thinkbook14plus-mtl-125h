@@ -591,6 +591,18 @@ void nvmtl_rt_zero_pending(NVMTLCommandBuffer *cb);
 @interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[64]; unsigned _mruNext; BOOL _tracksWrites; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
+// Borrowed parameters: the caller keeps the object alive for the call, so ARC need not retain it on entry.
+#define NVMTL_BORROWED __attribute__((objc_externally_retained))
+__attribute__((visibility("hidden"))) void nvmtl_resset_add_slow(__unsafe_unretained NVMTLResSet *set, __unsafe_unretained id o);
+static inline unsigned nvmtl_mru_slot(const void *p) { return (unsigned)((((uintptr_t)p >> 4) ^ ((uintptr_t)p >> 12)) & 63u); }
+// A hit without the lock is the same as a locked hit just before any concurrent take or remove. The listed address
+// cannot have been reused: every path that gives a member away clears its entry before the reference is dropped.
+static inline void nvmtl_resset_add(__unsafe_unretained NVMTLResSet *set, __unsafe_unretained id o) {
+    if (!set || !o) return;
+    const void *p = (__bridge const void *)o;
+    if (__atomic_load_n(&set->_mru[nvmtl_mru_slot(p)], __ATOMIC_RELAXED) == p) return;
+    nvmtl_resset_add_slow(set, o);
+}
 @interface NVMTLFunction () { @public NSString *_label; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
 @interface NVMTLFunction () { @public id _sassKernel; MTLFunctionOptions _options; } @end

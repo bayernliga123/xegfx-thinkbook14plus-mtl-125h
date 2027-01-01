@@ -3114,7 +3114,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     if (nvmtl_y422_is_format((uint32_t)d.pixelFormat)) return nvmtl_make_y422_texture(d, t);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
-    int wantStex = nvmtl_usage_wants_storage((uint64_t)d.usage);
+    const int wantStex = nvmtl_usage_wants_storage((uint64_t)d.usage), madeFor = nvmtl_image_made_for(d.usage, wantStex);
     const BOOL canPoolC = (d.storageMode == MTLStorageModePrivate && (d.textureType == MTLTextureType2D || (d.textureType == MTLTextureType2DMultisample && d.sampleCount > 1))
                            && (d.arrayLength <= 1) && (d.depth <= 1)
                            && !a8 && (d.usage & MTLTextureUsageRenderTarget)
@@ -3123,10 +3123,10 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (nvmtl_usage_shader_writes(d.usage)) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
             if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for shader writes - created like Apple (M1/D300 create them); no storage view", k); }
-        if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, 1, (uint32_t)d.sampleCount, vkf, 0, 0, 0, 0, &t->_i) == 0) { t->_rtPoolable = YES; t->_rtFresh = YES; nvmtl_rt_taken(t, YES); }
-        else if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+        if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, 1, (uint32_t)d.sampleCount, vkf, 0, madeFor & NVMTL_IMAGE_OWN_VIEWS, 0, 0, &t->_i) == 0) { t->_rtPoolable = YES; t->_rtFresh = YES; nvmtl_rt_taken(t, YES); }
+        else if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, madeFor, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
         else if (canPoolC) { t->_rtPoolable = YES; nvmtl_rt_taken(t, NO); }
-    } else if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, (uint32_t)MAX(d.mipmapLevelCount, 1), 1, vkf, 0, wantStex, 0, 0, &t->_i) == 0) {
+    } else if (canPoolC && nvmtl_vk_rt_pool_take((uint32_t)d.width, (uint32_t)d.height, (uint32_t)MAX(d.mipmapLevelCount, 1), 1, vkf, 0, madeFor, 0, 0, &t->_i) == 0) {
         t->_rtPoolable = YES; t->_rtFresh = YES; nvmtl_rt_taken(t, YES);
     } else {
         const uint32_t type = (uint32_t)d.textureType, mips = (uint32_t)d.mipmapLevelCount;
@@ -3135,7 +3135,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
         // Native alpha preserves the logical alpha of both opaque border colors.
         if (a8 && d.usage == MTLTextureUsageShaderRead && nvmtl_vk_sampled_a8(mips > 1))
             made = !nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, VK_FORMAT_A8_UNORM_KHR, bpp, 0, mips, 0, type, layers, &t->_i);
-        if (!made && nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, mips, wantStex, type, layers, &t->_i)) {
+        if (!made && nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, mips, madeFor, type, layers, &t->_i)) {
             nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
         if (canPoolC) { t->_rtPoolable = YES; nvmtl_rt_taken(t, NO); }
     }
@@ -6430,7 +6430,7 @@ NSData *nvmtl_build_compute_pso_blob_for_archive(id dev, MTLComputePipelineDescr
         (d.sampleCount > 1 && (d.mipmapLevelCount != 1 || d.depth != 1 || (mtl_type == 4 && d.arrayLength != 1)))) return (MTLSizeAndAlign){0, 256};
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
     if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, (uint32_t)d.sampleCount, depth,
-                                  nvmtl_usage_wants_storage((uint64_t)d.usage) && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
+                                  nvmtl_image_made_for(d.usage, nvmtl_usage_wants_storage((uint64_t)d.usage) && !a8), &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d

@@ -23,7 +23,7 @@ void nvmtl_log_end(FILE *f);
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int placed; void *pool; size_t poff; int imported; int bar1; size_t moff; int sparse, sysmem; int mtype1; /* memory type + 1 when known (imported) */ uint64_t gpu_addr; } nvk_buffer;
 #include "nvmtl_sample_positions.h"
-typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; void *ipool; size_t ipoff; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint32_t a8;  uint64_t up_token;  uint32_t stale;  nvmtl_sample_pattern ms_pattern; } nvk_image;   // stale: 1 the memory was another image's before and still holds its bytes, 2 zeros are owed before the next submission
+typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; uint32_t layout; uint32_t mips; uint32_t fmt, bpp; uint32_t storage, mtl_type, layers; int placed; void *ipool; size_t ipoff; uint32_t bw, bh; uint32_t samples; uint32_t sysmem; uint32_t vkflags, usage;  uint32_t vfl;  uint32_t a8, own_views;  uint64_t up_token;  uint32_t stale;  nvmtl_sample_pattern ms_pattern; } nvk_image;   // stale: 1 the memory was another image's before and still holds its bytes, 2 zeros are owed before the next submission
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -39,8 +39,11 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
  * binding 480 from element `first` on. The first entry with count 0 ends the list. */
 #define NVK_LEVEL_VIEWS 16
 #define NVK_LEVEL_RUNS 8
+#define NVMTL_NSAMP 32
 typedef struct { uint8_t tex, first, count; } nvk_level_run;
 typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2], stex_array[2]; nvk_level_run levels[2][NVK_LEVEL_RUNS];
+    uint8_t twin[2][NVMTL_NSAMP]; /* zero or source | (kind << 5) */
+    uint32_t twin_mask[2];
     void *rpv[4]; uint32_t cfmt;
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
     uint32_t vin_mask, vin_pull;
@@ -526,7 +529,13 @@ uint64_t nvmtl_vk_vram_bytes(void);
 int      nvmtl_vk_has_sysmem_spill(void);
 void     nvmtl_vk_mem_split(uint64_t *vram, uint64_t *sys);
 int  nvmtl_vk_image_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, uint32_t samples, nvk_image *out);
-int  nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+int  nvmtl_vk_image_create_ms_full(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int made_for, uint32_t samples, uint32_t mtl_type, uint32_t layers, nvk_image *out);
+/* What the app says it will do with a colour image (the `storage` and `made_for` arguments): shader writes; no view in another
+   format than its own and that format's sRGB pair, which is what Metal allows without MTLTextureUsagePixelFormatView. */
+#define NVMTL_IMAGE_STORAGE   1
+#define NVMTL_IMAGE_OWN_VIEWS 2
+static inline int nvmtl_image_made_for(uint64_t usage, int writes)   // 0x10 is MTLTextureUsagePixelFormatView, 0 is MTLTextureUsageUnknown
+{ return (writes ? NVMTL_IMAGE_STORAGE : 0) | (usage && !(usage & 0x10) ? NVMTL_IMAGE_OWN_VIEWS : 0); }
 int  nvmtl_vk_depth_create_ms(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, nvk_image *out);
 int  nvmtl_vk_pipeline_create_vin_ms(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, const void *blend, const void *vin, uint32_t samples, void *out);
 void nvmtl_vk_cmd_set_viewport(nvk_cmdbuf *c, float x, float y, float w, float h, float zn, float zf);
@@ -786,7 +795,7 @@ int  nvmtl_vk_image_placed_fits(const nvk_image *img, size_t len);
 int  nvmtl_vk_image_create_typed_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, uint32_t samples, nvk_heap *heap, size_t offset, nvk_image *out);
 int  nvmtl_vk_depth_create_ex_placed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t aspect, uint32_t samples, uint32_t mtl_type, uint32_t layers, uint32_t mips, nvk_heap *heap, size_t offset, nvk_image *out);
 int  nvmtl_vk_buffer_size_align(size_t size, size_t *out_size, size_t *out_align);
-int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int storage, size_t *out_size, size_t *out_align);
+int  nvmtl_vk_image_size_align(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t mips, uint32_t mtl_type, uint32_t layers, uint32_t samples, int depth_attachment, int made_for, size_t *out_size, size_t *out_align);
 int nvmtl_vk_copy_buffer_to_image_layer(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                   nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t layer);
 int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

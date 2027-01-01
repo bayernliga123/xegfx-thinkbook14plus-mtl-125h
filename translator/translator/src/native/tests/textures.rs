@@ -9977,6 +9977,72 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
 "#)
 }
 
+/// `sampler_table_kernel` without the tables, as the compiler leaves a kernel that reads none of them.
+fn sampler_kernel(body: &str) -> String {
+    sampler_table_kernel(body, "").lines().filter(|line| !["@one", "@two", "@cfgs"].iter().any(|table| line.starts_with(table)))
+        .map(|line| format!("{line}\n")).collect()
+}
+
+#[test]
+fn sampler_twin_marks_follow_each_use() {
+    let tmp = std::path::Path::new("");
+    for (body, sources, heap) in [
+        ("  %r = sample %s", 1, false),
+        ("  %r = sample @__air_sampler_state", 1, false),
+        ("  %p = getelementptr inbounds %pair_t, ptr addrspace(2) %pair, i64 0, i32 1, i32 0\n  %l = load ptr addrspace(2), ptr addrspace(2) %p, align 8\n  %r = sample %l", 0, true),
+        ("  %x = select i1 %odd, ptr addrspace(2) %s, ptr addrspace(2) @__air_sampler_state\n  %r = sample %x", 2, false),
+    ] {
+        for kind in 1..=3u32 {
+            // Opaque white, normalized, nearest mip, bias +1 (half bits 0x3c00).
+            let word = (2u64 << 56) | (0x7bffu64 << 40) | (1 << 13);
+            let mut ll = sampler_kernel(body).replace("34901797601017929, i64 0", &format!("{word}, i64 15360"));
+            if kind & 2 != 0 {
+                ll = ll.replace("sample_texture_2d.", "sample_texture_2d_grad.")
+                    .replace("i1 true, <2 x i32> zeroinitializer, i1 true, float 0.000000e+00, float 0.000000e+00",
+                             "<2 x float> <float 1.0, float 0.0>, <2 x float> <float 0.0, float 1.0>, float 0.0, i1 true, <2 x i32> zeroinitializer")
+                    .replace("i1, <2 x i32>, i1, float, float, i32)", "<2 x float>, <2 x float>, float, i1, <2 x i32>, i32)");
+            }
+            if kind & 1 != 0 {
+                ll = ll.replace("texture2d<float", "texture2d<uint").replace("<4 x float>", "<4 x i32>")
+                    .replace(".v4f32(", ".u.v4i32(").replace("float4", "uint4");
+            }
+            let run = || crate::translate_sanitized_native(&ll, Stage::Kernel, tmp);
+            let bytes = if heap { crate::with_argument_buffer_samplers(run) } else { run() }.unwrap();
+            let asm = disassemble(&bytes).unwrap();
+            let band = crate::reflect::DescriptorLayout::default().samplers;
+            let mut seen = std::collections::BTreeSet::new();
+            for line in asm.lines().filter(|line| line.contains("nvmtl.twin ")) {
+                assert!(line.contains("OpModuleProcessed"), "{line}");
+                let (_, mark) = line.split_once("nvmtl.twin ").unwrap();
+                let fields: Vec<u32> = mark.trim_end_matches('"').split_whitespace()
+                    .map(|v| v.parse().unwrap()).collect();
+                let [slot, source, k] = fields[..] else { panic!("{line}") };
+                assert_eq!(k, kind);
+                assert!(slot < 31 && source < 32 && slot != source && seen.insert(source), "{line}");
+                assert!(asm.contains(&format!(" Binding {}", band.start + slot)), "{asm}");
+            }
+            assert_eq!(seen.len(), sources, "{body} {kind}\n{asm}");
+            if heap {
+                assert!(asm.contains("OpTypeRuntimeArray") && asm.contains("OpShiftRightLogical") &&
+                    asm.contains("OpIMul") && asm.contains("OpIAdd"), "{asm}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_float_sample_matches_base_only_spirv() {
+    let ll = sampler_kernel("  %r = sample %s");
+    let tmp = std::path::Path::new("");
+    let mut base = passes::TransformOptions::default();
+    // Bound, embedded and three constexpr slots fill the band. Only the read slot remains.
+    base.descriptor_layout.samplers.end = base.descriptor_layout.samplers.start + 6;
+    let original = crate::translate_sanitized_native_with_options(&ll, Stage::Kernel, tmp, base).unwrap();
+    let bytes = crate::translate_sanitized_native(&ll, Stage::Kernel, tmp).unwrap();
+    assert!(!disassemble(&bytes).unwrap().contains("nvmtl.twin "));
+    assert_eq!(bytes, original);
+}
+
 const SAMPLER_IN_CFG: &str = "getelementptr inbounds [3 x %cfg], ptr addrspace(2) @cfgs, i64 0, i64";
 
 #[test]

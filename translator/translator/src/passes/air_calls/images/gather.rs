@@ -324,8 +324,13 @@ pub(in crate::passes) fn lower_gather_2d(
     let mut out = vec![];
     let img = load_image_if_pointer(ctx, img, &mut out);
     let (_, _, fallback_comp) = image_shape_or_recorded(ctx, img);
-    let (img_ty, _dim, arrayed, _) =
+    let (img_ty, _dim, arrayed, comp) =
         sampled_operand_image_info(ctx, img, dim, arrayed, fallback_comp);
+    let kind = u32::from(comp != crate::passes::ImageComp::Float);
+    if ctx.specialized_runtime_sampler_values.contains(&samp) {
+        // Pixel specialization can bypass the hardware path. Keep subsequent slots stable.
+        let _ = sampler_twin_var(ctx, samp, kind);
+    }
     let gather_v4 = image_fetch_v4(ctx, img, v4);
 
     if let Some(sampler_state) = ctx
@@ -354,7 +359,7 @@ pub(in crate::passes) fn lower_gather_2d(
     }
 
     let si_ty = ctx.ty_sampled_image(img_ty);
-    let samp = valid_sampler_value(ctx, samp, &mut out)?;
+    let samp = sample_sampler_value(ctx, samp, kind, &mut out)?;
     let si = ctx.module.fresh_id();
     out.push(Instruction::new(
         Op::SampledImage,
@@ -579,13 +584,32 @@ pub(in crate::passes) fn valid_sampler_value(
     samp: Word,
     out: &mut Vec<Instruction>,
 ) -> Result<Word, String> {
-    if let Some(slot) = ctx
+    sample_sampler_value(ctx, samp, 0, out)
+}
+
+pub(in crate::passes) fn sample_sampler_value(
+    ctx: &mut Ctx, samp: Word, kind: u32, out: &mut Vec<Instruction>,
+) -> Result<Word, String> {
+    let array = ctx.sampler_array_cells.get(&samp).copied().filter(|_| kind != 0);
+    let handle = ctx
         .emit_sidecar
         .device_handle_heap_loads
         .iter()
         .find(|fact| fact.sampler && fact.id == samp)
-        .map(|fact| fact.slot)
-    {
+        .map(|fact| fact.slot);
+    let slot = if let Some(cell) = array {
+        // High words 0..15 hold bases and 16..19 hold texture presence. The next
+        // three rows hold resolved indices, so ordinary array accesses stay unchanged.
+        let uint = ctx.ty_uint();
+        let row = ctx.const_uint(4 + kind * crate::reflect::SAMPLER_ARGUMENT_COUNT);
+        let index = ctx.module.fresh_id();
+        out.push(Instruction::new(Op::IAdd, Some(uint), Some(index),
+            vec![Operand::IdRef(cell), Operand::IdRef(row)]));
+        Some(load_table_high(ctx, index, "nvmtl.sampler-array", out)?)
+    } else {
+        handle.map(|slot| sampler_heap_index(ctx, slot, kind, out))
+    };
+    if let Some(slot) = slot {
         let sty = ctx.ty_sampler();
         let heap = crate::passes::stage_input::bindless_sampler_heap_var(ctx);
         let ptr = ctx.ty_ptr(spirv::StorageClass::UniformConstant, sty);
@@ -608,6 +632,11 @@ pub(in crate::passes) fn valid_sampler_value(
     validate_runtime_sampler_specialization(ctx, samp)?;
     let sty = ctx.ty_sampler();
     if value_result_type(ctx, samp) == Some(sty) {
+        if let Some(var) = sampler_twin_var(ctx, samp, kind) {
+            let value = ctx.module.fresh_id();
+            out.push(Instruction::new(Op::Load, Some(sty), Some(value), vec![Operand::IdRef(var)]));
+            return Ok(value);
+        }
         return Ok(samp);
     }
     if !value_is_pointer(ctx, samp) {

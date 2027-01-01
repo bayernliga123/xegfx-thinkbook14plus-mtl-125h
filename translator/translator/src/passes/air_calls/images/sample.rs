@@ -203,6 +203,11 @@ pub(in crate::passes) fn lower_sample(
     let sample_v4 = image_fetch_v4(ctx, img, v4);
     let is_int_tex = comp != crate::passes::ImageComp::Float;
 
+    let kind = u32::from(is_int_tex) | (u32::from(is_gradient_family(name)) << 1);
+    if ctx.specialized_runtime_sampler_values.contains(&samp) {
+        // Pixel specialization can bypass the hardware path. Keep subsequent slots stable.
+        let _ = sampler_twin_var(ctx, samp, kind);
+    }
     if let Some(sampler_state) = ctx
         .sampler_states
         .get(&samp)
@@ -341,19 +346,8 @@ pub(in crate::passes) fn lower_sample(
                 .into(),
         );
     }
-    // A gradient has no place in the nearest fetch below, so those calls go to the hardware sampler, as with a
-    // sampler the app binds. An opaque border colour is the one thing that differs there.
-    if is_int_tex
-        && is_gradient_family(name)
-        && ctx.sampler_states.get(&samp).is_some_and(|state| state.uses_opaque_border())
-    {
-        return Err(format!(
-            "{name} samples an integer texture with an opaque border colour, which its gradient form \
-             cannot produce"
-        ));
-    }
     if is_int_tex && !is_gradient_family(name) && matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D) {
-        if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied() {
+        if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied().filter(|s| !s.uses_opaque_border()) {
             let lod = emulated_sample_lod(ctx, sampler_state, img, samp, coord, arrayed, args, &mut out)?;
             let lod = sampler_fetch_level(ctx, sampler_state, img, lod, &mut out)?;
             let fetch = build_normalized_nearest_fetch_coord(
@@ -378,7 +372,7 @@ pub(in crate::passes) fn lower_sample(
     let si = ctx.module.fresh_id();
     let color = ctx.module.fresh_id();
     let static_sampler = ctx.sampler_states.get(&samp).copied();
-    let samp = valid_sampler_value(ctx, samp, &mut out)?;
+    let samp = sample_sampler_value(ctx, samp, kind, &mut out)?;
     out.push(Instruction::new(
         Op::SampledImage,
         Some(si_ty),

@@ -49,6 +49,94 @@ pub(in crate::passes) fn allocate_static_sampler_binding(
     (layout.samplers.start..layout.samplers.end).find(|binding| !occupied.contains(binding))
 }
 
+/// Keep one descriptor per (source, kind), even when many calls use the same state.
+pub(in crate::passes) fn sampler_twin_var(ctx: &mut Ctx, samp: Word, mut kind: u32) -> Option<Word> {
+    if kind == 0 || ctx.read_sampler_values.contains(&samp) {
+        return None;
+    }
+    if let Some(state) = ctx.sampler_states.get(&samp) {
+        if !ctx.specialized_runtime_sampler_values.contains(&samp) {
+            if !state.uses_opaque_border() { kind &= !1; }
+            if state.lod_bias == 0.0 { kind &= !2; }
+            if kind == 0 { return None; }
+        }
+    }
+    let load = value_def_instruction(ctx, samp)?;
+    let (Op::Load, Some(&Operand::IdRef(var))) = (load.class.opcode, load.operands.first()) else {
+        return None;
+    };
+    let band = ctx.descriptor_layout.samplers;
+    let binding = crate::passes::air_calls::descriptor_binding(ctx, var)?;
+    if !band.contains(binding) { return None; }
+    let source = binding - band.start;
+    if let Some(&var) = ctx.twin_vars.get(&(source, kind)) {
+        return Some(var);
+    }
+    let used = crate::spirv_module::descriptor_bindings_in_set(&ctx.module, ctx.descriptor_layout.set);
+    // Allocate from the top, leaving the last slot for the driver's read sampler.
+    let binding = (band.start..band.end.saturating_sub(1)).rev().find(|b| !used.contains(b))?;
+    let sty = ctx.ty_sampler();
+    let var = ctx.descriptor_variable(sty, binding);
+    let slot = binding - band.start;
+    ctx.module.debug_module_processed.push(Instruction::new(
+        Op::ModuleProcessed,
+        None,
+        None,
+        vec![Operand::LiteralString(format!("nvmtl.twin {slot} {source} {kind}"))],
+    ));
+    ctx.twin_vars.insert((source, kind), var);
+    Some(var)
+}
+
+/// The emitter masks each argument-buffer handle before a choice. Recover the corresponding
+/// unmasked word only for a twin use, preserving dominance and loop back edges.
+fn sampler_handle(ctx: &mut Ctx, slot: Word, seen: &mut HashMap<Word, Word>) -> Word {
+    if let Some(&id) = seen.get(&slot) { return id; }
+    let Some(mut def) = value_def_instruction(ctx, slot) else { return slot };
+    let (start, step) = match def.class.opcode {
+        Op::BitwiseAnd => return match def.operands.first() {
+            Some(Operand::IdRef(raw)) => *raw,
+            _ => slot,
+        },
+        Op::Select => (1, 1),
+        Op::Phi => (0, 2),
+        _ => return slot,
+    };
+    let id = ctx.module.fresh_id();
+    seen.insert(slot, id);
+    def.result_id = Some(id);
+    for operand in def.operands.iter_mut().skip(start).step_by(step) {
+        if let Operand::IdRef(input) = operand {
+            *input = sampler_handle(ctx, *input, seen);
+        }
+    }
+    ctx.after_def.push((slot, vec![def]));
+    id
+}
+
+pub(in crate::passes) fn sampler_heap_index(
+    ctx: &mut Ctx, slot: Word, kind: u32, out: &mut Vec<Instruction>,
+) -> Word {
+    if kind == 0 { return slot; }
+    let raw = sampler_handle(ctx, slot, &mut HashMap::default());
+    let uint = ctx.ty_uint();
+    let mut binary = |ctx: &mut Ctx, op, a, b| {
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(op, Some(uint), Some(id), vec![Operand::IdRef(a), Operand::IdRef(b)]));
+        id
+    };
+    let slots = crate::reflect::BINDLESS_SAMPLER_SLOTS;
+    let shift = ctx.const_uint(slots.trailing_zeros());
+    let one = ctx.const_uint(1);
+    let k = ctx.const_uint(kind);
+    let mask = ctx.const_uint(slots - 1);
+    let high = binary(ctx, Op::ShiftRightLogical, raw, shift);
+    let flag = binary(ctx, Op::BitwiseAnd, high, one);
+    let delta = binary(ctx, Op::IMul, flag, k);
+    let index = binary(ctx, Op::IAdd, slot, delta);
+    binary(ctx, Op::BitwiseAnd, index, mask)
+}
+
 /// The sampler added to `read()` a cube takes the last free slot: the driver keeps a nearest sampler
 /// that sees every mip level there, and no Metal sampler index reaches it.
 pub(in crate::passes) fn allocate_read_sampler_binding(

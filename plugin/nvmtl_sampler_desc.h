@@ -26,11 +26,9 @@ static inline int nvmtl_sampler_lod_clamps(float lo, float hi, float limit, floa
     return 0;
 }
 
+/* Apple's driver gives the border colour for clamp to zero as well: that mode alone means transparent black, the default colour. */
 static inline int nvmtl_sampler_border(const nvmtl_sampler_desc *d)
 {
-    int zero = d->address_s == 4 || d->address_t == 4 || d->address_r == 4;
-    int border = d->address_s == 5 || d->address_t == 5 || d->address_r == 5;
-    if (d->border_color > 2 || (zero && border && d->border_color != 0)) return -1;
-    return zero ? 0 : (int)d->border_color;
+    return d->border_color > 2 ? -1 : (int)d->border_color;
 }
 #endif
