@@ -1,8 +1,39 @@
 # Changelog
 
+## ThinkBook r117 — XeGfx 0.0.75, XeGfxAccel 0.9.37, Metal driver and translator
+
+This is the r117 source. It was installed on the ThinkBook on 1 January 2027 on top of r115. r116 held only the two kexts and was never installed. The check script reported no fault. Three window tests at 90 Hz on AC power gave 90, 90 and 89 frames per second. XeGfxIntelFB (0.9.71), XeGfxAGDC (0.1.6), Mesa and the video encoder did not change.
+
+### What you notice
+
+- Draws and dispatches after an indirect command buffer use the pipeline, buffers and state of their own encoder again, as on Apple silicon. Before, they went on with what the last command of that buffer had set.
+- A buffer that is bound with an offset at its end and then moved back is read. Before, the shader still read the buffer that was bound earlier.
+- A sampler with pixel coordinates reads the right texel when the shader picks it from an array at run time.
+- The two kernel parts below are off by default. Nothing changes until you switch them on.
+
+### What changed
+
+- `XeGfxAccel 0.9.37`: the wait of a CPU lock for the GPU is repaired (`debug.nvaccel_lock_wait`, 0 by default). It now counts resources of IOAcceleratorFamily2 only while it holds the accelerator lock. The end of a GPU job no longer waits for a screen flip, and a wait that ran out no longer touches the device cache.
+- `XeGfx 0.0.75`: idle graphics memory can go back to macOS in a shortage (`debug.xegfx_reclaim`, 0 by default; 1 follows macOS, 2 and 4 act as if memory were short, for tests). The driver reads the level with `mach_vm_pressure_level_monitor()`. A level that cannot be read no longer counts as a shortage. The pages of a surface that a program still has stay until the GPU has confirmed that it lets go.
+- Metal driver: the three repairs above. Images that are copies of a surface wait for each other when they share a plane, and a copy that fails now fails its command buffer. This second part works only while the lock wait is on.
+- Translator: seven repairs for shaders that choose between textures. A shader is refused when the translator cannot tell which texture it reads.
+
+### Tested with both kernel parts on
+
+- Lock wait: 17 of 17 cases, 60 random sequences without a fault, and three programs at once. 807 locks waited, the longest for 30 ms, none reached the limit.
+- Idle memory: 240 MB went back, 6,870 comparisons of pictures were right, and the GPU was not reset.
+- A run of five minutes with both parts on: locks, many threads, OpenGL (80 of 80 in each of three versions, for the first time), 24 parts of the video tests and 1,294 WebGPU cases in Safari's WebKit. 2,764 more locks waited. No kernel panic, no GPU reset, and no fault that the release before did not have. macOS was not short of memory in that run.
+
+### Known limits
+
+- With the lock wait off, a program that reads a shared picture right after the GPU drew into it can still get the old picture. Two 4:2:2 images on one surface can give old pixels as well.
+- With the wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU).
+- An integer texture that is read outside its edges with an opaque white or opaque black border gives wrong values. The LOD bias of a sampler is added to explicit gradients, which Apple silicon does not do. A gradient sample of an integer texture with an opaque border is refused.
+- A pointer to a constant table inside a shader is still refused.
+
 ## ThinkBook r115 — XeGfx 0.0.74, XeGfxAccel 0.9.36, Metal driver, translator, Mesa and video encoder
 
-This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on top of r114. The check script reported no fault. Three window tests at 90 Hz on AC power gave 90, 90 and 85 frames per second. Five minutes after the start, a test of the new CPU lock wait ended in a kernel panic. **The wait is off in this source**, see Known limits. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
+This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on top of r114. The check script reported no fault. Three window tests at 90 Hz on AC power gave 90, 90 and 85 frames per second. Five minutes after the start, a test of the new CPU lock wait ended in a kernel panic. **The wait is off**, see Known limits. XeGfxIntelFB (0.9.71) and XeGfxAGDC (0.1.6) did not change.
 
 ### What you notice
 
@@ -25,10 +56,10 @@ This is the r115 source. It was installed on the ThinkBook on 1 January 2027 on 
 
 ### Known limits
 
-- **Leave `debug.nvaccel_lock_wait` at 0.** While the wait is on, `NVResource::gartEvent()` in `kexts/XeGfxAccel/accel/nvrm-accel.cpp` retains and releases a resource of IOAcceleratorFamily2 without the accelerator lock. The count of that class is not atomic, so it can go wrong, and the resource is freed while WindowServer still uses it. This fits the kernel panic of 1 January 2027, a page fault in `IOAccelDisplayPipeTransaction2::set_transaction_args`. `nvXeLockCacheDone()` has a similar fault: it can give back the last reference of a device cache without that lock. The cause comes from the panic report and from reading the code. The panic was not repeated. The repair is not in this source.
+- **Leave `debug.nvaccel_lock_wait` at 0.** While the wait is on, `NVResource::gartEvent()` in `kexts/XeGfxAccel/accel/nvrm-accel.cpp` retains and releases a resource of IOAcceleratorFamily2 without the accelerator lock. The count of that class is not atomic, so it can go wrong, and the resource is freed while WindowServer still uses it. This fits the kernel panic of 1 January 2027, a page fault in `IOAccelDisplayPipeTransaction2::set_transaction_args`. `nvXeLockCacheDone()` has a similar fault: it can give back the last reference of a device cache without that lock. The cause comes from the panic report and from reading the code. The panic was not repeated. r117 has the repair.
 - With the wait off, a program that reads a shared picture right after the GPU drew into it can still get the old picture, as in r114.
 - With the wait on, a reader may not wait for a picture that the GPU itself chooses to write (draw commands made on the GPU). A program that loses track of 3 jobs is no longer waited for, and after 9 such jobs the wait is off for the whole Mac until the next restart.
-- Idle graphics memory does not go back in a memory shortage. `xg_vm_x_memory_level()` in `shim/src/xnu/xg_vm.cpp` reads `kern.memorystatus_vm_pressure_level`, and the macOS kernel refuses that number to a kext (it has no `CTLFLAG_KERN`). So the driver never sees a shortage. In a test on the ThinkBook macOS reported a shortage for 14 seconds and nothing was given back. IOAcceleratorFamily2 uses `mach_vm_pressure_level_monitor()` for this. The repair is not in this source.
+- Idle graphics memory does not go back in a memory shortage. `xg_vm_x_memory_level()` in `shim/src/xnu/xg_vm.cpp` reads `kern.memorystatus_vm_pressure_level`, and the macOS kernel refuses that number to a kext (it has no `CTLFLAG_KERN`). So the driver never sees a shortage. In a test on the ThinkBook macOS reported a shortage for 14 seconds and nothing was given back. IOAcceleratorFamily2 uses `mach_vm_pressure_level_monitor()` for this. r117 has the repair.
 - Two 4:2:2 images on one surface can still give old pixels.
 - A pointer to a constant table inside a shader is still refused.
 

@@ -1,10 +1,10 @@
-# XeGfx 0.0.74 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
+# XeGfx 0.0.75 Fork for ThinkBook 14+ 2024 (Core Ultra 5 125H, `8086:7D55`)
 
 [![English](https://img.shields.io/badge/README-English-0969da?style=for-the-badge)](README.md) [![Tiếng Việt](https://img.shields.io/badge/README-Ti%E1%BA%BFng_Vi%E1%BB%87t-d1242f?style=for-the-badge)](README.vi.md)
 
 Source-only personal fork of [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx) (`v0.0.47`, commit `a3fd73e`). Earlier builds ran on a Lenovo ThinkBook 14+ 2024 (`21LD`, Core Ultra 5 125H, Intel Arc Xe-LPG `8086:7D55` rev `08`, 16 GB LPDDR5x) under macOS Tahoe 26.7.3 (`25G342`) with OpenCore 1.0.9, AMFI enabled (`NMTrust 1.0.2`), and custom SIP (`csr-active-config=0x0a43`).
 
-This is the r115 source (XeGfx 0.0.74, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.36). It has passed the host tests and has run on the ThinkBook since 1 January 2027. One new part, a wait for the GPU in XeGfxAccel, caused a kernel panic there five minutes after the start. That part is off in this source. See the [changelog](CHANGELOG.md) for the changes and test scope.
+This is the r117 source (XeGfx 0.0.75, XeGfxIntelFB 0.9.71, XeGfxAccel 0.9.37). It has passed the host tests and has run on the ThinkBook since 1 January 2027. It repairs the wait for the GPU that caused a kernel panic with r115. That part and the give-back of idle memory passed their first tests on the laptop and are still off by default. See the [changelog](CHANGELOG.md) for the changes and test scope.
 
 > **Warning:** This is an experimental personal fork. Expect hangs or panics when testing on other hardware. Keep a working rescue EFI and a Safe Mode entry before installing any kext. This repository contains source code and patches only: no Apple files, no Intel firmware blobs, and no prebuilt binaries.
 
@@ -49,7 +49,7 @@ These are historical results. Unless a row gives another version, the measuremen
 | Wi-Fi (24 Dec) | Connected with 802.11ax at 5 GHz, 80 MHz wide (`ForbiddenItlwm 0.7.1`) |
 | Audio and touchpad (24 Dec) | Speakers, DMIC and `SYNA2BA6` touchpad work (`LatSOFAudio 1.6.19`, `VoodooI2CHID 1.0.3`) |
 | Ethernet and SD reader (24 Dec) | The drivers load (`IntelMausi 1.0.8`, `BayHubSDXC 1.0.3`). Transfers were not tested. |
-| Host tests (r115) | The repo-only runner selects 72 tests and skips ten that need external sources. See the build section for the command. |
+| Host tests (r117) | The repo-only runner selects 73 tests and skips ten that need external sources. See the build section for the command. |
 | Shader translator tests (historical) | r110 recorded 3,121 passing unit tests (1 ignored) and 224 passing integration tests on GitHub's Linux runners. r109 recorded 134 passing wrapper tests. |
 | Window tests on battery, Quiet mode (r114) | 90, 90 and 81 fps |
 | Video encode, 4K (r114) | H.264 104 and HEVC 105 frames per second |
@@ -57,13 +57,13 @@ These are historical results. Unless a row gives another version, the measuremen
 
 ### Known problems
 
-- The laptop had five kernel panics between 2026-12-24 and 2026-12-27, and one on 2027-01-01 from the new lock wait of r115, which is off now. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all six.
+- The laptop had five kernel panics between 2026-12-24 and 2026-12-27, and one on 2027-01-01 from the new lock wait of r115, which r117 repairs and leaves off by default. The two from 2026-12-25 are still unexplained. The [changelog](CHANGELOG.md) lists all six.
 - HDCP does not work. All 22 attempts on the Samsung TV stopped at the first step, a read from the TV (`XIFBHDCPFail`).
 - A shader can read old values from a 4x depth target in a heap. This needs a command buffer that reads it to be encoded before the one that draws into it, and to run after it.
 - Scrolling in Edit Widgets (Notification Center) still stutters a little. This was last seen with r107.
 - When the laptop goes to sleep, the picture stands still for a while before the sleep. Sleep and wake work. The macOS power log shows a wait of 5.3 seconds for the wired network driver (`IntelMausi 1.0.8`, no cable connected) at the sleeps recorded since 2026-12-24. Its source waits up to 5 seconds for a "cable disconnected" signal. The network driver wait may explain the delay.
 - On battery, Safari drops some frames of a 60 fps video, most of them in the first seconds. Chrome does not.
-- A program that locks a shared surface right after the GPU drew into it can read old pixels. r115 has a wait for this in the kernel, but it is off because of the panic above. Two 4:2:2 images on one surface can show old pixels as well.
+- A program that locks a shared surface right after the GPU drew into it can read old pixels. The kernel can wait for the GPU here (`sudo sysctl debug.nvaccel_lock_wait=1`, until the next restart), but this is off by default while it is new. Two 4:2:2 images on one surface can show old pixels as well.
 - AV1 encoding refuses a side of 64 pixels or less, because such a picture hung the GPU.
 - r110 included fixes for converting 16-bit normalized values to integers, late replies to GPU address cache flushes, and a deadlock when several threads locked graphics buffers.
 - The display kext cannot set up Display Stream Compression. It keeps what the firmware started, and nobody has tested that on a panel with compression.
@@ -99,12 +99,12 @@ Other observed NVRAM values worth noting:
 
 | Folder | Component | Version | Upstream base |
 |---|---|---|---|
-| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.74` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
+| `kext/`, `shim/`, `xkpi/`, `harness/` | `XeGfx.kext` | `0.0.75` | `WTLIntelGfx` `v0.0.47` (`a3fd73e`) |
 | `kexts/XeGfxIntelFB/` | `XeGfxIntelFB.kext` | `0.9.71` | `WTLIntelGfx` `v0.0.47` |
-| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.36` | `WTLIntelGfx` + `samwu07` `xeflip` |
+| `kexts/XeGfxAccel/` | `XeGfxAccel.kext` | `0.9.37` | `WTLIntelGfx` + `samwu07` `xeflip` |
 | `kexts/XeGfxAGDC/` | `XeGfxAGDC.kext` | `0.1.6` | `WTLIntelGfx` `v0.0.47` |
 | `kexts/NMTrust/`, `kexts/NMTrustList/` | `NMTrust.kext` / `NMTrustList.kext` | `1.0.2` / `1.0.0` | `nullmoth/nvidia-macos-driver` |
-| `plugin/` | `NVMTLDriver.bundle` | build commit (r115) | `WTLIntelGfx` / `nullmoth` |
+| `plugin/` | `NVMTLDriver.bundle` | build commit (r117) | `WTLIntelGfx` / `nullmoth` |
 | `translator/` | `libnvmtl_translate.dylib` | local | `nullmoth/nvidia-macos-driver` (`f9e3dd0`) |
 | `video/xevdec/`, `video/xevenc/`, `video/xevadriver/` | `libxevdec.dylib`, `XeVEnc.bundle`, `XeVADriver.bundle` | Decoder dylib, XeVEnc `1.0.0`, XeVADriver build `1` | local Vulkan Video decode/encode; bitstream parser from Khronos Vulkan-Video-Samples |
 | `userland/patches-fork/` | Mesa ANV + libdrm patches | local | Mesa `bffd919`, libdrm `b97cbde` |
@@ -114,8 +114,8 @@ Other observed NVRAM values worth noting:
 ## Main differences from upstream `WTLIntelGfx` `v0.0.47`
 
 - **Internal eDP and external HDMI (XeGfxIntelFB 0.9.71, XeGfxAGDC 0.1.6).** Reads the panel's 12-bit size fields from EDID and supports HiDPI scaling and bilinear cursor scaling. Supports sleep and wake, HDMI hotplug and EDID modes up to a 594 MHz pixel clock when the display and port allow it. Above 340 MHz the driver checks link status and can resend settings or try to restart the link.
-- **Zero-copy scanout and GPU clock control (XeGfxAccel 0.9.36).** Uses samwu07's xeflip for zero-copy scanout. Supports asynchronous HDMI flips, synchronization of shared IOSurfaces across processes (a CPU lock of a surface can also wait for the GPU work handed over before it; this is off because it caused a kernel panic), and different GPU clock targets for battery and AC power. While the panel is animating, the accelerator can request a P-core clock floor through the separate MeteorLakeTopo kext. The default request is 3 GHz.
-- **Kernel compatibility layer (XeGfx 0.0.74).** Includes FreeBSD and LinuxKPI fixes for sleep, wake and user-space graphics buffers. The part that should give idle graphics memory back to macOS when memory is short does nothing yet (see the changelog, r115). The build embeds available GuC, HuC and GSC firmware from `$XEGFX_FW` or the default firmware directory.
+- **Zero-copy scanout and GPU clock control (XeGfxAccel 0.9.37).** Uses samwu07's xeflip for zero-copy scanout. Supports asynchronous HDMI flips, synchronization of shared IOSurfaces across processes (a CPU lock of a surface can also wait for the GPU work handed over before it; off by default), and different GPU clock targets for battery and AC power. While the panel is animating, the accelerator can request a P-core clock floor through the separate MeteorLakeTopo kext. The default request is 3 GHz.
+- **Kernel compatibility layer (XeGfx 0.0.75).** Includes FreeBSD and LinuxKPI fixes for sleep, wake and user-space graphics buffers. Idle graphics memory can go back to macOS when memory is short (`debug.xegfx_reclaim`, off by default). The build embeds available GuC, HuC and GSC firmware from `$XEGFX_FW` or the default firmware directory.
 - **Metal plugin and translator (`plugin/`, `translator/`).** Adds Tahoe Liquid Glass / WindowServer fixes, a shader disk cache (`nvmtl_fscache.c`), tessellation, mesh shaders, OpenGL geometry shaders and transform feedback on the GPU, Metal's debug and capture tools, argument buffers, separate depth and stencil textures, and many AIR-to-SPIR-V translation fixes ([list](translator/FORK.md)).
 - **AMFI-ON trust policy (`kexts/NMTrust/`).** Allows signed/ad-hoc driver dylibs and `XeVEnc.bundle` to load under `/Library/GPUBundles/` and `/Library/Video/Plug-Ins/XeVEnc.bundle/` without disabling AMFI.
 - **Hardware VideoToolbox (`video/xevdec/`, `video/xevenc/`).** Vulkan Video decode (H.264, HEVC, VP9, AV1) and encode (H.264, HEVC, AV1) over Mesa ANV, without FFmpeg. MPEG-2 and JPEG use the MFX engine, then Apple's software decoder. See the [decoder notes](video/xevdec/native/README.md) for test results and limits. macOS does not load an ad-hoc signed encoder plug-in, so our driver registers `XeVEnc` in each program that uses it. `XeVADriver.bundle` does the same for programs without Metal, such as AirPlay.
@@ -149,7 +149,7 @@ Each component builds against external upstream repositories that are fetched se
 2. **Build commands:**
 
 ```bash
-# Core kext (XeGfx 0.0.74)
+# Core kext (XeGfx 0.0.75)
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk bash build/build_xegfx.sh
 
 # Display, AGDC, and Accelerator kexts
