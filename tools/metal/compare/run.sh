@@ -4,7 +4,7 @@
 cd "$(dirname "$0")" || exit 1; J=${1:-3}; O=${OUT:-$PWD/../../../out/compare}; mkdir -p "$O"/{bin,log,mc} && O=$(cd "$O" && pwd); export O
 build() { n=${1%.*}; case $1 in
   *.swift) mkdir -p "$O/mc/$n"; cp "$1" "$O/mc/$n/main.swift"; swiftc -Onone -suppress-warnings -module-cache-path "$O/mc/cache" common.swift "$O/mc/$n/main.swift" -o "$O/bin/$n";;
-  *.m) clang -fobjc-arc -O1 -w "$1" -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework IOSurface -framework CoreVideo -framework QuartzCore -o "$O/bin/$n";; esac > "$O/log/$n.build" 2>&1 || echo "FAIL build of $1"; }
+  *.m) clang -fobjc-arc -O1 -w "$1" -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework Accelerate -framework CoreImage -framework CoreGraphics -framework ImageIO -framework IOSurface -framework CoreVideo -framework QuartzCore -o "$O/bin/$n";; esac > "$O/log/$n.build" 2>&1 || echo "FAIL build of $1"; }
 export -f build
 T=$(ls *.swift *.m | grep -v '^common'); xargs -P "$J" -I{} bash -c 'build {}' <<< "$T"
 # one at a time: surface_lock measures time
