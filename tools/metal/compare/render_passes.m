@@ -1916,6 +1916,7 @@ static Seed number(const char *s) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    setbuf(stdout, NULL);   // an abort must not take the lines before it along
     if (argc >= 2 && strcmp(argv[1], "model") == 0) return runModelTest();
     Seed first = argc >= 3 ? number(argv[1]) : 1, count = argc >= 3 ? number(argv[2]) : 40;   // run.sh gives no arguments
     verbose = argc >= 4 && strcmp(argv[3], "v") == 0;
